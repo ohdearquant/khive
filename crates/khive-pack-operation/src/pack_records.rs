@@ -5,8 +5,8 @@ use serde_json::json;
 
 use super::{
     col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text,
-    AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params, Payload, Refusal,
-    RuntimeError, SqlRow, SqlValue, StorageResult, Value,
+    validate_identity_kind, AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params,
+    Payload, Refusal, RuntimeError, SqlRow, SqlValue, StorageResult, Value,
 };
 use crate::definition::canonical_json;
 
@@ -239,7 +239,9 @@ fn known_payload_keys(
             "document_type",
         ],
         Payload::Variant { .. } => &["variant"],
-        Payload::Observation { .. } => &["word", "producer", "identity", "check", "text", "about"],
+        Payload::Observation { .. } => &[
+            "word", "producer", "identity", "by", "check", "text", "about",
+        ],
         Payload::Document { .. } => &[
             "document_type",
             "reference",
@@ -344,6 +346,20 @@ fn parse_record(
         ));
     }
     known_payload_keys(params, &format!("{what}.payload"), payload, &parsed)?;
+    let (identity, member) = match &parsed {
+        Payload::Binding { identity, .. } => (Some(identity), "identity"),
+        Payload::Fact { identity, .. }
+        | Payload::Act { identity, .. }
+        | Payload::Observation { identity, .. } => (identity.as_ref(), "identity"),
+        Payload::Document { issued_by, .. } => (issued_by.as_ref(), "issued_by"),
+        Payload::Variant { .. } | Payload::Goal { .. } => (None, "identity"),
+    };
+    if let Some(identity) = identity {
+        validate_identity_kind(params, &format!("{what}.payload.{member}"), identity)?;
+    }
+    if let Payload::Observation { by: Some(by), .. } = &parsed {
+        validate_identity_kind(params, &format!("{what}.payload.by"), by)?;
+    }
     let encode_error = |e: serde_json::Error| params.invalid(format!("{what}: {e}"));
     let bytes = canonical_json(payload).map_err(encode_error)?.into_bytes();
     // Counted before the digest, so a document over the payload bound costs no further digest.

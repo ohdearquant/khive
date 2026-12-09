@@ -60,7 +60,15 @@ pub(crate) const LINE_RELATIONS: [&str; 3] = ["asks", "states", "requires"];
 pub(crate) const ITEM_KINDS: [&str; 4] = ["text", "choice", "signature", "attachment"];
 
 /// What kind of answer a field takes.
-pub(crate) const VALUE_TYPES: [&str; 5] = ["text", "date", "amount", "identifier", "choice"];
+pub(crate) const VALUE_TYPES: [&str; 7] = [
+    "text",
+    "date",
+    "amount",
+    "identifier",
+    "choice",
+    "boolean",
+    "list",
+];
 
 /// The most rows a repeating subject or line has. A check reports each
 /// unfilled row of a required line, so the bound keeps one check's findings

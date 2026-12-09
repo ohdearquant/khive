@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
   struct literal that names every field must set it (`scope: None`).
 
+### Storage
+
+- **`blob.get` can return UTF-8 text.** Set `as="text"` to return `text`, optionally
+  selecting lines and Unicode scalar values with `line_range` and `char_range`. Invalid
+  UTF-8 is refused; default base64 reads and byte ranges remain available (#7606).
+
 ### Git
 
 - **`git.check_runs` reads the check runs at a commit.** It takes a full commit id, or a branch
@@ -43,6 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Server, configuration and CLI
 
+- **Help and configuration guidance describe operation definitions, backend links and memory recall freshness.**
+  `operation.define` documents outcome steps, status words, checks and variants. The configuration
+  guide explains routing for communication, forms and operations, including cross-backend link
+  limits. `memory.remember` help and reindex guidance describe when vector changes reach recall
+  (#7606).
 - **The MCP client no longer waits without a bound for a daemon that is booting.** After its
   five-second readiness window, a client that finds a boot in progress waits for the daemon's
   boot lock until the request's deadline, and never longer than 30 seconds. A lock still held
@@ -88,6 +99,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **`operation.conform` preserves pinned placements, validates conflicting arguments, and reads bindings by role, qualifier and identity kind as `operation.propose` does.**
+- **Trace ordering is bounded and uses bit rows.** A trace over 1024 elements is refused as `trace_too_many_elements` (#7590).
+- **Forms writes cannot commit while a replay marker is present.** `forms.load`, `forms.add_item`,
+  `forms.same` and `forms.split` check for the namespace's replay marker in their write transaction,
+  including when the replay began after the call's initial check. A refused write leaves no changes
+  (#7583).
+- **Abandoning a replay reads only the keys held by each unit's nodes.** Key reads for a unit no
+  longer grow with the other keys held in the namespace; keys changed after the replay wrote a
+  node are still included in its deletion. `KhiveRuntime::held_entity_keys_for_ids` returns the
+  held keys for a list of entity ids in the token's namespace (#7585).
+- **`forms.add_item` can bind an option to a choice value.** Pass `value: {field, value}`
+  naming a field on the form and one of its values. Unknown fields or values, and values of
+  another field, are refused without writing. The item view and export retain the binding;
+  omitting `value` keeps the existing behavior (#7586).
+- **Form revisions can record their printed number and edition.** `forms.load` accepts optional
+  text members `printed_number` and `printed_edition` on the document. Form views show the
+  supplied values, and export and replay preserve them. Replay refuses non-null, non-text values
+  for these members; `form_id` and `revision` continue to identify the loaded revision (#7587).
+- **A printed rule can give an enabled line its necessity.** When the rule holds, its
+  `necessity` applies to each item it directly enables. If several holding rules give one,
+  the strongest applies; otherwise the line keeps its own necessity. The order is
+  `required`, `at_least_one_row`, `one_of`, `not_stated`, then `optional`. Export and replay
+  preserve the property, using `khive.forms/2` when it is present (#7588).
+- **Form items can retain the words printed at them.** `forms.load` and `forms.add_item` accept
+  an optional item `description` as exact text; item views, export and replay preserve it. The
+  forms documentation explains grouping, issuer edges and the line/item terminology (#7606).
+- **Form fields can hold booleans and lists.** `forms.load` accepts `boolean` and `list`
+  fields, and `forms.check` accepts their JSON values. An operation step can require those
+  same types, and declared facts can use `boolean` and `array` respectively. List comparisons
+  preserve element types and distinguish an empty list from a list containing `[]` as text.
+  Exports containing either field type or a proposal of one use `khive.forms/3`; replay refuses
+  those fields and proposals under earlier markers (#7606).
+- **Operation help explains requirements, holds and recorded acts.** `operation.define` shows
+  conditional requirements and hold rules, and explains how steps name fields and documents.
+  `operation.frontier` explains how requirements hold steps back and how recorded acts count;
+  `operation.record` clarifies which acts can share a call with facts (#7606).
+- **Observation terms can restrict their producer identity.** An observation item may name its
+  producer with `by: {kind, key}`. A rule's `by` slot matches that identity against the current
+  binding. Existing terms without `by` keep their behavior and type digests (#7606).
+
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.
@@ -100,6 +151,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one note; the same proposal made again is refused while the first is open, or after it was
   rejected over the same operations. Called with a namespace named, it writes the proposal there
   and reads the operations in the caller's default read set (#7237).
+- **`operation.contract` and `operation.approve` approve operation types part by part.**
+  `operation.contract` gives each part of a published version, or of a version 1 proposal's
+  candidate, with its digest, the roles that may approve it, the approvals that count and those
+  that do not with the reason. `operation.approve` writes one approval of one part in a role; a
+  row keeps counting for every later version whose part keeps its digest. The roles each actor
+  holds come from a new per-namespace approver list that `operation.define` loads
+  (`approver_list`), and an actor never approves a version it published or proposed. The approval
+  that completes a version 1 proposal publishes the candidate in the same unit, records who
+  proposed it and from which proposal, and then approves the kg proposal; a proposal withdrawn or
+  rejected first publishes nothing, and a second proposal for a type already published is refused.
+  Called with a namespace named, both read the caller's default read set beside it: `approve`
+  writes its row in the namespace named, and `contract` lists that namespace's approvals (#7237).
+- **`operation.conform` reads how an operation's history departs from a type.** Given an operation
+  alone it reads the version the operation pins; given a type and version, or a version 1
+  proposal, it reads the operation against that published version or that candidate. It lists
+  acts that fit no step, steps done before their preconditions held, steps done while a hold rule
+  held them, steps done while a requirement was unmet, and asked steps never done, with a count of
+  each kind. Against a version other than its own, an operation's acts are placed by act type and
+  by the role and qualifier of the slot that did them, the bound identity's kind choosing where two
+  slots of the version carry the same role and qualifier. `operation.propose`'s measure places
+  acts the same way, so an act that gave its role alone now fits only a slot with no qualifier,
+  and an act by a slot the version does not carry fits no step. Called with a namespace named, it
+  reads the caller's default read set beside it, as `contract` does. It writes nothing; the gate
+  classifies it as a read (#7237).
 - **`operation.list` and `operation.get` find operations.** `operation.get` returns one
   operation's header: its namespace, its type and version or null, its parent, the time it was
   opened, its goals, and its latest observation's word with what the namespace's newest word list
@@ -144,6 +219,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path, such as `operation_types[0].steps: invalid type: map, expected a sequence` or
   `word_list.words[0].means: unknown variant`, and a term that does not parse names its path
   inside the term. The `document` help ends with one small complete example document (#7568).
+
+### Fixed
+
+- `operation.approve` checks the proposer, the newest approver list and the allowed role before
+  recovering a published proposal. A refused call leaves the working graph and proposal unchanged.
 
 ## [0.27.0] - 2026-12-07
 

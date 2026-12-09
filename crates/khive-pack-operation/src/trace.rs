@@ -15,6 +15,19 @@ use crate::graph::definition_key;
 /// value of its own: it differs from every name (A20.2).
 pub(crate) type Element = (Option<String>, Option<String>, Option<String>);
 
+// One record call takes up to 1000 items, while an operation can receive further calls.
+pub(crate) const MAX_TRACE_ELEMENTS: usize = 1024;
+
+pub(crate) fn check_element_count(count: usize) -> Result<(), Refusal> {
+    if count > MAX_TRACE_ELEMENTS {
+        return Err(Refusal::new(
+            "trace_too_many_elements",
+            format!("trace has {count} elements; one trace orders at most {MAX_TRACE_ELEMENTS}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the act and document records an observation sent back stay in the trace (A15.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Voided {
@@ -259,13 +272,45 @@ pub(crate) fn change_groups(records: &[TraceRecord]) -> (Vec<usize>, usize) {
 }
 
 /// The elements of an operation's records (A15.4, Amendment 20). `records` may come in any
-/// order. The first record in section 9's order that `trace` refuses is the refusal.
+/// order. The element bound is checked first; otherwise the first record in section 9's order
+/// that `trace` refuses is the refusal.
 pub(crate) fn read(
     operation: &str,
     records: &[TraceRecord],
     typed: Option<&TypedSteps<'_>>,
     voided: Voided,
 ) -> Result<Read, Refusal> {
+    let sent_back = sent_back_records(records);
+    let kept = |index: usize| voided == Voided::Keep || !sent_back.contains(&index);
+
+    // Only kept acts name documents. A document named solely by a dropped act gives an
+    // element of its own when it is kept.
+    let named: HashSet<&str> = records
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| kept(*index))
+        .filter_map(|(_, record)| match &record.payload {
+            Payload::Act {
+                document: Some(key),
+                ..
+            } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    let element_count = records
+        .iter()
+        .enumerate()
+        .filter(|(index, record)| {
+            kept(*index)
+                && match &record.payload {
+                    Payload::Act { .. } => true,
+                    Payload::Document { .. } => !named.contains(record.key.as_str()),
+                    _ => false,
+                }
+        })
+        .count();
+    check_element_count(element_count)?;
+
     let (group, groups) = change_groups(records);
     let mut by_sequence: Vec<usize> = (0..records.len()).collect();
     by_sequence.sort_by_key(|&index| records[index].sequence);
@@ -307,26 +352,9 @@ pub(crate) fn read(
         }
     }
 
-    let sent_back = sent_back_records(records);
-    let kept = |index: usize| voided == Voided::Keep || !sent_back.contains(&index);
-
     // A document's type is read from every document record, so a kept act that names a
     // document an observation sent back keeps that document's type (A20.3).
     let documents = document_types(records);
-    // The documents a kept act names. Under drop, a document named only by an act that was
-    // sent back is an element of its own: it was issued and not sent back (A20.3).
-    let named: HashSet<&str> = records
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| kept(*index))
-        .filter_map(|(_, record)| match &record.payload {
-            Payload::Act {
-                document: Some(key),
-                ..
-            } => Some(key.as_str()),
-            _ => None,
-        })
-        .collect();
     // Each binding: where it is read, its slot, its identity and the role it gives.
     let bindings: Vec<(usize, &str, &Identity, Option<String>)> = records
         .iter()
@@ -350,7 +378,7 @@ pub(crate) fn read(
         })
         .collect();
 
-    let mut elements = Vec::new();
+    let mut elements = Vec::with_capacity(element_count);
     for &index in &order {
         if !kept(index) {
             continue;
@@ -445,6 +473,10 @@ pub(crate) fn read(
     })
 }
 
+/// What [`before`] returns: the set of earlier elements for each element, the count of row
+/// merges made while closing the relation, and the same relation as one bit row per element.
+pub(crate) type Before = (Vec<BTreeSet<usize>>, usize, Vec<Vec<u64>>);
+
 /// Every element before each element, directly or not (A15.4, A20.4): `i` is before `j` when
 /// `i` was observed strictly earlier, both have a document type and `j`'s needs `i`'s, and the
 /// relation is closed under transitivity. `elements` is in section 9's order, so every element
@@ -452,8 +484,10 @@ pub(crate) fn read(
 pub(crate) fn before(
     elements: &[TraceElement],
     needs: &BTreeMap<String, BTreeSet<String>>,
-) -> Vec<BTreeSet<usize>> {
-    let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); elements.len()];
+) -> Result<Before, Refusal> {
+    check_element_count(elements.len())?;
+    let mut rows = vec![vec![0u64; elements.len().div_ceil(64)]; elements.len()];
+    let mut merges = 0;
     for later in 0..elements.len() {
         let Some(needed) = elements[later]
             .element
@@ -463,8 +497,13 @@ pub(crate) fn before(
         else {
             continue;
         };
-        for earlier in 0..later {
-            let held = &elements[earlier];
+        let (earlier_rows, later_rows) = rows.split_at_mut(later);
+        let row = &mut later_rows[0];
+        for (earlier, (held, predecessor)) in elements[..later]
+            .iter()
+            .zip(earlier_rows.iter())
+            .enumerate()
+        {
             if held.observed_us < elements[later].observed_us
                 && held
                     .element
@@ -472,27 +511,57 @@ pub(crate) fn before(
                     .as_ref()
                     .is_some_and(|document_type| needed.contains(document_type))
             {
-                let inherited = before[earlier].clone();
-                before[later].insert(earlier);
-                before[later].extend(inherited);
+                row[earlier / 64] |= 1u64 << (earlier % 64);
+                for (word, predecessor_word) in row.iter_mut().zip(predecessor) {
+                    *word |= *predecessor_word;
+                }
+                merges += 1;
             }
         }
     }
-    before
+    let before = rows
+        .iter()
+        .map(|row| {
+            let mut reached = BTreeSet::new();
+            for (index, &held_word) in row.iter().enumerate() {
+                let mut word = held_word;
+                while word != 0 {
+                    reached.insert(index * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
+                }
+            }
+            reached
+        })
+        .collect();
+    Ok((before, merges, rows))
 }
 
 /// The elements directly before each element, which `trace` returns as `directly_before`:
 /// those before it with no element between. `before` is closed under transitivity, so they are
 /// the elements before it less every element before one of them.
-pub(crate) fn direct(before: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
-    before
-        .iter()
+pub(crate) fn direct(rows: &[Vec<u64>]) -> Vec<Vec<usize>> {
+    rows.iter()
         .map(|all| {
-            let mut through: BTreeSet<usize> = BTreeSet::new();
-            for &earlier in all {
-                through.extend(before[earlier].iter().copied());
+            let mut through = vec![0u64; all.len()];
+            for (index, &held_word) in all.iter().enumerate() {
+                let mut word = held_word;
+                while word != 0 {
+                    let earlier = index * 64 + word.trailing_zeros() as usize;
+                    for (held, predecessor) in through.iter_mut().zip(&rows[earlier]) {
+                        *held |= *predecessor;
+                    }
+                    word &= word - 1;
+                }
             }
-            all.difference(&through).copied().collect()
+            let mut direct = Vec::new();
+            for (index, (&all_word, &through_word)) in all.iter().zip(&through).enumerate() {
+                let mut word = all_word & !through_word;
+                while word != 0 {
+                    direct.push(index * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
+                }
+            }
+            direct
         })
         .collect()
 }

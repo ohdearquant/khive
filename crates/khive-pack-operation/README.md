@@ -24,14 +24,29 @@ These fields describe the type published by `operation.define`.
 - A rule's `status` is `proposed`, `active` or `retired`, defaulting to `active`. Only active rules
   are evaluated. Its `owner` is an opaque reference to the person responsible. `hold` requires an
   owner and names it in the frontier's `held_by`. Other actions may omit it.
+- An observation term in a rule's `when` or `unless` may name a producer slot with `by`:
+  `{observation: {word, slot?, by?}}`. An observation item may carry `by: {kind, key}` naming
+  the identity that produced it, as asserted by the caller recording the observation. This is not
+  derived from the recording actor. The term holds only if that identity matches the identity bound
+  to the slot when the frontier is read, even if the binding was recorded later. An unbound slot
+  or an observation without `by` does not meet it. A repeating `by` slot must be the slot the step
+  or requirement is asked per; it then names that unit's identity. Without `by`, the term is
+  unrestricted by producer identity. `slot` still names the subject of the observation, and
+  `producer` remains free text. An undeclared `by` slot is refused as `unknown_slot`.
 - Type-level `requirements` contain `{name, level, resolved_by, per?, holds, max_age?}`.
   `level` is `hard`, `soft` or `advisory`. `resolved_by` names the resolving slot. `per` names a
   repeating slot and asks the requirement once per bound identity. `holds` is one conjunction.
   `max_age` maps fact field names to durations such as `P30D`, using days, hours, minutes and
   seconds. These produce `requirement_unmet`, `requirement_unknown` or `fact_stale` findings.
-  A rule with `action: "require"` names one in `requirement` to hold back its step. Omitting that
-  rule's `when` makes it apply whenever `unless` does not hold. A step's separate `requires`
-  entries describe input values as `{field, slot?, value_type}`.
+  A requirement reports these findings; a rule with `action: "require"` names it in
+  `requirement` to hold back its step. Omitting that rule's `when` makes it apply whenever
+  `unless` does not hold. A step's separate `requires` entries describe input values as
+  `{field, slot?, value_type}`; products also name fields, as `{field, slot?, class}`.
+  The `value_type` must match the loaded field, including `boolean` and `list`.
+- A `hold` rule has `{step, action: "hold", owner, when, unless?}`. An observation that meets
+  `unless` lifts the hold. The frontier reports the held act as `act_blocked` with `held_by`
+  naming the owner. A held act can still be recorded and counts; conformance lists it as
+  `done_while_held`.
 
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
@@ -49,11 +64,19 @@ another JSON type, `null` included (`fact_json_type_mismatch`), and writes nothi
 it does not declare. A field name matches exactly as declared. A type without `facts` takes a
 fact about any field.
 
+A `boolean` form field can be declared as a `boolean` fact, and a `list` form field as an
+`array` fact. The declared JSON type is checked against recorded values; it is not checked
+against the form field's value type when the type is defined.
+
 `operation.frontier` reads, as of a time, every act owed now and who supplies it, every act
 blocked and what it waits on, and every required slot nobody has bound yet, grouped by
 supplier. A step every rule skips is bypassed, and the steps after it wait on what it waited on.
 An act on a step whose required slot nobody has bound is refused as `act_slot_unbound`; a
 binding earlier in the same call counts.
+An applying, non-void act is proof that its step was done; there is no option to demand a second
+confirmation. On a type with variants, an act naming its `step` can share a record call with
+facts. A new act given by act type cannot share a call with another new record except goals
+(`act_placement_mixed`).
 
 A step type, or an inline step, may name `via`, the non-repeating slot whose system carries
 its act. A pinned step inherits its step type's carrier and cannot override it
@@ -166,6 +189,8 @@ requiring line of its type gives `document_missing`: the frontier lists it as `a
 those suppliers as well as under the suppliers of the steps it waits on. The step's status is
 `blocked` when every asked unit without an act is held back. The hold refuses nothing: an act
 recorded on a held unit counts.
+To order an earlier step that produces a required document, give that step the document's
+`document_type` and name the step in the later step's `after`.
 
 Every record keeps `recorded_by`, the actor whose call wrote it, in `operation_record_actors`, a
 table beside `operation_records` that refuses an update, a delete and a second row for one record.
@@ -225,6 +250,9 @@ again. An existing operation id in a namespace the caller reads is refused as `o
 a collision outside that read scope receives `not_found`, naming only the supplied id. Operation
 ids remain globally unique, and import never replaces a held operation.
 
+`operation.trace` orders at most 1024 elements. A trace with more is refused as
+`trace_too_many_elements`, naming the count and the bound.
+
 | Verb                       | Writes                                            |
 | -------------------------- | ------------------------------------------------- |
 | `operation.define`         | operation types and their step types              |
@@ -242,6 +270,9 @@ ids remain globally unique, and import never replaces a held operation.
 | `operation.list`           | nothing                                           |
 | `operation.get`            | nothing                                           |
 | `operation.propose`        | a kg proposal and one row of its proposal index   |
+| `operation.contract`       | nothing                                           |
+| `operation.approve`        | one approval; the last of a proposal publishes it |
+| `operation.conform`        | nothing                                           |
 
 ## Rust history measure
 
@@ -288,5 +319,6 @@ operation-definition digest. That digest covers the stored definition, not the e
 
 The read verifies definition and step pins without an operation instance or a live Forms lookup.
 Later publications and working-graph edits do not change a pinned projection. It writes nothing.
-This is a Rust component with an internal JSON representation, not a registered `operation.contract`
-verb, a part-digest format or an approval interface. Candidate/proposal projection is not included.
+This is a Rust component with an internal JSON representation. The registered `operation.contract`
+verb reads a published version through it and adds each part's digest and approvals; a proposal's
+candidate is read from the kg change set instead.

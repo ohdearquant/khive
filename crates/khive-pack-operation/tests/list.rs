@@ -7,6 +7,7 @@ use khive_pack_operation::OperationPack;
 use khive_runtime::{
     KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
 };
+use khive_storage::types::{SqlStatement, SqlValue};
 use khive_types::Pack;
 use serde_json::{json, Value};
 
@@ -566,4 +567,60 @@ async fn a_trace_key_selects_its_group_under_the_mode_it_was_taken_in() {
     // The same key under the other mode selects nothing.
     let dropped = store.list(json!({"trace": key, "voided": "drop"})).await;
     assert_eq!(dropped, json!({"headers": [], "next": null}));
+}
+
+#[tokio::test]
+async fn identity_filter_reads_legacy_colon_kinds_without_conflating_keys() {
+    let store = Store::new().await;
+    let legacy = store.open(json!({})).await;
+    // Simulate a binding already stored by an older release. Current write admission
+    // intentionally refuses this kind, while list must still locate the record.
+    let payload = json!({"kind": "binding", "slot": "applicant", "role": "applicant",
+        "identity": {"kind": "person:dept", "key": "boss"}});
+    let mut writer = store._runtime.sql().writer().await.expect("sql writer");
+    writer
+        .execute(SqlStatement::new(
+            "INSERT INTO operation_records (operation_id, sequence, namespace, kind, caller_key, \
+         payload_digest, payload_bytes, observed_at_us, recorded_at_us) \
+         VALUES (?1, 1, ?2, 'binding', 'legacy-binding', 'legacy-digest', ?3, 0, 0)",
+            vec![
+                SqlValue::Text(legacy.clone()),
+                SqlValue::Text(OFFICE.to_owned()),
+                SqlValue::Blob(serde_json::to_vec(&payload).expect("payload")),
+            ],
+        ))
+        .await
+        .expect("insert legacy binding");
+    drop(writer);
+
+    // Both identities have the same colon-joined rendering but are separate kind/key pairs.
+    let current = store
+        .open(json!({"type": "joint-filing", "bindings": {
+            "applicant": person("dept:boss")
+        }}))
+        .await;
+    assert_eq!(
+        ids(&store
+            .list(json!({"identity": {"kind": "person:dept", "key": "boss"}}))
+            .await),
+        vec![legacy]
+    );
+    assert_eq!(
+        ids(&store.list(json!({"identity": person("dept:boss")})).await),
+        vec![current]
+    );
+
+    for identity in [
+        json!({"kind": " ", "key": "boss"}),
+        json!({"kind": "person:dept", "key": " "}),
+    ] {
+        let error = store
+            .clerk("operation.list", json!({"identity": identity}))
+            .await
+            .expect_err("empty identity refused");
+        assert!(
+            error.contains("identity kind and key must not be empty"),
+            "{error}"
+        );
+    }
 }

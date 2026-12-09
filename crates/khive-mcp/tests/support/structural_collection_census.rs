@@ -70,6 +70,8 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("memory.recall", &["results"]),
     #[cfg(feature = "pack-moodboard")]
     ("moodboard.search", &["hits"]),
+    ("operation.conform", &["counts", "departures"]),
+    ("operation.contract", &["parts"]),
     ("operation.frontier", &["groups", "items"]),
     ("operation.list", &["headers"]),
     (
@@ -96,7 +98,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
 pub(super) fn assert_registered_collections(handlers: &[(&str, &'static HandlerDef)]) {
     assert_eq!(
         COLLECTIONS.len(),
-        49 + usize::from(cfg!(feature = "pack-moodboard"))
+        51 + usize::from(cfg!(feature = "pack-moodboard"))
             + 2 * usize::from(cfg!(feature = "pack-telemetry"))
             + usize::from(cfg!(feature = "pack-web"))
     );

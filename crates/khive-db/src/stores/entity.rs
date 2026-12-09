@@ -282,6 +282,16 @@ pub const NAMESPACE_KEY_ROWS_SQL: &str = "SELECT entity_id, kind, key, released_
 pub const NAMESPACE_HELD_KEYS_SQL: &str = "SELECT entity_id, kind, key FROM entity_keys \
      WHERE namespace = ?1 AND released_at IS NULL ORDER BY kind, key";
 
+/// Every key held by a list of entities in one namespace. The entity index
+/// bounds the read to those entities even in a large namespace.
+pub fn held_entity_keys_for_ids_sql(ids: &[uuid::Uuid]) -> String {
+    let placeholders = (2..=ids.len() + 1)
+        .map(|n| format!("?{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("SELECT entity_id, kind, key FROM entity_keys INDEXED BY idx_entity_keys_entity WHERE namespace = ?1 AND released_at IS NULL AND entity_id IN ({placeholders}) ORDER BY kind, key")
+}
+
 /// Hand a held key of `from_id` to `into_id` under `into_kind`, as a merge does
 /// before it tombstones `from_id`: the tombstone releases every key its row
 /// still holds (ADR-221 section 3). Affects one row while the key is held.

@@ -653,6 +653,7 @@ fn stage_field(
 
 struct ItemSpec {
     label: String,
+    description: Option<String>,
     page: Value,
     order: Value,
     item_kind: String,
@@ -667,6 +668,11 @@ struct ItemSpec {
 }
 
 fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
+    let description = match obj.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(invalid("description must be a string")),
+    };
     let widget = match obj.get("widget") {
         None | Some(Value::Null) => None,
         Some(widget @ Value::Object(_)) => Some(widget.clone()),
@@ -734,6 +740,7 @@ fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
     };
     Ok(ItemSpec {
         label,
+        description,
         page: params::number(obj, "page")?,
         order: params::number(obj, "order")?,
         item_kind,
@@ -1079,6 +1086,13 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     let form_id = params::text(doc, "form_id")?;
     let revision = params::text(doc, "revision")?;
     let title = params::text(doc, "title")?;
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = doc.get(key) {
+            if !value.is_null() && !value.is_string() {
+                return Err(invalid(format!("{key} must be a string")));
+            }
+        }
+    }
     let source = params::object(doc, "source")?
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
@@ -1137,6 +1151,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         ("source_url", json!(source_url)),
         ("source_sha256", json!(source_sha256)),
     ]);
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = doc.get(key).filter(|value| value.is_string()) {
+            form_properties.insert(key.to_owned(), value.clone());
+        }
+    }
     if !purposes.is_empty() {
         form_properties.insert("purposes".to_owned(), json!(purposes));
     }
@@ -1665,6 +1684,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // and its folded state, for the constraints below.
     let mut printed: Vec<(Option<String>, Uuid, Option<String>)> = Vec::new();
     let mut items = item_selectors::Items::default();
+    let mut item_rule_properties = HashMap::new();
     let mut pending_links = Vec::new();
     let mut item_replies = Vec::new();
     for item in params::list(doc, "items")? {
@@ -1744,7 +1764,16 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             };
             printed.push((folded("about"), *field, folded("state")));
         }
-        let id = writes.create_entity(FORM_ITEM, &spec.label, None, item_properties)?;
+        let accepts_necessity = spec.relation != "states"
+            && (vocab::item_needs_field(&spec.item_kind) || spec.relation == "requires");
+        let has_group = item_properties.contains_key("group");
+        let id = writes.create_entity(
+            FORM_ITEM,
+            &spec.label,
+            spec.description.as_deref(),
+            item_properties,
+        )?;
+        item_rule_properties.insert(id, (accepts_necessity, has_group));
         writes.link(parent, EdgeRelation::Contains, id);
         counts.items += 1;
 
@@ -1772,7 +1801,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                         Some(value_name) => {
                             let value = values.get(&normalize(&value_name)).ok_or_else(|| {
                                 invalid(format!(
-                                    "item \"{}\" names value \"{value_name}\", which field \"{field_name}\" does not list",
+                                    "item \"{}\" names value \"{value_name}\", which field \"{field_name}\" does not list; name one of the field's values (forms.neighbourhood shows a loaded field's values), or list the field under document.fields with \"{value_name}\" among its values",
                                     spec.label
                                 ))
                             })?;
@@ -1879,7 +1908,13 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             &declared,
             &mut warnings,
         )?;
+        let necessity = params::opt_text(obj, "necessity")?
+            .map(|n| params::one_of(n, "necessity", &vocab::NECESSITIES))
+            .transpose()?;
         let mut rule_properties = map([("text", json!(text)), ("form_key", json!(key))]);
+        if let Some(necessity) = &necessity {
+            rule_properties.insert("necessity".to_owned(), json!(necessity));
+        }
         rule_properties.extend(provenance);
         if !built.pending.is_empty() {
             rule_properties.insert("premises_pending".to_owned(), json!(built.pending));
@@ -1896,6 +1931,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             }
         }
         linked.clear();
+        let mut enables_item = false;
         for conclusion in params::list(obj, "enables")? {
             let conclusion = params::entry(conclusion, "conclusion")?;
             let target = if let Some(section) = params::opt_text(conclusion, "section")? {
@@ -1923,9 +1959,27 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                     "each conclusion of rule \"{text}\" names a section, an item, a subject or a form"
                 )));
             };
+            if let Some((accepts_necessity, has_group)) = item_rule_properties.get(&target) {
+                enables_item = true;
+                if necessity.is_some() && !accepts_necessity {
+                    return Err(invalid(format!(
+                        "rule \"{text}\" gives a necessity to a line that has none"
+                    )));
+                }
+                if necessity.as_deref() == Some("one_of") && !has_group {
+                    return Err(invalid(format!(
+                        "rule \"{text}\" gives one_of to a line without a group"
+                    )));
+                }
+            }
             if linked.insert(target) {
                 writes.link(id, EdgeRelation::Enables, target);
             }
+        }
+        if necessity.is_some() && !enables_item {
+            return Err(invalid(format!(
+                "rule \"{text}\" gives a necessity but enables no line"
+            )));
         }
     }
 
@@ -2275,11 +2329,19 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     let item_obj = params::object(&args, "item")?.ok_or_else(|| invalid("item is required"))?;
     let spec = item_spec(item_obj)?;
     let field = params::object(&args, "field")?;
+    let value_binding = params::object(&args, "value")?;
     let same_as = params::opt_text(&args, "same_as")?;
+    if value_binding.is_some() && (field.is_some() || same_as.is_some()) {
+        return Err(invalid("pass value with its field, not field or same_as"));
+    }
     if field.is_some() && same_as.is_some() {
         return Err(invalid("pass field or same_as, not both"));
     }
-    if field.is_none() && same_as.is_none() && vocab::item_needs_field(&spec.item_kind) {
+    if field.is_none()
+        && same_as.is_none()
+        && value_binding.is_none()
+        && vocab::item_needs_field(&spec.item_kind)
+    {
         return Err(invalid(format!(
             "a {} item means a field: pass field with the proposed field, or same_as",
             spec.item_kind
@@ -2314,6 +2376,40 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
             })
             .map(|s| s.id)
             .ok_or_else(|| invalid(format!("{key} has no section \"{section}\"")))?,
+    };
+
+    let value_target = if let Some(binding) = value_binding {
+        let field_name = params::text(binding, "field")?;
+        let value_name = params::text(binding, "value")?;
+        let field = graph.find_field(&field_name)?;
+        refuse_general(&graph, field)?;
+        let on_form = graph.of_type(FORM_ITEM).into_iter().any(|item| {
+            prop_text(item, "form_key").as_deref() == Some(key.as_str())
+                && graph
+                    .out(item.id, EdgeRelation::VariantOf)
+                    .into_iter()
+                    .any(|target| {
+                        target == field.id
+                            || (graph.is(target, FIELD_VALUE)
+                                && graph.parent_field(target) == Some(field.id))
+                    })
+        });
+        if !on_form {
+            return Err(invalid(format!("field \"{field_name}\" is not on {key}")));
+        }
+        let value = graph
+            .values_of_field(field.id)
+            .into_iter()
+            .filter_map(|id| graph.get(id))
+            .find(|v| normalize(&v.name) == normalize(&value_name))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "value \"{value_name}\" does not belong to field \"{field_name}\""
+                ))
+            })?;
+        Some((field, value))
+    } else {
+        None
     };
 
     let own_type = graph
@@ -2355,13 +2451,39 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     };
     let mut writes = Writes::new(ctx.token);
     let mut warnings = Vec::new();
-    let item = writes.create_entity(FORM_ITEM, &spec.label, None, properties)?;
+    let item = writes.create_entity(
+        FORM_ITEM,
+        &spec.label,
+        spec.description.as_deref(),
+        properties,
+    )?;
     writes.link(parent, EdgeRelation::Contains, item);
 
     let mut reply = json!({
         "item": {"id": item.to_string(), "label": spec.label, "form": key},
     });
-    if let Some(target) = same_as {
+    if let Some((field, value)) = value_target {
+        refuse_role(
+            &declared,
+            &spec.label,
+            about.as_deref(),
+            &field.name,
+            &roles_of(field),
+        )?;
+        if spec.item_kind != "choice" {
+            warnings.push(format!(
+                "item \"{}\" has kind \"{}\" but binds a choice value of field \"{}\" with value_type \"{}\"",
+                spec.label,
+                spec.item_kind,
+                field.name,
+                prop_text(field, "value_type").as_deref().unwrap_or("unknown")
+            ));
+        }
+        writes.link(item, EdgeRelation::VariantOf, value.id);
+        reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
+        reply["value"] = json!({"id": value.id.to_string(), "name": value.name});
+        reply["status"] = json!("bound");
+    } else if let Some(target) = same_as {
         let field = graph.find_field(&target)?;
         refuse_general(&graph, field)?;
         refuse_role(
@@ -2789,7 +2911,9 @@ async fn replay_units_from(
                 for row in staged.rows {
                     writes.append(row.writes);
                 }
-                let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
+                let committed = writes
+                    .commit_replay(ctx.runtime, ctx.registry, ctx.token)
+                    .await?;
                 return Ok(json!({
                     "replayed": true,
                     "counts": staged.counts,

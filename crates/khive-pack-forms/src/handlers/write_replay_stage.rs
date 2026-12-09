@@ -17,7 +17,7 @@ use crate::store::{
     wording_key, Graph, Writes,
 };
 use crate::text::normalize;
-use crate::vocab::{self, DOCUMENT_TYPE, FIELD, FIELD_VALUE, FORM, FORM_ISSUER};
+use crate::vocab::{self, DOCUMENT_TYPE, FIELD, FIELD_VALUE, FORM, FORM_ISSUER, FORM_ITEM};
 
 fn check_replay_key(
     name: &str,
@@ -99,6 +99,13 @@ pub(super) fn stage_replay(
             .unwrap_or_default();
         proposed::validate_replay(&entity_type, &properties)?;
         if entity_type == FORM {
+            for member in ["printed_number", "printed_edition"] {
+                if let Some(value) = properties.get(member) {
+                    if !value.is_null() && !value.is_string() {
+                        return Err(invalid(format!("{member} must be a string")));
+                    }
+                }
+            }
             if let Some(pending) = properties.get("relations_pending") {
                 check_replay_pending(key.trim(), pending)?;
             }
@@ -163,13 +170,16 @@ pub(super) fn stage_replay(
             FORM_ISSUER => Some(issuer_entity_key(&name)),
             _ => None,
         };
-        writes.create_entity_with_id(
-            id,
-            &entity_type,
-            &name,
-            params::opt_text(node, "description")?.as_deref(),
-            properties,
-        );
+        let description = if entity_type == FORM_ITEM {
+            match node.get("description") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => return Err(invalid("description must be a string")),
+            }
+        } else {
+            params::opt_text(node, "description")?
+        };
+        writes.create_entity_with_id(id, &entity_type, &name, description.as_deref(), properties);
         if let Some(claim) = identity_claim {
             writes.add_key(id, claim);
         }

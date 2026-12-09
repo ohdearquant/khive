@@ -545,13 +545,16 @@ not drawn.
    (an edge's ends, a `means`, a premise target, a log link) names the id of the node it points to,
    made the same way, so a later unit names a node an earlier unit wrote without reading it.
 5. **What a reader sees between units.** While a marker is present, every forms verb on the
-   namespace except `forms.replay` refuses with `forms_replay_in_progress`, naming the digest, the
-   state and how many of how many units are written, and writes nothing. That covers the read verbs
-   (`forms.neighbourhood`, `forms.lint`, `forms.export`, `forms.terms`, `forms.subjects`,
+   namespace except `forms.replay` refuses with `forms_replay_in_progress` and writes nothing. The
+   check at dispatch names the digest, the state and how many of how many units are written. That
+   covers the read verbs (`forms.neighbourhood`, `forms.lint`, `forms.export`, `forms.terms`, `forms.subjects`,
    `forms.check`, `forms.resolve`), every write verb, and the operation pack's reads of forms,
    which go through those verbs. A reader therefore never answers from a half-written namespace
    through the forms pack. The kg pack's own verbs still read the rows written so far; they carry
-   no forms meaning.
+   no forms meaning. Each non-replay forms write also checks for the namespace's `forms/replay`
+   key in its write transaction: a write that passed the earlier check cannot commit while the
+   marker is present. A refusal at this later check reports `forms_replay_in_progress` without
+   marker details, since the marker may change after the transaction rolls back.
 6. **A second run.** `forms.replay` of a document whose digest equals the marker's, with the marker
    in state `replaying`, resumes it: it validates the whole document again, reads the replay id
    from the marker, makes the ids of Decision 4, and refuses with `forms_replay_diverged`, writing
@@ -621,3 +624,94 @@ Acceptance:
 8. Two runs of the same document at once: no unit is written twice, and each run either finishes
    the replay or ends refused as a lost write, with the namespace equal to the document after the
    one that finishes.
+
+## Amendment 4 (2026-12-09): printed number and edition
+
+Status: Accepted 2026-12-09. Refs #7587.
+
+The form's printed number and edition identify the paper form and can differ from the `form_id`
+and `revision` used to identify its loaded revision. A `forms.load` document may give either as
+`printed_number` and `printed_edition`. Each is text, retained exactly as supplied, including
+whitespace and empty strings. An omitted or null member is absent; a non-string value is refused.
+
+The properties belong to the form revision and appear in its views when present. Export keeps
+them as form properties and replay restores them unchanged. Replay refuses a non-null, non-text
+value for either property. These optional properties alone do not change the export format from
+`khive.forms/1`. A revision loaded without them reads as before; the existing rule for loading an
+already loaded revision is unchanged.
+
+## Amendment 5 (2026-12-09): an option added to a loaded form names its value
+
+Status: Accepted 2026-12-09. Refs #7586.
+
+`forms.add_item` accepts `value: {field, value}` to bind an option item to an existing
+choice value. The named field must be bound to an item on that form revision, and the value
+must belong to that field. A request with an unknown field or value, or a value belonging to
+another field, is refused without writing. `value` is given without `field` or `same_as`. The item
+view and export carry the binding as they do for a loaded option. A non-choice item bound to a value is
+kept with a warning, and the field's role restriction applies as it does at load. The existing
+omitted-value behavior is unchanged.
+
+## Amendment 6 (2026-12-09): necessity for a printed case
+
+**Status**: Accepted 2026-12-09 (#7588). This does not change the status of the base ADR or earlier
+amendments.
+
+A printed rule may give an optional `necessity`, using the same values as a line. It applies
+to each item the rule directly enables. When a line is asked, the strongest necessity supplied
+by a holding printed rule that directly enables it applies; if no such rule supplies one,
+the line's own necessity applies. The strength order is `required`, `at_least_one_row`,
+`one_of`, `not_stated`, then `optional`. A rule's `one_of` uses the item's existing group;
+the line's existing group validation remains in force. Rules that enable a section or subject
+continue to gate its lines, and their necessity applies to items they directly enable.
+Learned rules remain advisory.
+
+A line with enabling rules but no holding rule is not asked and gives no missing finding.
+An unconditional line keeps its own necessity. A requiring line's effective necessity is
+reported in `forms.check` when it is asked. Each asking line `missing` finding reports the
+effective necessity of the obligation in its `necessity` field. Export and replay preserve the
+rule property; a document carrying it uses `khive.forms/2`, and replay refuses it under version 1.
+
+Acceptance: a line required by its case is missing when the case holds and gives no missing
+finding when it does not; an unconditional line keeps its existing behavior; when two holding
+rules give different necessities to one line, the stronger applies. Export and replay retain
+the necessity and its behavior.
+
+## Amendment 7 (2026-12-09): the words printed at an item
+
+An item may carry an optional `description` containing the exact text the form prints at it.
+`forms.load` and `forms.add_item` accept it on the item. Store it on the `form_item` entity,
+show it in item views when present, and preserve it through export and replay. An item without
+a description keeps its existing view shape. A line is an item on a form revision; the existing
+`constraints.lines` input key remains unchanged.
+
+The export format stays unchanged: descriptions already use a node field in both formats.
+Earlier replay implementations trim descriptions and refuse empty or whitespace-only text, so
+they cannot preserve every item description written under this amendment.
+
+## Amendment 8 (2026-12-09): boolean and list fields
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+Fields also accept `value_type` of `boolean` and `list`, in addition to the five types in
+A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
+A false boolean and an empty array are answers. A value of any other JSON type given for a
+boolean or list field is not an answer: it is listed under `unresolved_answers` with the reason,
+and the line reads as unanswered. Choice values remain available only to `choice` fields. Field views retain
+the declared type, and export and replay preserve it.
+Typed comparison applies only to answers on boolean and list fields. In a list, text items use
+the field's comparison and other items keep their type. Key comparisons compare the supplied keys
+while preserving the answer's type on these fields. Under `digits`, an answer with no digit
+anywhere is unchecked. An empty list is empty while a list containing the text `[]` is not.
+Nested arrays and objects compare structurally and do not compare equal to text containing their
+JSON representation. On a line with `selects`, only text and number members of a list name subjects,
+and an empty list counts as an answer.
+
+An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
+alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older
+replay copies field properties without validating the value type, while older checking does not
+interpret these answers the same way. Version 3 therefore prevents an older reader from silently
+accepting the new semantics. Version 3 also carries the version 2 features described in A2.7;
+documents without these field types or proposals of them retain the existing version selection.
+An export with a proposed field of either new type also uses version 3. All readers of a
+shared store must support the new types before they are loaded.
