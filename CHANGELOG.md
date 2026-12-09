@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tool registry
+
+- **Registry rows can store and return a body.** `tool.register` accepts text or an existing
+  blob reference as a body rendition. `tool.read` returns its text under the registry decision,
+  optionally restricted to a line range. `tool.ingest` can read skill files under the configured
+  import root and store their bodies. `tool.describe` and `tool.suggest` report body presence
+  and size. Body text is not indexed for suggestion (#7606).
+
 ### Upgrade notes
 
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a

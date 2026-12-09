@@ -28,6 +28,7 @@ creation returns `created:true`, `updated:false`, `unchanged:false`.
 | `side_effect`, `trust` | Replace only with the same or a later value in the orders below.                  |
 | `tags`                 | Add extra tags without removing existing extra tags.                              |
 | `capabilities`         | Create missing capability concepts and add missing `implements` links.            |
+| `body`, `body_ref`     | Replace the body rendition and its content digest when supplied.                   |
 
 Omitted and `null` optional fields preserve existing values. Empty tag and
 capability arrays remove nothing. The `tool`, `write` and `external` defaults
@@ -37,6 +38,17 @@ An equal row keeps its revision and update timestamp. A concurrent change can
 refuse the update or index repair; retry with the current definition. Index
 repair checks the live row revision before each text or vector publication, so
 a stale retry cannot overwrite indexes from a newer registration.
+
+`body` takes text and `body_ref` takes an existing blob reference; supply at most
+one, with an optional `media_type` (default `text/plain`). The body is a
+role-keyed rendition of the registry row. `tool.describe` and `tool.suggest`
+report `has_body` and `body_size` in bytes. `tool.read(tool, start_line,
+end_line)` returns UTF-8 text, its content reference, media type and byte size
+when the decision allows it. Line bounds are optional, one-based and inclusive.
+Body text is not indexed for `tool.suggest`. Body publication requires the tool
+registry on the main backend and a configured blob store. The registry row and
+its body are written separately, so a failed body publication can leave the row
+without the requested body.
 
 Changing `source` or `kind` on any existing registration refuses, including
 plain `exec:` and `mcp:` registrations and changing one `exec:` path to another.
@@ -69,8 +81,12 @@ restoring a looser definition
 refuses and leaves its old grant inactive. Registration is not permanent grant
 revocation.
 
-`tool.ingest` retains its create-or-return behavior for existing names. Use
-`tool.register` to correct a stored definition. Retired registry names still
+`tool.ingest` retains its create-or-return behavior for existing names. For a
+`skills:<dir>` source it reads `SKILL.md` in the named directory and its immediate
+subdirectories and stores each file as the body. The directory must be under the
+import root and server file transfers must be enabled. Existing skills from the
+same source receive the current body. Use `tool.register` to correct a stored
+definition. Retired registry names still
 require a new name; registration does not restore a deleted row.
 `tool.restore`, admitted only by a grant on that verb, gives a retired row
 back its identity and ends the unpinned grants on its name.

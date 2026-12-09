@@ -101,6 +101,10 @@ Two more read handlers followed:
   `operation.trace` does. `page` bounds the rows read and names where the next page starts. Neither
   writes.
 
+`tool.read` (`tool`, `start_line`, `end_line`) resolves the registry row, evaluates its decision
+without a receipt, reads the body rendition and returns the selected lines of the hydrated text.
+The line bounds do not write.
+
 ## Validation
 
 Run the existing census target both with default features and with the linked

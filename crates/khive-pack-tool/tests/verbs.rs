@@ -5,6 +5,7 @@ use khive_pack_tool::ToolPack;
 use khive_runtime::{KhiveRuntime, Namespace, VerbRegistry, VerbRegistryBuilder};
 use khive_storage::Entity;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 struct Fixture {
     rt: KhiveRuntime,
@@ -36,6 +37,345 @@ impl Fixture {
             Err(e) => e.to_string(),
         }
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn registry_body_round_trip_and_replacement() {
+    use khive_db::stores::blob::FsBlobStore;
+    use khive_storage::BlobStore;
+
+    let f = fixture();
+    let root = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(FsBlobStore::new(root.path().join("blobs"), 0).unwrap());
+    f.rt.install_blob_store(blobs.clone()).unwrap();
+
+    let first = "first line\nsecond line\nthird line\n";
+    let registered = f
+        .call(
+            "tool.register",
+            json!({"name":"body-example", "kind":"skill", "description":"quartzbody discovery", "side_effect":"read", "body":first, "media_type":"text/markdown"}),
+        )
+        .await;
+    let id = s(&registered["tool"], "full_id");
+    let described = f.call("tool.describe", json!({"tool":id})).await;
+    assert_eq!(described["tool"]["has_body"], true);
+    assert_eq!(described["tool"]["body_size"], first.len());
+    let suggested = f.call("tool.suggest", json!({"query":"quartzbody"})).await;
+    let hit = suggested["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "body-example")
+        .expect("registered row is suggested");
+    assert_eq!(hit["has_body"], true);
+    assert_eq!(hit["body_size"], first.len());
+
+    let read = f.call("tool.read", json!({"tool":"body-example"})).await;
+    assert_eq!(read["body"], first);
+    assert_eq!(read["media_type"], "text/markdown");
+    assert_eq!(read["size_bytes"], first.len());
+    let first_ref = read["content_ref"].as_str().unwrap().to_owned();
+    let range = f
+        .call(
+            "tool.read",
+            json!({"tool":id, "start_line":2, "end_line":2}),
+        )
+        .await;
+    assert_eq!(range["body"], "second line\n");
+    for (start, end) in [(0, 1), (3, 2)] {
+        f.call_err(
+            "tool.read",
+            json!({"tool":id, "start_line":start, "end_line":end}),
+        )
+        .await;
+    }
+
+    let replacement = "replacement text\n";
+    f.call(
+        "tool.register",
+        json!({"name":"body-example", "body":replacement}),
+    )
+    .await;
+    let read = f.call("tool.read", json!({"tool":"body-example"})).await;
+    assert_eq!(read["body"], replacement);
+    assert_ne!(read["content_ref"], first_ref);
+
+    let duplicate = imports.join("skills/other");
+    std::fs::create_dir_all(&duplicate).unwrap();
+    std::fs::write(
+        duplicate.join("SKILL.md"),
+        "---\nname: EXAMPLE\n---\nother\n",
+    )
+    .unwrap();
+    let error = registry
+        .dispatch("tool.ingest", json!({"source":source}))
+        .await
+        .expect_err("duplicate skill names must be refused")
+        .to_string();
+    assert!(error.contains("duplicate skill name"), "{error}");
+    let read = registry
+        .dispatch("tool.read", json!({"tool":"example"}))
+        .await
+        .unwrap();
+    assert_eq!(read["body"], replacement);
+    assert_eq!(read["size_bytes"], replacement.len());
+    let described = f
+        .call("tool.describe", json!({"tool":"body-example"}))
+        .await;
+    assert_eq!(described["tool"]["body_size"], replacement.len());
+
+    let body_ref = blobs.put(b"referenced body\n".to_vec()).await.unwrap();
+    f.call("tool.register", json!({"name":"body-reference", "kind":"skill", "side_effect":"read", "body_ref":body_ref.as_str(), "media_type":"text/plain"})).await;
+    let read = f.call("tool.read", json!({"tool":"body-reference"})).await;
+    assert_eq!(read["body"], "referenced body\n");
+    assert_eq!(read["content_ref"], body_ref.as_str());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn registry_body_absence_and_policy_refusal() {
+    use khive_db::stores::blob::FsBlobStore;
+
+    let f = fixture();
+    let root = tempfile::tempdir().unwrap();
+    f.rt.install_blob_store(Arc::new(
+        FsBlobStore::new(root.path().join("blobs"), 0).unwrap(),
+    ))
+    .unwrap();
+    f.call(
+        "tool.register",
+        json!({"name":"body-absent", "side_effect":"read", "description":"quartzabsent"}),
+    )
+    .await;
+    let described = f.call("tool.describe", json!({"tool":"body-absent"})).await;
+    assert_eq!(described["tool"]["has_body"], false);
+    assert_eq!(described["tool"]["body_size"], Value::Null);
+    let suggested = f
+        .call("tool.suggest", json!({"query":"quartzabsent"}))
+        .await;
+    let hit = suggested["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "body-absent")
+        .expect("registered row is suggested");
+    assert_eq!(hit["has_body"], false);
+    assert_eq!(hit["body_size"], Value::Null);
+    f.call_err("tool.read", json!({"tool":"body-absent"})).await;
+
+    f.call(
+        "tool.register",
+        json!({"name":"body-denied", "side_effect":"read", "body":"private text"}),
+    )
+    .await;
+    let described = f.call("tool.describe", json!({"tool":"body-denied"})).await;
+    let actor = described["tool"]["actor"].as_str().unwrap();
+    f.call(
+        "tool.policy",
+        json!({"actor":actor, "tool":"body-denied", "decision":"deny"}),
+    )
+    .await;
+    let described = f.call("tool.describe", json!({"tool":"body-denied"})).await;
+    assert_eq!(described["tool"]["decision"]["decision"], "deny");
+    let error = f.call_err("tool.read", json!({"tool":"body-denied"})).await;
+    assert!(error.contains("deny"), "{error}");
+    assert!(!error.contains("private text"));
+    let error = f
+        .call_err(
+            "tool.read",
+            json!({"tool":"body-denied", "actor":"user:allowed"}),
+        )
+        .await;
+    assert!(error.contains("actor"), "{error}");
+    assert!(!error.contains("private text"));
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn skills_ingest_stores_and_refreshes_file_bodies() {
+    use khive_db::stores::blob::FsBlobStore;
+    use khive_runtime::RuntimeConfig;
+
+    let root = tempfile::tempdir().unwrap();
+    let imports = root.path().join("imports");
+    let exports = root.path().join("exports");
+    let skill = imports.join("skills/example");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::create_dir_all(&exports).unwrap();
+    let first = "---\nname: example\ndescription: quartzskill description\n---\nFirst body.\n";
+    std::fs::write(skill.join("SKILL.md"), first).unwrap();
+
+    let old_import = std::env::var_os("KHIVE_IMPORT_FROM_ROOT");
+    let old_export = std::env::var_os("KHIVE_SAVE_TO_ROOT");
+    std::env::set_var("KHIVE_IMPORT_FROM_ROOT", &imports);
+    std::env::set_var("KHIVE_SAVE_TO_ROOT", &exports);
+
+    let mut config = RuntimeConfig::no_embeddings();
+    config.db_path = None;
+    config.actor_id = None;
+    config.blob.file_transfers = true;
+    let rt = KhiveRuntime::new(config).unwrap();
+    rt.install_blob_store(Arc::new(
+        FsBlobStore::new(root.path().join("blobs"), 0).unwrap(),
+    ))
+    .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(ToolPack::new(rt.clone()));
+    let registry = builder.build().unwrap();
+    registry.apply_schema_plans(rt.backend());
+    rt.install_edge_rules(registry.all_edge_rules());
+    let source = "skills:skills";
+
+    let first_ingest = registry
+        .dispatch("tool.ingest", json!({"source":source}))
+        .await
+        .unwrap();
+    assert_eq!(first_ingest["registered"], 1);
+    let read = registry
+        .dispatch("tool.read", json!({"tool":"example"}))
+        .await
+        .unwrap();
+    assert_eq!(read["body"], first);
+    assert_eq!(read["media_type"], "text/markdown");
+    let first_ref = read["content_ref"].as_str().unwrap().to_owned();
+    let replacement =
+        "---\nname: example\ndescription: quartzskill description\n---\nUpdated body.\n";
+    std::fs::write(skill.join("SKILL.md"), replacement).unwrap();
+    let second_ingest = registry
+        .dispatch("tool.ingest", json!({"source":source}))
+        .await
+        .unwrap();
+    assert_eq!(second_ingest["existing"], 1);
+    let read = registry
+        .dispatch("tool.read", json!({"tool":"example"}))
+        .await
+        .unwrap();
+    assert_eq!(read["body"], replacement);
+    assert_ne!(read["content_ref"], first_ref);
+
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let error = registry
+        .dispatch(
+            "tool.ingest",
+            json!({"source":format!("skills:{}", outside.display())}),
+        )
+        .await
+        .expect_err("outside source must be refused")
+        .to_string();
+    assert!(error.contains("import root"), "{error}");
+
+    let mut config = RuntimeConfig::no_embeddings();
+    config.db_path = None;
+    config.actor_id = None;
+    config.blob.file_transfers = false;
+    let disabled = KhiveRuntime::new(config).unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(disabled.clone()));
+    builder.register(ToolPack::new(disabled.clone()));
+    let registry = builder.build().unwrap();
+    registry.apply_schema_plans(disabled.backend());
+    let error = registry
+        .dispatch("tool.ingest", json!({"source":source}))
+        .await
+        .expect_err("disabled transfers must be refused")
+        .to_string();
+    assert!(error.contains("disabled"), "{error}");
+
+    for (key, old) in [
+        ("KHIVE_IMPORT_FROM_ROOT", old_import),
+        ("KHIVE_SAVE_TO_ROOT", old_export),
+    ] {
+        match old {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn routed_registry_never_uses_main_body_attachments() {
+    use khive_db::{stores::blob::FsBlobStore, StorageBackend};
+    use khive_runtime::{BackendId, RuntimeConfig};
+
+    let main = Arc::new(StorageBackend::memory().unwrap());
+    let secondary = Arc::new(StorageBackend::memory().unwrap());
+    main.prepare_core_schema().unwrap();
+    secondary.prepare_core_schema().unwrap();
+    let config = RuntimeConfig {
+        db_path: None,
+        actor_id: None,
+        backend_id: BackendId::parse("secondary").unwrap(),
+        ..RuntimeConfig::no_embeddings()
+    };
+    let rt = KhiveRuntime::from_backend(secondary, config).with_core_backend(main.clone());
+    let root = tempfile::tempdir().unwrap();
+    rt.install_blob_store(Arc::new(
+        FsBlobStore::new(root.path().join("blobs"), 0).unwrap(),
+    ))
+    .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(ToolPack::new(rt.clone()));
+    let registry = builder.build().unwrap();
+    registry.apply_schema_plans(rt.backend());
+    rt.install_edge_rules(registry.all_edge_rules());
+
+    registry
+        .dispatch(
+            "tool.register",
+            json!({"name":"refused-body", "side_effect":"read", "body":"not stored"}),
+        )
+        .await
+        .expect_err("a routed registry must refuse body publication");
+    let listed = registry.dispatch("tool.list", json!({})).await.unwrap();
+    assert_eq!(listed["count"], 0);
+
+    let registered = registry
+        .dispatch(
+            "tool.register",
+            json!({"name":"routed-row", "side_effect":"read"}),
+        )
+        .await
+        .unwrap();
+    let id = uuid::Uuid::parse_str(registered["tool"]["full_id"].as_str().unwrap()).unwrap();
+    let main_rt = KhiveRuntime::from_backend(main, RuntimeConfig::no_embeddings());
+    main_rt
+        .install_blob_store(Arc::new(
+            FsBlobStore::new(root.path().join("main-blobs"), 0).unwrap(),
+        ))
+        .unwrap();
+    let token = main_rt.authorize(Namespace::local()).unwrap();
+    let mut entity = Entity::new("local", "document", "other row");
+    entity.id = id;
+    main_rt
+        .entities(&token)
+        .unwrap()
+        .upsert_entity(entity)
+        .await
+        .unwrap();
+    main_rt
+        .publish_record_attachment(
+            &token,
+            id,
+            "body".into(),
+            b"other body".to_vec(),
+            Some("text/plain".into()),
+        )
+        .await
+        .unwrap();
+    let described = registry
+        .dispatch("tool.describe", json!({"tool":"routed-row"}))
+        .await
+        .unwrap();
+    assert_eq!(described["tool"]["has_body"], false);
+    registry
+        .dispatch("tool.read", json!({"tool":"routed-row"}))
+        .await
+        .expect_err("a main attachment belongs to a different row");
 }
 
 #[tokio::test]

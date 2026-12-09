@@ -176,7 +176,7 @@ const P_TOOL: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub static TOOL_HANDLERS: [HandlerDef; 18] = [
+pub static TOOL_HANDLERS: [HandlerDef; 19] = [
     HandlerDef {
         name: "tool.register",
         description: "Create a registry object or update supplied fields on its existing name. Returns created, updated and unchanged for the registry row; capability links are additive and may change when the row is unchanged.",
@@ -186,6 +186,9 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
             ParamDef { name: "name", param_type: "string", required: true, description: "Unique registry name.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "kind", param_type: "string", required: false, description: "tool, skill, plugin or verb. Defaults to tool on creation; equal, omitted or null preserves an existing kind. A different kind requires registering a new name.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "description", param_type: "string", required: false, description: "What it does; indexed for discovery. Omitted or null preserves the stored description.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "body", param_type: "string", required: false, description: "UTF-8 body text, stored as a rendition. Omitted or null preserves the existing body; cannot be supplied with body_ref.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "body_ref", param_type: "string", required: false, description: "Content reference of an existing UTF-8 blob to store as the body; cannot be supplied with body.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "media_type", param_type: "string", required: false, description: "Media type of a supplied body or body_ref; defaults to text/plain.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "schema", param_type: "object", required: false, description: "Callable contract (for example an MCP inputSchema). Replaces the whole stored schema; {} clears its members. Omitted or null preserves it.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "source", param_type: "string", required: false, description: "Where it is installed, for example mcp:<server>, skills:<dir>, khive:<pack>. Equal, omitted or null preserves the stored source. A different source is refused here: correct it in place with tool.correct_source, or register it under a new name.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "side_effect", param_type: "string", required: false, description: "read, write, egress or irreversible. Defaults to write on creation; omitted or null preserves the stored class. Corrections cannot move earlier in the listed order; an absent or unknown stored class cannot become read.", resolution_mode: IdResolutionMode::NotApplicable },
@@ -224,11 +227,11 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     },
     HandlerDef {
         name: "tool.ingest",
-        description: "Bulk-register from a source: khive (every loaded verb) or mcp (a tools/list payload).",
+        description: "Bulk-register from khive (every loaded verb), mcp (a tools/list payload), or skills:<dir> (skill files under the import root). Skill ingestion requires server file transfers enabled, reads SKILL.md in the named directory and its immediate subdirectories, and stores each file as the body. Existing skills from the same source receive the current body; other existing registrations are refused.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
-            ParamDef { name: "source", param_type: "string", required: true, description: "khive or mcp.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "source", param_type: "string", required: true, description: "khive, mcp, or skills:<dir> under the import root (at most 1000 entries, 1 MiB per skill file).", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "server", param_type: "string", required: false, description: "MCP server name (source=mcp).", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "tools", param_type: "array of object", required: false, description: "MCP tools/list entries: name, description, inputSchema, optional capabilities and side_effect (source=mcp).", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "trust", param_type: "string", required: false, description: "Trust origin applied to every ingested object.", resolution_mode: IdResolutionMode::NotApplicable },
@@ -237,7 +240,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     },
     HandlerDef {
         name: "tool.suggest",
-        description: "Discover registry objects for a need: text and vector search over the registry plus capability concepts expanded along implements edges; every hit carries the caller's policy decision.",
+        description: "Discover registry objects for a need: text and vector search over the registry plus capability concepts expanded along implements edges; every hit carries the caller's policy decision, body availability and size. Body text is not indexed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -250,10 +253,22 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     },
     HandlerDef {
         name: "tool.describe",
-        description: "Full record of one registry object: contract, source, side-effect class, trust, capabilities, and the caller's decision.",
+        description: "Full record of one registry object: contract, source, side-effect class, trust, capabilities, body availability and size, and the caller's decision.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[P_TOOL, P_ACTOR, P_NAMESPACE],
+    },
+    HandlerDef {
+        name: "tool.read",
+        description: "Read a registry object's UTF-8 body when its decision allows it. Returns the whole body or an inclusive range of lines with its content reference, media type and full size.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[
+            P_TOOL,
+            ParamDef { name: "start_line", param_type: "integer", required: false, description: "First line to return, numbered from one; defaults to one.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "end_line", param_type: "integer", required: false, description: "Last line to return, inclusive; defaults to the end of the body.", resolution_mode: IdResolutionMode::NotApplicable },
+            P_NAMESPACE,
+        ],
     },
     HandlerDef {
         name: "tool.list",
