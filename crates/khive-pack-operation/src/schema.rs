@@ -39,9 +39,10 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
 
 /// Nullable columns added to an existing store's tables before the statements run. An operation
 /// keeps the time the store wrote it in `recorded_at_us`, beside the `opened_at_us` the caller may
-/// state; an operation an earlier build opened holds null there. A definition keeps the actor whose
-/// call published it in `published_by` and, when an approval published it, the proposal in
-/// `proposal_id` (ADR-222 A21.3, A23.1); a definition an earlier build published holds null in both.
+/// state; an operation an earlier build opened holds null there. A definition keeps its author in
+/// `published_by`: the actor whose `define` call published it or, when an approval published it,
+/// the proposal's proposer, with the proposal in `proposal_id` (ADR-222 A21.3, A23.1). A definition
+/// an earlier build published holds null in both.
 pub(crate) const OPERATION_COLUMN_ADDITIONS: &[khive_types::PackColumnAddition] = &[
     khive_types::PackColumnAddition {
         table: "operations",

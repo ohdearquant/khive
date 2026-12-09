@@ -35,8 +35,9 @@ struct Proposal {
 }
 
 /// Refuses `proposal_digest_mismatch` when the candidate read from the proposal's change set does
-/// not hash to the digest `propose` returned (A23.1). No sequence of verbs reaches it today, as kg
-/// keeps the change set as submitted; it guards the stored candidate.
+/// not hash to the digest the proposal's `operation_proposals` row holds, the one `propose`
+/// returned (A23.1). No sequence of verbs reaches it today, as kg keeps the change set as
+/// submitted; it guards the stored candidate.
 fn check_candidate_digest(params: &Params, proposal: &Proposal) -> Result<(), RuntimeError> {
     let held_digest = digest_of(&proposal.candidate)?;
     if held_digest != proposal.candidate_digest {
@@ -54,7 +55,6 @@ fn check_candidate_digest(params: &Params, proposal: &Proposal) -> Result<(), Ru
 /// One stored approval row.
 struct Approval {
     version: i64,
-    part: String,
     part_digest: String,
     actor: String,
     role: String,
@@ -67,7 +67,6 @@ fn approvals(rows: &[SqlRow]) -> StorageResult<Vec<Approval>> {
         .map(|row| {
             Ok(Approval {
                 version: col_i64(row, "version")?,
-                part: col_text(row, "part")?,
                 part_digest: col_text(row, "part_digest")?,
                 actor: col_text(row, "actor")?,
                 role: col_text(row, "role")?,
@@ -526,33 +525,6 @@ impl OperationPack {
                 ),
             )));
         }
-        let status = self.proposal_status(registry, token, &proposal).await?;
-
-        // Published from this proposal already: write nothing, and settle an open kg proposal.
-        if let Some((namespace, version, digest)) = self.published_from(&proposal.id).await? {
-            let review = if status.as_deref() == Some("open") {
-                self.settle(registry, token, &proposal).await
-            } else {
-                Value::Null
-            };
-            let mut reply = call.view(false);
-            reply["proposal"] = json!(proposal.id);
-            reply["published"] = version_view(&proposal.type_id, version, &digest);
-            reply["type_namespace"] = json!(namespace);
-            reply["already_published"] = json!(true);
-            reply["review"] = review;
-            return Ok(reply);
-        }
-        if closed(status.as_deref()) {
-            return Err(params.refused(Refusal::new(
-                "proposal_closed",
-                format!(
-                    "proposal {} is {} in kg and publishes nothing",
-                    proposal.id,
-                    status.as_deref().unwrap_or("closed")
-                ),
-            )));
-        }
         check_candidate_digest(params, &proposal)?;
         let (document, held) = self
             .compile_for_read(params, proposal.candidate.clone(), registry, token)
@@ -565,12 +537,49 @@ impl OperationPack {
             .first()
             .map(|compiled| compiled.operation_type.digest.clone())
             .unwrap_or_default();
+        // kg cannot review inside this unit, so the proposal's status is the one read here, as
+        // late as the call allows: a withdrawal or rejection that commits after this read does
+        // not stop the publish (A23.1).
+        let status = self.proposal_status(registry, token, &proposal).await?;
+        let closed_as = closed(status.as_deref())
+            .then(|| status.clone().unwrap_or_else(|| "closed".to_owned()));
         let now = now_us();
         let verb = params.verb.clone();
         let proposer = proposal.proposer.clone();
         let proposal_id = proposal.id.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
+                // Published from this proposal already, by an approval that committed first:
+                // write nothing and answer with that version, whatever kg's status (A23.1).
+                let from = writer
+                    .query_all(stmt(
+                        include_str!("../sql/definition-from-proposal.sql"),
+                        vec![text(&proposal_id)],
+                    ))
+                    .await?;
+                if let Some(row) = from.first() {
+                    let mut reply = call.view(false);
+                    reply["proposal"] = json!(proposal_id);
+                    reply["published"] = version_view(
+                        &call.type_id,
+                        col_i64(row, "version")?,
+                        &col_text(row, "digest")?,
+                    );
+                    reply["type_namespace"] = json!(col_text(row, "namespace")?);
+                    reply["already_published"] = json!(true);
+                    return Ok(boxed(reply));
+                }
+                if let Some(status) = &closed_as {
+                    return Err(refuse(
+                        &verb,
+                        Refusal::new(
+                            "proposal_closed",
+                            format!(
+                                "proposal {proposal_id} is {status} in kg and publishes nothing"
+                            ),
+                        ),
+                    ));
+                }
                 // Of two proposals that would publish the type, one publishes (A23.1).
                 let versions = writer
                     .query_all(stmt(
@@ -658,7 +667,8 @@ impl OperationPack {
         let mut reply = unit_value(out, &params.verb)?;
         if !reply["published"].is_null() {
             // The publish has committed and stands whatever the graph write and the settling
-            // review do (A2.10, A23.1).
+            // review do (A2.10, A23.1). An approve that finds the version already published from
+            // the proposal writes the graph again, so a stop before that write is mended.
             reply["graph"] = Value::Array(
                 crate::graph_write::write_graphs(&self.runtime, registry, token, &targets).await,
             );
@@ -706,7 +716,9 @@ impl OperationPack {
     }
 
     /// A proposal read from kg's event log in the namespaces the call reads, the namespace it
-    /// writes first.
+    /// writes first. A proposal of this pack is a kg proposal with its `operation_proposals` row in
+    /// the namespace kg keeps it in (A23.1): any other is unknown, and the type, version and
+    /// candidate digest are the row's.
     async fn read_proposal(
         &self,
         params: &Params,
@@ -744,7 +756,25 @@ impl OperationPack {
                 .await
                 .map_err(RuntimeError::Storage)?;
             if let Some(event) = page.items.into_iter().next() {
-                return parse_proposal(params, &id, &name, &event.payload);
+                let mut proposal = parse_proposal(params, &id, &name, &event.payload)?;
+                let mut reader = self.runtime.sql().reader().await?;
+                let row = reader
+                    .query_row(stmt(
+                        include_str!("../sql/operation-proposal-get.sql"),
+                        vec![text(&id)],
+                    ))
+                    .await?;
+                drop(reader);
+                let Some(row) = row else {
+                    return Err(proposal_unknown(params, &id));
+                };
+                if col_text(&row, "namespace")? != name {
+                    return Err(proposal_unknown(params, &id));
+                }
+                proposal.type_id = col_text(&row, "type_id")?;
+                proposal.version = col_i64(&row, "version")?;
+                proposal.candidate_digest = col_text(&row, "candidate_digest")?;
+                return Ok(proposal);
             }
         }
         Err(proposal_unknown(params, &id))
@@ -847,17 +877,21 @@ impl Call {
         writer: &mut dyn khive_storage::SqlWriter,
         proposal: Option<&str>,
     ) -> StorageResult<bool> {
-        let rows = writer
-            .query_all(approvals_of_type(&self.namespace, &self.type_id))
+        let held = writer
+            .query_all(stmt(
+                include_str!("../sql/approval-held.sql"),
+                vec![
+                    text(&self.namespace),
+                    text(&self.type_id),
+                    SqlValue::Integer(self.version),
+                    text(&self.part),
+                    text(&self.part_digest),
+                    text(&self.actor),
+                    text(&self.role),
+                ],
+            ))
             .await?;
-        let held = approvals(&rows)?.into_iter().any(|row| {
-            row.version == self.version
-                && row.part == self.part
-                && row.part_digest == self.part_digest
-                && row.actor == self.actor
-                && row.role == self.role
-        });
-        if held {
+        if !held.is_empty() {
             return Ok(false);
         }
         writer
