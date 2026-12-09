@@ -4946,8 +4946,15 @@ Tests:
   has none, as what it dispatches names its namespace. Arm (iv) waits as for the other declared
   verbs.
 
-## Amendment 31: recovery of a published proposal keeps the approver checks
+## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
 
 An `operation.approve` that finds a version already published from its proposal must pass the
 checks in A21.3 and A25.2 before it may return the published version, derive the working graph
 again, or send the settling review.
+
+Tests: on a proposal already published, an `approve` by its proposer, by an actor the newest list
+does not give the role, and in a role the part does not allow is refused as before publication,
+with no row written, no working graph write and no settling review; an `approve` by a listed actor
+in an allowed role still returns the published version.
