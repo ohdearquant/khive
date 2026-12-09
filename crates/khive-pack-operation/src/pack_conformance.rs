@@ -62,6 +62,17 @@ pub(super) fn measure_applied(
     crate::frontier::measure(definition, step_types, applied).map_err(RuntimeError::Internal)
 }
 
+/// Measure a pinned version using the placements recorded on that version.
+pub(super) fn measure_pinned_applied(
+    params: &Params,
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    applied: &[Applied],
+) -> Result<Value, RuntimeError> {
+    crate::frontier::check_work(definition, applied).map_err(|message| params.invalid(message))?;
+    crate::frontier::measure_pinned(definition, step_types, applied).map_err(RuntimeError::Internal)
+}
+
 impl OperationPack {
     /// Measure one visible operation against an unpublished candidate in the caller's namespace.
     ///

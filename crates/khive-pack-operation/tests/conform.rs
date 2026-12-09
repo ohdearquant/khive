@@ -19,6 +19,7 @@ const TYPES: &str = "conform-types";
 const LOCAL: &str = "local";
 const D0: &str = "2001-01-01T00:00:00Z";
 const D1: &str = "2001-01-02T00:00:00Z";
+const D2: &str = "2001-01-03T00:00:00Z";
 
 fn identity(kind: &str, key: &str) -> Value {
     json!({"kind": kind, "key": key})
@@ -261,6 +262,65 @@ async fn an_operation_is_read_against_the_version_it_pins_and_nothing_is_written
         .expect("conform by type");
     assert_eq!(named["pinned"], true, "{named}");
     assert_eq!(named["departures"], read["departures"]);
+}
+
+#[tokio::test]
+async fn pinned_conformance_keeps_an_act_on_its_recorded_variant() {
+    let store = Store::new().await;
+    store
+        .define(json!({"id": "variant-review", "version": 1,
+            "slots": [{"name": "office", "kind": "person", "role": "clerk"}],
+            "steps": [{"name": "prepare", "by": "office"},
+                {"name": "local", "by": "office", "act": "review", "after": ["prepare"]},
+                {"name": "regional", "by": "office", "act": "review", "after": ["prepare"]},
+                {"name": "issue", "by": "office", "after": ["local", "regional"], "outcome": true}],
+            "variants": [{"name": "town", "when": [{"fact": {"field": "approval", "equals": "yes"}}], "steps": ["local"]},
+                {"name": "county", "when": [], "steps": ["regional"]}]}))
+        .await;
+    let operation = store.typed("variant-review").await;
+    store.record(&operation, json!([{"kind": "fact", "key": "first", "field": "approval", "value": "yes", "observed_at": D0}])).await;
+    let placed = store.call(LOCAL, "operation.record", json!({"operation": operation,
+        "items": [{"kind": "act", "key": "review", "act_type": "review", "by": "office", "observed_at": D1}]})).await;
+    assert_eq!(placed["recorded"][0]["steps"], json!(["local"]), "{placed}");
+    store.record(&operation, json!([{"kind": "fact", "key": "second", "field": "approval", "value": "no", "observed_at": D2}])).await;
+
+    for params in [
+        json!({"operation": operation}),
+        json!({"operation": operation, "type": "variant-review", "version": 1}),
+    ] {
+        let read = store.conform(params).await.expect("conform");
+        assert_eq!(read["pinned"], true, "{read}");
+        let early = departures(&read, "before_precondition");
+        assert_eq!(early.len(), 1, "{read}");
+        assert_eq!(early[0]["step"], "local", "{read}");
+        assert_eq!(early[0]["after"], json!(["prepare"]), "{read}");
+        assert!(
+            missing_steps(&read).contains(&"regional".to_owned()),
+            "{read}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn proposal_cannot_be_combined_with_type_or_version() {
+    let store = Store::new().await;
+    store.define(review()).await;
+    let operation = store.typed("review").await;
+    for params in [
+        json!({"operation": operation, "proposal": "p", "type": "review"}),
+        json!({"operation": operation, "proposal": "p", "version": 1}),
+        json!({"operation": operation, "proposal": "p", "type": "review", "version": 1}),
+    ] {
+        let error = store
+            .conform(params)
+            .await
+            .expect_err("conflicting arguments");
+        assert!(error.contains("invalid input"), "{error}");
+        assert!(
+            error.contains("proposal") && error.contains("type") && error.contains("version"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

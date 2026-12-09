@@ -4990,6 +4990,11 @@ step. A binding is read in the slot the same choice gives. Qualifiers are compar
 with no qualifier: on the slot carrying that role and none, the kind of the act's identity choosing
 between two.
 
+On an operation opened with no type, an act naming a slot uses the choice shared by the bindings
+of its identity, or by all the slot's bindings if it names no identity; if they do not all choose
+the same slot, or there is no choice, it fits no step. Where a typed slot has no kind, the same
+binding rule applies if its role and qualifier alone do not choose a slot.
+
 The measure of A15.6 reads acts the same way, so a proposal's measure and `conform` of its
 candidate agree. A version 1 has one slot per role and qualifier, so the kind never chooses there.
 Two things change in that measure: an act that gave its role alone, which before fitted a slot

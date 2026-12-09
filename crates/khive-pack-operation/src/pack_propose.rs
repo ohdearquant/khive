@@ -200,32 +200,38 @@ fn acts(kept: &Kept) -> HashMap<i64, By> {
         .collect()
 }
 
-/// An operation's records in the names of the version they are read against, for the measure and
-/// for `conform` (A23.6, A15.8). A slot of the operation, by the role and qualifier its type gives
-/// it or, on an operation opened with no type, its first binding carries, is the slot of the
-/// version that carries the same role and qualifier (compared folded), the bound identity's kind
-/// choosing where two slots of the version carry them. A binding takes that slot's name, and so
-/// does an act's `by`; a `by` naming a slot that no slot of the version matches names none, so the
-/// act fits no step. On a typed operation an act of a step is read as an act of its step type's
-/// act type by that step's slot.
+/// An operation's records in the names of the version they are read against (A26.2).
+/// Each binding chooses by its own role, qualifier and kind, or by its typed slot's terms.
+/// An act naming a slot takes the choice for its identity, or the common choice of that
+/// slot's bindings when it names no identity.
 pub(super) fn read_names(
     target: &Target,
     version: &OperationType,
     mut records: Vec<Applied>,
 ) -> Vec<Applied> {
-    // Each slot of the operation as its role, folded qualifier and the kind bound there.
-    let mut held: HashMap<String, (String, String, Option<String>)> = HashMap::new();
-    if let Target::Typed(loaded) = target {
-        for slot in &loaded.definition.slots {
-            if let (None, Some(role)) = (&slot.defined_by, &slot.role) {
-                let qualifier = slot.qualifier.as_deref().map(fold).unwrap_or_default();
-                held.insert(
+    // A typed slot supplies its own terms and kind even when its bindings differ in kind.
+    let typed_slots: HashMap<String, (String, String, Option<String>)> = match target {
+        Target::Typed(loaded) => loaded
+            .definition
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let role = slot.role.as_ref().filter(|_| slot.defined_by.is_none())?;
+                Some((
                     slot.name.clone(),
-                    (role.clone(), qualifier, slot.kind.clone()),
-                );
-            }
-        }
-    }
+                    (
+                        role.clone(),
+                        slot.qualifier.as_deref().map(fold).unwrap_or_default(),
+                        slot.kind.clone(),
+                    ),
+                ))
+            })
+            .collect(),
+        Target::Untyped { .. } => HashMap::new(),
+    };
+    let mut binding_names: HashMap<i64, Option<String>> = HashMap::new();
+    let mut by_identity: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut by_slot: HashMap<String, Option<String>> = HashMap::new();
     for record in &records {
         let Payload::Binding {
             slot,
@@ -236,27 +242,33 @@ pub(super) fn read_names(
         else {
             continue;
         };
-        match role {
-            Some(role) => {
-                held.entry(slot.clone()).or_insert_with(|| {
-                    let qualifier = qualifier.as_deref().map(fold).unwrap_or_default();
-                    (role.clone(), qualifier, Some(identity.kind.clone()))
-                });
-            }
-            None => {
-                if let Some((_, _, kind @ None)) = held.get_mut(slot) {
-                    *kind = Some(identity.kind.clone());
-                }
-            }
-        }
+        let choice = match target {
+            Target::Typed(_) => typed_slots.get(slot).and_then(|(role, qualifier, kind)| {
+                version_slot(
+                    version,
+                    role,
+                    qualifier,
+                    kind.as_deref().or(Some(&identity.kind)),
+                )
+            }),
+            Target::Untyped { .. } => role.as_ref().and_then(|role| {
+                version_slot(
+                    version,
+                    role,
+                    &qualifier.as_deref().map(fold).unwrap_or_default(),
+                    Some(&identity.kind),
+                )
+            }),
+        };
+        binding_names.insert(record.sequence, choice.clone());
+        common_choice(
+            &mut by_identity,
+            (slot.clone(), identity.reference()),
+            &choice,
+        );
+        common_choice(&mut by_slot, slot.clone(), &choice);
     }
-    let names: HashMap<String, String> = held
-        .iter()
-        .filter_map(|(slot, (role, qualifier, kind))| {
-            version_slot(version, role, qualifier, kind.as_deref()).map(|name| (slot.clone(), name))
-        })
-        .collect();
-    for record in &mut records {
+    records.retain_mut(|record| {
         match &mut record.payload {
             Payload::Binding {
                 slot,
@@ -264,11 +276,12 @@ pub(super) fn read_names(
                 qualifier,
                 ..
             } => {
-                if let Some(name) = names.get(slot.as_str()) {
-                    *slot = name.clone();
-                    *role = None;
-                    *qualifier = None;
-                }
+                let Some(name) = binding_names.get(&record.sequence).cloned().flatten() else {
+                    return false;
+                };
+                *slot = name;
+                *role = None;
+                *qualifier = None;
             }
             Payload::Act {
                 step,
@@ -277,28 +290,43 @@ pub(super) fn read_names(
                 identity,
                 ..
             } => {
-                if placed.is_none() {
-                    if let Target::Typed(loaded) = target {
-                        let first = step
-                            .iter()
-                            .chain(steps.iter())
-                            .next()
-                            .and_then(|name| loaded.step_types.get(name));
-                        if let Some(step_type) = first {
-                            *placed = Some(Placed {
-                                act_type: step_type.act.clone(),
-                                by: Some(step_type.by.clone()),
-                                role: None,
-                            });
-                        }
+                // A typed act is read from the slot of the step it was recorded on.
+                if let Target::Typed(loaded) = target {
+                    if let Some(step_type) = step
+                        .iter()
+                        .chain(steps.iter())
+                        .next()
+                        .and_then(|name| loaded.step_types.get(name))
+                    {
+                        *placed = Some(Placed {
+                            act_type: step_type.act.clone(),
+                            by: Some(step_type.by.clone()),
+                            role: None,
+                        });
                     }
                 }
                 if let Some(placed) = placed {
                     if let Some(by) = placed.by.take() {
-                        placed.by = names.get(&by).cloned();
+                        let from_binding = || {
+                            if let Some(identity) = identity.as_ref() {
+                                by_identity
+                                    .get(&(by.clone(), identity.reference()))
+                                    .cloned()
+                                    .flatten()
+                            } else {
+                                by_slot.get(&by).cloned().flatten()
+                            }
+                        };
+                        placed.by = match typed_slots.get(&by) {
+                            Some((role, qualifier, Some(kind))) => {
+                                version_slot(version, role, qualifier, Some(kind))
+                            }
+                            Some((role, qualifier, None)) => {
+                                version_slot(version, role, qualifier, None).or_else(from_binding)
+                            }
+                            None => from_binding(),
+                        };
                     } else if let Some(role) = &placed.role {
-                        // An act that gave its role alone fits a slot carrying that role with no
-                        // qualifier (A23.6).
                         let kind = identity.as_ref().map(|identity| identity.kind.as_str());
                         placed.by = version_slot(version, role, "", kind);
                     }
@@ -309,8 +337,27 @@ pub(super) fn read_names(
             }
             _ => {}
         }
-    }
+        true
+    });
     records
+}
+
+/// A choice is usable only when every binding considered gives the same slot.
+fn common_choice<K: std::hash::Hash + Eq>(
+    choices: &mut HashMap<K, Option<String>>,
+    key: K,
+    choice: &Option<String>,
+) {
+    use std::collections::hash_map::Entry;
+    match choices.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(choice.clone());
+        }
+        Entry::Occupied(mut entry) if entry.get() != choice => {
+            entry.insert(None);
+        }
+        Entry::Occupied(_) => {}
+    }
 }
 
 /// The slot of a version that carries a role and folded qualifier. Where two carry them (define

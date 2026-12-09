@@ -88,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **`operation.conform` preserves pinned placements, validates conflicting arguments, and reads bindings by role, qualifier and identity kind as `operation.propose` does.**
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.

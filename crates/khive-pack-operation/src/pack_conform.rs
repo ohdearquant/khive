@@ -5,7 +5,7 @@
 
 use serde_json::json;
 
-use super::conformance::measure_applied;
+use super::conformance::{measure_applied, measure_pinned_applied};
 use super::proposing::{in_change_order, read_names};
 use super::{
     BTreeMap, HashMap, NamespaceToken, OperationPack, Params, RuntimeError, Target, Value,
@@ -30,6 +30,9 @@ impl OperationPack {
             Target::Untyped { .. } => None,
         };
         let (read, definition, step_types) = if let Some(id) = params.opt_str("proposal")? {
+            if type_id.is_some() || version.is_some() {
+                return Err(params.invalid("proposal is not given with type or version"));
+            }
             if type_namespace.is_some() {
                 return Err(params.invalid("type_namespace is not given with proposal"));
             }
@@ -81,7 +84,11 @@ impl OperationPack {
         } else {
             read_names(&target, &definition, applied)
         };
-        let mut measure = measure_applied(&params, &definition, &step_types, &applied)?;
+        let mut measure = if pinned {
+            measure_pinned_applied(&params, &definition, &step_types, &applied)?
+        } else {
+            measure_applied(&params, &definition, &step_types, &applied)?
+        };
         let departures = match measure["departures"].take() {
             Value::Array(departures) => departures,
             _ => Vec::new(),
