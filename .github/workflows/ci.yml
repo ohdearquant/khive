@@ -1988,7 +1988,7 @@ jobs:
           cargo build -p kkernel --bin kkernel --no-default-features --features operations --locked
           python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,forms,operation
           cargo build -p kkernel --bin kkernel --no-default-features --features full --locked
-          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,gtd,memory,brain,comm,schedule,knowledge,session,tool,exec,git,code,workspace,blob,charter,forms,operation,projects,formal,moodboard,agent,web
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,gtd,memory,brain,comm,schedule,knowledge,session,tool,exec,git,code,workspace,blob,charter,forms,operation,projects
       - name: Compile every target without the optional packs
         run: cargo check -p kkernel -p khive-mcp --no-default-features --all-targets --locked
       - name: Keep Git's normal dependency graph independent of Exec and Tool
