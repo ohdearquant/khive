@@ -223,10 +223,15 @@ jobs:
   # repository variable PYPI_PUBLISH is 'true', and authenticates with the repository secret PYPI_API_KEY.
   # A manual run builds and checks the ref it is given and never uploads.
   # A release whose commit is not on main fails in resolve-revision, before any build.
+  # The upload job runs in the `pypi` environment, so it waits for that environment's
+  # required reviewer before it starts.
   publish:
     name: Publish Python wheels
     needs: [build-wheels, check-wheels]
     if: ${{ github.event_name == 'release' && vars.PYPI_PUBLISH == 'true' }}
+    environment:
+      name: pypi
+      url: https://pypi.org/p/khive
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

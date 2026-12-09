@@ -335,5 +335,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for name in needs:
             self.assertNotIn("always()", self.job(name), f"{name} must not run past a failed need")
 
+    def test_the_upload_waits_for_the_pypi_environment(self):
+        publish = self.job("publish")
+        self.assertRegex(publish, r"(?m)^    environment:\n      name: pypi\n")
+        # Only the upload job names an environment, and only it reads the PyPI token.
+        self.assertEqual(self.workflow.count("environment:"), 1)
+        self.assertEqual(self.workflow.count("secrets.PYPI_API_KEY"), 1)
+        self.assertIn("secrets.PYPI_API_KEY", publish)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
