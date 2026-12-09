@@ -189,3 +189,67 @@ required-features = ["kg-adapters"]
 
 [[test]]
 name = "kg_import_schema"
+
+[[test]]
+name = "code_ingest_cli"
+required-features = ["pack-code"]
+
+[[test]]
+name = "db_override_refusal"
+required-features = ["pack-schedule"]
+
+[[test]]
+name = "entity_type_backfill_cli"
+required-features = ["pack-git"]
+
+[[test]]
+name = "escaped_json_secret_gate"
+required-features = ["pack-memory", "pack-gtd", "pack-comm"]
+
+[[test]]
+name = "exec_plan"
+required-features = ["pack-comm"]
+
+[[test]]
+name = "exec_recall_ledger_drain"
+required-features = ["pack-memory", "pack-brain"]
+
+[[test]]
+name = "exec_refusal_reasons"
+required-features = ["pack-comm", "pack-gtd"]
+
+[[test]]
+name = "finding_null_clear_atomic"
+required-features = ["pack-code"]
+
+[[test]]
+name = "gtd_context_update_atomic"
+required-features = ["pack-gtd"]
+
+[[test]]
+name = "gtd_duplicate_atomic"
+required-features = ["pack-gtd"]
+
+[[test]]
+name = "kg_import_registry_rules"
+required-features = ["pack-tool", "pack-code"]
+
+[[test]]
+name = "kg_update"
+required-features = ["pack-knowledge"]
+
+[[test]]
+name = "mcp_boot_legacy_repair_role"
+required-features = ["pack-session"]
+
+[[test]]
+name = "memory_remember_keys"
+required-features = ["pack-memory"]
+
+[[test]]
+name = "message_feedback_routing"
+required-features = ["pack-comm", "pack-brain"]
+
+[[test]]
+name = "pending_events_actor_disclosure"
+required-features = ["pack-schedule"]

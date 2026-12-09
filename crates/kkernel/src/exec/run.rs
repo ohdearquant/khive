@@ -757,6 +757,7 @@ mod read_only_policy_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "pack-session")]
     async fn missing_registered_pack_column_refuses_read_only_boot_without_ddl() {
         if let Some(fixture) =
             child_fixture("missing_registered_pack_column_refuses_read_only_boot_without_ddl")

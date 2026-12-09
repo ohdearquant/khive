@@ -2460,6 +2460,7 @@ no_embed = true
 
     #[tokio::test]
     #[serial(config_ledger)]
+    #[cfg(feature = "pack-comm")]
     async fn coordinator_registry_preserves_vector_search_on_a_shared_no_embed_backend() {
         let mut khive_cfg = single_main_backend_config(khive_runtime::BackendKind::Memory, None);
         khive_cfg.packs.insert(
@@ -2835,6 +2836,7 @@ no_embed = true
     /// `crates/kkernel/docs/coordinator.md#kkernel-mainrs--coordinator-attached-boot-path`.
     #[tokio::test]
     #[serial]
+    #[cfg(feature = "pack-session")]
     async fn coordinator_link_annotates_resolves_edge_target_like_get() {
         use khive_mcp::tools::request::RequestParams;
         use khive_runtime::PackConfig;
