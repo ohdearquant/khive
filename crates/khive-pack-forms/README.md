@@ -35,6 +35,10 @@ reports `forms_replay_in_progress` without marker details, since the marker may 
 transaction rolls back. Replay of the same document resumes the remaining units; `abandon: true`
 removes its written units and marker.
 
+For a replay written in units, `forms.replay` with `abandon: true` removes the written units in
+reverse order. Each unit's node deletion reads the keys currently held by its nodes, including
+keys changed since the replay wrote them; keys held by other nodes do not add to that read.
+
 ## Types and edges
 
 When `forms.add_item` receives `field`, the reply and item detail keep the complete validated

@@ -907,6 +907,103 @@ async fn an_abandoned_replay_leaves_the_namespace_as_before() {
         .expect("the form loads, its keys free again");
 }
 
+/// The keys read for each removed unit do not grow with unrelated held keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandon_reads_only_the_keys_of_each_removed_unit() {
+    async fn measured(doc: &Value, unrelated_keys: usize) -> Vec<usize> {
+        let harness = Harness::new();
+        let token = harness.token();
+        let ctx = harness.ctx(&token);
+        let unrelated = harness
+            .registry
+            .dispatch(
+                "create",
+                json!({"kind": "concept", "name": "Unrelated", "key": "unrelated/base", "skip_dedup_check": true}),
+            )
+            .await
+            .expect("an unrelated keyed entity");
+        if unrelated_keys > 0 {
+            let inserted = ctx
+                .runtime
+                .sql()
+                .writer()
+                .await
+                .expect("writer")
+                .execute(khive_storage::SqlStatement::new(
+                    "WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < ?3) \
+                     INSERT INTO entity_keys(namespace, kind, key, entity_id, created_at) \
+                     SELECT ?1, 'concept', 'unrelated/' || value, ?2, 0 FROM n",
+                    vec![
+                        khive_storage::SqlValue::Text(token.namespace().as_str().to_owned()),
+                        khive_storage::SqlValue::Text(unrelated["id"].as_str().unwrap().to_owned()),
+                        khive_storage::SqlValue::Integer(unrelated_keys as i64),
+                    ],
+                ))
+                .await
+                .expect("unrelated keys are held");
+            assert_eq!(inserted as usize, unrelated_keys);
+        }
+
+        let rows = staged(&ctx, doc).await.rows;
+        let total: usize = rows.iter().map(|row| row.writes.staged()).sum();
+        let largest = rows.iter().map(|row| row.writes.staged()).max().unwrap();
+        let capacity = (largest..=total)
+            .rev()
+            .find(|capacity| {
+                let units = replay_units::units(&rows, *capacity);
+                units.len() >= 3
+                    && units[..2].iter().all(|unit| {
+                        rows[unit.clone()].iter().any(|row| {
+                            row.writes.staged() > 1
+                                && row
+                                    .ids
+                                    .iter()
+                                    .any(|(_, kind)| matches!(kind, RowKind::Node(_)))
+                        })
+                    })
+            })
+            .expect("the first two units contain keyed nodes");
+        let limits = ReplayLimits {
+            unit_ops: capacity + MARKER_OPS,
+            stop_after: None,
+        };
+        let stopped = replay_within(
+            &ctx,
+            json!({"document": doc.clone()}),
+            stopping_after(limits, 2),
+        )
+        .await
+        .expect("two units are written");
+        assert_eq!(stopped["written"], 2, "{stopped}");
+        let held_before = ctx.runtime.held_entity_keys(&token).await.unwrap().len();
+        assert!(held_before > unrelated_keys);
+
+        replay_units::REMOVAL_KEY_ROWS
+            .scope(std::cell::RefCell::new(Vec::new()), async {
+                let reply = replay_within(
+                    &ctx,
+                    json!({"document": doc.clone(), "abandon": true}),
+                    limits,
+                )
+                .await
+                .expect("the replay is abandoned");
+                assert_eq!(reply["abandoned"], true, "{reply}");
+                replay_units::REMOVAL_KEY_ROWS.with(|counts| counts.borrow().clone())
+            })
+            .await
+    }
+
+    let doc = every_kind_export().await;
+    let small = measured(&doc, 0).await;
+    let large = measured(&doc, 100).await;
+    assert_eq!(small.len(), 2, "one read for each removed unit");
+    assert!(small.iter().all(|count| *count > 0), "{small:?}");
+    assert_eq!(
+        small, large,
+        "unrelated keys must not add rows to either read"
+    );
+}
+
 /// Arm 5, stopped halfway: an abandon stopped after one of two units leaves the marker
 /// abandoning, a replay of the document without `abandon` and every other forms verb refuse in
 /// between, and the same call finishes the abandon; the document then replays afresh.

@@ -94,6 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `forms.same` and `forms.split` check for the namespace's replay marker in their write transaction,
   including when the replay began after the call's initial check. A refused write leaves no changes
   (#7583).
+- **Abandoning a replay reads only the keys held by each unit's nodes.** Key reads for a unit no
+  longer grow with the other keys held in the namespace; keys changed after the replay wrote a
+  node are still included in its deletion. `KhiveRuntime::held_entity_keys_for_ids` returns the
+  held keys for a list of entity ids in the token's namespace (#7585).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.
