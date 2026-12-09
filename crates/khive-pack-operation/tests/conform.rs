@@ -1,0 +1,394 @@
+//! `operation.conform` (ADR-222 section 12, A15.8, Amendment 26) against an in-memory store: an
+//! operation read against the version it pins, and an operation opened with no type read against
+//! published versions whose slots carry its roles under other names.
+
+use std::collections::BTreeMap;
+
+use khive_pack_operation::OperationPack;
+use khive_runtime::{
+    KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+};
+use khive_storage::types::SqlStatement;
+use khive_types::Pack;
+use serde_json::{json, Value};
+
+use khive_pack_forms as _;
+use khive_pack_kg as _;
+
+const TYPES: &str = "conform-types";
+const LOCAL: &str = "local";
+const D0: &str = "2001-01-01T00:00:00Z";
+const D1: &str = "2001-01-02T00:00:00Z";
+
+fn identity(kind: &str, key: &str) -> Value {
+    json!({"kind": kind, "key": key})
+}
+
+fn binding(slot: &str, kind: &str) -> Value {
+    json!({"kind": "binding", "key": format!("bind-{slot}"), "slot": slot,
+        "identity": identity(kind, "k1"), "role": "applicant", "observed_at": D0})
+}
+
+fn act_by(slot: &str, act_type: &str) -> Value {
+    json!({"kind": "act", "key": format!("act-{act_type}"), "act_type": act_type, "by": slot,
+        "observed_at": D1})
+}
+
+fn departures<'a>(reply: &'a Value, kind: &str) -> Vec<&'a Value> {
+    reply["departures"]
+        .as_array()
+        .unwrap_or_else(|| panic!("departures in {reply}"))
+        .iter()
+        .filter(|row| row["kind"] == kind)
+        .collect()
+}
+
+fn missing_steps(reply: &Value) -> Vec<String> {
+    let mut steps: Vec<String> = departures(reply, "required_step_missing")
+        .iter()
+        .map(|row| row["step"].as_str().expect("step").to_owned())
+        .collect();
+    steps.sort();
+    steps
+}
+
+struct Store {
+    runtime: KhiveRuntime,
+    registry: VerbRegistry,
+}
+
+impl Store {
+    async fn new() -> Self {
+        let packs = vec![
+            "kg".to_owned(),
+            "forms".to_owned(),
+            OperationPack::NAME.to_owned(),
+        ];
+        let runtime = KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            packs: packs.clone(),
+            actor_id: Some("reader".into()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("in-memory runtime without embedding services");
+        let mut builder = VerbRegistryBuilder::new();
+        builder.with_actor_id(Some("reader".into()));
+        PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
+            .expect("the operation pack and the packs it requires are discovered");
+        let registry = builder.build().expect("registry");
+        registry
+            .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+            .expect("pack schema installation");
+        runtime.install_edge_rules(registry.all_edge_rules());
+        let store = Self { runtime, registry };
+        for namespace in [LOCAL, TYPES] {
+            let mut document = json!({
+                "form_id": "CONFORM-FIELDS", "revision": "r1", "title": "Conform vocabulary",
+                "source": {"url": "https://forms.example/conform.pdf", "sha256": "2".repeat(64)},
+                "terms": {"kinds": ["person", "organisation", "vessel"],
+                    "roles": ["clerk", "applicant"]},
+                "fields": [{"name": "approval", "definition": "The approval result.",
+                    "value_type": "text"}],
+                "items": [{"label": "Approval", "page": 1, "order": 1, "item_kind": "text",
+                    "relation": "states", "field": "approval"}]
+            });
+            // A field loaded in both namespaces a call reads would be ambiguous to Forms; the
+            // types namespace needs only the terms.
+            if namespace == TYPES {
+                document["fields"] = json!([]);
+                document["items"] = json!([]);
+            }
+            store
+                .call(
+                    namespace,
+                    "forms.load",
+                    json!({"namespace": namespace, "document": document}),
+                )
+                .await;
+        }
+        store
+    }
+
+    async fn dispatch(&self, namespace: &str, verb: &str, params: Value) -> Result<Value, String> {
+        let other = if namespace == TYPES { LOCAL } else { TYPES };
+        self.registry
+            .dispatch_with_identity(
+                verb,
+                params,
+                Some(RequestIdentity {
+                    namespace: namespace.to_owned(),
+                    actor_id: Some("reader".to_owned()),
+                    visible_namespaces: vec![other.to_owned()],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn call(&self, namespace: &str, verb: &str, params: Value) -> Value {
+        let shown = params.to_string();
+        self.dispatch(namespace, verb, params)
+            .await
+            .unwrap_or_else(|error| panic!("{verb} {shown}: {error}"))
+    }
+
+    async fn define(&self, operation_type: Value) {
+        self.call(
+            TYPES,
+            "operation.define",
+            json!({"namespace": TYPES, "document": {"operation_types": [operation_type]}}),
+        )
+        .await;
+    }
+
+    async fn record(&self, operation: &str, items: Value) {
+        self.call(
+            LOCAL,
+            "operation.record",
+            json!({"operation": operation, "items": items}),
+        )
+        .await;
+    }
+
+    /// An operation of `type_id` with its office bound.
+    async fn typed(&self, type_id: &str) -> String {
+        self.call(
+            LOCAL,
+            "operation.open",
+            json!({"type": type_id, "type_namespace": TYPES, "observed_at": D0,
+                "bindings": {"office": identity("person", "clerk-1")}}),
+        )
+        .await["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_owned()
+    }
+
+    /// An operation opened with no type, holding `items`.
+    async fn untyped(&self, items: Value) -> String {
+        let opened = self
+            .call(LOCAL, "operation.open", json!({"observed_at": D0}))
+            .await;
+        let operation = opened["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_owned();
+        self.record(&operation, items).await;
+        operation
+    }
+
+    async fn conform(&self, params: Value) -> Result<Value, String> {
+        self.dispatch(LOCAL, "operation.conform", params).await
+    }
+
+    async fn rows(&self) -> BTreeMap<String, i64> {
+        let mut reader = self.runtime.sql().reader().await.expect("sql reader");
+        let mut counts = BTreeMap::new();
+        for table in [
+            "operation_definitions",
+            "operations",
+            "operation_records",
+            "operation_proposals",
+            "operation_approvals",
+        ] {
+            let row = reader
+                .query_all(SqlStatement::new(
+                    format!("SELECT COUNT(*) AS count FROM {table}"),
+                    vec![],
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("{table}: {error}"));
+            counts.insert(table.to_owned(), row[0].i64("count").expect("count"));
+        }
+        counts
+    }
+}
+
+fn review() -> Value {
+    json!({"id": "review", "version": 1,
+        "slots": [{"name": "office", "kind": "person", "role": "clerk"}],
+        "steps": [{"name": "prepare", "by": "office"},
+            {"name": "issue", "by": "office", "after": ["prepare"], "outcome": true}]})
+}
+
+/// Two slots carry the applicant role, one a person's and one an organisation's, and each performs
+/// a step of the act type sign.
+fn signing() -> Value {
+    json!({"id": "signing", "version": 1,
+        "slots": [{"name": "signer", "kind": "person", "role": "applicant"},
+            {"name": "signer_org", "kind": "organisation", "role": "applicant"}],
+        "steps": [{"name": "sign", "by": "signer", "act": "sign"},
+            {"name": "seal", "by": "signer_org", "act": "sign", "outcome": true}]})
+}
+
+#[tokio::test]
+async fn an_operation_is_read_against_the_version_it_pins_and_nothing_is_written() {
+    let store = Store::new().await;
+    store.define(review()).await;
+    let operation = store.typed("review").await;
+    store
+        .record(
+            &operation,
+            json!([{"kind": "act", "key": "k1", "step": "issue", "observed_at": D1}]),
+        )
+        .await;
+    let before = store.rows().await;
+    let read = store
+        .conform(json!({"operation": operation}))
+        .await
+        .expect("conform");
+    assert_eq!(store.rows().await, before, "conform writes nothing");
+    assert_eq!(read["operation"], json!(operation));
+    assert_eq!(read["pinned"], true, "{read}");
+    assert_eq!(read["type"]["namespace"], TYPES);
+    assert_eq!(read["type"]["id"], "review");
+    assert_eq!(read["type"]["version"], 1);
+    let early = departures(&read, "before_precondition");
+    assert_eq!(early.len(), 1, "{read}");
+    assert_eq!(early[0]["step"], "issue");
+    assert_eq!(early[0]["after"], json!(["prepare"]));
+    // The act on issue infers prepare, so prepare is not reported missing.
+    assert!(missing_steps(&read).is_empty(), "{read}");
+    assert_eq!(
+        read["counts"],
+        json!([{"kind": "before_precondition", "count": 1}])
+    );
+    // Named by type and version, the version it pins is read the same way.
+    let named = store
+        .conform(json!({"operation": operation, "type": "review", "version": 1}))
+        .await
+        .expect("conform by type");
+    assert_eq!(named["pinned"], true, "{named}");
+    assert_eq!(named["departures"], read["departures"]);
+}
+
+#[tokio::test]
+async fn an_operation_with_no_type_names_the_version_it_is_read_against() {
+    let store = Store::new().await;
+    store.define(review()).await;
+    let operation = store
+        .untyped(json!([binding("me", "person"), act_by("me", "prepare")]))
+        .await;
+    let refused = store
+        .conform(json!({"operation": operation}))
+        .await
+        .expect_err("no version named");
+    assert!(refused.contains("opened with no type"), "{refused}");
+    for params in [
+        json!({"operation": operation, "version": 1}),
+        json!({"operation": operation, "type": "review"}),
+        json!({"operation": operation, "type_namespace": TYPES}),
+        json!({"operation": operation, "proposal": "p", "type_namespace": TYPES}),
+        json!({"operation": operation, "type": "absent", "version": 1}),
+    ] {
+        let shown = params.to_string();
+        store
+            .conform(params)
+            .await
+            .expect_err(&format!("refused: {shown}"));
+    }
+    // The office slot is the clerk's; the operation's applicant has no slot there.
+    let read = store
+        .conform(json!({"operation": operation, "type": "review", "version": 1}))
+        .await
+        .expect("conform");
+    assert_eq!(read["pinned"], false, "{read}");
+    assert_eq!(departures(&read, "unplaced_act").len(), 1, "{read}");
+}
+
+// A3.6 as written would place a person's sign act on the organisation's seal step as well, since
+// both slots carry the applicant role. The bound identity's kind chooses the slot (A26.2).
+#[tokio::test]
+async fn an_act_is_read_on_the_slot_of_its_role_qualifier_and_kind() {
+    let store = Store::new().await;
+    store.define(signing()).await;
+    let by_person = store
+        .untyped(json!([binding("me", "person"), act_by("me", "sign")]))
+        .await;
+    let read = store
+        .conform(json!({"operation": by_person, "type": "signing", "version": 1}))
+        .await
+        .expect("conform");
+    assert!(departures(&read, "unplaced_act").is_empty(), "{read}");
+    assert_eq!(missing_steps(&read), vec!["seal"], "{read}");
+
+    let by_organisation = store
+        .untyped(json!([
+            binding("firm", "organisation"),
+            act_by("firm", "sign")
+        ]))
+        .await;
+    let read = store
+        .conform(json!({"operation": by_organisation, "type": "signing", "version": 1}))
+        .await
+        .expect("conform");
+    assert!(departures(&read, "unplaced_act").is_empty(), "{read}");
+    assert_eq!(missing_steps(&read), vec!["sign"], "{read}");
+
+    // Neither slot is of the bound kind: the act fits no step.
+    let by_vessel = store
+        .untyped(json!([binding("ship", "vessel"), act_by("ship", "sign")]))
+        .await;
+    let read = store
+        .conform(json!({"operation": by_vessel, "type": "signing", "version": 1}))
+        .await
+        .expect("conform");
+    assert_eq!(departures(&read, "unplaced_act").len(), 1, "{read}");
+}
+
+#[tokio::test]
+async fn an_act_that_gave_its_role_alone_takes_the_slot_with_no_qualifier() {
+    let store = Store::new().await;
+    store
+        .define(json!({"id": "lead-sign", "version": 1,
+            "slots": [{"name": "lead", "kind": "person", "role": "applicant",
+                "qualifier": "lead"}],
+            "steps": [{"name": "sign", "by": "lead", "act": "sign", "outcome": true}]}))
+        .await;
+    store
+        .define(json!({"id": "plain-sign", "version": 1,
+            "slots": [{"name": "anyone", "kind": "person", "role": "applicant"}],
+            "steps": [{"name": "sign", "by": "anyone", "act": "sign", "outcome": true}]}))
+        .await;
+    let operation = store
+        .untyped(json!([{"kind": "act", "key": "a1", "act_type": "sign",
+            "role": "applicant", "identity": identity("person", "p1"), "observed_at": D1}]))
+        .await;
+    let qualified = store
+        .conform(json!({"operation": operation, "type": "lead-sign", "version": 1}))
+        .await
+        .expect("conform");
+    assert_eq!(
+        departures(&qualified, "unplaced_act").len(),
+        1,
+        "{qualified}"
+    );
+    let plain = store
+        .conform(json!({"operation": operation, "type": "plain-sign", "version": 1}))
+        .await
+        .expect("conform");
+    assert!(departures(&plain, "unplaced_act").is_empty(), "{plain}");
+}
+
+// `record` would refuse such an act as act_ambiguous; a read lists it (A26.3).
+#[tokio::test]
+async fn an_act_whose_every_fitting_step_is_conditional_is_unplaced() {
+    let store = Store::new().await;
+    store
+        .define(json!({"id": "gated-sign", "version": 1,
+            "slots": [{"name": "signer", "kind": "person", "role": "applicant"}],
+            "steps": [{"name": "sign", "by": "signer", "act": "sign"},
+                {"name": "close", "by": "signer", "act": "close", "outcome": true}],
+            "rules": [{"step": "sign", "action": "activate",
+                "when": [[{"fact": {"field": "approval", "present": true}}]]}]}))
+        .await;
+    let operation = store
+        .untyped(json!([binding("me", "person"), act_by("me", "sign")]))
+        .await;
+    let read = store
+        .conform(json!({"operation": operation, "type": "gated-sign", "version": 1}))
+        .await
+        .expect("conform");
+    assert_eq!(departures(&read, "unplaced_act").len(), 1, "{read}");
+}

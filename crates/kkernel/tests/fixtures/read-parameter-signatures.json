@@ -523,6 +523,13 @@
     ["basis", "string", false],
     ["operation", "string", true]
   ],
+  "operation.conform": [
+    ["operation", "string", true],
+    ["proposal", "string", false],
+    ["type", "string", false],
+    ["type_namespace", "string", false],
+    ["version", "integer", false]
+  ],
   "operation.contract": [
     ["proposal", "string", false],
     ["type", "string", false],

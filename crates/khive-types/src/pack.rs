@@ -395,6 +395,9 @@ impl HandlerDef {
             "forms.export" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["edges", "log", "nodes"])
             }
+            "operation.conform" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["counts", "departures"])
+            }
             "operation.contract" => VerbPresentationPolicy::StructuralRootArrays(&["parts"]),
             "operation.frontier" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["groups", "items"])

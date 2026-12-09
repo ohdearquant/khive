@@ -13,11 +13,11 @@ use super::traces::{forms_namespace, named_forms, read_voided, FormRead, Kept, L
 use super::{
     boxed, col_text, digest, fold, format_time, newest_word_list, now_us, read_fields, reads_form,
     stmt, text, unit_value, Applied, AtomicUnitOp, BTreeMap, BTreeSet, HashMap, NamespaceToken,
-    OperationPack, Params, Payload, Placed, Refusal, RequestIdentity, RuntimeError, SqlValue,
-    Target, Value, VerbRegistry, WordList, WordMeans,
+    OperationPack, OperationType, Params, Payload, Placed, Refusal, RequestIdentity, RuntimeError,
+    SqlValue, Target, Value, VerbRegistry, WordList, WordMeans,
 };
-use crate::definition::canonical_json;
-use crate::propose::{self, slot_name, Bound, By, Forms, Member};
+use crate::definition::{canonical_json, Slot};
+use crate::propose::{self, Bound, By, Forms, Member};
 use crate::trace::{change_groups, Filter, TraceRecord, Voided};
 
 /// The most proposals one page of kg `list` gives.
@@ -200,38 +200,62 @@ fn acts(kept: &Kept) -> HashMap<i64, By> {
         .collect()
 }
 
-/// An operation's records in the candidate's names, for the measure (A23.6): a binding's slot is
-/// named by its role and qualifier, an act's `by` by those of the slot it names, and on a typed
-/// operation an act of a step is read as an act of its step type's act type by that step's slot.
-fn candidate_names(target: &Target, mut records: Vec<Applied>) -> Vec<Applied> {
-    let mut names: HashMap<String, String> = HashMap::new();
-    match target {
-        Target::Typed(loaded) => {
-            for slot in &loaded.definition.slots {
-                if let (None, Some(role)) = (&slot.defined_by, &slot.role) {
-                    names.insert(
-                        slot.name.clone(),
-                        slot_name(role, slot.qualifier.as_deref()),
-                    );
-                }
+/// An operation's records in the names of the version they are read against, for the measure and
+/// for `conform` (A23.6, A15.8). A slot of the operation, by the role and qualifier its type gives
+/// it or, on an operation opened with no type, its first binding carries, is the slot of the
+/// version that carries the same role and qualifier (compared folded), the bound identity's kind
+/// choosing where two slots of the version carry them. A binding takes that slot's name, and so
+/// does an act's `by`; a `by` naming a slot that no slot of the version matches names none, so the
+/// act fits no step. On a typed operation an act of a step is read as an act of its step type's
+/// act type by that step's slot.
+pub(super) fn read_names(
+    target: &Target,
+    version: &OperationType,
+    mut records: Vec<Applied>,
+) -> Vec<Applied> {
+    // Each slot of the operation as its role, folded qualifier and the kind bound there.
+    let mut held: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+    if let Target::Typed(loaded) = target {
+        for slot in &loaded.definition.slots {
+            if let (None, Some(role)) = (&slot.defined_by, &slot.role) {
+                let qualifier = slot.qualifier.as_deref().map(fold).unwrap_or_default();
+                held.insert(
+                    slot.name.clone(),
+                    (role.clone(), qualifier, slot.kind.clone()),
+                );
             }
         }
-        Target::Untyped { .. } => {
-            for record in &records {
-                if let Payload::Binding {
-                    slot,
-                    role: Some(role),
-                    qualifier,
-                    ..
-                } = &record.payload
-                {
-                    names
-                        .entry(slot.clone())
-                        .or_insert_with(|| slot_name(role, qualifier.as_deref()));
+    }
+    for record in &records {
+        let Payload::Binding {
+            slot,
+            identity,
+            role,
+            qualifier,
+        } = &record.payload
+        else {
+            continue;
+        };
+        match role {
+            Some(role) => {
+                held.entry(slot.clone()).or_insert_with(|| {
+                    let qualifier = qualifier.as_deref().map(fold).unwrap_or_default();
+                    (role.clone(), qualifier, Some(identity.kind.clone()))
+                });
+            }
+            None => {
+                if let Some((_, _, kind @ None)) = held.get_mut(slot) {
+                    *kind = Some(identity.kind.clone());
                 }
             }
         }
     }
+    let names: HashMap<String, String> = held
+        .iter()
+        .filter_map(|(slot, (role, qualifier, kind))| {
+            version_slot(version, role, qualifier, kind.as_deref()).map(|name| (slot.clone(), name))
+        })
+        .collect();
     for record in &mut records {
         match &mut record.payload {
             Payload::Binding {
@@ -250,6 +274,7 @@ fn candidate_names(target: &Target, mut records: Vec<Applied>) -> Vec<Applied> {
                 step,
                 steps,
                 placed,
+                identity,
                 ..
             } => {
                 if placed.is_none() {
@@ -269,9 +294,15 @@ fn candidate_names(target: &Target, mut records: Vec<Applied>) -> Vec<Applied> {
                     }
                 }
                 if let Some(placed) = placed {
-                    if let Some(name) = placed.by.as_deref().and_then(|by| names.get(by)).cloned() {
-                        placed.by = Some(name);
+                    if let Some(by) = placed.by.take() {
+                        placed.by = names.get(&by).cloned();
+                    } else if let Some(role) = &placed.role {
+                        // An act that gave its role alone fits a slot carrying that role with no
+                        // qualifier (A23.6).
+                        let kind = identity.as_ref().map(|identity| identity.kind.as_str());
+                        placed.by = version_slot(version, role, "", kind);
                     }
+                    placed.role = None;
                     *step = None;
                     steps.clear();
                 }
@@ -282,10 +313,38 @@ fn candidate_names(target: &Target, mut records: Vec<Applied>) -> Vec<Applied> {
     records
 }
 
+/// The slot of a version that carries a role and folded qualifier. Where two carry them (define
+/// allows it across kinds), the one of the bound identity's kind; none where no slot carries them
+/// or the kind chooses none.
+fn version_slot(
+    version: &OperationType,
+    role: &str,
+    qualifier: &str,
+    kind: Option<&str>,
+) -> Option<String> {
+    let fitting: Vec<&Slot> = version
+        .slots
+        .iter()
+        .filter(|slot| {
+            slot.defined_by.is_none()
+                && slot.role.as_deref() == Some(role)
+                && slot.qualifier.as_deref().map(fold).unwrap_or_default() == qualifier
+        })
+        .collect();
+    let chosen = match fitting.as_slice() {
+        [one] => Some(*one),
+        _ => fitting
+            .iter()
+            .copied()
+            .find(|slot| slot.kind.is_some() && slot.kind.as_deref() == kind),
+    };
+    chosen.map(|slot| slot.name.clone())
+}
+
 /// An operation's records in the order the measure reads them: a change group that holds an act
 /// is read as one unit (A15.4) at the place of its first record, its other records before its
 /// acts, so a requirement its act's own change gives is held when the act is done (A23.4).
-fn in_change_order(records: &[TraceRecord], mut applied: Vec<Applied>) -> Vec<Applied> {
+pub(super) fn in_change_order(records: &[TraceRecord], mut applied: Vec<Applied>) -> Vec<Applied> {
     let (group, _) = change_groups(records);
     let mut group_of: HashMap<i64, usize> = HashMap::new();
     let mut first: HashMap<usize, (i64, i64)> = HashMap::new();
@@ -513,7 +572,7 @@ impl OperationPack {
             // The records the trace read counted: every applying record, whatever its observed
             // time, so an operation is measured on what it was grouped by.
             let applied = match self.measure_records(operation, i64::MAX, &params).await {
-                Ok(applied) => candidate_names(&target, in_change_order(&records, applied)),
+                Ok(applied) => read_names(&target, &definition, in_change_order(&records, applied)),
                 Err(RuntimeError::InvalidInput(message)) => {
                     measured.push(json!({ "operation": operation, "not_measured": message }));
                     continue;

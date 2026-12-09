@@ -244,6 +244,7 @@ ids remain globally unique, and import never replaces a held operation.
 | `operation.propose`        | a kg proposal and one row of its proposal index   |
 | `operation.contract`       | nothing                                           |
 | `operation.approve`        | one approval; the last of a proposal publishes it |
+| `operation.conform`        | nothing                                           |
 
 ## Rust history measure
 

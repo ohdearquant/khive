@@ -14,8 +14,9 @@ use super::{
     boxed, check_type_namespace_readable, col_i64, col_opt_text, col_text, compile_document,
     format_time, held_same, insert_definition, newest_approver_list, now_us, refuse,
     step_type_refs, stmt, text, unit_value, visible_namespaces_json, ApproverList, AtomicUnitOp,
-    Available, BTreeMap, BTreeSet, Document, NamespaceToken, OperationPack, Params, Publisher,
-    Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value, VerbRegistry,
+    Available, BTreeMap, BTreeSet, Document, HashMap, NamespaceToken, OperationPack, OperationType,
+    Params, Publisher, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value,
+    VerbRegistry,
 };
 
 /// Where a version 1 proposal sits in kg's `ProposalCreated` payload (A23.1): the note its change
@@ -865,6 +866,60 @@ impl OperationPack {
             col_opt_text(&row, "published_by")?,
             col_opt_text(&row, "proposal_id")?,
         ))
+    }
+}
+
+impl OperationPack {
+    /// The version `conform` reads a proposal as (A15.8, A23.1), with the proposal as `contract`
+    /// gives it: the published bytes once a version has been published from it, and before that
+    /// the candidate in its change set, open or closed.
+    pub(super) async fn proposal_version(
+        &self,
+        params: &Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        id: &str,
+    ) -> Result<(Value, OperationType, HashMap<String, StepType>), RuntimeError> {
+        let proposal = self.read_proposal(params, token, id).await?;
+        check_proposal_names(params, &proposal)?;
+        let status = self.proposal_status(registry, token, &proposal).await?;
+        let proposal_view = json!({
+            "id": proposal.id,
+            "status": status,
+            "closed": closed(status.as_deref()),
+            "proposer": proposal.proposer,
+            "candidate_digest": proposal.candidate_digest,
+        });
+        if let Some((namespace, version, _)) = self.published_from(&proposal.id).await? {
+            let published = self
+                .published_type(params, &proposal.type_id, version, Some(&namespace), token)
+                .await?;
+            let view = json!({
+                "namespace": published.namespace,
+                "id": proposal.type_id,
+                "version": version,
+                "digest": published.digest,
+                "proposal": proposal_view,
+                "published_from_proposal": true,
+            });
+            let step_types = published.step_types.into_iter().collect();
+            return Ok((view, published.definition, step_types));
+        }
+        let held = self
+            .published_step_types(&proposal.namespace, &step_type_refs(&proposal.candidate))
+            .await?;
+        let document = compile_document(&proposal.candidate, &held)
+            .map_err(|refusal| params.refused(refusal))?;
+        let (definition, step_types) = measured_type(params, &document, &held)?;
+        let view = json!({
+            "namespace": proposal.namespace,
+            "id": proposal.type_id,
+            "version": proposal.version,
+            "digest": proposal.candidate_digest,
+            "proposal": proposal_view,
+            "published_from_proposal": false,
+        });
+        Ok((view, definition, step_types))
     }
 }
 

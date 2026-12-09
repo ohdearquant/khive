@@ -112,6 +112,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejected first publishes nothing, and a second proposal for a type already published is refused.
   Called with a namespace named, both read the caller's default read set beside it: `approve`
   writes its row in the namespace named, and `contract` lists that namespace's approvals (#7237).
+- **`operation.conform` reads how an operation's history departs from a type.** Given an operation
+  alone it reads the version the operation pins; given a type and version, or a version 1
+  proposal, it reads the operation against that published version or that candidate. It lists
+  acts that fit no step, steps done before their preconditions held, steps done while a hold rule
+  held them, steps done while a requirement was unmet, and asked steps never done, with a count of
+  each kind. Against a version other than its own, an operation's acts are placed by act type and
+  by the role and qualifier of the slot that did them, the bound identity's kind choosing where two
+  slots of the version carry the same role and qualifier. `operation.propose`'s measure places
+  acts the same way, so an act that gave its role alone now fits only a slot with no qualifier,
+  and an act by a slot the version does not carry fits no step. Called with a namespace named, it
+  reads the caller's default read set beside it, as `contract` does. It writes nothing; the gate
+  classifies it as a read (#7237).
 - **`operation.list` and `operation.get` find operations.** `operation.get` returns one
   operation's header: its namespace, its type and version or null, its parent, the time it was
   opened, its goals, and its latest observation's word with what the namespace's newest word list

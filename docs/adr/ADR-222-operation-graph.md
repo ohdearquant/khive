@@ -4945,3 +4945,85 @@ Tests:
   (vi) and (ix) have no subject, as `contract` appends to no operation and writes nothing, and (vii)
   has none, as what it dispatches names its namespace. Arm (iv) waits as for the other declared
   verbs.
+
+## Amendment 26 (2026-12-09): what conform reads an act against
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+Serves #7237 point 6, A15.12 step 6: `operation.conform` over one operation (A15.8). It adds one
+parameter, declares the verb under ADR-007, and says what A3.6 and A23.6 leave open when an act is
+read against a version other than the one its operation pins.
+
+### A26.1 `type_namespace`
+
+`conform` takes `type_namespace` beside `type` and `version`, as `contract` does: it narrows the
+lookup to one namespace the call reads. Without it a type that two namespaces the call reads publish
+is refused `ambiguous_type`, whose message tells the caller to name one as `type_namespace`. It is
+not given with `proposal`, and is invalid input there.
+
+`operation.conform` is a declared verb under ADR-007, as `contract` is. An operation cannot live in
+a type's namespace (`instance_in_type_namespace`), so the operation and the type or proposal it is
+read against are in two namespaces by construction, and an undeclared `conform` called with a
+namespace named could never read both. Called with a namespace named, it reads the operation there
+and looks the type or the proposal up in that namespace and the caller's default read set. A15.8's
+rule still bounds the lookup: a type or proposal outside what the call reads is refused as `open`
+refuses it, naming nothing of it. It writes nothing.
+
+### A26.2 The slot an act is read on
+
+Against the version its operation pins, an act is read on the steps it was recorded on, whether
+the version is named or not. Against any other version, A23.6 reads an act's `by` as the role and
+qualifier of its slot: the binding's on an operation opened with no type, the slot's own on a typed
+one. A version may hold two slots that carry one role and qualifier, since `define` refuses only
+two that also share a kind. A3.6 as written then fits the act on the steps of both.
+
+That gives a wrong answer on a real shape. A version has slots `signer` (kind person, role
+applicant) and `signer_org` (kind organisation, role applicant), and each performs a step of act
+type `sign`. An operation whose slot binds a person as applicant records one `sign` act. Read by
+A3.6 as written, both steps are done, and the organisation's step is done by a person.
+
+So where more than one slot of the version carries the role and qualifier, the act is read on the
+one whose kind is the kind of the identity bound in the act's slot (on a typed operation, its slot's
+kind, else its binding's). Where no slot carries them, or the kind chooses none, the act fits no
+step. A binding is read in the slot the same choice gives. Qualifiers are compared folded, as
+`define` compares them. An act that gave `role` alone (A23.6, third sentence) is read the same way
+with no qualifier: on the slot carrying that role and none, the kind of the act's identity choosing
+between two.
+
+The measure of A15.6 reads acts the same way, so a proposal's measure and `conform` of its
+candidate agree. A version 1 has one slot per role and qualifier, so the kind never chooses there.
+Two things change in that measure: an act that gave its role alone, which before fitted a slot
+carrying the role with any qualifier, and an act whose slot no slot of the version carries, whose
+`by` before kept the operation's own slot name.
+
+### A26.3 What a read reports where `record` refuses
+
+A read refuses no act. An act that fits no step, or whose every fitting step has an activating
+condition, which `record` would refuse as `act_unplaced` or `act_ambiguous`, is the departure
+`unplaced_act`: it is on no step.
+
+### A26.4 The population form
+
+Section 12's `conform` over a population (departures with counts, largest first, and no instance
+content) is not part of step 6, which reads one operation and gives its counts. It stays with the
+rest of item 8, which A15.12 orders after the untyped frontier and the rest of item 6.
+
+Tests:
+
+- An operation read against the version it pins, named or not, lists an act done before a step it
+  comes after as `before_precondition`, and writes no row.
+- An operation opened with no type and named alone is invalid input, as are `version` without
+  `type`, `type` without `version`, and `type_namespace` without `type` or with `proposal`.
+- Against the version above, a person's act is read on `signer` and an organisation's on
+  `signer_org`, the other step missing in each; an act of a slot bound to a kind neither carries is
+  `unplaced_act`.
+- An act that gave its role alone is `unplaced_act` against a version whose only slot of the role
+  has a qualifier, and is placed against one whose slot has none.
+- An act whose only fitting step has an activating condition is `unplaced_act`.
+- `conform` over a proposal gives the departures its measure gave for the operation, and the same
+  over the version published from it, marked `published_from_proposal`.
+- Declared under ADR-007: a call naming the office reads its operation against a type of the types
+  namespace, writes nothing, and the Gate is told the call is declared; a caller whose default read
+  set lacks the types namespace is refused the type and the proposal and shown nothing of either; a
+  Gate refusing declared requests refuses the call; a type that two namespaces of the read set
+  publish is `ambiguous_type`.
