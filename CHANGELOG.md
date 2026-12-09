@@ -49,6 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Server, configuration and CLI
 
+- **Help and configuration guidance describe operation definitions, backend links and memory recall freshness.**
+  `operation.define` documents outcome steps, status words, checks and variants. The configuration
+  guide explains routing for communication, forms and operations, including cross-backend link
+  limits. `memory.remember` help and reindex guidance describe when vector changes reach recall
+  (#7606).
 - **The MCP client no longer waits without a bound for a daemon that is booting.** After its
   five-second readiness window, a client that finds a boot in progress waits for the daemon's
   boot lock until the request's deadline, and never longer than 30 seconds. A lock still held
