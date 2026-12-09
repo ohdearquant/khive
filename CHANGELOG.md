@@ -90,6 +90,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`operation.conform` preserves pinned placements, validates conflicting arguments, and reads bindings by role, qualifier and identity kind as `operation.propose` does.**
 - **Trace ordering is bounded and uses bit rows.** A trace over 1024 elements is refused as `trace_too_many_elements` (#7590).
+- **Forms writes cannot commit while a replay marker is present.** `forms.load`, `forms.add_item`,
+  `forms.same` and `forms.split` check for the namespace's replay marker in their write transaction,
+  including when the replay began after the call's initial check. A refused write leaves no changes
+  (#7583).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.

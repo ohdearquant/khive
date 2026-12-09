@@ -26,6 +26,15 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 | `forms.export`        | Export the forms graph keyed by content.                                                                                                                                                                                     |
 | `forms.replay`        | Write an export into another namespace.                                                                                                                                                                                      |
 
+A replay too large for one write is written in units, with a marker in the namespace until it
+finishes or is abandoned. While the marker is present, every other forms verb refuses with
+`forms_replay_in_progress`, naming the document's digest, the state and the unit counts. Each
+forms write also checks for the marker in its own transaction, so a write that started before the
+replay's first unit cannot commit while the marker is present. A refusal at this later check
+reports `forms_replay_in_progress` without marker details, since the marker may change after the
+transaction rolls back. Replay of the same document resumes the remaining units; `abandon: true`
+removes its written units and marker.
+
 ## Types and edges
 
 When `forms.add_item` receives `field`, the reply and item detail keep the complete validated

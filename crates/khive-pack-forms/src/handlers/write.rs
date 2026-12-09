@@ -2789,7 +2789,9 @@ async fn replay_units_from(
                 for row in staged.rows {
                     writes.append(row.writes);
                 }
-                let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
+                let committed = writes
+                    .commit_replay(ctx.runtime, ctx.registry, ctx.token)
+                    .await?;
                 return Ok(json!({
                     "replayed": true,
                     "counts": staged.counts,

@@ -682,6 +682,143 @@ async fn a_second_replay_started_at_once_loses_its_first_unit() {
     );
 }
 
+/// A load that passed the replay check and read the graph before unit one cannot write
+/// after that unit commits. The replay can still finish with exactly its own rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_started_before_unit_one_cannot_write_after_it() {
+    let doc = every_kind_export().await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 3);
+
+    replay_units::refuse_while_replaying(&ctx)
+        .await
+        .expect("the load passes the replay check");
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let load_document = other_form("UNITS-2", &json!({}));
+    assert!(stale.form_by_key("form:UNITS-2@1").is_none());
+
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 1),
+    )
+    .await
+    .expect("unit one is written");
+    let before = node_count(&ctx).await;
+    let marker = marker_of(&ctx).await.expect("a marker");
+
+    let refused = load_from(&ctx, json!({"document": load_document}), stale)
+        .await
+        .expect_err("the load cannot write while the replay is in progress");
+    assert_eq!(reason(&refused), IN_PROGRESS, "{refused}");
+    assert_eq!(node_count(&ctx).await, before, "the load wrote nothing");
+    let held = marker_of(&ctx).await.expect("the marker remains");
+    assert_eq!(held.replay_id(), marker.replay_id());
+    assert_eq!(held.written(), 1);
+
+    let finished = replay_within(&ctx, json!({"document": doc.clone()}), limits)
+        .await
+        .expect("the replay finishes");
+    assert_eq!(finished["replayed"], true, "{finished}");
+    holds_exactly(&ctx, &doc).await;
+}
+
+/// Writes that read an existing form before unit one also stop at the replay marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_started_before_unit_one_cannot_change_an_existing_form() {
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    load(
+        &source_ctx,
+        json!({"document": {
+            "form_id": "SECTIONS-1", "revision": "1", "title": "Sections",
+            "source": {"url": "https://forms.example/sections-1.pdf", "sha256": "6".repeat(64)},
+            "sections": [
+                {"label": "Part A", "order": 1}, {"label": "Part B", "order": 2},
+                {"label": "Part C", "order": 3}, {"label": "Part D", "order": 4},
+                {"label": "Part E", "order": 5}, {"label": "Part F", "order": 6}
+            ]
+        }}),
+    )
+    .await
+    .expect("the form loads");
+    let doc = export(&source_ctx, json!({})).await.expect("export");
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let same_item = unbound_item(&ctx, "Payee name", 2, "holder name").await;
+    let split_item = unbound_item(&ctx, "Beneficiary name", 3, "holder name").await;
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 3);
+
+    replay_units::refuse_while_replaying(&ctx)
+        .await
+        .expect("the writes pass the replay check");
+    let load_graph = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let add_graph = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let same_graph = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let split_graph = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 1),
+    )
+    .await
+    .expect("unit one is written");
+    let before = export(&ctx, json!({})).await.expect("export");
+
+    let load = load_from(&ctx, json!({"document": document()}), load_graph).await;
+    let add = add_item_from(
+        &ctx,
+        json!({
+            "form": "RACE-1",
+            "item": {"label": "Another name", "page": 1, "order": 4, "item_kind": "text", "filled_by": "customer"},
+            "field": {"name": "holder name", "definition": "Name of the account holder.", "value_type": "text"}
+        }),
+        add_graph,
+    )
+    .await;
+    let same = same_from(
+        &ctx,
+        json!({"item": same_item, "field": "holder name"}),
+        same_graph,
+    )
+    .await;
+    let split = split_from(
+        &ctx,
+        json!({
+            "field": "holder name", "item": split_item, "existing_name": "account holder name",
+            "new_name": "beneficiary name", "new_definition": "Name of the person the account pays."
+        }),
+        split_graph,
+    )
+    .await;
+    for (verb, result) in [
+        ("forms.load", load),
+        ("forms.add_item", add),
+        ("forms.same", same),
+        ("forms.split", split),
+    ] {
+        let refused = result.expect_err(verb);
+        assert_eq!(reason(&refused), IN_PROGRESS, "{verb}: {refused}");
+    }
+    assert_eq!(export(&ctx, json!({})).await.expect("export"), before);
+    assert_eq!(
+        marker_of(&ctx).await.expect("the marker remains").written(),
+        1
+    );
+
+    let finished = replay_within(&ctx, json!({"document": doc}), limits)
+        .await
+        .expect("the replay finishes");
+    assert_eq!(finished["replayed"], true, "{finished}");
+    assert!(marker_of(&ctx).await.is_none());
+}
+
 /// A row that stages more operations than one unit holds beside the marker refuses the whole
 /// document before the first write.
 #[tokio::test(flavor = "multi_thread")]

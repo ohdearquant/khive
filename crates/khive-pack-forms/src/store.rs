@@ -12,7 +12,7 @@ use khive_changeset::{
 use khive_runtime::{
     canonical_edge_record, canonical_entity_record, canonical_note_record, AtomicOpFailure,
     AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
-    ENTITY_KEY_ADD_HELD_LABEL,
+    ENTITY_KEY_ABSENCE_LABEL, ENTITY_KEY_ADD_HELD_LABEL,
 };
 use khive_storage::types::SqlValue;
 use khive_storage::{Edge, Entity, EntityFilter, Note};
@@ -1095,6 +1095,9 @@ pub(crate) fn lost_on(error: &RuntimeError) -> Option<String> {
 /// 1.9 s, about 0.12 ms per operation.
 pub(crate) const FORMS_MAX_OPS: usize = 16_000;
 
+/// The key held while a replay is being written in units.
+pub(crate) const REPLAY_KEY: &str = "forms/replay";
+
 /// The staged operations of one forms write, committed together or not at all.
 pub(crate) struct Writes {
     namespace: Namespace,
@@ -1335,6 +1338,30 @@ impl Writes {
         token: &NamespaceToken,
         tracked_key: Option<(Uuid, &str)>,
     ) -> Result<Committed, CommitFailure> {
+        self.commit_inner(runtime, registry, token, tracked_key, true)
+            .await
+    }
+
+    /// Commit a replay unit, including its marker changes.
+    pub(crate) async fn commit_replay(
+        self,
+        runtime: &KhiveRuntime,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Committed, RuntimeError> {
+        self.commit_inner(runtime, registry, token, None, false)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn commit_inner(
+        self,
+        runtime: &KhiveRuntime,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        tracked_key: Option<(Uuid, &str)>,
+        guard_replay: bool,
+    ) -> Result<Committed, CommitFailure> {
         if self.ops.is_empty() && self.keys.is_empty() {
             return Ok(Committed {
                 index_warning: None,
@@ -1361,6 +1388,12 @@ impl Writes {
                 other => other,
             })?
         };
+        if guard_replay {
+            plans.insert(
+                0,
+                khive_runtime::entity_key_absence_plan(self.namespace.as_str(), REPLAY_KEY)?,
+            );
+        }
         let at = chrono::Utc::now().timestamp_micros();
         let mut tracked_guard = None;
         let mut key_guards = Vec::new();
@@ -1385,6 +1418,21 @@ impl Writes {
                 failed_op_index,
                 failure,
             }) => {
+                if matches!(&failure, AtomicOpFailure::GuardFailed {
+                    statement_label: Some(label),
+                    observed: 0,
+                    ..
+                } if label == ENTITY_KEY_ABSENCE_LABEL)
+                {
+                    return Err(RuntimeError::from(KhiveError::conflict(
+                        "forms_replay_in_progress: the namespace held a replay marker when the write reached its transaction; nothing was written",
+                    )
+                    .with_details(Details::new_owned([(
+                        "reason",
+                        "forms_replay_in_progress".to_owned(),
+                    )])))
+                    .into());
+                }
                 let held = matches!(&failure, AtomicOpFailure::GuardFailed {
                     statement_label: Some(label),
                     observed: 0,
