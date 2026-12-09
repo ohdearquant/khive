@@ -3,7 +3,10 @@
     ["id", "string", true]
   ],
   "blob.get": [
+    ["as", "string", false],
+    ["char_range", "object", false],
     ["content_ref", "string", true],
+    ["line_range", "object", false],
     ["range", "object", false]
   ],
   "blob.stat": [

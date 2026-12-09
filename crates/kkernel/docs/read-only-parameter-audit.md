@@ -118,6 +118,9 @@ One more read handler followed:
   `type_namespace` name a published version and `proposal` names a candidate in its place. It writes
   nothing.
 
+`blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
+from verified bytes after hydration. These parameters do not write an object.
+
 ## Validation
 
 Run the existing census target both with default features and with the linked
