@@ -2006,13 +2006,13 @@ jobs:
         run: cargo test -p kkernel -p khive-mcp --no-default-features --lib --locked
       # These integration tests assert which packs are linked and selectable. Their
       # feature-off branches are what catch a core crate linking an optional pack.
-      - name: Run the pack composition tests without the optional packs
-        run: cargo test -p kkernel --no-default-features --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test reindex_kg_only --test pending_events_feature
+      - name: Run all available kkernel tests without the optional packs
+        run: cargo test -p kkernel --no-default-features --locked
       # Exercise these individually selectable packs and their feature-on suites.
-      - name: Run the library tests with agent, telemetry and web
-        run: cargo test -p kkernel -p khive-mcp --features pack-agent,pack-telemetry,pack-web --lib --locked
-      - name: Run the pack composition tests with agent, telemetry and web
-        run: cargo test -p kkernel --features pack-agent,pack-telemetry,pack-web --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture --test mounts
+      - name: Run the library tests with all packs
+        run: cargo test -p kkernel -p khive-mcp --features full --lib --locked
+      - name: Run the pack composition tests with all packs
+        run: cargo test -p kkernel --features full --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture --test mounts
       - name: Run the server suites that need an optional pack
         run: cargo test -p khive-mcp --features pack-agent,pack-telemetry,pack-web --locked --test mcp_mount_fixture --test mounts --test telemetry_activation --test web_backend_routing
       - name: Run full-pack server catalog and namespace census
@@ -2021,7 +2021,7 @@ jobs:
       # refusal side of kg import and none of the repo commands. This step runs the
       # import adapter and repository showcase suites with both features on.
       - name: Run the kg import adapter and repository showcase suites
-        run: cargo test -p kkernel --features kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
+        run: cargo test -p kkernel --features full,kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
       # The install gate probes the operator build with an isolated config, and a pack
       # that refuses to register under that config fails every install. This step
       # builds kkernel with the build-local feature set and runs the same probe on it,

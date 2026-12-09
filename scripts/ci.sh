@@ -365,21 +365,29 @@ phase_tests() {
             return 0
         fi
         echo "scope: testing$packages"
+        # Keep the pack-backed test targets in scoped runs too, without enabling
+        # a feature on a package outside the selected scope.
+        pack_features=""
+        if in_scope kkernel; then
+            pack_features="--features kkernel/full"
+        elif in_scope khive-mcp; then
+            pack_features="--features khive-mcp/full"
+        fi
         if [ -n "${NEXTEST_PARTITION:-}" ]; then
             # shellcheck disable=SC2086
-            run_with_store_sentinel cargo nextest run $packages --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
+            run_with_store_sentinel cargo nextest run $packages $pack_features --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
         else
             # shellcheck disable=SC2086
-            run_with_store_sentinel cargo test $packages
+            run_with_store_sentinel cargo test $packages $pack_features
         fi
         return
     fi
     if [ -n "${NEXTEST_PARTITION:-}" ]; then
         # --no-fail-fast: one red test must not cancel the rest of the shard, so a
         # head reports every failure it has.
-        run_with_store_sentinel cargo nextest run --workspace --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
+        run_with_store_sentinel cargo nextest run --workspace --features kkernel/full --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
     else
-        run_with_store_sentinel cargo test --workspace
+        run_with_store_sentinel cargo test --workspace --features kkernel/full
     fi
 }
 
