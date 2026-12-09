@@ -4948,7 +4948,7 @@ Tests:
 
 ## Amendment 26 (2026-12-09): what conform reads an act against
 
-**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-09 (#7597). It does not change the status of the base ADR.
 
 Serves #7237 point 6, A15.12 step 6: `operation.conform` over one operation (A15.8). It adds one
 parameter, declares the verb under ADR-007, and says what A3.6 and A23.6 leave open when an act is
