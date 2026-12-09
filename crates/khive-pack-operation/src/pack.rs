@@ -19,8 +19,8 @@ use khive_types::{
 
 use crate::definition::{
     compile_document, declared_subjects, digest, fold, named_fields, step_type_refs,
-    write_canonical_field_names, Available, Compiled, Document, FactField, GoalList, OperationType,
-    Refusal, SourceOrder, StepType, Stored, WordList, WordMeans,
+    write_canonical_field_names, ApproverList, Available, Compiled, Document, FactField, GoalList,
+    OperationType, Refusal, SourceOrder, StepType, Stored, WordList, WordMeans,
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
@@ -71,17 +71,17 @@ const VOIDED: ParamDef = param(
     "keep (default): the act and document records an observation sent back stay in the trace; drop: they are left out before the order is read. A trace key taken under one mode selects nothing under the other.",
 );
 
-pub(crate) static OPERATION_HANDLERS: [HandlerDef; 15] = [
+pub(crate) static OPERATION_HANDLERS: [HandlerDef; 17] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), type-level requirements, and rules that activate, skip, hold or require a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. Exactly one step of a type must set outcome to true. It defaults to false. Its completion is the type's outcome. act names the act type, such as sign. On an inline step it defaults to the step name, and on a standalone step type to its name (or id when name is omitted). The steps array lists declarations. Explicit after and value-flow dependencies determine their order. A rule's status is proposed, active (default) or retired. Only active rules are evaluated. owner is an opaque reference to the person responsible, required for hold and optional for other actions. A hold names that owner in held_by. A require rule names a type-level requirement in requirement. It may omit when to apply whenever unless does not hold. Each entry of the type's requirements gives name, level hard|soft|advisory, resolved_by slot, optional repeating per slot, holds as one conjunction, and optional max_age mapping fact fields to durations such as P30D. They report unmet, unknown or stale findings. A require rule connects a requirement to the step it holds back. A step that requires a value another step produces comes after it. A step input, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A field a type names that the namespace's forms pack does not hold is refused as unknown_field. A field is declared in one of two ways: forms.load a document that lists it under fields and has an item stating it (document_type {id, name, system: true} for a record a system keeps) or asking for it (a document type with an origin for a line a person fills in), or forms.add_item an item proposing it on a form already loaded, then forms.same with new_field when the reply is no_match. For example, forms.load {document: {form_id: \"permit-register\", revision: \"1\", title: \"Permit register\", source: {url, sha256}, document_type: {id: \"permit-register\", name: \"Permit register\", system: true}, fields: [{name: \"permits issued\", definition: \"How many permits the office has issued\", value_type: \"amount\"}], items: [{label: \"Permits issued\", page: 1, order: 1, item_kind: \"text\", relation: \"states\", field: \"permits issued\"}]}} declares the field, and then operation.define {document: {operation_types: [{id: \"permit-count\", version: 1, slots: [{name: \"office\"}], steps: [{name: \"count\", by: \"office\", produces: [{field: \"permits issued\", class: \"read\"}], outcome: true}]}]}} publishes, where before the load it is refused as unknown_field. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), type-level requirements, and rules that activate, skip, hold or require a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. Exactly one step of a type must set outcome to true. It defaults to false. Its completion is the type's outcome. act names the act type, such as sign. On an inline step it defaults to the step name, and on a standalone step type to its name (or id when name is omitted). The steps array lists declarations. Explicit after and value-flow dependencies determine their order. A rule's status is proposed, active (default) or retired. Only active rules are evaluated. owner is an opaque reference to the person responsible, required for hold and optional for other actions. A hold names that owner in held_by. A require rule names a type-level requirement in requirement. It may omit when to apply whenever unless does not hold. Each entry of the type's requirements gives name, level hard|soft|advisory, resolved_by slot, optional repeating per slot, holds as one conjunction, and optional max_age mapping fact fields to durations such as P30D. They report unmet, unknown or stale findings. A require rule connects a requirement to the step it holds back. A step that requires a value another step produces comes after it. A step input, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A field a type names that the namespace's forms pack does not hold is refused as unknown_field. A field is declared in one of two ways: forms.load a document that lists it under fields and has an item stating it (document_type {id, name, system: true} for a record a system keeps) or asking for it (a document type with an origin for a line a person fills in), or forms.add_item an item proposing it on a form already loaded, then forms.same with new_field when the reply is no_match. For example, forms.load {document: {form_id: \"permit-register\", revision: \"1\", title: \"Permit register\", source: {url, sha256}, document_type: {id: \"permit-register\", name: \"Permit register\", system: true}, fields: [{name: \"permits issued\", definition: \"How many permits the office has issued\", value_type: \"amount\"}], items: [{label: \"Permits issued\", page: 1, order: 1, item_kind: \"text\", relation: \"states\", field: \"permits issued\"}]}} declares the field, and then operation.define {document: {operation_types: [{id: \"permit-count\", version: 1, slots: [{name: \"office\"}], steps: [{name: \"count\", by: \"office\", produces: [{field: \"permits issued\", class: \"read\"}], outcome: true}]}]}} publishes, where before the load it is refused as unknown_field. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. It may also publish the namespace's approver list, the roles each actor holds there for operation.approve, versioned the same way; a list that names one actor twice is refused as invalid_document. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
             "document",
             "object",
             true,
-            "{step_types?: [{id, version, by, via?, name?, act?, quantifier?, requires?, produces?, document_type?, documents_required?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, via?, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, document_type?, documents_required?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip|hold|require, requirement?, when?, unless?, status? proposed|active|retired, owner?, citation?}], requirements?: [{name, level hard|soft|advisory, resolved_by, per?, holds, max_age?: {field: duration}}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}, goal_list?: {version, goals: [{term, known_as?}]}, word_list?: {version, words: [{word, means reached|abandoned|sent_back|none}]}}, with at least one of the five. A step input in requires is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none. A member that does not fit is refused as invalid_document naming its path, such as operation_types[0].steps: invalid type: map, expected a sequence. Example: {\"operation_types\": [{\"id\": \"permit\", \"version\": 1, \"slots\": [{\"name\": \"applicant\"}, {\"name\": \"clerk\"}], \"steps\": [{\"name\": \"apply\", \"by\": \"applicant\"}, {\"name\": \"approve\", \"by\": \"clerk\", \"after\": [\"apply\"], \"outcome\": true}]}]}",
+            "{step_types?: [{id, version, by, via?, name?, act?, quantifier?, requires?, produces?, document_type?, documents_required?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, via?, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, document_type?, documents_required?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip|hold|require, requirement?, when?, unless?, status? proposed|active|retired, owner?, citation?}], requirements?: [{name, level hard|soft|advisory, resolved_by, per?, holds, max_age?: {field: duration}}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}, goal_list?: {version, goals: [{term, known_as?}]}, word_list?: {version, words: [{word, means reached|abandoned|sent_back|none}]}, approver_list?: {version, approvers: [{actor, roles: [role, ...]}]}}, with at least one of the six. A step input in requires is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none. A member that does not fit is refused as invalid_document naming its path, such as operation_types[0].steps: invalid type: map, expected a sequence. Example: {\"operation_types\": [{\"id\": \"permit\", \"version\": 1, \"slots\": [{\"name\": \"applicant\"}, {\"name\": \"clerk\"}], \"steps\": [{\"name\": \"apply\", \"by\": \"applicant\"}, {\"name\": \"approve\", \"by\": \"clerk\", \"after\": [\"apply\"], \"outcome\": true}]}]}",
         )],
     },
     HandlerDef {
@@ -252,6 +252,33 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 15] = [
             param("approvers", "object", false, "The roles that may approve each part: {\"slot:<name>\": [roles], \"outcome\": [roles]}."),
         ],
     },
+    HandlerDef {
+        name: "operation.contract",
+        description: "The parts of an operation type version and the approvals that count for each. Given type and version, the published version, looked up in the namespaces the call reads as operation.open looks a type up (type_namespace narrows the search); given proposal, the candidate of a version 1 proposal operation.propose returned, read from the kg change set and never from a note record, or, once a version has been published from it, that version's published bytes. Each part gives part, content, digest and approvers (the roles that may approve it), approvals (the rows of the namespace the call writes whose part digest is the part's, whose role the version allows for the part and whose actor is not the version's author) and approvals_not_allowed (the other rows with that digest, each with reason role or author). Each approval gives actor, role, version (the version it was made under), proposal and approved_at. author is the actor that published the version by operation.define, the proposer of a proposal, or null for a version published before the store kept it. approved is true when every part has an approval that counts. Given proposal, proposal gives its id, its kg status, closed (withdrawn, rejected or no longer listed), proposer and candidate_digest, and the approvals are those of the namespace the proposal is kept in. A proposal that is not an operation proposal in a namespace the call reads is refused as proposal_unknown, and a type or version given beside it that is not the one it proposes as proposal_type_mismatch. Called with a namespace named, it reads the caller's default read set beside that namespace and lists the approvals of the namespace named. Writes nothing.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[
+            param("type", "string", false, "Operation type id; give this with version, or proposal."),
+            param("version", "integer", false, "Type version; required with type."),
+            param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. Given only with type."),
+            param("proposal", "string", false, "The proposal id operation.propose returned, in place of type and version."),
+        ],
+    },
+    HandlerDef {
+        name: "operation.approve",
+        description: "Approve one part of an operation type version in a role. part and part_digest are a part and its digest as operation.contract gives them. A published version is named by type and version and approved in the namespace the call writes, which may read it from another namespace of the call's default read set; a version not yet published is approved through its version 1 proposal, named by proposal (proposal_required otherwise), in the namespace the proposal is kept in (proposal_not_in_write_namespace otherwise). Refused, writing nothing, in this order: for a proposal, proposal_unknown, proposal_type_mismatch, proposal_closed (withdrawn or rejected in kg), proposal_digest_mismatch (the candidate in the change set is not the one propose returned), and each refusal operation.define gives the candidate; part_unknown and part_digest_mismatch; for a proposal, type_published when the type has a published version in that namespace; no_approvers_listed when that namespace publishes no approver list (operation.define, approver_list) or its newest list gives no actor a role; role_not_held when that list does not give the caller the role; role_not_allowed when the version, or for a proposal its approvers, does not allow the role for the part; approver_is_author for the actor that published the version by operation.define or the proposer of the proposal. The row keeps the namespace, type, version, part, part digest, actor, role, proposal and time; the same row again is written once and answered with already_approved. A row counts for every version whose part keeps the digest, as operation.contract reads it. Through a proposal, the approval after which every part of the candidate has an approval that counts publishes the candidate through operation.define's path in the same unit, recorded as published by the proposer from that proposal, writes its working type graph as define does (graph), and then sends the kg review that approves the proposal (review: {sent, error?}); the publish stands whatever the review does. approve on a proposal a version was published from writes nothing, answers with that version (already_published), and sends the review only while the kg proposal is open. approved in the reply is whether every part now has an approval that counts.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Commissive,
+        params: &[
+            param("type", "string", true, "Operation type id."),
+            param("version", "integer", true, "Type version."),
+            param("part", "string", true, "A part operation.contract gives: slot:<name>, requirement:<name> or outcome."),
+            param("part_digest", "string", true, "The part's digest as operation.contract gives it."),
+            param("role", "string", true, "The role the caller approves in, one the namespace's newest approver list gives it."),
+            param("proposal", "string", false, "The proposal id operation.propose returned; required for a version not yet published."),
+            param("type_namespace", "string", false, "Namespace holding a published type, when more than one namespace the call reads publishes the id. Not given with proposal."),
+        ],
+    },
 ];
 
 /// Operation graphs: published operation types, operations recorded against them, and the
@@ -280,7 +307,13 @@ impl Pack for OperationPack {
     /// operation's type, naming it. import_records copies no field it reads into the namespace it
     /// writes: every value it writes is the document's. propose reads the operations of a goal in
     /// the default read set and writes a proposal of a type in the namespace named (ADR-222 A15.6).
+    /// approve writes its approval row in the namespace named and reads there a type published in
+    /// another namespace of the default read set (A15.7). contract writes nothing and, the same
+    /// way, reads a type of the default read set and lists the approvals of the namespace named
+    /// (A25.5).
     const DEFAULT_READ_VERBS: &'static [&'static str] = &[
+        "operation.approve",
+        "operation.contract",
         "operation.import_records",
         "operation.open",
         "operation.propose",
@@ -342,6 +375,8 @@ impl PackRuntime for OperationPack {
             "operation.list" => self.list(params, registry, token).await,
             "operation.get" => self.get(params, token).await,
             "operation.propose" => self.propose(params, registry, token).await,
+            "operation.contract" => self.contract(params, registry, token).await,
+            "operation.approve" => self.approve(params, registry, token).await,
             _ => Err(RuntimeError::InvalidInput(format!(
                 "operation pack does not handle verb {verb:?}"
             ))),
@@ -748,8 +783,9 @@ pub(crate) use forms_reads::{forms_read, neighbourhoods};
 #[path = "pack_store.rs"]
 mod store_rows;
 use store_rows::{
-    held_namespace_list, held_order, held_same, insert_definition, insert_namespace_list,
-    insert_record, insert_source_order, newest_goal_list, newest_word_list, stored_summary,
+    held_approver_list, held_namespace_list, held_order, held_same, insert_approver_list,
+    insert_definition, insert_namespace_list, insert_record, insert_source_order,
+    newest_approver_list, newest_goal_list, newest_word_list, stored_summary, Publisher,
 };
 
 #[path = "pack_resolve.rs"]
@@ -773,6 +809,9 @@ mod listing;
 #[path = "pack_propose.rs"]
 mod proposing;
 
+#[path = "pack_approval.rs"]
+mod approving;
+
 impl OperationPack {
     async fn define(
         &self,
@@ -789,8 +828,14 @@ impl OperationPack {
         let now = now_us();
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
+        // The actor whose call publishes a version is its author (ADR-222 A21.3).
+        let published_by = token.actor().id.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
+                let publisher = Publisher {
+                    by: &published_by,
+                    proposal: None,
+                };
                 let mut step_types_published = Vec::new();
                 let mut step_types_already = Vec::new();
                 for stored in &document.step_types {
@@ -798,7 +843,7 @@ impl OperationPack {
                         step_types_already.push(stored_summary(stored));
                         continue;
                     }
-                    insert_definition(&mut *writer, &namespace, stored, now).await?;
+                    insert_definition(&mut *writer, &namespace, stored, now, &publisher).await?;
                     step_types_published.push(stored_summary(stored));
                 }
                 let mut published = Vec::new();
@@ -820,7 +865,8 @@ impl OperationPack {
                         {
                             continue;
                         }
-                        insert_definition(&mut *writer, &namespace, stored, now).await?;
+                        insert_definition(&mut *writer, &namespace, stored, now, &publisher)
+                            .await?;
                     }
                     published.push(summary(type_));
                 }
@@ -855,6 +901,19 @@ impl OperationPack {
                     lists.insert(format!("{list}_published"), list_published);
                     lists.insert(format!("{list}_already_published"), list_already);
                 }
+                // The approver list has a table of its own (ADR-222 A25.1) and publishes the same way.
+                let (mut approvers_published, mut approvers_already) = (Value::Null, Value::Null);
+                if let Some((stored, _)) = &document.approver_list {
+                    let summary = json!({"version": stored.version, "digest": stored.digest});
+                    if held_approver_list(&mut *writer, &unit_verb, &namespace, stored).await? {
+                        approvers_already = summary;
+                    } else {
+                        insert_approver_list(&mut *writer, &namespace, stored, now).await?;
+                        approvers_published = summary;
+                    }
+                }
+                lists.insert("approver_list_published".into(), approvers_published);
+                lists.insert("approver_list_already_published".into(), approvers_already);
                 let mut reply = json!({
                     "namespace": namespace,
                     "published": published,

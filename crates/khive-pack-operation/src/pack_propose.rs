@@ -20,14 +20,14 @@ use crate::trace::{change_groups, Filter, TraceRecord, Voided};
 const PROPOSAL_PAGE: usize = 500;
 
 /// The digest of a value's canonical form.
-fn digest_of(value: &Value) -> Result<String, RuntimeError> {
+pub(super) fn digest_of(value: &Value) -> Result<String, RuntimeError> {
     let canonical = canonical_json(value)
         .map_err(|error| RuntimeError::Internal(format!("canonical form: {error}")))?;
     Ok(digest(canonical.as_bytes()))
 }
 
 /// A verb of another pack, dispatched as the caller.
-async fn as_caller(
+pub(super) async fn as_caller(
     registry: &VerbRegistry,
     token: &NamespaceToken,
     verb: &str,
@@ -35,6 +35,42 @@ async fn as_caller(
 ) -> Result<Value, RuntimeError> {
     Box::pin(registry.dispatch_with_identity(verb, args, Some(RequestIdentity::from_token(token))))
         .await
+}
+
+/// The kg status of each wanted proposal of `namespace`, paging kg `list` until each is found or
+/// the list ends. A proposal kg no longer lists has no entry.
+pub(super) async fn proposal_statuses(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    wanted: &BTreeSet<&str>,
+) -> Result<HashMap<String, String>, RuntimeError> {
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    let mut offset = 0usize;
+    loop {
+        let page = as_caller(
+            registry,
+            token,
+            "list",
+            // Named, so the list reads the namespace the proposals are written in.
+            json!({ "kind": "proposal", "actor": "*", "limit": PROPOSAL_PAGE, "offset": offset,
+                "namespace": namespace }),
+        )
+        .await?;
+        let items = page["items"].as_array().cloned().unwrap_or_default();
+        for item in &items {
+            if let (Some(id), Some(status)) = (item["id"].as_str(), item["status"].as_str()) {
+                if wanted.contains(id) {
+                    statuses.insert(id.to_owned(), status.to_owned());
+                }
+            }
+        }
+        if items.len() < PROPOSAL_PAGE || statuses.len() == wanted.len() {
+            break;
+        }
+        offset += items.len();
+    }
+    Ok(statuses)
 }
 
 fn with_slot(mut view: Value, slot: &Option<String>) -> Value {
@@ -700,31 +736,8 @@ impl OperationPack {
             earlier.push((col_text(row, "proposal_id")?, col_text(row, "set_digest")?));
         }
         let wanted: BTreeSet<&str> = earlier.iter().map(|(id, _)| id.as_str()).collect();
-        let mut statuses: HashMap<String, String> = HashMap::new();
-        let mut offset = 0usize;
-        loop {
-            let page = as_caller(
-                registry,
-                token,
-                "list",
-                // Named, so the list reads the namespace the proposals are written in.
-                json!({ "kind": "proposal", "actor": "*", "limit": PROPOSAL_PAGE, "offset": offset,
-                    "namespace": token.namespace().as_str() }),
-            )
-            .await?;
-            let items = page["items"].as_array().cloned().unwrap_or_default();
-            for item in &items {
-                if let (Some(id), Some(status)) = (item["id"].as_str(), item["status"].as_str()) {
-                    if wanted.contains(id) {
-                        statuses.insert(id.to_owned(), status.to_owned());
-                    }
-                }
-            }
-            if items.len() < PROPOSAL_PAGE || statuses.len() == wanted.len() {
-                break;
-            }
-            offset += items.len();
-        }
+        let statuses =
+            proposal_statuses(registry, token, token.namespace().as_str(), &wanted).await?;
         for (id, held_set) in &earlier {
             let status = statuses.get(id).map(String::as_str);
             let repeated = match status {

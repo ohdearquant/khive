@@ -1,0 +1,875 @@
+//! `operation.contract` and `operation.approve` (ADR-222 A15.7, A21.3, A23.1, A25) against an
+//! in-memory store: approvals of a published type, and of a version 1 proposal whose last
+//! approval publishes it.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use khive_pack_operation::OperationPack;
+use khive_runtime::{
+    AllowAllGate, Gate, GateDecision, GateError, GateRequest, KhiveRuntime, PackRegistry,
+    RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+};
+use khive_storage::{SqlStatement, SqlValue};
+use khive_types::Pack;
+use serde_json::{json, Value};
+
+use khive_pack_forms as _;
+use khive_pack_kg as _;
+
+const TYPES: &str = "filing-types";
+const OFFICE: &str = "office-2";
+const GOAL: &str = "zoning permit";
+const PROPOSER: &str = "type-author";
+const APPROVER: &str = "approver-z";
+const SECOND: &str = "approver-w";
+const REVIEW_STOPPED: &str = "the settling review is stopped";
+
+/// Refuses kg `review` while `stop_review` is set: the process stopped after the publishing unit
+/// and before the review that settles the kg proposal.
+#[derive(Debug, Default)]
+struct StopReview {
+    stop_review: AtomicBool,
+}
+
+impl Gate for StopReview {
+    fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+        if self.stop_review.load(Ordering::SeqCst) && request.verb.as_str() == "review" {
+            return Ok(GateDecision::deny(REVIEW_STOPPED));
+        }
+        AllowAllGate.check(request)
+    }
+}
+
+fn caller(actor: &str, namespace: &str, visible: &[&str]) -> RequestIdentity {
+    RequestIdentity {
+        namespace: namespace.to_owned(),
+        actor_id: Some(actor.to_owned()),
+        visible_namespaces: visible.iter().map(|ns| (*ns).to_owned()).collect(),
+        owned_namespaces: vec![namespace.to_owned()],
+        ..Default::default()
+    }
+}
+
+fn proposer() -> RequestIdentity {
+    caller(PROPOSER, TYPES, &[OFFICE])
+}
+
+fn approver() -> RequestIdentity {
+    caller(APPROVER, TYPES, &[OFFICE])
+}
+
+fn second() -> RequestIdentity {
+    caller(SECOND, TYPES, &[OFFICE])
+}
+
+fn office() -> RequestIdentity {
+    caller("preparer-1", OFFICE, &[TYPES])
+}
+
+struct Store {
+    registry: VerbRegistry,
+    runtime: KhiveRuntime,
+    gate: Arc<StopReview>,
+}
+
+impl Store {
+    fn new() -> Self {
+        let packs = vec![
+            "kg".to_owned(),
+            "forms".to_owned(),
+            OperationPack::NAME.to_owned(),
+        ];
+        let runtime = KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            packs: packs.clone(),
+            actor_id: Some(PROPOSER.to_owned()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("in-memory runtime without embedding services");
+        let gate = Arc::new(StopReview::default());
+        let mut builder = VerbRegistryBuilder::new();
+        builder.with_actor_id(Some(PROPOSER.to_owned()));
+        builder.with_gate(gate.clone());
+        PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
+            .expect("the operation pack and the packs it requires are discovered");
+        let registry = builder.build().expect("registry");
+        registry
+            .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+            .expect("pack schema installation");
+        runtime.install_edge_rules(registry.all_edge_rules());
+        Self {
+            registry,
+            runtime,
+            gate,
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        who: RequestIdentity,
+        verb: &str,
+        mut params: Value,
+    ) -> Result<Value, String> {
+        if let Value::Object(map) = &mut params {
+            map.insert("namespace".to_owned(), json!(who.namespace));
+        }
+        self.registry
+            .dispatch_with_identity(verb, params, Some(who))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn call(&self, who: RequestIdentity, verb: &str, params: Value) -> Value {
+        let shown = params.to_string();
+        self.dispatch(who, verb, params)
+            .await
+            .unwrap_or_else(|e| panic!("{verb} {shown}: {e}"))
+    }
+
+    async fn refused(&self, who: RequestIdentity, verb: &str, params: Value) -> String {
+        let shown = params.to_string();
+        match self.dispatch(who, verb, params).await {
+            Ok(reply) => panic!("{verb} {shown} was accepted: {reply}"),
+            Err(error) => error,
+        }
+    }
+
+    async fn count(&self, sql: &str, params: Vec<SqlValue>) -> i64 {
+        let mut reader = self.runtime.sql().reader().await.expect("sql reader");
+        let row = reader
+            .query_row(SqlStatement::new(sql, params))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("a count row");
+        row.i64("count").expect("count")
+    }
+
+    async fn approvals(&self) -> i64 {
+        self.count("SELECT COUNT(*) AS count FROM operation_approvals", vec![])
+            .await
+    }
+
+    async fn definitions(&self) -> i64 {
+        self.count(
+            "SELECT COUNT(*) AS count FROM operation_definitions WHERE namespace = ?1",
+            vec![SqlValue::Text(TYPES.to_owned())],
+        )
+        .await
+    }
+
+    async fn list(&self, version: i64, approvers: Value) -> Result<Value, String> {
+        self.dispatch(
+            proposer(),
+            "operation.define",
+            json!({"document": {"approver_list": {"version": version, "approvers": approvers}}}),
+        )
+        .await
+    }
+
+    async fn status(&self, id: &str) -> String {
+        let listed = self
+            .call(
+                approver(),
+                "list",
+                json!({"kind": "proposal", "actor": "*", "limit": 500}),
+            )
+            .await;
+        listed["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("items in {listed}"))
+            .iter()
+            .find(|item| item["id"] == json!(id))
+            .and_then(|item| item["status"].as_str())
+            .unwrap_or_else(|| panic!("{id} in {listed}"))
+            .to_owned()
+    }
+
+    async fn contract(&self, id: &str) -> Value {
+        self.call(approver(), "operation.contract", json!({"proposal": id}))
+            .await
+    }
+
+    /// `who` approves `part` of the proposal's version 1 in `role`, at the digest `contract` gives.
+    async fn approve(
+        &self,
+        who: RequestIdentity,
+        id: &str,
+        contract: &Value,
+        part: &str,
+        role: &str,
+    ) -> Result<Value, String> {
+        self.dispatch(
+            who,
+            "operation.approve",
+            json!({"type": "permit-filing", "version": 1, "part": part,
+                "part_digest": part_of(contract, part)["digest"], "role": role, "proposal": id}),
+        )
+        .await
+    }
+}
+
+fn part_of<'a>(contract: &'a Value, name: &str) -> &'a Value {
+    contract["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("parts in {contract}"))
+        .iter()
+        .find(|part| part["part"] == json!(name))
+        .unwrap_or_else(|| panic!("part {name} in {contract}"))
+}
+
+fn part_names(contract: &Value) -> Vec<String> {
+    let mut names: Vec<String> = contract["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("parts in {contract}"))
+        .iter()
+        .map(|part| part["part"].as_str().expect("part name").to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The office's forms, goal list and word list.
+async fn office_setup(store: &Store) {
+    store
+        .call(
+            office(),
+            "forms.load",
+            json!({"document": {
+                "form_id": "PR-1",
+                "revision": "2030-01",
+                "title": "Permit",
+                "source": {"url": "https://forms.example/PR-1.pdf", "sha256": "6".repeat(64)},
+                "document_type": {"id": "permit", "name": "Permit", "origin": "applicant"},
+                "subjects": [{"id": "applicant", "kind": "person", "role": "applicant"}],
+                "terms": {"kinds": ["person"], "roles": ["applicant"]},
+                "fields": [{"name": "parcel number", "definition": "The number of the parcel.",
+                    "value_type": "text"}],
+                "items": [{"label": "Field", "page": 1, "order": 1, "item_kind": "text",
+                    "about": "applicant", "filled_by": "applicant", "field": "parcel number"}]
+            }}),
+        )
+        .await;
+    for document in [
+        json!({"goal_list": {"version": 1, "goals": [{"term": GOAL}]}}),
+        json!({"word_list": {"version": 1, "words": [{"word": "granted", "means": "reached"}]}}),
+    ] {
+        store
+            .call(office(), "operation.define", json!({"document": document}))
+            .await;
+    }
+}
+
+/// An operation of the office opened with no type: an applicant bound, the acts given in order,
+/// then the goal reached. Gives the key of the trace group it is in.
+async fn office_operation(store: &Store, acts: &[&str]) -> String {
+    let before: Vec<Value> = groups(store).await;
+    let opened = store
+        .call(office(), "operation.open", json!({"goals": [GOAL]}))
+        .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let mut items = vec![json!({"kind": "binding", "key": "b1", "slot": "applicant",
+        "identity": {"kind": "person", "key": "a1"}, "role": "applicant",
+        "observed_at": "2030-01-01T00:00:00Z"})];
+    for (index, act) in acts.iter().enumerate() {
+        items.push(
+            json!({"kind": "act", "key": format!("a{index}"), "act_type": act,
+            "by": "applicant", "observed_at": format!("2030-01-0{}T00:00:00Z", index + 2)}),
+        );
+    }
+    items.push(
+        json!({"kind": "observation", "key": "o1", "word": "granted",
+        "producer": "registry", "observed_at": "2030-01-09T00:00:00Z"}),
+    );
+    store
+        .call(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": items}),
+        )
+        .await;
+    groups(store)
+        .await
+        .into_iter()
+        .filter_map(|group| group["key"].as_str().map(str::to_owned))
+        .find(|key| !before.iter().any(|group| group["key"] == json!(key)))
+        .expect("a new trace group")
+}
+
+async fn groups(store: &Store) -> Vec<Value> {
+    let traces = store
+        .call(office(), "operation.traces", json!({"goal": GOAL}))
+        .await;
+    traces["groups"].as_array().cloned().unwrap_or_default()
+}
+
+async fn propose(store: &Store, key: &str) -> String {
+    let proposed = store
+        .call(
+            proposer(),
+            "operation.propose",
+            json!({"goal": GOAL, "trace": key, "type": "permit-filing",
+                "approvers": {"slot:applicant": ["clerk"], "outcome": ["clerk"]}}),
+        )
+        .await;
+    proposed["proposal"]
+        .as_str()
+        .unwrap_or_else(|| panic!("proposal id in {proposed}"))
+        .to_owned()
+}
+
+/// A store with one office operation proposed as permit-filing v1, and an approver list giving
+/// the approver and the second approver the clerk role.
+async fn proposed_store() -> (Store, String) {
+    let store = Store::new();
+    office_setup(&store).await;
+    let key = office_operation(&store, &["submit"]).await;
+    let id = propose(&store, &key).await;
+    store
+        .list(
+            1,
+            json!([{"actor": APPROVER, "roles": ["clerk"]}, {"actor": SECOND, "roles": ["clerk"]}]),
+        )
+        .await
+        .expect("approver list");
+    (store, id)
+}
+
+/// Both parts approved, by two actors: the second approval publishes.
+async fn approve_all(store: &Store, id: &str) -> Value {
+    let contract = store.contract(id).await;
+    let first = store
+        .approve(approver(), id, &contract, "outcome", "clerk")
+        .await
+        .expect("outcome approved");
+    assert_eq!(first["published"], Value::Null, "{first}");
+    store
+        .approve(second(), id, &contract, "slot:applicant", "clerk")
+        .await
+        .expect("slot approved")
+}
+
+// The candidate is read from the kg proposal's change set, where `propose` put it: if kg's
+// `ProposalCreated` payload stops holding the change set under the path the pack reads, this
+// contract is refused as proposal_unknown.
+#[tokio::test]
+async fn the_candidate_is_read_where_the_kg_payload_holds_it() {
+    let store = Store::new();
+    office_setup(&store).await;
+    let key = office_operation(&store, &["submit"]).await;
+    let proposed = store
+        .call(
+            proposer(),
+            "operation.propose",
+            json!({"goal": GOAL, "trace": key, "type": "permit-filing",
+                "approvers": {"slot:applicant": ["clerk"], "outcome": ["clerk"]}}),
+        )
+        .await;
+    let id = proposed["proposal"].as_str().expect("proposal id");
+    let contract = store.contract(id).await;
+    assert_eq!(
+        contract["proposal"]["candidate_digest"], proposed["candidate_digest"],
+        "{contract}"
+    );
+    assert_eq!(contract["id"], "permit-filing");
+    assert_eq!(contract["version"], 1);
+    assert_eq!(contract["author"], PROPOSER);
+    assert_eq!(contract["proposal"]["status"], "open");
+    assert_eq!(contract["proposal"]["closed"], false);
+    assert_eq!(contract["approved"], false);
+    assert_eq!(part_names(&contract), vec!["outcome", "slot:applicant"]);
+    for part in contract["parts"].as_array().expect("parts") {
+        assert_eq!(part["approvals"], json!([]), "{part}");
+        assert_eq!(part["approvers"], json!(["clerk"]), "{part}");
+        assert!(part["digest"]
+            .as_str()
+            .is_some_and(|digest| !digest.is_empty()));
+    }
+    // The kg proposal itself holds the note under the same member.
+    let held = store.call(approver(), "get", json!({"id": id})).await;
+    assert!(held.to_string().contains("operation_proposal"), "{held}");
+    // Nothing of the type is published by proposing it.
+    assert_eq!(store.definitions().await, 0);
+}
+
+#[tokio::test]
+async fn the_approver_list_refusals_write_nothing() {
+    let store = Store::new();
+    office_setup(&store).await;
+    let key = office_operation(&store, &["submit"]).await;
+    let id = propose(&store, &key).await;
+    let contract = store.contract(&id).await;
+
+    // No list in the namespace, then a newest list that gives no actor a role.
+    let none = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect_err("no list");
+    assert!(none.contains("no_approvers_listed"), "{none}");
+    let published = store.list(1, json!([])).await.expect("an empty list");
+    assert_eq!(
+        published["approver_list_published"]["version"], 1,
+        "{published}"
+    );
+    let empty = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect_err("an empty list");
+    assert!(empty.contains("no_approvers_listed"), "{empty}");
+
+    // The same version again is already published; another list under it is refused.
+    let again = store.list(1, json!([])).await.expect("the same list again");
+    assert_eq!(
+        again["approver_list_already_published"]["version"], 1,
+        "{again}"
+    );
+    let conflict = store
+        .list(1, json!([{"actor": APPROVER, "roles": ["clerk"]}]))
+        .await
+        .expect_err("another list under version 1");
+    assert!(conflict.contains("version_conflict"), "{conflict}");
+    let twice = store
+        .list(
+            2,
+            json!([{"actor": APPROVER, "roles": ["clerk"]}, {"actor": APPROVER, "roles": ["auditor"]}]),
+        )
+        .await
+        .expect_err("an actor named twice");
+    assert!(twice.contains("invalid_document"), "{twice}");
+
+    // The newest list is the one read: the approver holds auditor, the proposer clerk.
+    store
+        .list(
+            2,
+            json!([{"actor": APPROVER, "roles": ["auditor"]}, {"actor": PROPOSER, "roles": ["clerk"]}]),
+        )
+        .await
+        .expect("list v2");
+    let not_held = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect_err("a role the list does not give");
+    assert!(not_held.contains("role_not_held"), "{not_held}");
+    let not_allowed = store
+        .approve(approver(), &id, &contract, "outcome", "auditor")
+        .await
+        .expect_err("a role the part does not allow");
+    assert!(not_allowed.contains("role_not_allowed"), "{not_allowed}");
+    let author = store
+        .approve(proposer(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect_err("the proposer");
+    assert!(author.contains("approver_is_author"), "{author}");
+
+    // Refusals of the call and of the part.
+    let no_role = store
+        .refused(
+            approver(),
+            "operation.approve",
+            json!({"type": "permit-filing", "version": 1, "part": "outcome",
+                "part_digest": part_of(&contract, "outcome")["digest"], "proposal": id}),
+        )
+        .await;
+    assert!(no_role.contains("role is required"), "{no_role}");
+    let unknown = store
+        .refused(
+            approver(),
+            "operation.approve",
+            json!({"type": "permit-filing", "version": 1, "part": "slot:nobody",
+                "part_digest": "0".repeat(64), "role": "auditor", "proposal": id}),
+        )
+        .await;
+    assert!(unknown.contains("part_unknown"), "{unknown}");
+    let mismatch = store
+        .refused(
+            approver(),
+            "operation.approve",
+            json!({"type": "permit-filing", "version": 1, "part": "outcome",
+                "part_digest": "0".repeat(64), "role": "auditor", "proposal": id}),
+        )
+        .await;
+    assert!(mismatch.contains("part_digest_mismatch"), "{mismatch}");
+    let named = store
+        .refused(
+            approver(),
+            "operation.approve",
+            json!({"type": "other-type", "version": 1, "part": "outcome",
+                "part_digest": part_of(&contract, "outcome")["digest"], "role": "auditor",
+                "proposal": id}),
+        )
+        .await;
+    assert!(named.contains("proposal_type_mismatch"), "{named}");
+    assert_eq!(store.approvals().await, 0);
+
+    // Control: the caller listed in an allowed role is accepted, and its row keeps that role.
+    store
+        .list(3, json!([{"actor": APPROVER, "roles": ["clerk"]}]))
+        .await
+        .expect("list v3");
+    let approved = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect("approved");
+    assert_eq!(approved["written"], true, "{approved}");
+    assert_eq!(approved["approved"], false, "{approved}");
+    assert_eq!(store.approvals().await, 1);
+    let read = store.contract(&id).await;
+    assert_eq!(
+        part_of(&read, "outcome")["approvals"][0]["role"],
+        "clerk",
+        "{read}"
+    );
+    // The same row again is written once.
+    let replay = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect("the same approval again");
+    assert_eq!(replay["already_approved"], true, "{replay}");
+    assert_eq!(store.approvals().await, 1);
+}
+
+#[tokio::test]
+async fn the_last_approval_publishes_the_proposal_and_a_second_proposal_is_then_refused() {
+    let store = Store::new();
+    office_setup(&store).await;
+    let first_key = office_operation(&store, &["submit"]).await;
+    let second_key = office_operation(&store, &["submit", "check"]).await;
+    let first = propose(&store, &first_key).await;
+    // A second version 1 proposal for the type is accepted while the first is open.
+    let other = propose(&store, &second_key).await;
+    store
+        .list(
+            1,
+            json!([{"actor": APPROVER, "roles": ["clerk"]}, {"actor": SECOND, "roles": ["clerk"]}]),
+        )
+        .await
+        .expect("approver list");
+    let other_contract = store.contract(&other).await;
+
+    let published = approve_all(&store, &first).await;
+    assert_eq!(published["approved"], true, "{published}");
+    assert_eq!(published["published"]["id"], "permit-filing", "{published}");
+    assert_eq!(published["published"]["version"], 1, "{published}");
+    assert_eq!(published["review"], json!({"sent": true}), "{published}");
+    assert!(
+        published["graph"]
+            .as_array()
+            .is_some_and(|graph| !graph.is_empty()),
+        "{published}"
+    );
+    assert_ne!(store.status(&first).await, "open");
+    let definitions = store.definitions().await;
+    assert!(definitions > 0);
+
+    // The published version records its author and the proposal, and every part counts.
+    let read = store
+        .call(
+            approver(),
+            "operation.contract",
+            json!({"type": "permit-filing", "version": 1}),
+        )
+        .await;
+    assert_eq!(read["author"], PROPOSER, "{read}");
+    assert_eq!(read["proposal"]["id"], json!(first), "{read}");
+    assert_eq!(read["approved"], true, "{read}");
+    assert_eq!(read["digest"], published["published"]["digest"], "{read}");
+
+    // The other proposal now refuses inside its unit and writes no row.
+    let approvals = store.approvals().await;
+    let refused = store
+        .approve(approver(), &other, &other_contract, "outcome", "clerk")
+        .await
+        .expect_err("the type is published");
+    assert!(refused.contains("type_published"), "{refused}");
+    assert_eq!(store.approvals().await, approvals);
+    assert_eq!(store.definitions().await, definitions);
+}
+
+// A23.8 step 5: a crash between the publishing unit and the settling review leaves the version
+// published and the kg proposal open; approve again settles it and writes no second version.
+#[tokio::test]
+async fn a_stop_before_the_settling_review_is_settled_by_approving_again() {
+    let (store, id) = proposed_store().await;
+    store.gate.stop_review.store(true, Ordering::SeqCst);
+    let published = approve_all(&store, &id).await;
+    assert_eq!(published["published"]["version"], 1, "{published}");
+    assert_eq!(published["review"]["sent"], false, "{published}");
+    assert!(
+        published["review"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(REVIEW_STOPPED)),
+        "{published}"
+    );
+    assert_eq!(store.status(&id).await, "open");
+    let definitions = store.definitions().await;
+    let approvals = store.approvals().await;
+
+    store.gate.stop_review.store(false, Ordering::SeqCst);
+    let contract = store.contract(&id).await;
+    assert_eq!(contract["published_from_proposal"], true, "{contract}");
+    let settled = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect("approve again");
+    assert_eq!(settled["already_published"], true, "{settled}");
+    assert_eq!(settled["written"], false, "{settled}");
+    assert_eq!(settled["review"], json!({"sent": true}), "{settled}");
+    assert_ne!(store.status(&id).await, "open");
+    assert_eq!(store.definitions().await, definitions);
+    assert_eq!(store.approvals().await, approvals);
+}
+
+// A kg review that approves first applies the note and publishes nothing; approve then publishes.
+#[tokio::test]
+async fn a_kg_review_first_publishes_nothing_and_approve_then_publishes() {
+    let (store, id) = proposed_store().await;
+    store
+        .call(second(), "review", json!({"id": id, "decision": "approve"}))
+        .await;
+    assert_ne!(store.status(&id).await, "open");
+    assert_eq!(store.definitions().await, 0);
+    let published = approve_all(&store, &id).await;
+    assert_eq!(published["published"]["version"], 1, "{published}");
+    assert_eq!(published["review"], Value::Null, "{published}");
+    assert!(store.definitions().await > 0);
+}
+
+// A withdrawn proposal is refused as proposal_closed and the type's graph is unchanged; its
+// contract still reads the candidate, marked closed.
+#[tokio::test]
+async fn a_withdrawn_proposal_is_closed_and_publishes_nothing() {
+    let (store, id) = proposed_store().await;
+    let contract = store.contract(&id).await;
+    store.call(proposer(), "withdraw", json!({"id": id})).await;
+    let closed = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect_err("withdrawn");
+    assert!(closed.contains("proposal_closed"), "{closed}");
+    assert_eq!(store.approvals().await, 0);
+    assert_eq!(store.definitions().await, 0);
+    let read = store.contract(&id).await;
+    assert_eq!(read["proposal"]["closed"], true, "{read}");
+    assert_eq!(read["proposal"]["status"], "withdrawn", "{read}");
+    assert_eq!(part_names(&read), part_names(&contract));
+}
+
+// A rejection that lands after the publishing unit and before the settling review leaves the
+// version published; approve answers with it, writes nothing and sends no review, and the
+// contract over the proposal still reads.
+#[tokio::test]
+async fn a_rejection_after_the_publish_leaves_the_version_published() {
+    let (store, id) = proposed_store().await;
+    store.gate.stop_review.store(true, Ordering::SeqCst);
+    approve_all(&store, &id).await;
+    store.gate.stop_review.store(false, Ordering::SeqCst);
+    store
+        .call(
+            caller("reviewer-v", TYPES, &[]),
+            "review",
+            json!({"id": id, "decision": "reject"}),
+        )
+        .await;
+    assert_eq!(store.status(&id).await, "rejected");
+    let definitions = store.definitions().await;
+    let approvals = store.approvals().await;
+    let contract = store.contract(&id).await;
+    assert_eq!(contract["published_from_proposal"], true, "{contract}");
+    assert_eq!(contract["approved"], true, "{contract}");
+    let answered = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect("the published version");
+    assert_eq!(answered["already_published"], true, "{answered}");
+    assert_eq!(answered["written"], false, "{answered}");
+    assert_eq!(answered["review"], Value::Null, "{answered}");
+    assert_eq!(store.definitions().await, definitions);
+    assert_eq!(store.approvals().await, approvals);
+}
+
+fn sign_off(version: i64, roles: Option<&[&str]>) -> Value {
+    let mut type_ = json!({"id": "sign-off", "version": version, "slots": [{"name": "clerk"}],
+        "steps": [{"name": "sign", "by": "clerk", "outcome": true}]});
+    if let Some(roles) = roles {
+        type_["approvers"] = json!({"slot:clerk": roles, "outcome": roles});
+    }
+    json!({"operation_types": [type_]})
+}
+
+async fn signed_off(store: &Store, who: RequestIdentity, version: i64) -> Value {
+    store
+        .call(
+            who,
+            "operation.contract",
+            json!({"type": "sign-off", "version": version}),
+        )
+        .await
+}
+
+async fn approve_published(
+    store: &Store,
+    who: RequestIdentity,
+    contract: &Value,
+    part: &str,
+    role: &str,
+) -> Result<Value, String> {
+    store
+        .dispatch(
+            who,
+            "operation.approve",
+            json!({"type": "sign-off", "version": contract["version"], "part": part,
+                "part_digest": part_of(contract, part)["digest"], "role": role}),
+        )
+        .await
+}
+
+// A21.3, A21.4 and A25.3 over published versions: a row counts where its digest matches, its role
+// is allowed and its actor is not the version's author.
+#[tokio::test]
+async fn approvals_of_a_published_type_count_by_digest_role_and_author() {
+    let store = Store::new();
+    store
+        .call(
+            proposer(),
+            "operation.define",
+            json!({"document": sign_off(1, Some(&["auditor"]))}),
+        )
+        .await;
+    store
+        .list(
+            1,
+            json!([{"actor": APPROVER, "roles": ["auditor"]}, {"actor": PROPOSER, "roles": ["auditor"]}]),
+        )
+        .await
+        .expect("approver list");
+    let v1 = signed_off(&store, approver(), 1).await;
+    assert_eq!(v1["author"], PROPOSER, "{v1}");
+    assert_eq!(v1["approved"], false, "{v1}");
+
+    // The actor that published the version is refused whatever its role.
+    let author = approve_published(&store, proposer(), &v1, "outcome", "auditor")
+        .await
+        .expect_err("the author");
+    assert!(author.contains("approver_is_author"), "{author}");
+    // A version not yet published is approved through its proposal.
+    let unpublished = store
+        .refused(
+            approver(),
+            "operation.approve",
+            json!({"type": "sign-off", "version": 9, "part": "outcome",
+                "part_digest": part_of(&v1, "outcome")["digest"], "role": "auditor"}),
+        )
+        .await;
+    assert!(unpublished.contains("proposal_required"), "{unpublished}");
+    assert_eq!(store.approvals().await, 0);
+
+    let approved = approve_published(&store, approver(), &v1, "outcome", "auditor")
+        .await
+        .expect("approved");
+    assert_eq!(approved["written"], true, "{approved}");
+    assert_eq!(approved["approved"], false, "{approved}");
+    let v1 = signed_off(&store, approver(), 1).await;
+    assert_eq!(
+        part_of(&v1, "outcome")["approvals"][0]["actor"],
+        APPROVER,
+        "{v1}"
+    );
+    assert_eq!(part_of(&v1, "slot:clerk")["approvals"], json!([]), "{v1}");
+
+    // A later list that drops the role leaves the row counted and refuses the next approval.
+    store
+        .list(2, json!([{"actor": APPROVER, "roles": ["clerk"]}]))
+        .await
+        .expect("list v2");
+    let v1_later = signed_off(&store, approver(), 1).await;
+    assert_eq!(
+        part_of(&v1_later, "outcome")["approvals"],
+        part_of(&v1, "outcome")["approvals"]
+    );
+    let dropped = approve_published(&store, approver(), &v1, "slot:clerk", "auditor")
+        .await
+        .expect_err("a role the newest list no longer gives");
+    assert!(dropped.contains("role_not_held"), "{dropped}");
+
+    // A new version that changes only the approving roles keeps every digest; the row whose role
+    // it no longer allows is listed with reason role.
+    store
+        .call(
+            proposer(),
+            "operation.define",
+            json!({"document": sign_off(2, Some(&["manager"]))}),
+        )
+        .await;
+    let v2 = signed_off(&store, approver(), 2).await;
+    for part in ["outcome", "slot:clerk"] {
+        assert_eq!(
+            part_of(&v2, part)["digest"],
+            part_of(&v1, part)["digest"],
+            "{part}"
+        );
+    }
+    assert_eq!(part_of(&v2, "outcome")["approvals"], json!([]), "{v2}");
+    assert_eq!(
+        part_of(&v2, "outcome")["approvals_not_allowed"][0]["reason"],
+        "role",
+        "{v2}"
+    );
+    assert_eq!(
+        part_of(&v2, "outcome")["approvals_not_allowed"][0]["version"],
+        1,
+        "{v2}"
+    );
+
+    // An actor that approved a part of version 1 and then publishes version 3 keeping it: the row
+    // is listed for version 3 with reason author and still counts for version 1.
+    store
+        .call(
+            approver(),
+            "operation.define",
+            json!({"document": sign_off(3, Some(&["auditor"]))}),
+        )
+        .await;
+    let v3 = signed_off(&store, second(), 3).await;
+    assert_eq!(v3["author"], APPROVER, "{v3}");
+    assert_eq!(part_of(&v3, "outcome")["approvals"], json!([]), "{v3}");
+    assert_eq!(
+        part_of(&v3, "outcome")["approvals_not_allowed"][0]["reason"],
+        "author",
+        "{v3}"
+    );
+    let v1_again = signed_off(&store, second(), 1).await;
+    assert_eq!(
+        part_of(&v1_again, "outcome")["approvals"][0]["actor"],
+        APPROVER,
+        "{v1_again}"
+    );
+}
+
+// A21.4: a version with no approvers lists each part with empty approvals, and approve refuses
+// every actor for it.
+#[tokio::test]
+async fn a_version_with_no_approvers_is_never_approved() {
+    let store = Store::new();
+    store
+        .call(
+            proposer(),
+            "operation.define",
+            json!({"document": sign_off(1, None)}),
+        )
+        .await;
+    store
+        .list(1, json!([{"actor": APPROVER, "roles": ["auditor"]}]))
+        .await
+        .expect("approver list");
+    let v1 = signed_off(&store, approver(), 1).await;
+    assert_eq!(part_names(&v1), vec!["outcome", "slot:clerk"]);
+    for part in v1["parts"].as_array().expect("parts") {
+        assert_eq!(part["approvals"], json!([]), "{part}");
+        assert_eq!(part["approvers"], json!([]), "{part}");
+    }
+    let refused = approve_published(&store, approver(), &v1, "outcome", "auditor")
+        .await
+        .expect_err("no role is allowed");
+    assert!(refused.contains("role_not_allowed"), "{refused}");
+    assert_eq!(store.approvals().await, 0);
+}

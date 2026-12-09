@@ -376,6 +376,8 @@ struct DocumentInput {
     goal_list: Option<Value>,
     #[serde(default)]
     word_list: Option<Value>,
+    #[serde(default)]
+    approver_list: Option<Value>,
 }
 
 /// The deployment's order between the places a value can be read from (ADR-222 A2.6): document
@@ -411,6 +413,39 @@ pub(crate) struct Goal {
 pub(crate) struct WordList {
     pub version: i64,
     pub words: Vec<Word>,
+}
+
+/// The roles each actor holds in a namespace for approving contract parts (ADR-222 A25.1). A
+/// namespace holds one list, versioned like a source order, and the newest is in force. Actor
+/// ids are kept as the calls' tokens carry them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApproverList {
+    pub version: i64,
+    pub approvers: Vec<Approver>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approver {
+    pub actor: String,
+    pub roles: Vec<String>,
+}
+
+impl ApproverList {
+    /// Whether the list gives any actor a role.
+    pub(crate) fn gives_any(&self) -> bool {
+        self.approvers
+            .iter()
+            .any(|approver| !approver.roles.is_empty())
+    }
+
+    /// Whether the list gives `actor` the role `role`.
+    pub(crate) fn holds(&self, actor: &str, role: &str) -> bool {
+        self.approvers
+            .iter()
+            .any(|approver| approver.actor == actor && approver.roles.iter().any(|r| r == role))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -866,8 +901,8 @@ pub(crate) struct Compiled {
 pub(crate) type Available = BTreeMap<(String, i64), (StepType, String)>;
 
 /// What one document publishes: the step types it gives on their own, then its operation
-/// types with the step types given inside them, and the namespace's source order, goal list
-/// and word list where it gives them.
+/// types with the step types given inside them, and the namespace's source order, goal list,
+/// word list and approver list where it gives them.
 #[derive(Debug)]
 pub(crate) struct Document {
     pub step_types: Vec<Stored>,
@@ -875,6 +910,7 @@ pub(crate) struct Document {
     pub source_order: Option<(Stored, SourceOrder)>,
     pub goal_list: Option<(Stored, GoalList)>,
     pub word_list: Option<(Stored, WordList)>,
+    pub approver_list: Option<(Stored, ApproverList)>,
 }
 
 /// The step types a document names by id and version, those it gives and those its steps
@@ -922,10 +958,11 @@ pub(crate) fn compile_document(
         && input.source_order.is_none()
         && input.goal_list.is_none()
         && input.word_list.is_none()
+        && input.approver_list.is_none()
     {
         return Err(Refusal::new(
             "invalid_document",
-            "the document lists no operation type, no step type, no source order, no goal list and no word list",
+            "the document lists no operation type, no step type, no source order, no goal list, no word list and no approver list",
         ));
     }
     let source_order = input
@@ -942,6 +979,11 @@ pub(crate) fn compile_document(
         .word_list
         .as_ref()
         .map(compile_word_list)
+        .transpose()?;
+    let approver_list = input
+        .approver_list
+        .as_ref()
+        .map(compile_approver_list)
         .transpose()?;
     let mut available = published.clone();
     let mut step_types = Vec::with_capacity(input.step_types.len());
@@ -994,6 +1036,7 @@ pub(crate) fn compile_document(
         source_order,
         goal_list,
         word_list,
+        approver_list,
     })
 }
 
@@ -1167,6 +1210,65 @@ fn compile_word_list(source: &Value) -> Result<(Stored, WordList), Refusal> {
     let value =
         serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
     let stored = store_namespace_list("word_list", list.version, &value, source)?;
+    Ok((stored, list))
+}
+
+/// An approver list (ADR-222 A25.1): a version and the roles each actor holds in the namespace.
+/// Unlike a goal list it may be empty, giving no actor a role, and an actor id is compared exactly,
+/// as the calls' tokens carry it, so two ids are one only when they are the same text.
+fn compile_approver_list(source: &Value) -> Result<(Stored, ApproverList), Refusal> {
+    check_version_number(source, "approver_list")?;
+    let list: ApproverList =
+        parse_member(source, "approver_list").map_err(|e| Refusal::new("invalid_document", e))?;
+    if list.version < 1 {
+        return Err(Refusal::new(
+            "invalid_version",
+            format!(
+                "approver_list: version must be 1 or more, got {}",
+                list.version
+            ),
+        ));
+    }
+    if list.approvers.len() > MAX_NAMESPACE_LIST_ENTRIES {
+        return Err(Refusal::new(
+            "namespace_list_too_many_entries",
+            format!(
+                "approver_list has {} entries; the limit is {MAX_NAMESPACE_LIST_ENTRIES}",
+                list.approvers.len()
+            ),
+        ));
+    }
+    let mut actors = BTreeSet::new();
+    for approver in &list.approvers {
+        let actor = approver.actor.as_str();
+        if actor.trim().is_empty() || actor.trim() != actor {
+            return Err(Refusal::new(
+                "invalid_name",
+                format!(
+                    "approver_list: actor {actor:?} must be non-empty with no surrounding space"
+                ),
+            ));
+        }
+        if !actors.insert(actor) {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!("approver_list names the actor {actor:?} twice"),
+            ));
+        }
+        let mut roles = BTreeSet::new();
+        for role in &approver.roles {
+            check_name("approver role", role)?;
+            if !roles.insert(role.as_str()) {
+                return Err(Refusal::new(
+                    "invalid_document",
+                    format!("approver_list gives the actor {actor:?} the role {role:?} twice"),
+                ));
+            }
+        }
+    }
+    let value =
+        serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let stored = store_namespace_list("approver_list", list.version, &value, source)?;
     Ok((stored, list))
 }
 

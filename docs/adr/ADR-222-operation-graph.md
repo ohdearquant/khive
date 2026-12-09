@@ -4497,7 +4497,9 @@ the candidate. After it is applied, the note is a record like any other, and an 
 `delete` of it changes that record and not the change set. `contract`, `conform` and `approve` read
 the change set, never the note record. `approve` computes the digest of the candidate document it
 reads there and refuses with `proposal_digest_mismatch`, writing nothing, when it differs from the
-digest `propose` returned.
+digest `propose` returned. No sequence of verbs reaches that refusal today, as kg keeps the change
+set as submitted: the check guards the stored candidate, and is tested at the function that
+compares the two digests.
 
 Only `operation.approve` publishes. The approval that completes the last part (A15.7) writes its
 approval row and publishes the candidate through `define`'s path, which writes the working graph
@@ -4774,3 +4776,115 @@ Nothing. The gate classifies both as reads.
   `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
+
+## Amendment 25 (2026-12-08): who holds an approving role
+
+**Status**: Proposed 2026-12-08. It does not change the status of the base ADR.
+
+Serves #7237 point 11:
+
+> **How an approval is written, and by whom for a version 1.** Section 11 defines the approval
+> record and no verb writes one. Proposed: `operation.approve(type, version, part, part_digest)`
+> writes one approval of one part. A type declares the roles that may approve each part; a version
+> 1 built from traces declares none, so `operation.propose` takes them for that version. The
+> approval record is built whole, as section 11 has it. The contract's vocabulary rendering and the
+> list of disagreeing sources come later. A version not yet published is approved through its
+> proposal: `approve` takes the id `propose` returned.
+
+Section 11 stores a role on every approval row, A15.7 refuses an actor whose role the version does
+not allow for the part, and A21.3 reads each row's role against the version's `approvers`. None of
+them says how the pack knows which role a caller holds. A call carries an actor and the namespaces
+it writes and reads, and no role, and the names in `approvers` are names a type chooses. This
+amendment says where a caller's role is read from. The question is on #7237, with this answer
+proposed. The issue does not ask for an approver list, so this amendment stays Proposed, and step 5
+does not merge, until that question is answered.
+
+### A25.1 The approver list
+
+`define` takes a third namespace list beside the goal list and the word list (A15.2), one per
+namespace and versioned as a source order is:
+
+- `approver_list: {version, approvers: [{actor, roles: [...]}]}`. `actor` is an actor id as a
+  call's token carries it. `roles` are the roles that actor holds in the namespace, each a name as
+  a role in `approvers` is. A list that names one actor twice is refused `invalid_document`. An empty
+  `approvers` is a list that gives no actor a role.
+
+The same version loaded again with the same content is reported as already published, and a
+different list under a held version is refused `version_conflict`, as for the other lists. The
+newest version is the list in force. An earlier version is kept and nothing in this amendment reads
+it.
+
+Whoever may call `define` in a namespace may load its approver list, and so may give any actor any
+role there, itself included. The pack adds no check of its own: who may call `define` is the gate's
+to decide. The author rule (A21.3) still keeps an actor from approving a version it wrote, so a
+namespace worked by one actor still needs a second actor to publish a version 1.
+
+The list is kept in a table of its own. The namespace list table checks its list name against the
+goal list and the word list, and a store that has created that table keeps its check.
+
+### A25.2 What `approve` reads
+
+`operation.approve` takes `role`, the role the caller approves in. `role` is required, and an
+`approve` without it is invalid input. At the call it reads the newest approver list of the
+namespace it writes, which is the namespace the approval row belongs to (A15.7), and refuses,
+writing nothing:
+
+- `no_approvers_listed` when that namespace publishes no approver list, or its newest list gives no
+  actor a role;
+- `role_not_held` when the newest list does not give the caller's actor that role;
+- `role_not_allowed` when the roles A21.1 and A21.3 read for the part, from the version or from the
+  proposal, do not include that role;
+- `approver_is_author` as A21.3 says.
+
+They are checked in that order, after the refusals of the proposal and of the part (A15.7, A23.7).
+The row keeps the role given, the one the list gave the caller at the call.
+
+### A25.3 A row after the list changes
+
+Whether a row counts is read as A21.3 says, from the row's role, the version's `approvers` and the
+version's author. The approver list is not read again. A row whose actor a later list no longer
+gives that role still counts wherever its digest matches, its role is allowed and its actor is not
+the author, and `contract` gives it under `approvals` as any other. Taking a role away stops that
+actor approving from then on and leaves its earlier approvals standing. Withdrawing an approval is
+outside A21.3 and outside this amendment.
+
+### A25.4 Tests
+
+- With no approver list in the namespace, and with a newest list whose `approvers` is empty, every
+  `approve` is refused `no_approvers_listed` and nothing is written; the control, with the caller
+  listed in an allowed role, is accepted.
+- A caller the newest list does not give the role is refused `role_not_held`, and a caller it gives
+  a role the part does not allow is refused `role_not_allowed`; nothing is written in either.
+- The row keeps the role given. A later list that drops the actor's role leaves that row counted:
+  `contract` gives it under `approvals` and the part reads approved. The same actor's next
+  `approve` in that role is refused `role_not_held`.
+- The same list version loaded again is reported already published, another list under that
+  version is refused `version_conflict`, and a newer version is the one `approve` reads.
+- The version's author, listed in an allowed role, is refused `approver_is_author`.
+- An `approve` without `role` is invalid input, and nothing is written.
+
+### A25.5 `contract` as a declared verb
+
+A15.8 has `contract`, `approve` and `propose` look types and proposals up as `conform` does, in the
+namespaces the call reads, and #7237 point 7 needs the namespace that approves to read a type
+published in another namespace and to list its own approvals of it. Declaring `approve` alone
+(A15.7) leaves the second half out: an undeclared `contract` called with a namespace named reads
+that namespace alone, so a caller naming an office finds no type of the types namespace and cannot
+list the office's approvals of it.
+
+`operation.contract` is a declared verb under ADR-007. Called with a namespace named, it looks the
+type or the proposal up in that namespace and the caller's default read set, and lists the
+approvals of the namespace named. It writes nothing. The limit of #7237 point 10 holds: the
+declaration gives no caller a read it did not have, and a type in a namespace outside the default
+read set is refused as not found, as before.
+
+Tests:
+
+- A caller naming the office, whose default read set holds the types namespace, reads a type of
+  that namespace through `contract` and sees the office's approvals of it.
+- A caller naming the office whose default read set does not hold the types namespace is refused
+  `type_not_found`, as before, and the refusal names nothing of the types namespace.
+- ADR-007's arms (i), (iii) with no row written, (v), (viii) and (x) are run for `contract`. Arms
+  (vi) and (ix) have no subject, as `contract` appends to no operation and writes nothing, and (vii)
+  has none, as what it dispatches names its namespace. Arm (iv) waits as for the other declared
+  verbs.

@@ -100,6 +100,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one note; the same proposal made again is refused while the first is open, or after it was
   rejected over the same operations. Called with a namespace named, it writes the proposal there
   and reads the operations in the caller's default read set (#7237).
+- **`operation.contract` and `operation.approve` approve operation types part by part.**
+  `operation.contract` gives each part of a published version, or of a version 1 proposal's
+  candidate, with its digest, the roles that may approve it, the approvals that count and those
+  that do not with the reason. `operation.approve` writes one approval of one part in a role; a
+  row keeps counting for every later version whose part keeps its digest. The roles each actor
+  holds come from a new per-namespace approver list that `operation.define` loads
+  (`approver_list`), and an actor never approves a version it published or proposed. The approval
+  that completes a version 1 proposal publishes the candidate in the same unit, records who
+  proposed it and from which proposal, and then approves the kg proposal; a proposal withdrawn or
+  rejected first publishes nothing, and a second proposal for a type already published is refused.
+  Called with a namespace named, both read the caller's default read set beside it: `approve`
+  writes its row in the namespace named, and `contract` lists that namespace's approvals (#7237).
 - **`operation.list` and `operation.get` find operations.** `operation.get` returns one
   operation's header: its namespace, its type and version or null, its parent, the time it was
   opened, its goals, and its latest observation's word with what the namespace's newest word list
