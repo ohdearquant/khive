@@ -418,7 +418,19 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
             refused.contains(&format!("operation {operation} was opened with no type")),
             "{verb}: {refused}"
         );
+        assert!(
+            refused.contains("use operation.trace or operation.traces to read its records"),
+            "{verb}: {refused}"
+        );
     }
+    store
+        .call(clerk(), "operation.trace", json!({"operation": operation}))
+        .await
+        .expect("trace reads an untyped operation");
+    store
+        .call(clerk(), "operation.traces", json!({"typed": false}))
+        .await
+        .expect("traces reads untyped operations");
 
     // An act on an operation with no type names an act type, never a step; bind takes no role,
     // so it points to record.
