@@ -4805,9 +4805,10 @@ Nothing. The gate classifies both as reads.
 **Status**: Proposed. It does not change the status of the base ADR.
 
 An observation item of `operation.record` may carry `by: {kind, key}` naming the identity that
-produced the observation. Both `kind` and `key` are required. This identity is stored on the
-observation; its existing `identity` names the subject, and `producer` remains free text.
-`recorded_by` continues to identify the actor whose call wrote the record (A11.1).
+produced the observation, as asserted by the caller recording it. Both `kind` and `key` are
+required. This identity is stored on the observation and is not derived from the recording actor;
+its existing `identity` names the subject, and `producer` remains free text. `recorded_by`
+continues to identify the actor whose call wrote the record (A11.1).
 
 An observation term may name a producer slot: `{observation: {word, slot?, by?}}`. `slot`
 continues to name the subject; `by` names a declared slot of the operation type. A term with
@@ -4821,10 +4822,10 @@ is asked per; it then names that unit's identity. An unknown `by` slot is refuse
 A term without `by` continues to accept a matching observation regardless of producer identity.
 Omitting `by` adds no member to a compiled term, so the bytes and digest of a previously stored
 type remain unchanged. A hold can use an `unless` term with `by` naming its owner's slot. An
-observation produced by another identity does not lift the hold; one produced by the bound owner
-does. The same restriction applies in `when`, named conditions and other uses of an observation
-term.
+observation whose asserted `by` names another identity does not lift the hold; one whose `by`
+names the bound owner does. The same restriction applies in `when`, named conditions and other
+uses of an observation term.
 
 An observation recorded before a typing record keeps its `by`: reading the operation as typed drops only
-what the observation is about (A27.2). A release its owner recorded while the operation was untyped
-therefore lifts a hold restricted to the owner's slot once the operation is typed.
+what the observation is about (A27.2). A release recorded while the operation was untyped with `by`
+asserting the owner therefore lifts a hold restricted to the owner's slot once the operation is typed.

@@ -723,7 +723,10 @@ async fn a_hold_is_lifted_only_by_an_observation_produced_by_its_owner() {
     let frontier = store
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
-    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+    assert_eq!(status(&frontier, "issue"), "blocked", "{frontier}");
+    let blocked = items_of(&frontier, "act_blocked");
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(blocked[0]["held_by"]["owner"], "owner");
 
     // The same clerk records both people's observations. Free text does not name the producer.
     store
@@ -739,7 +742,10 @@ async fn a_hold_is_lifted_only_by_an_observation_produced_by_its_owner() {
     let frontier = store
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
-    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+    assert_eq!(status(&frontier, "issue"), "blocked", "{frontier}");
+    let blocked = items_of(&frontier, "act_blocked");
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(blocked[0]["held_by"]["owner"], "owner");
 
     store.record(&operation, json!([
         {"kind": "observation", "key": "other-release", "word": "released",
@@ -748,7 +754,10 @@ async fn a_hold_is_lifted_only_by_an_observation_produced_by_its_owner() {
     let frontier = store
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
-    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+    assert_eq!(status(&frontier, "issue"), "blocked", "{frontier}");
+    let blocked = items_of(&frontier, "act_blocked");
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(blocked[0]["held_by"]["owner"], "owner");
 
     store.record(&operation, json!([
         {"kind": "observation", "key": "owner-release", "word": "released",
@@ -758,6 +767,7 @@ async fn a_hold_is_lifted_only_by_an_observation_produced_by_its_owner() {
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
     assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+    assert_eq!(items_of(&frontier, "act_owed").len(), 1, "{frontier}");
 
     let header = store
         .call(office(), "operation.get", json!({"id": operation}))
@@ -849,7 +859,10 @@ async fn an_observation_without_by_keeps_its_existing_effect() {
     let frontier = store
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
-    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+    assert_eq!(status(&frontier, "issue"), "blocked", "{frontier}");
+    let blocked = items_of(&frontier, "act_blocked");
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(blocked[0]["held_by"]["owner"], "owner");
     store
         .call(
             who("person:other", None, &[TYPES]),
@@ -864,6 +877,7 @@ async fn an_observation_without_by_keeps_its_existing_effect() {
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
     assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+    assert_eq!(items_of(&frontier, "act_owed").len(), 1, "{frontier}");
 }
 
 #[tokio::test]
@@ -890,6 +904,7 @@ async fn a_when_observation_can_be_restricted_to_a_slot() {
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
     assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+    assert_eq!(items_of(&frontier, "act_owed").len(), 1, "{frontier}");
     store
         .call(
             who("person:owner-1", None, &[TYPES]),
@@ -903,7 +918,10 @@ async fn a_when_observation_can_be_restricted_to_a_slot() {
     let frontier = store
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
-    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+    assert_eq!(status(&frontier, "issue"), "blocked", "{frontier}");
+    let blocked = items_of(&frontier, "act_blocked");
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(blocked[0]["held_by"]["owner"], "owner");
 }
 
 #[tokio::test]

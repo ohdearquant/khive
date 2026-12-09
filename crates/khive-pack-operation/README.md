@@ -26,7 +26,8 @@ These fields describe the type published by `operation.define`.
   owner and names it in the frontier's `held_by`. Other actions may omit it.
 - An observation term in a rule's `when` or `unless` may name a producer slot with `by`:
   `{observation: {word, slot?, by?}}`. An observation item may carry `by: {kind, key}` naming
-  the identity that produced it. The term holds only if that identity matches the identity bound
+  the identity that produced it, as asserted by the caller recording the observation. This is not
+  derived from the recording actor. The term holds only if that identity matches the identity bound
   to the slot when the frontier is read, even if the binding was recorded later. An unbound slot
   or an observation without `by` does not meet it. A repeating `by` slot must be the slot the step
   or requirement is asked per; it then names that unit's identity. Without `by`, the term is

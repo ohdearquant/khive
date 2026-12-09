@@ -481,7 +481,9 @@ fn an_observation_needs_its_producer_identity_bound_to_by() {
             "by": {"kind": "person", "key": "b"}}),
     ));
     let view = frontier(&definition, &steps, &records);
-    assert_eq!(view["steps"][0]["status"], "held", "{view}");
+    assert_eq!(view["steps"][0]["status"], "blocked", "{view}");
+    assert_eq!(view["items"][0]["kind"], "act_blocked", "{view}");
+    assert_eq!(view["items"][0]["held_by"]["owner"], "owner", "{view}");
 
     // A later binding is considered when the frontier is read.
     records.push(record(
@@ -490,6 +492,7 @@ fn an_observation_needs_its_producer_identity_bound_to_by() {
     ));
     let view = frontier(&definition, &steps, &records);
     assert_eq!(view["steps"][0]["status"], "owed", "{view}");
+    assert_eq!(view["items"][0]["kind"], "act_owed", "{view}");
 
     // Neither the audit actor nor free-text producer substitutes for the identity.
     records[2] = record(
@@ -498,7 +501,9 @@ fn an_observation_needs_its_producer_identity_bound_to_by() {
     );
     records[2].recorded_by = Some("person:b".to_owned());
     let view = frontier(&definition, &steps, &records);
-    assert_eq!(view["steps"][0]["status"], "held", "{view}");
+    assert_eq!(view["steps"][0]["status"], "blocked", "{view}");
+    assert_eq!(view["items"][0]["kind"], "act_blocked", "{view}");
+    assert_eq!(view["items"][0]["held_by"]["owner"], "owner", "{view}");
 }
 
 #[test]
