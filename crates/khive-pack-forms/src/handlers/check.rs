@@ -393,8 +393,8 @@ struct Given {
     values: HashSet<Uuid>,
     rows: HashSet<(Slot, u64)>,
     choices: HashSet<(Slot, u64, Uuid)>,
-    /// What fills each row of a slot: the answer's texts and its key.
-    texts: HashMap<(Slot, u64), (Vec<String>, Option<String>)>,
+    /// What fills each row of a slot for comparison.
+    texts: HashMap<(Slot, u64), ComparedAnswer>,
 }
 
 impl Given {
@@ -614,7 +614,10 @@ struct Placed {
     values: Vec<Uuid>,
     texts: Vec<String>,
     key: Option<String>,
+    typed: Option<Value>,
 }
+
+type ComparedAnswer = (Vec<String>, Option<String>, Option<Value>);
 
 /// What the answers in play give.
 fn given_of(placed: &[Placed], in_play: &[bool]) -> Given {
@@ -625,7 +628,13 @@ fn given_of(placed: &[Placed], in_play: &[bool]) -> Given {
         given
             .texts
             .entry((answer.slot.clone(), answer.row))
-            .or_insert_with(|| (answer.texts.clone(), answer.key.clone()));
+            .or_insert_with(|| {
+                (
+                    answer.texts.clone(),
+                    answer.key.clone(),
+                    answer.typed.clone(),
+                )
+            });
         for value in &answer.values {
             given.values.insert(*value);
             given
@@ -737,9 +746,21 @@ fn unbound_line(form: &Entity, item: &Entity) -> Value {
 
 /// An answer as a constraint compares it under its field's comparison, or
 /// none when the field compares by key and the answer gives no key, or by
-/// digits and the answer holds no digit.
-fn compared_value(comparison: &str, given: &(Vec<String>, Option<String>)) -> Option<String> {
-    let (texts, key) = given;
+/// digits and a text answer holds no digit. Typed values compare structurally.
+#[derive(PartialEq)]
+enum ComparisonValue {
+    Text(String),
+    Typed(Value),
+}
+
+fn compared_value(comparison: &str, given: &ComparedAnswer) -> Option<ComparisonValue> {
+    let (texts, key, typed) = given;
+    if comparison == "key" {
+        return key.clone().map(ComparisonValue::Text);
+    }
+    if let Some(value) = typed {
+        return Some(ComparisonValue::Typed(value.clone()));
+    }
     let each = |fold: fn(&str) -> String| {
         texts
             .iter()
@@ -748,7 +769,6 @@ fn compared_value(comparison: &str, given: &(Vec<String>, Option<String>)) -> Op
             .join("\u{1f}")
     };
     match comparison {
-        "key" => key.clone(),
         "folded" => Some(each(|t| {
             t.split_whitespace()
                 .map(str::to_lowercase)
@@ -761,6 +781,7 @@ fn compared_value(comparison: &str, given: &(Vec<String>, Option<String>)) -> Op
         }
         _ => Some(each(|t| t.trim().to_owned())),
     }
+    .map(ComparisonValue::Text)
 }
 
 /// The lines of a checked form that one end of a constraint names: its
@@ -896,7 +917,6 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         let value_type = prop_text(field, "value_type");
         let texts: Vec<String> = match (&answer.value, value_type.as_deref()) {
             (Value::Bool(value), Some("boolean")) => vec![value.to_string()],
-            (Value::Array(list), Some("list")) if list.is_empty() => vec!["[]".to_owned()],
             (Value::Array(list), Some("list")) => list
                 .iter()
                 .map(|value| scalar(value).unwrap_or_else(|| value.to_string()))
@@ -904,7 +924,13 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             (Value::Array(list), _) => list.iter().filter_map(scalar).collect(),
             (other, _) => scalar(other).into_iter().collect(),
         };
-        if texts.is_empty() {
+        let typed = match (&answer.value, value_type.as_deref()) {
+            (Value::Bool(_), Some("boolean")) | (Value::Array(_), Some("list")) => {
+                Some(answer.value.clone())
+            }
+            _ => None,
+        };
+        if texts.is_empty() && typed.is_none() {
             let reason = if matches!(value_type.as_deref(), Some("boolean" | "list")) {
                 "an answer is text, a number, a boolean for a boolean field, or a list of values"
             } else {
@@ -961,6 +987,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             values: Vec::new(),
             texts: texts.clone(),
             key: answer.key.clone(),
+            typed,
         };
         if value_type.as_deref() != Some("choice") {
             placed.push(entry);
@@ -1335,7 +1362,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 ));
                 continue;
             }
-            let answered = |line: &Line<'_>| -> BTreeMap<u64, &(Vec<String>, Option<String>)> {
+            let answered = |line: &Line<'_>| -> BTreeMap<u64, &ComparedAnswer> {
                 given
                     .texts
                     .iter()

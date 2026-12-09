@@ -222,7 +222,7 @@ fn valid_v2_features_pass_every_guard_without_erasing_shape_checks() {
 }
 
 #[test]
-fn field_value_types_require_version_three_and_proposals_remain_passive() {
+fn field_value_types_and_proposals_require_version_three() {
     for value_type in ["boolean", "list"] {
         for kind in [FIELD.to_owned(), format!(" {FIELD} ")] {
             let node = json!({"key":"field:example", "type":kind,
@@ -244,10 +244,45 @@ fn field_value_types_require_version_three_and_proposals_remain_passive() {
                 result.unwrap_or_else(|error| panic!("{guard}: {error}"));
             }
         }
-        let proposal = item(json!({"proposed_field": {
-            "name":"Example", "definition":"An example", "value_type":value_type
-        }}));
-        assert_eq!(document_format::export_format(&[proposal]), "khive.forms/1");
+        for kind in [FORM_ITEM.to_owned(), format!(" {FORM_ITEM} ")] {
+            let mut proposal = item(json!({"proposed_field": {
+                "name":"Example", "definition":"An example", "value_type":value_type,
+                "aliases":[], "values":[], "exclusive":false
+            }}));
+            proposal["type"] = json!(kind);
+            assert_eq!(
+                document_format::export_format(std::slice::from_ref(&proposal)),
+                "khive.forms/3"
+            );
+            for marker in ["khive.forms/1", "khive.forms/2"] {
+                for (guard, result) in guards(&document(proposal.clone(), marker)) {
+                    let error = result.expect_err(guard).to_string();
+                    assert!(
+                        error.contains("require document format khive.forms/3"),
+                        "{guard}: {error}"
+                    );
+                }
+            }
+            for (guard, result) in guards(&document(proposal, "khive.forms/3")) {
+                result.unwrap_or_else(|error| panic!("{guard}: {error}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn text_only_proposals_keep_the_older_format() {
+    let proposal = item(json!({"proposed_field": {
+        "name":"Example", "definition":"An example", "value_type":"text",
+        "aliases":[], "values":[], "exclusive":false
+    }}));
+    let doc = document(proposal, "khive.forms/1");
+    assert_eq!(
+        document_format::export_format(doc["nodes"].as_array().unwrap()),
+        "khive.forms/1"
+    );
+    for (guard, result) in guards(&doc) {
+        result.unwrap_or_else(|error| panic!("{guard}: {error}"));
     }
 }
 

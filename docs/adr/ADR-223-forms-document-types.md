@@ -628,11 +628,13 @@ Fields also accept `value_type` of `boolean` and `list`, in addition to the five
 A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
 A false boolean and an empty array are answers. Choice values remain available only to `choice` fields. Field views retain
 the declared type, and export and replay preserve it.
+Comparisons of list values preserve each element's type and value, and an empty list is empty while a list containing the text `[]` is not.
 
 An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
 alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older
 replay copies field properties without validating the value type, while older checking does not
 interpret these answers the same way. Version 3 therefore prevents an older reader from silently
 accepting the new semantics. Version 3 also carries the version 2 features described in A2.7;
-documents without these field types retain the existing version selection. All readers of a
+documents without these field types or proposals of them retain the existing version selection.
+An export with a proposed field of either new type also uses version 3. All readers of a
 shared store must support the new types before they are loaded.

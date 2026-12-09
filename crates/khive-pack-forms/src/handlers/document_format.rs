@@ -11,13 +11,19 @@ pub(super) const SEMANTIC_FORMAT: &str = "khive.forms/2";
 pub(super) const VALUE_TYPES_FORMAT: &str = "khive.forms/3";
 
 fn v3_requirement(node: &Value) -> bool {
-    node.get("type").and_then(Value::as_str).map(str::trim) == Some(FIELD)
-        && node
-            .get("properties")
+    let kind = node.get("type").and_then(Value::as_str).map(str::trim);
+    let properties = node.get("properties").and_then(Value::as_object);
+    let value_type = match kind {
+        Some(FIELD) => properties.and_then(|p| p.get("value_type")),
+        Some(FORM_ITEM) => properties
+            .and_then(|p| p.get("proposed_field"))
             .and_then(Value::as_object)
-            .and_then(|p| p.get("value_type"))
-            .and_then(Value::as_str)
-            .is_some_and(|value| matches!(value, "boolean" | "list"))
+            .and_then(|p| p.get("value_type")),
+        _ => None,
+    };
+    value_type
+        .and_then(Value::as_str)
+        .is_some_and(|value| matches!(value, "boolean" | "list"))
 }
 
 /// Presence, including null or malformed values, cannot bypass the version marker.
@@ -64,7 +70,7 @@ pub(super) fn export_format(nodes: &[Value]) -> &'static str {
 pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError> {
     if format != VALUE_TYPES_FORMAT && v3_requirement(node) {
         return Err(invalid(
-            "boolean and list fields require document format khive.forms/3",
+            "boolean and list fields and field proposals require document format khive.forms/3",
         ));
     }
     if format == FORMAT {

@@ -225,6 +225,73 @@ async fn boolean_and_list_fields_survive_views_check_export_and_replay() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn list_constraints_compare_element_types_and_values() {
+    for must in ["match", "differ"] {
+        let store = Store::new();
+        store
+            .call(
+                "forms.load",
+                json!({"document": {
+                    "form_id": "LIST-COMPARISON", "revision": "1", "title": "List comparison",
+                    "source": {"url": "https://forms.example/list.pdf", "sha256": "b".repeat(64)},
+                    "fields": [{"name": "Entries", "definition": "The entries provided.", "value_type": "list"}],
+                    "items": [
+                        {"label": "First", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "field": "Entries", "state": "first", "necessity": "required"},
+                        {"label": "Second", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer", "field": "Entries", "state": "second", "necessity": "required"}
+                    ],
+                    "constraints": [{"must": must, "lines": [
+                        {"field": "Entries", "state": "first"},
+                        {"field": "Entries", "state": "second"}
+                    ]}]
+                }}),
+            )
+            .await;
+
+        let absent = store
+            .call("forms.check", json!({"forms": ["LIST-COMPARISON"]}))
+            .await;
+        let missing = absent["findings"].as_array().expect("findings");
+        assert_eq!(missing.len(), 2, "{absent}");
+        assert!(missing.iter().all(|finding| finding["kind"] == "missing"));
+
+        for (first, second, equal) in [
+            (json!([]), json!(["[]"]), false),
+            (json!([false]), json!(["false"]), false),
+            (json!([2]), json!(["2"]), false),
+            (json!(""), json!("[]"), false),
+            (json!(""), json!(""), true),
+            (json!("[]"), json!(["[]"]), false),
+            (json!([]), json!([]), true),
+            (
+                json!([false, 2, {"key": [1, true]}]),
+                json!([false, 2, {"key": [1, true]}]),
+                true,
+            ),
+        ] {
+            let result = store
+                .call(
+                    "forms.check",
+                    json!({"forms": ["LIST-COMPARISON"], "answers": [
+                        {"field": "Entries", "state": "first", "value": first},
+                        {"field": "Entries", "state": "second", "value": second}
+                    ]}),
+                )
+                .await;
+            assert_eq!(result["unresolved_answers"], json!([]), "{result}");
+            assert_eq!(result["unplaced_answers"], json!([]), "{result}");
+            assert_eq!(result["constraints_unchecked"], json!([]), "{result}");
+            let findings = result["findings"].as_array().expect("findings");
+            let violated = (must == "match") != equal;
+            assert_eq!(findings.len(), usize::from(violated), "{result}");
+            if violated {
+                assert_eq!(findings[0]["kind"], "constraint_unmet", "{result}");
+                assert_eq!(findings[0]["must"], must, "{result}");
+            }
+        }
+    }
+}
+
 fn form_a() -> Value {
     json!({
         "form_id": A,
