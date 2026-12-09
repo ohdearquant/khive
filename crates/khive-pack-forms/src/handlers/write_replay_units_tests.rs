@@ -816,15 +816,13 @@ async fn abandon_reads_only_the_keys_of_each_removed_unit() {
                 let units = replay_units::units(&rows, *capacity);
                 units.len() >= 3
                     && units[..2].iter().all(|unit| {
-                        rows[unit.clone()]
-                            .iter()
-                            .any(|row| {
-                                row.writes.staged() > 1
-                                    && row
-                                        .ids
-                                        .iter()
-                                        .any(|(_, kind)| matches!(kind, RowKind::Node(_)))
-                            })
+                        rows[unit.clone()].iter().any(|row| {
+                            row.writes.staged() > 1
+                                && row
+                                    .ids
+                                    .iter()
+                                    .any(|(_, kind)| matches!(kind, RowKind::Node(_)))
+                        })
                     })
             })
             .expect("the first two units contain keyed nodes");
@@ -841,7 +839,7 @@ async fn abandon_reads_only_the_keys_of_each_removed_unit() {
         .expect("two units are written");
         assert_eq!(stopped["written"], 2, "{stopped}");
         let held_before = ctx.runtime.held_entity_keys(&token).await.unwrap().len();
-        assert!(held_before >= unrelated_keys + 1);
+        assert!(held_before > unrelated_keys);
 
         replay_units::REMOVAL_KEY_ROWS
             .scope(std::cell::RefCell::new(Vec::new()), async {
