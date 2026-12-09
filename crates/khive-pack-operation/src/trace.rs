@@ -473,6 +473,10 @@ pub(crate) fn read(
     })
 }
 
+/// What [`before`] returns: the set of earlier elements for each element, the count of row
+/// merges made while closing the relation, and the same relation as one bit row per element.
+pub(crate) type Before = (Vec<BTreeSet<usize>>, usize, Vec<Vec<u64>>);
+
 /// Every element before each element, directly or not (A15.4, A20.4): `i` is before `j` when
 /// `i` was observed strictly earlier, both have a document type and `j`'s needs `i`'s, and the
 /// relation is closed under transitivity. `elements` is in section 9's order, so every element
@@ -480,7 +484,7 @@ pub(crate) fn read(
 pub(crate) fn before(
     elements: &[TraceElement],
     needs: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<(Vec<BTreeSet<usize>>, usize, Vec<Vec<u64>>), Refusal> {
+) -> Result<Before, Refusal> {
     check_element_count(elements.len())?;
     let mut rows = vec![vec![0u64; elements.len().div_ceil(64)]; elements.len()];
     let mut merges = 0;
