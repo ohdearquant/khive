@@ -88,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **Form revisions can record their printed number and edition.** `forms.load` accepts optional
+  text members `printed_number` and `printed_edition` on the document. Form views show the
+  supplied values, and export and replay preserve them; `form_id` and `revision` continue to
+  identify the loaded revision (#7587).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.
