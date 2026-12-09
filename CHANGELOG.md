@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
   struct literal that names every field must set it (`scope: None`).
 
+### Storage
+
+- **`blob.get` can return UTF-8 text.** Set `as="text"` to return `text`, optionally
+  selecting lines and Unicode scalar values with `line_range` and `char_range`. Invalid
+  UTF-8 is refused; default base64 reads and byte ranges remain available (#7606).
+
 ### Git
 
 - **`git.check_runs` reads the check runs at a commit.** It takes a full commit id, or a branch

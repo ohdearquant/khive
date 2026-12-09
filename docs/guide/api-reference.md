@@ -3943,18 +3943,32 @@ Store bytes (base64) in the content-addressed blob store; returns the BLAKE3
 
 ### `blob.get` — Assertive
 
-Read an object back by `content_ref`, base64-encoded in the response, with an optional
-byte range. Metadata preflight rejects an object reported above the 64 MiB ceiling before
-hydration; the backend's streaming actual-byte bound remains authoritative when metadata is
-stale or false-small. A requested slice that would base64-encode past the daemon's IPC frame
-cap is also rejected. Concurrent `blob.get` hydration is bounded by the runtime's shared
-weighted raw-byte admission; range responses still hydrate and verify the complete object
-before slicing.
+Read an object by `content_ref`. By default the response contains base64 `bytes`, with
+an optional byte `range`. Set `as="text"` to return `text` after decoding the entire object
+as UTF-8; invalid UTF-8 is refused. The store does not retain an object media type. A text
+read can select lines, characters, or both: line selection comes first, then character
+selection. Lines retain their newline terminators; empty text has no lines, and a final
+newline does not add an empty line. Characters are Unicode scalar values. A byte range
+cannot be combined with text mode, and text ranges require text mode. A supplied range is
+returned with its actual selected length; `size` is always the whole object's byte size.
 
-| Param         | Type   | Required | Notes                                                                                                                             |
-| ------------- | ------ | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `content_ref` | string | yes      | 64-char lowercase-hex BLAKE3 content reference returned by `blob.put` or `blob.commit`.                                           |
-| `range`       | object | no       | `{offset, length}`, both non-negative integers when present. Applied to the fetched object as a slice, not a streamed range read. |
+Metadata preflight rejects an object reported above the 64 MiB ceiling before hydration;
+the backend's streaming actual-byte bound remains authoritative when metadata is stale or
+false-small. Responses must fit the daemon's IPC frame cap. Concurrent `blob.get` hydration
+is bounded by the runtime's shared weighted raw-byte admission; range responses still
+hydrate and verify the complete object before slicing.
+
+| Param         | Type   | Required | Notes                                                                                                             |
+| ------------- | ------ | -------- | ----------------------------------------------------------------------------------------------------------------- |
+| `content_ref` | string | yes      | 64-char lowercase-hex BLAKE3 content reference returned by `blob.put` or `blob.commit`.                           |
+| `range`       | object | no       | Base64 reads only: `{offset, length}` in bytes.                                                                   |
+| `as`          | string | no       | Set to `text` for UTF-8 text.                                                                                     |
+| `line_range`  | object | no       | Text reads only: `{offset, length}` in lines, before character selection.                                         |
+| `char_range`  | object | no       | Text reads only: `{offset, length}` in Unicode scalar values, after line selection.                               |
+
+Range offsets and lengths are non-negative integers. An omitted offset defaults to zero;
+a null offset is invalid. An omitted or null length selects through the end. A range whose
+offset exceeds the available selection is refused; a length past its end is clipped.
 
 ### `blob.stat` — Assertive
 

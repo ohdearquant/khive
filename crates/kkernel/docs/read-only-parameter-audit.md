@@ -101,6 +101,9 @@ Two more read handlers followed:
   `operation.trace` does. `page` bounds the rows read and names where the next page starts. Neither
   writes.
 
+`blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
+from verified bytes after hydration. These parameters do not write an object.
+
 ## Validation
 
 Run the existing census target both with default features and with the linked
