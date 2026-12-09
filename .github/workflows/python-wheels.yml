@@ -214,17 +214,15 @@ jobs:
           fi
 
   # A published release always builds and checks the wheels. It uploads them only when the
-  # repository variable PYPI_PUBLISH is 'true', which is set once the PyPI trusted publisher exists.
+  # repository variable PYPI_PUBLISH is 'true', and authenticates with the repository secret PYPI_API_KEY.
   publish:
     name: Publish Python wheels
     needs: [build-wheels, check-wheels]
     if: ${{ (github.event_name == 'release' && vars.PYPI_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: pypi
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -234,3 +232,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
           packages-dir: dist/
+          password: ${{ secrets.PYPI_API_KEY }}
