@@ -1789,6 +1789,13 @@ Salience- and decay-weighted memory notes. Optional; load with
 
 Create a memory note with salience and decay.
 
+When an embedding is written, recall can include the new vector immediately
+through its fresh-tail exact scan; a process able to build indexes can update the
+index in the background. Immediate vector visibility is not guaranteed:
+the scan may be disabled or unavailable, and without a serving index it covers
+only a bounded recent tail. Ranking and result limits still determine whether a
+visible candidate is returned.
+
 | Param             | Type   | Required | Notes                                                                                                                                 |
 | ----------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `content`         | string | yes      | Memory content.                                                                                                                       |
