@@ -19,6 +19,7 @@ pub(super) const MAX_TRACED_OPERATIONS: usize = 10_000;
 pub(super) struct Traced {
     pub(super) read: Read,
     pub(super) before: Vec<BTreeSet<usize>>,
+    before_rows: Vec<Vec<u64>>,
     pub(super) pairs: Vec<(Element, Vec<Element>, usize)>,
     pub(super) key: String,
 }
@@ -391,6 +392,9 @@ impl OperationPack {
             Ok(read) => read,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if let Err(refusal) = trace::check_element_count(read.elements.len()) {
+            return Ok(Err(refusal));
+        }
         let named = named_forms(records);
         let namespace = forms_namespace(target);
         let document_types: BTreeSet<String> = read
@@ -405,13 +409,17 @@ impl OperationPack {
                 .await?;
             needs.insert(document_type, needed);
         }
-        let before = trace::before(&read.elements, &needs);
+        let (before, _, before_rows) = match trace::before(&read.elements, &needs) {
+            Ok(before) => before,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let pairs = trace::pairs(&read.elements, &before);
         let key = trace::key(voided, &pairs)
             .map_err(|error| RuntimeError::Internal(format!("trace key: {error}")))?;
         Ok(Ok(Traced {
             read,
             before,
+            before_rows,
             pairs,
             key,
         }))
@@ -432,7 +440,7 @@ impl OperationPack {
             .traced(&target, &records, voided, registry, token, &mut lines)
             .await?
             .map_err(|refusal| params.refused(refusal))?;
-        let direct = trace::direct(&traced.before);
+        let direct = trace::direct(&traced.before_rows);
         let elements: Vec<Value> = traced
             .read
             .elements

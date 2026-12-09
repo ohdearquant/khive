@@ -5048,3 +5048,13 @@ Tests: on a proposal already published, an `approve` by its proposer, by an acto
 does not give the role, and in a role the part does not allow is refused as before publication,
 with no row written, no working graph write and no settling review; an `approve` by a listed actor
 in an allowed role still returns the published version.
+
+## Amendment 29 (2026-12-09): trace element bound
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+A trace orders at most 1024 elements; a larger trace is refused as `trace_too_many_elements`, naming the count and the bound.
+The trace element bound is the one exception to A20.6's statement that an operation the token reads gives `trace` no other reason to refuse.
+The bound is on the elements a trace would hold, counted before any is built. The records of the
+operation are still read to count them, so the bound limits the ordering work and the reply, not
+the read of a long history of facts.
