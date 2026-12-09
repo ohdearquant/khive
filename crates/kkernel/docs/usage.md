@@ -560,6 +560,8 @@ kkernel db move-namespace --source local --route note:observation=team --route e
 backends `db check` addresses, one transaction per backend. It stops at the first backend that
 refuses or fails and exits nonzero; running the same command again resumes. The operator guide
 (`docs/operations.md`) describes the route classes, the refusals and the report.
+Sources holding operation or charter rows are refused before writing, with the pack and row
+count; earlier builds could leave those rows behind.
 
 The consolidated baseline is a single migration (V1, from `khive-db/sql/schema.sql`).
 Both commands load an explicit `--config`/`KHIVE_CONFIG` or use normal khive
