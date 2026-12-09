@@ -4123,7 +4123,7 @@ Acceptance arms:
 
 ## Amendment 21 (2026-12-05): what a contract part covers
 
-**Status**: Accepted 2026-12-08. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08 (#7594). It does not change the status of the base ADR.
 
 Section 11 makes the requirements, the steps each slot performs and the outcome the parts of a
 contract, and matches approvals by part digest, so that a new version keeps the approvals of every
@@ -4463,7 +4463,7 @@ measure or change them.
 
 ## Amendment 23 (2026-12-08): what a version 1 proposal holds, and how it is read from a group
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08 (#7594). It does not change the status of the base ADR.
 
 Serves #7237 and A15.12 step 4. A15.6 builds a version 1 from a trace group and section 12 submits
 it as a kg change set over the working type graph. Four things stand between that text and code.
