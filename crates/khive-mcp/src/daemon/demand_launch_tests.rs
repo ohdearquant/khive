@@ -314,6 +314,9 @@ async fn public_forwarders_refuse_oversized_events_socket_before_recovery() {
 /// A pack list that omits a pack's declared dependency is refused to the
 /// client before any recovery, naming the pack and the dependency it lacks;
 /// the same launch with that dependency added passes the preflight.
+// Needs the operation pack linked: an unlinked pack is refused as unknown before its
+// dependencies are read.
+#[cfg(feature = "pack-operation")]
 #[tokio::test(start_paused = true)]
 async fn public_forwarders_name_a_missing_pack_dependency_before_recovery() {
     use std::os::unix::fs::PermissionsExt;

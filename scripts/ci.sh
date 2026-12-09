@@ -426,7 +426,9 @@ phase_channel_email() {
     # external side effects and must execute tests, not merely type-check in
     # the all-features clippy pass.
     if in_scope khive-mcp; then
-        cargo test -p khive-mcp --features channel-email,channel-telegram
+        # `full` links the packs some of these tests name (gtd, operation); the channel
+        # features alone link only kg and comm, and tests gated on another pack would not run.
+        cargo test -p khive-mcp --features full,channel-email,channel-telegram
     else
         echo "scope: khive-mcp is not under test; channel feature tests skipped"
     fi

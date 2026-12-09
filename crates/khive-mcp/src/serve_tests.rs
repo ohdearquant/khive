@@ -9423,6 +9423,8 @@ mod routed_email_outbox_tests {
     /// lazy-loading, so the registered-name lists are observable without
     /// any model files present. The kg runtime doubles as the must-match
     /// control: same base config, embedders retained.
+    // Needs the gtd pack linked for the main-assigned arm.
+    #[cfg(feature = "pack-gtd")]
     #[tokio::test]
     #[serial]
     #[serial(config_ledger)]
