@@ -18,7 +18,6 @@ const TRACE_RECORD_BATCH_SIZE: usize = 64;
 #[cfg(test)]
 tokio::task_local! {
     static TRACE_RECORD_READS: std::cell::Cell<usize>;
-    static TRACE_SCALAR_READS: bool;
 }
 
 #[cfg(test)]
@@ -397,28 +396,28 @@ impl OperationPack {
         Ok(records)
     }
 
+    /// Read one nonempty batch in sequence order within each operation.
     async fn trace_record_rows(
         &self,
         operations: &[(i64, String)],
     ) -> Result<HashMap<String, Vec<SqlRow>>, RuntimeError> {
+        debug_assert!(!operations.is_empty() && operations.len() <= TRACE_RECORD_BATCH_SIZE);
         let mut grouped: HashMap<String, Vec<SqlRow>> = HashMap::new();
         let mut reader = self.runtime.sql().reader().await?;
-        for chunk in operations.chunks(TRACE_RECORD_BATCH_SIZE) {
-            let ids: Vec<&str> = chunk.iter().map(|(_, id)| id.as_str()).collect();
-            let ids = serde_json::to_string(&ids)
-                .map_err(|error| RuntimeError::Internal(format!("trace operation ids: {error}")))?;
-            #[cfg(test)]
-            count_record_read();
-            let rows = reader
-                .query_all(stmt(
-                    include_str!("../sql/records-for-operations.sql"),
-                    vec![text(&ids)],
-                ))
-                .await?;
-            for row in rows {
-                let operation = col_text(&row, "operation_id")?;
-                grouped.entry(operation).or_default().push(row);
-            }
+        let ids: Vec<&str> = operations.iter().map(|(_, id)| id.as_str()).collect();
+        let ids = serde_json::to_string(&ids)
+            .map_err(|error| RuntimeError::Internal(format!("trace operation ids: {error}")))?;
+        #[cfg(test)]
+        count_record_read();
+        let rows = reader
+            .query_all(stmt(
+                include_str!("../sql/records-for-operations.sql"),
+                vec![text(&ids)],
+            ))
+            .await?;
+        for row in rows {
+            let operation = col_text(&row, "operation_id")?;
+            grouped.entry(operation).or_default().push(row);
         }
         Ok(grouped)
     }
@@ -588,28 +587,16 @@ impl OperationPack {
         }
         drop(reader);
         operations.sort();
-        #[cfg(test)]
-        let scalar = TRACE_SCALAR_READS.try_with(|value| *value).unwrap_or(false);
-        #[cfg(not(test))]
-        let scalar = false;
         let mut matched_ids: Vec<String> = Vec::new();
         let mut kept: Vec<Kept> = Vec::new();
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
         let mut refused: Vec<(String, &'static str)> = Vec::new();
         for chunk in operations.chunks(TRACE_RECORD_BATCH_SIZE) {
-            let mut record_rows = if scalar {
-                HashMap::new()
-            } else {
-                self.trace_record_rows(chunk).await?
-            };
+            let mut record_rows = self.trace_record_rows(chunk).await?;
             for (_, operation) in chunk {
                 let target = self.load_target(operation, token).await?;
-                let records = if scalar {
-                    self.trace_records(operation).await?
-                } else {
-                    let rows = record_rows.remove(operation).unwrap_or_default();
-                    Self::decode_trace_records(operation, &rows)?
-                };
+                let rows = record_rows.remove(operation).unwrap_or_default();
+                let records = Self::decode_trace_records(operation, &rows)?;
                 if !trace::matches(filter, &records, typed_steps(&target).as_ref(), voided) {
                     continue;
                 }
@@ -694,9 +681,10 @@ impl OperationPack {
 #[cfg(test)]
 mod batch_tests {
     use std::cell::Cell;
+    use std::collections::BTreeMap;
 
     use khive_runtime::{
-        KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry,
+        KhiveRuntime, Namespace, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry,
         VerbRegistryBuilder,
     };
     use khive_types::Pack;
@@ -705,7 +693,9 @@ mod batch_tests {
     use khive_pack_forms as _;
     use khive_pack_kg as _;
 
-    use super::{OperationPack, TRACE_RECORD_BATCH_SIZE, TRACE_RECORD_READS, TRACE_SCALAR_READS};
+    use super::{
+        trace, Group, Lines, OperationPack, Voided, TRACE_RECORD_BATCH_SIZE, TRACE_RECORD_READS,
+    };
 
     fn identity() -> RequestIdentity {
         RequestIdentity {
@@ -722,18 +712,72 @@ mod batch_tests {
             .unwrap_or_else(|error| panic!("{verb}: {error}"))
     }
 
-    async fn measured(registry: &VerbRegistry, scalar: bool) -> (Value, usize) {
-        TRACE_SCALAR_READS
-            .scope(scalar, async {
-                TRACE_RECORD_READS
-                    .scope(Cell::new(0), async {
-                        let reply = call(registry, "operation.traces", json!({})).await;
-                        let count = TRACE_RECORD_READS.with(Cell::get);
-                        (reply, count)
+    async fn scalar_reply(
+        runtime: &KhiveRuntime,
+        registry: &VerbRegistry,
+        ids: &[String],
+    ) -> Value {
+        let pack = OperationPack::new(runtime.clone());
+        let token = runtime.authorize(Namespace::local()).expect("token");
+        let mut lines = Lines::default();
+        let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+        let mut refused = Vec::new();
+        for operation in ids {
+            let target = pack.load_target(operation, &token).await.expect("target");
+            let records = pack.trace_records(operation).await.expect("records");
+            match pack
+                .traced(
+                    &target,
+                    &records,
+                    Voided::Keep,
+                    registry,
+                    &token,
+                    &mut lines,
+                )
+                .await
+                .expect("traced")
+            {
+                Ok(traced) => groups
+                    .entry(traced.key.clone())
+                    .or_insert_with(|| Group::new(&traced))
+                    .add(&traced),
+                Err(refusal) => refused.push((operation.clone(), refusal.code)),
+            }
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|(a_key, a), (b_key, b)| {
+            b.operations
+                .cmp(&a.operations)
+                .then_with(|| a_key.cmp(b_key))
+        });
+        let groups: Vec<Value> = groups
+            .into_iter()
+            .map(|(key, group)| {
+                let elements: Vec<Value> = group
+                    .pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, (element, before, _))| {
+                        let mut view = trace::element_view(element);
+                        view["before"] =
+                            json!(before.iter().map(trace::element_view).collect::<Vec<_>>());
+                        view["fields_before"] = json!(group.fields_before[slot]);
+                        view["fields_after"] = json!(group.fields_after[slot]);
+                        view
                     })
-                    .await
+                    .collect();
+                json!({
+                    "key": key, "n": group.operations, "of": ids.len(), "elements": elements,
+                    "reordered": group.reordered, "sent_back": group.sent_back,
+                })
             })
-            .await
+            .collect();
+        refused.sort();
+        json!({
+            "voided": "keep", "matched": ids.len(), "groups": groups,
+            "refused": refused.into_iter().map(|(operation, code)|
+                json!({"operation": operation, "code": code})).collect::<Vec<_>>(),
+        })
     }
 
     #[tokio::test]
@@ -784,8 +828,18 @@ mod batch_tests {
             {"kind": "binding", "key": "b2", "slot": "applicant", "identity": {"kind": "person", "key": "b"}, "role": "preparer", "observed_at": "2030-01-01T00:00:00Z"},
             {"kind": "act", "key": "a", "act_type": "submit", "by": "applicant", "observed_at": "2030-01-02T00:00:00Z"}
         ]})).await;
-        let (batched, batch_count) = measured(&registry, false).await;
-        let (scalar, scalar_count) = measured(&registry, true).await;
+        let (batched, batch_count) = TRACE_RECORD_READS
+            .scope(Cell::new(0), async {
+                let result = call(&registry, "operation.traces", json!({})).await;
+                (result, TRACE_RECORD_READS.with(Cell::get))
+            })
+            .await;
+        let (scalar, scalar_count) = TRACE_RECORD_READS
+            .scope(Cell::new(0), async {
+                let result = scalar_reply(&runtime, &registry, &ids).await;
+                (result, TRACE_RECORD_READS.with(Cell::get))
+            })
+            .await;
         assert_eq!(batched, scalar);
         assert_eq!(batched["matched"], json!(TRACE_RECORD_BATCH_SIZE + 1));
         assert_eq!(batched["refused"].as_array().expect("refusals").len(), 1);
