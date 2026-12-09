@@ -540,8 +540,10 @@ phase_release() {
     scope_skips kkernel && return 0
     KKERNEL_BINARY="$(kkernel_binary_path)"
     export KKERNEL_BINARY
-    # The smoke suites exercise packs beyond the kg-only default build.
-    cargo build --workspace --release --features kkernel/full
+    # The smoke suites exercise packs beyond the kg-only default build. pack-formal
+    # is not in `full`; smoke_test.py's formal section starts the binary with
+    # `--pack formal`, and an unlinked pack is UnknownPack at startup, not a skip.
+    cargo build --workspace --release --features kkernel/full,kkernel/pack-formal
 }
 
 phase_contract_tests() {

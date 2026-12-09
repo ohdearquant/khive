@@ -645,9 +645,9 @@ can change the vocabulary and endpoint rules; inspect `schema()` on that server.
 
 Regenerate with `python3 scripts/generate-taxonomy.py --kkernel <path> --write`.
 
-Contract version: `8908903438d679c70a5b3cefef1cb67f0ca3643cf4ab2f82e24ab16788f1ed99`.
+Contract version: `b0d5d3113a33e1eaed52febc8b7052501afc7a431760f6103e9f0ac62734535a`.
 
-Loaded packs: `agent`, `blob`, `brain`, `charter`, `code`, `comm`, `exec`, `formal`, `forms`, `git`, `gtd`, `kg`, `knowledge`, `memory`, `moodboard`, `operation`, `projects`, `schedule`, `session`, `tool`, `web`, `workspace`.
+Loaded packs: `blob`, `brain`, `charter`, `code`, `comm`, `exec`, `formal`, `forms`, `git`, `gtd`, `kg`, `knowledge`, `memory`, `operation`, `projects`, `schedule`, `session`, `tool`, `workspace`.
 
 ### Entity kinds (10)
 
@@ -704,7 +704,7 @@ Loaded packs: `agent`, `blob`, `brain`, `charter`, `code`, `comm`, `exec`, `form
 - `supports`
 - `variant_of`
 
-### Endpoint rules (163)
+### Endpoint rules (161)
 
 `base` names a base rule; `pack:NAME` names the pack that declares an additional rule.
 `*` is a literal wildcard. An absent entity type (—) imposes no subtype restriction.
@@ -868,8 +868,6 @@ Duplicate declarations are retained.
 | `pack:operation` | `entity`         | `concept`   | `status_word`      | `links_to`      | `entity`         | `concept`      | `step_type`        |
 | `pack:operation` | `entity`         | `concept`   | `step_type`        | `contains`      | `entity`         | `concept`      | `requirement`      |
 | `pack:operation` | `entity`         | `concept`   | `step_type`        | `links_to`      | `entity`         | `concept`      | `field`            |
-| `pack:web`       | `entity`         | `service`   | `site`             | `contains`      | `entity`         | `document`     | `page`             |
-| `pack:web`       | `entity`         | `service`   | `site`             | `contains`      | `entity`         | `document`     | `resource`         |
 | `pack:workspace` | `entity`         | `workspace` | —                  | `contains`      | `note`           | `commit`       | —                  |
 | `pack:workspace` | `entity`         | `workspace` | —                  | `contains`      | `note`           | `issue`        | —                  |
 | `pack:workspace` | `entity`         | `workspace` | —                  | `contains`      | `note`           | `pull_request` | —                  |

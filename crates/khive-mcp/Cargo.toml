@@ -104,7 +104,7 @@ pack-forms = ["dep:khive-pack-forms"]
 pack-operation = ["dep:khive-pack-operation", "pack-forms"]
 pack-projects = ["dep:khive-pack-projects"]
 operations = ["pack-forms", "pack-operation"]
-full = ["pack-gtd", "pack-memory", "pack-brain", "pack-comm", "pack-schedule", "pack-knowledge", "pack-session", "pack-tool", "pack-exec", "pack-git", "pack-code", "pack-workspace", "pack-blob", "pack-charter", "pack-forms", "pack-operation", "pack-projects", "pack-agent", "pack-web", "pack-telemetry", "pack-moodboard"]
+full = ["pack-gtd", "pack-memory", "pack-brain", "pack-comm", "pack-schedule", "pack-knowledge", "pack-session", "pack-tool", "pack-exec", "pack-git", "pack-code", "pack-workspace", "pack-blob", "pack-charter", "pack-forms", "pack-operation", "pack-projects"]
 # pack-agent, pack-telemetry, pack-web: link the agent, telemetry and web packs.
 # Without one of them the pack is neither linked nor registered, so it is absent
 # from the pack list the server reports and selecting it is refused as unknown.

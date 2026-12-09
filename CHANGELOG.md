@@ -15,9 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operation and charter data; namespaces without such rows continue to move.
 
 - **Pack selection follows the build.** The default build links kg; the `operations` feature
-  adds forms and operation, and `full` links all packs. Without an explicit pack selection,
-  all linked packs except telemetry load. Telemetry loads when named by `--pack` or
-  `KHIVE_PACKS`, and requires its carrier configuration. Operator builds use `full`.
+  adds forms and operation, and `full` links every production pack. The opt-in agent,
+  telemetry, web, formal and moodboard packs are not in `full`; each keeps its own feature.
+  Without an explicit pack selection, all linked packs except telemetry load, so a `full`
+  build now also loads charter, forms, operation and projects, and a build that links an
+  opt-in pack loads it. Name the set with `--pack`, `KHIVE_PACKS` or `[runtime].packs` to
+  keep an earlier selection. Telemetry loads when named by `--pack` or `KHIVE_PACKS`, and
+  requires its carrier configuration. Operator builds use `full` plus the opt-in packs.
   Reindex and `sync --embed` inspect the store before writing; if an unlinked pack's
   data is present, they refuse with `reindex found {pack} data; rebuild kkernel with
   the pack-{pack} or full feature`. Stop every process that writes the store before

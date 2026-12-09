@@ -118,7 +118,9 @@ pack-forms = ["dep:khive-pack-forms", "khive-mcp/pack-forms"]
 pack-operation = ["dep:khive-pack-operation", "khive-mcp/pack-operation", "pack-forms"]
 pack-projects = ["dep:khive-pack-projects", "khive-mcp/pack-projects"]
 operations = ["pack-forms", "pack-operation"]
-full = ["pack-gtd", "pack-memory", "pack-brain", "pack-comm", "pack-schedule", "pack-code", "pack-knowledge", "pack-session", "pack-tool", "pack-exec", "pack-git", "pack-blob", "pack-workspace", "pack-charter", "pack-forms", "pack-operation", "pack-projects", "pack-agent", "pack-web", "pack-telemetry", "pack-moodboard", "pack-formal"]
+# `full` links every production pack. The opt-in agent, telemetry, web, formal and
+# moodboard packs are not part of it; each is linked by its own feature below.
+full = ["pack-gtd", "pack-memory", "pack-brain", "pack-comm", "pack-schedule", "pack-code", "pack-knowledge", "pack-session", "pack-tool", "pack-exec", "pack-git", "pack-blob", "pack-workspace", "pack-charter", "pack-forms", "pack-operation", "pack-projects"]
 # Pass-through, plus links kkernel's own force-link reference: enables the agent
 # pack. A build without it does not link or register the pack, so it is absent
 # from the pack list the server reports and `--pack agent` is an unknown pack.

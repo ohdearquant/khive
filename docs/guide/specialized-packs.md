@@ -50,7 +50,7 @@ KHIVE_PACKS="kg,gtd,formal" kkernel mcp
 `crates/khive-pack-formal/` is a pure ontology extension for formal
 mathematics, targeting Lean-style proof developments, built around six
 concept subtypes: `theorem`, `definition`, `structure`, `instance`, `axiom`,
-and `goal`. Link it with the `pack-formal` feature or as part of `full`.
+and `goal`. Link it with the `pack-formal` feature; `full` does not include it.
 
 ### What it contributes
 
