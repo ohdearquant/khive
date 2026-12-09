@@ -13,11 +13,11 @@ use super::traces::{forms_namespace, named_forms, read_voided, FormRead, Kept, L
 use super::{
     boxed, col_text, digest, fold, format_time, newest_word_list, now_us, read_fields, reads_form,
     stmt, text, unit_value, Applied, AtomicUnitOp, BTreeMap, BTreeSet, HashMap, NamespaceToken,
-    OperationPack, Params, Payload, Placed, Refusal, RequestIdentity, RuntimeError, SqlValue,
-    Target, Value, VerbRegistry, WordList, WordMeans,
+    OperationPack, OperationType, Params, Payload, Placed, Refusal, RequestIdentity, RuntimeError,
+    SqlValue, Target, Value, VerbRegistry, WordList, WordMeans,
 };
-use crate::definition::canonical_json;
-use crate::propose::{self, slot_name, Bound, By, Forms, Member};
+use crate::definition::{canonical_json, Slot};
+use crate::propose::{self, Bound, By, Forms, Member};
 use crate::trace::{change_groups, Filter, TraceRecord, Voided};
 
 /// The most proposals one page of kg `list` gives.
@@ -200,39 +200,75 @@ fn acts(kept: &Kept) -> HashMap<i64, By> {
         .collect()
 }
 
-/// An operation's records in the candidate's names, for the measure (A23.6): a binding's slot is
-/// named by its role and qualifier, an act's `by` by those of the slot it names, and on a typed
-/// operation an act of a step is read as an act of its step type's act type by that step's slot.
-fn candidate_names(target: &Target, mut records: Vec<Applied>) -> Vec<Applied> {
-    let mut names: HashMap<String, String> = HashMap::new();
-    match target {
-        Target::Typed(loaded) => {
-            for slot in &loaded.definition.slots {
-                if let (None, Some(role)) = (&slot.defined_by, &slot.role) {
-                    names.insert(
-                        slot.name.clone(),
-                        slot_name(role, slot.qualifier.as_deref()),
-                    );
-                }
-            }
-        }
-        Target::Untyped { .. } => {
-            for record in &records {
-                if let Payload::Binding {
-                    slot,
-                    role: Some(role),
+/// An operation's records in the names of the version they are read against (A26.2).
+/// Each binding chooses by its own role, qualifier and kind, or by its typed slot's terms.
+/// An act naming a slot takes the choice for its identity, or the common choice of that
+/// slot's bindings when it names no identity.
+pub(super) fn read_names(
+    target: &Target,
+    version: &OperationType,
+    mut records: Vec<Applied>,
+) -> Vec<Applied> {
+    // A typed slot supplies its own terms and kind even when its bindings differ in kind.
+    let typed_slots: HashMap<String, (String, String, Option<String>)> = match target {
+        Target::Typed(loaded) => loaded
+            .definition
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let role = slot.role.as_ref().filter(|_| slot.defined_by.is_none())?;
+                Some((
+                    slot.name.clone(),
+                    (
+                        role.clone(),
+                        slot.qualifier.as_deref().map(fold).unwrap_or_default(),
+                        slot.kind.clone(),
+                    ),
+                ))
+            })
+            .collect(),
+        Target::Untyped { .. } => HashMap::new(),
+    };
+    let mut binding_names: HashMap<i64, Option<String>> = HashMap::new();
+    let mut by_identity: HashMap<(String, String, String), Option<String>> = HashMap::new();
+    let mut by_slot: HashMap<String, Option<String>> = HashMap::new();
+    for record in &records {
+        let Payload::Binding {
+            slot,
+            identity,
+            role,
+            qualifier,
+        } = &record.payload
+        else {
+            continue;
+        };
+        let choice = match target {
+            Target::Typed(_) => typed_slots.get(slot).and_then(|(role, qualifier, kind)| {
+                version_slot(
+                    version,
+                    role,
                     qualifier,
-                    ..
-                } = &record.payload
-                {
-                    names
-                        .entry(slot.clone())
-                        .or_insert_with(|| slot_name(role, qualifier.as_deref()));
-                }
-            }
-        }
+                    kind.as_deref().or(Some(&identity.kind)),
+                )
+            }),
+            Target::Untyped { .. } => role.as_ref().and_then(|role| {
+                version_slot(
+                    version,
+                    role,
+                    &qualifier.as_deref().map(fold).unwrap_or_default(),
+                    Some(&identity.kind),
+                )
+            }),
+        };
+        binding_names.insert(record.sequence, choice.clone());
+        common_choice(
+            &mut by_identity,
+            (slot.clone(), identity.kind.clone(), identity.key.clone()),
+            &choice,
+        );
+        common_choice(&mut by_slot, slot.clone(), &choice);
     }
-    for record in &mut records {
+    records.retain_mut(|record| {
         match &mut record.payload {
             Payload::Binding {
                 slot,
@@ -240,52 +276,122 @@ fn candidate_names(target: &Target, mut records: Vec<Applied>) -> Vec<Applied> {
                 qualifier,
                 ..
             } => {
-                if let Some(name) = names.get(slot.as_str()) {
-                    *slot = name.clone();
-                    *role = None;
-                    *qualifier = None;
-                }
+                let Some(name) = binding_names.get(&record.sequence).cloned().flatten() else {
+                    return false;
+                };
+                *slot = name;
+                *role = None;
+                *qualifier = None;
             }
             Payload::Act {
                 step,
                 steps,
                 placed,
+                identity,
                 ..
             } => {
-                if placed.is_none() {
-                    if let Target::Typed(loaded) = target {
-                        let first = step
-                            .iter()
-                            .chain(steps.iter())
-                            .next()
-                            .and_then(|name| loaded.step_types.get(name));
-                        if let Some(step_type) = first {
-                            *placed = Some(Placed {
-                                act_type: step_type.act.clone(),
-                                by: Some(step_type.by.clone()),
-                                role: None,
-                            });
-                        }
+                // A typed act is read from the slot of the step it was recorded on.
+                if let Target::Typed(loaded) = target {
+                    if let Some(step_type) = step
+                        .iter()
+                        .chain(steps.iter())
+                        .next()
+                        .and_then(|name| loaded.step_types.get(name))
+                    {
+                        *placed = Some(Placed {
+                            act_type: step_type.act.clone(),
+                            by: Some(step_type.by.clone()),
+                            role: None,
+                        });
                     }
                 }
                 if let Some(placed) = placed {
-                    if let Some(name) = placed.by.as_deref().and_then(|by| names.get(by)).cloned() {
-                        placed.by = Some(name);
+                    if let Some(by) = placed.by.take() {
+                        let from_binding = || {
+                            if let Some(identity) = identity.as_ref() {
+                                by_identity
+                                    .get(&(by.clone(), identity.kind.clone(), identity.key.clone()))
+                                    .cloned()
+                                    .flatten()
+                            } else {
+                                by_slot.get(&by).cloned().flatten()
+                            }
+                        };
+                        placed.by = match typed_slots.get(&by) {
+                            Some((role, qualifier, Some(kind))) => {
+                                version_slot(version, role, qualifier, Some(kind))
+                            }
+                            Some((role, qualifier, None)) => {
+                                version_slot(version, role, qualifier, None).or_else(from_binding)
+                            }
+                            None => from_binding(),
+                        };
+                    } else if let Some(role) = &placed.role {
+                        let kind = identity.as_ref().map(|identity| identity.kind.as_str());
+                        placed.by = version_slot(version, role, "", kind);
                     }
+                    placed.role = None;
                     *step = None;
                     steps.clear();
                 }
             }
             _ => {}
         }
-    }
+        true
+    });
     records
+}
+
+/// A choice is usable only when every binding considered gives the same slot.
+fn common_choice<K: std::hash::Hash + Eq>(
+    choices: &mut HashMap<K, Option<String>>,
+    key: K,
+    choice: &Option<String>,
+) {
+    use std::collections::hash_map::Entry;
+    match choices.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(choice.clone());
+        }
+        Entry::Occupied(mut entry) if entry.get() != choice => {
+            entry.insert(None);
+        }
+        Entry::Occupied(_) => {}
+    }
+}
+
+/// The slot of a version that carries a role and folded qualifier. Where two carry them (define
+/// allows it across kinds), the one of the bound identity's kind; none where no slot carries them
+/// or the kind chooses none.
+fn version_slot(
+    version: &OperationType,
+    role: &str,
+    qualifier: &str,
+    kind: Option<&str>,
+) -> Option<String> {
+    let fitting: Vec<&Slot> = version
+        .slots
+        .iter()
+        .filter(|slot| {
+            slot.defined_by.is_none()
+                && slot.role.as_deref() == Some(role)
+                && slot.qualifier.as_deref().map(fold).unwrap_or_default() == qualifier
+        })
+        .collect();
+    let chosen = match fitting.as_slice() {
+        [one] => Some(*one),
+        _ => fitting
+            .iter()
+            .copied()
+            .find(|slot| slot.kind.is_some() && slot.kind.as_deref() == kind),
+    };
+    chosen.map(|slot| slot.name.clone())
 }
 
 /// An operation's records in the order the measure reads them: a change group that holds an act
 /// is read as one unit (A15.4) at the place of its first record, its other records before its
 /// acts, so a requirement its act's own change gives is held when the act is done (A23.4).
-fn in_change_order(records: &[TraceRecord], mut applied: Vec<Applied>) -> Vec<Applied> {
+pub(super) fn in_change_order(records: &[TraceRecord], mut applied: Vec<Applied>) -> Vec<Applied> {
     let (group, _) = change_groups(records);
     let mut group_of: HashMap<i64, usize> = HashMap::new();
     let mut first: HashMap<usize, (i64, i64)> = HashMap::new();
@@ -513,7 +619,7 @@ impl OperationPack {
             // The records the trace read counted: every applying record, whatever its observed
             // time, so an operation is measured on what it was grouped by.
             let applied = match self.measure_records(operation, i64::MAX, &params).await {
-                Ok(applied) => candidate_names(&target, in_change_order(&records, applied)),
+                Ok(applied) => read_names(&target, &definition, in_change_order(&records, applied)),
                 Err(RuntimeError::InvalidInput(message)) => {
                     measured.push(json!({ "operation": operation, "not_measured": message }));
                     continue;
@@ -993,5 +1099,69 @@ impl OperationPack {
             forms.stated.insert(folded, stated);
         }
         Ok(forms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colliding_identity_references_choose_their_own_slots() {
+        let version: OperationType = serde_json::from_value(json!({
+            "kind": "operation_type", "id": "signing", "version": 1,
+            "slots": [
+                {"name": "person", "kind": "person", "role": "applicant",
+                    "repeats": true, "required": true},
+                {"name": "department", "kind": "person:dept", "role": "applicant",
+                    "repeats": true, "required": true}
+            ],
+            "steps": [], "rules": []
+        }))
+        .expect("operation type");
+        let target = Target::Untyped {
+            operation_id: "operation".to_owned(),
+            namespace: "local".to_owned(),
+        };
+        let person = json!({"kind": "person", "key": "dept:boss"});
+        let department = json!({"kind": "person:dept", "key": "boss"});
+        let payloads = vec![
+            json!({"kind": "binding", "slot": "applicants", "role": "applicant",
+                "identity": person}),
+            json!({"kind": "binding", "slot": "applicants", "role": "applicant",
+                "identity": department}),
+            json!({"kind": "act", "placed": {"act_type": "sign", "by": "applicants"},
+                "identity": person}),
+            json!({"kind": "act", "placed": {"act_type": "sign", "by": "applicants"},
+                "identity": department}),
+            json!({"kind": "act", "placed": {"act_type": "sign", "by": "applicants"}}),
+        ];
+        let records = payloads
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| Applied {
+                sequence: index as i64 + 1,
+                observed_us: 0,
+                key: index.to_string(),
+                recorded_by: None,
+                payload: serde_json::from_value(payload).expect("payload"),
+            })
+            .collect();
+        let read: Vec<Value> = read_names(&target, &version, records)
+            .iter()
+            .map(|record| serde_json::to_value(&record.payload).expect("payload"))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                json!({"kind": "binding", "slot": "person", "identity": person}),
+                json!({"kind": "binding", "slot": "department", "identity": department}),
+                json!({"kind": "act", "placed": {"act_type": "sign", "by": "person"},
+                "identity": person}),
+                json!({"kind": "act", "placed": {"act_type": "sign", "by": "department"},
+                "identity": department}),
+                json!({"kind": "act", "placed": {"act_type": "sign"}}),
+            ]
+        );
     }
 }

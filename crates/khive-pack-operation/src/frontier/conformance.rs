@@ -1,5 +1,5 @@
-//! The internal history measure. Candidate placement uses the full selected read; historical
-//! checks use the strict prefix before each real act, with that same candidate variant.
+//! The internal history measure. Candidate placement uses the full selected read; pinned reads
+//! retain recorded placement. Historical checks use the strict prefix before each real act.
 //! Document holds are deliberately absent (A9.2). No records or synthetic void rows are made.
 
 use super::*;
@@ -14,6 +14,7 @@ fn copy_record(record: &Applied, payload: Payload) -> Applied {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -21,6 +22,8 @@ fn project(
     order: &[String],
     activated: &HashSet<&str>,
     asks: impl Fn(&str) -> bool,
+    preserve_placement: bool,
+    preserve_unasked: bool,
 ) -> Vec<Applied> {
     records
         .iter()
@@ -33,9 +36,14 @@ fn project(
                 ..
             } = &mut payload
             {
-                if let Some(placed) = placed {
-                    // Persisted placement belongs to the original type. Recompute the entire
-                    // list against this candidate, including the active-activate exclusion.
+                if preserve_placement && (step.is_some() || !steps.is_empty()) {
+                    if !preserve_unasked {
+                        if step.as_deref().is_some_and(|name| !asks(name)) {
+                            *step = None;
+                        }
+                        steps.retain(|name| asks(name));
+                    }
+                } else if let Some(placed) = placed {
                     *step = None;
                     *steps = match placement::fit_act(
                         definition,
@@ -256,6 +264,23 @@ pub(crate) fn measure(
     step_types: &HashMap<String, StepType>,
     records: &[Applied],
 ) -> Result<Value, String> {
+    measure_with_placement(definition, step_types, records, false)
+}
+
+pub(crate) fn measure_pinned(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+) -> Result<Value, String> {
+    measure_with_placement(definition, step_types, records, true)
+}
+
+fn measure_with_placement(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    preserve_placement: bool,
+) -> Result<Value, String> {
     // Variant selectors may read common-step completion, but never their own variant's
     // completion. Seed only common placement so old stored steps cannot select a candidate.
     let variant_steps: BTreeSet<&str> = definition
@@ -277,6 +302,8 @@ pub(crate) fn measure(
         &order,
         &activated,
         |name| !variant_steps.contains(name),
+        preserve_placement,
+        false,
     );
     let common_excluded = common_exclusions(definition, step_types, &common)?;
     let selected = evaluate_steps_with_selection(
@@ -295,6 +322,8 @@ pub(crate) fn measure(
         &order,
         &activated,
         |name| selected.asks(name),
+        preserve_placement,
+        preserve_placement,
     );
     let mut excluded = inference::Excluded::new();
     let mut departures = Vec::new();
@@ -307,11 +336,17 @@ pub(crate) fn measure(
             departures.push(evidence("unplaced_act", record, None, identity.as_ref()));
             continue;
         }
+        // Use the same selection as placement over the records before this act.
+        let historical = if preserve_placement && !definition.variants.is_empty() {
+            placement::ActPlacement::new(definition, step_types, &projected[..position])?.selection
+        } else {
+            selected.clone()
+        };
         let before = evaluate_steps_with_selection(
             definition,
             step_types,
             &projected[..position],
-            Some(&selected),
+            Some(&historical),
             true,
             Some(&excluded),
         )?;

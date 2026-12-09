@@ -1264,3 +1264,68 @@ async fn a_version_with_no_approvers_is_never_approved() {
     assert!(refused.contains("role_not_allowed"), "{refused}");
     assert_eq!(store.approvals().await, 0);
 }
+
+/// `operation.conform` as the office calls it, naming its namespace: a declared verb, it reads the
+/// proposal kept in the types namespace beside the office's operation.
+async fn conform(store: &Store, params: Value) -> Result<Value, String> {
+    store.dispatch(office(), "operation.conform", params).await
+}
+
+// conform reads an operation against a proposal's candidate as the proposal's measure read it, and
+// against the version published from it once there is one (A15.8, A23.1).
+#[tokio::test]
+async fn conform_reads_a_proposal_as_its_measure_read_it() {
+    let store = Store::new();
+    office_setup(&store).await;
+    let key = office_operation(&store, &["submit"]).await;
+    let proposed = store
+        .call(
+            proposer(),
+            "operation.propose",
+            json!({"goal": GOAL, "trace": key, "type": "permit-filing",
+                "approvers": {"slot:applicant": ["clerk"], "outcome": ["clerk"]}}),
+        )
+        .await;
+    let id = proposed["proposal"]
+        .as_str()
+        .unwrap_or_else(|| panic!("proposal id in {proposed}"))
+        .to_owned();
+    let measured = &proposed["measure"]["operations"][0];
+    let operation = measured["operation"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a measured operation in {proposed}"))
+        .to_owned();
+    let read = conform(&store, json!({"operation": operation, "proposal": id}))
+        .await
+        .expect("conform over the proposal");
+    assert_eq!(read["departures"], measured["departures"], "{read}");
+    assert_eq!(read["pinned"], false, "{read}");
+    assert_eq!(read["type"]["id"], "permit-filing");
+    assert_eq!(read["type"]["published_from_proposal"], false);
+    assert_eq!(read["type"]["proposal"]["closed"], false);
+    let refused = conform(
+        &store,
+        json!({"operation": operation, "proposal": id, "type_namespace": TYPES}),
+    )
+    .await
+    .expect_err("type_namespace is not given with proposal");
+    assert!(refused.contains("type_namespace"), "{refused}");
+
+    store
+        .list(
+            1,
+            json!([{"actor": APPROVER, "roles": ["clerk"]}, {"actor": SECOND, "roles": ["clerk"]}]),
+        )
+        .await
+        .expect("approver list");
+    approve_all(&store, &id).await;
+    let published = conform(&store, json!({"operation": operation, "proposal": id}))
+        .await
+        .expect("conform over the published proposal");
+    assert_eq!(
+        published["type"]["published_from_proposal"], true,
+        "{published}"
+    );
+    assert_eq!(published["type"]["namespace"], TYPES);
+    assert_eq!(published["departures"], read["departures"], "{published}");
+}
