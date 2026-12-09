@@ -1083,6 +1083,8 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
     let source_sha256 = params::text(source, "sha256")?;
+    let printed_number = params::opt_printed_text(doc, "printed_number")?;
+    let printed_edition = params::opt_printed_text(doc, "printed_edition")?;
     // The separator joins a form id to its revision in a form key and in every
     // `form_id@revision` a caller writes, so an id or a revision holding one would read as
     // another pair.
@@ -1137,6 +1139,12 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         ("source_url", json!(source_url)),
         ("source_sha256", json!(source_sha256)),
     ]);
+    if let Some(number) = printed_number {
+        form_properties.insert("printed_number".to_owned(), json!(number));
+    }
+    if let Some(edition) = printed_edition {
+        form_properties.insert("printed_edition".to_owned(), json!(edition));
+    }
     if !purposes.is_empty() {
         form_properties.insert("purposes".to_owned(), json!(purposes));
     }

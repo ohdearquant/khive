@@ -99,6 +99,9 @@ pub(super) fn stage_replay(
             .unwrap_or_default();
         proposed::validate_replay(&entity_type, &properties)?;
         if entity_type == FORM {
+            for key in ["printed_number", "printed_edition"] {
+                params::opt_printed_text(&properties, key)?;
+            }
             if let Some(pending) = properties.get("relations_pending") {
                 check_replay_pending(key.trim(), pending)?;
             }

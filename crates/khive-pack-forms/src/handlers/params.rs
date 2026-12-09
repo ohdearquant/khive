@@ -25,6 +25,18 @@ pub(crate) fn opt_text(args: &Args, key: &str) -> Result<Option<String>, Runtime
     }
 }
 
+/// Optional text whose spelling is kept exactly as supplied.
+pub(crate) fn opt_printed_text<'a>(
+    args: &'a Args,
+    key: &str,
+) -> Result<Option<&'a str>, RuntimeError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(invalid(format!("{key} must be a string"))),
+    }
+}
+
 pub(crate) fn text(args: &Args, key: &str) -> Result<String, RuntimeError> {
     opt_text(args, key)?.ok_or_else(|| invalid(format!("{key} is required")))
 }

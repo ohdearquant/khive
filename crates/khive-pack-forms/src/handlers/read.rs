@@ -27,13 +27,23 @@ const ANNOTATION_PAGE: u32 = 1000;
 
 /// A form as findings and replies cite it.
 pub(super) fn cite(form: &Entity) -> Value {
-    json!({
+    let mut view = json!({
         "id": form.id.to_string(),
         "form_id": prop_text(form, "form_id"),
         "revision": prop_text(form, "revision"),
         "title": form.name,
         "source_url": prop_text(form, "source_url"),
-    })
+    });
+    printed_identifiers(form, &mut view);
+    view
+}
+
+fn printed_identifiers(form: &Entity, view: &mut Value) {
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(Value::String(value)) = prop(form, key) {
+            view[key] = json!(value);
+        }
+    }
 }
 
 pub(super) fn form_name(form: &Entity) -> String {
@@ -73,6 +83,9 @@ fn node_view(graph: &Graph, node: &Entity) -> Value {
         "key": graph.key(node.id),
         "source": source(node),
     });
+    if type_of(node) == FORM {
+        printed_identifiers(node, &mut view);
+    }
     if type_of(node) == FORM_ITEM {
         if let Some(proposal) = prop(node, "proposed_field") {
             view["proposed_field"] = proposal.clone();
