@@ -523,6 +523,12 @@
     ["basis", "string", false],
     ["operation", "string", true]
   ],
+  "operation.contract": [
+    ["proposal", "string", false],
+    ["type", "string", false],
+    ["type_namespace", "string", false],
+    ["version", "integer", false]
+  ],
   "operation.export_records": [
     ["ids", "array of string", false],
     ["type", "string", false]

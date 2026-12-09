@@ -101,6 +101,14 @@ Two more read handlers followed:
   `operation.trace` does. `page` bounds the rows read and names where the next page starts. Neither
   writes.
 
+One more read handler followed:
+
+- `operation.contract` (`type`, `version`, `type_namespace`, `proposal`): `pack_approval.rs::contract`
+  reads a published version, or the candidate of a version 1 proposal from the kg change set, and
+  the approval rows of one namespace through the SQL reader. `type_namespace` narrows where the type
+  is looked up and `proposal` chooses the candidate in place of a published version. It writes
+  nothing; `operation.approve`, a write, is the handler that records approvals.
+
 ## Validation
 
 Run the existing census target both with default features and with the linked
