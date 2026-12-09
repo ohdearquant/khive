@@ -4824,3 +4824,7 @@ type remain unchanged. A hold can use an `unless` term with `by` naming its owne
 observation produced by another identity does not lift the hold; one produced by the bound owner
 does. The same restriction applies in `when`, named conditions and other uses of an observation
 term.
+
+An observation recorded before a typing record keeps its `by`: reading the operation as typed drops only
+what the observation is about (A27.2). A release its owner recorded while the operation was untyped
+therefore lifts a hold restricted to the owner's slot once the operation is typed.
