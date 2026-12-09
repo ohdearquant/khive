@@ -809,6 +809,7 @@ class StepOrderWorkflowTests(unittest.TestCase):
     def test_no_run_step_precedes_checkout_in_a_missing_working_directory(self):
         names = sorted(path.name for path in WORKFLOWS.glob("*.yml"))
         self.assertIn("ci.yml", names)
+        self.assertIn("python-wheels.yml", names)
         offenders = {name: steps_before_checkout_in_missing_directory(workflow_text(name)) for name in names}
         self.assertEqual({name: found for name, found in offenders.items() if found}, {})
 

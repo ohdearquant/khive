@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Packaging
+
+- **Python wheels include `kkernel` on Linux and macOS.** The `khive` distribution
+  provides x86-64 and ARM64 platform wheels with the knowledge graph, forms and operation
+  packs. Linux wheels target glibc 2.31. Windows and other platforms use the pure wheel
+  with remote HTTP transport. PyPI publication uses the repository's PyPI token and requires the
+  `PYPI_PUBLISH` repository variable to be true for a published release.
+- **Local daemon startup reports failures promptly.** An early exit reports its status and
+  the daemon's stderr; a timeout includes the stderr tail.
+
 ### Upgrade notes
 
 - **Namespace moves refuse pinned pack data.** A move now refuses before writing when the

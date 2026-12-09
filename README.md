@@ -21,6 +21,14 @@ https://khive.ai/?utm_source=github&utm_campaign=khive-readme
 
 ## Install
 
+Install the Python distribution with pip; supported platforms receive the `kkernel` binary:
+
+```bash
+pip install khive
+```
+
+On other platforms, install `kkernel` separately.
+
 With a Rust toolchain ([rustup](https://rustup.rs)), install the `kkernel` binary from crates.io:
 
 ```bash
