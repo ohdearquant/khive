@@ -171,12 +171,45 @@ fn value_items(
         let Some(first) = ids.first().and_then(|id| check.items.get(*id)) else {
             continue;
         };
-        let subject = finding["subject"].as_str().or(first["about"].as_str());
+        let group = finding["group"].as_str();
+        let subjects: BTreeSet<Option<&str>> = ids
+            .iter()
+            .filter_map(|id| check.items.get(*id))
+            .map(|item| item["about"].as_str())
+            .collect();
+        let subject = if group.is_some() {
+            (subjects.len() == 1)
+                .then(|| subjects.iter().next().copied().flatten())
+                .flatten()
+        } else {
+            finding["subject"].as_str().or(first["about"].as_str())
+        };
+        if group.is_some() && subjects.len() > 1 {
+            let candidates: Vec<_> = ids
+                .iter()
+                .filter_map(|id| check.items.get(*id))
+                .map(|item| subject_slot(check, item["about"].as_str(), bound))
+                .collect();
+            if candidates.iter().all(Result::is_err) {
+                if let Some(Err(reason)) = candidates.first() {
+                    if let Some(id) = ids.first() {
+                        count_value_line(counts, check, id, reason);
+                    }
+                }
+                continue;
+            }
+        }
         let placed = match subject_slot(check, subject, bound) {
             Ok(placed) => placed,
             Err(reason) => {
-                for id in &ids {
-                    count_value_line(counts, check, id, reason);
+                if group.is_some() {
+                    if let Some(id) = ids.first() {
+                        count_value_line(counts, check, id, reason);
+                    }
+                } else {
+                    for id in &ids {
+                        count_value_line(counts, check, id, reason);
+                    }
                 }
                 continue;
             }
@@ -187,7 +220,6 @@ fn value_items(
             }
             continue;
         }
-        let group = finding["group"].as_str();
         let necessity = match finding["necessity"].as_str() {
             Some(necessity @ ("required" | "at_least_one_row" | "one_of")) => necessity,
             _ => {
@@ -228,12 +260,14 @@ fn value_items(
             _ => None,
         };
         let slot = placed.map(|(slot, _)| slot);
-        let field = if finding["field"].is_string() {
+        let field = if group.is_some() {
+            Value::Null
+        } else if finding["field"].is_string() {
             finding["field"].clone()
         } else {
             first["field"].clone()
         };
-        if !field.is_string() {
+        if group.is_none() && !field.is_string() {
             return Err(format!(
                 "forms.check of {} listed a missing value without a field",
                 check.form
@@ -259,6 +293,39 @@ fn value_items(
         if let Some(identity) = identity {
             item["identity"] = json!(identity);
         }
+        if group.is_some() {
+            let alternatives: Vec<Value> = printed.iter().filter_map(|printed| {
+                let id = printed["id"].as_str()?;
+                let outline = check.items.get(id)?;
+                let alternative_subject = outline["about"].as_str();
+                let alternative_slot = alternative_subject.and_then(|subject| check.slot_of(subject)).and_then(Option::as_deref);
+                let waiting = subject_slot(check, alternative_subject, bound).err().map(|reason| json!({"reason":reason})).unwrap_or(Value::Null);
+                Some(json!({
+                    "field": outline["field"],
+                    "value": outline["value"],
+                    "subject": alternative_subject,
+                    "slot": alternative_slot,
+                    "waiting": waiting,
+                    "supplier": value_supplier(check, outline, alternative_slot.map(|slot| (slot, identity))),
+                    "line": {"form": check.form, "revision": check.revision, "id": id, "item": printed["label"]},
+                    "places": [], "stated_in_part": []
+                }))
+            }).collect();
+            let common = |key: &str| {
+                alternatives
+                    .first()
+                    .map(|first| first[key].clone())
+                    .filter(|value| {
+                        alternatives
+                            .iter()
+                            .all(|alternative| alternative[key] == *value)
+                    })
+                    .unwrap_or(Value::Null)
+            };
+            item["slot"] = common("slot");
+            item["supplier"] = common("supplier");
+            item["alternatives"] = json!(alternatives);
+        }
         items.push(item);
     }
     Ok(items)
@@ -270,7 +337,7 @@ struct Candidate<'a> {
 }
 
 fn document_line(line: &RequiringLine) -> Value {
-    let mut view = json!({"form": line.form, "revision": line.revision, "item": line.item, "necessity": line.necessity});
+    let mut view = json!({"form": line.form, "revision": line.revision, "id": line.line, "item": line.item, "necessity": line.necessity});
     if let Some(group) = &line.group {
         view["group"] = json!(group);
     }
@@ -423,17 +490,25 @@ pub(crate) fn evaluate_untyped(
             let first = eligible[0].line;
             let mut line = document_line(first);
             if first.necessity.as_deref() == Some("one_of") && first.group.is_some() {
-                line["members"] = json!(eligible.iter().map(|candidate| json!({"item": candidate.line.item, "document_type": candidate.line.document_type, "supplier": document_supplier(requiring, &candidate.line.document_type)})).collect::<Vec<_>>());
+                line["members"] = json!(eligible.iter().map(|candidate| json!({"id": candidate.line.line, "item": candidate.line.item, "document_type": candidate.line.document_type, "supplier": document_supplier(requiring, &candidate.line.document_type)})).collect::<Vec<_>>());
             }
             items.push(json!({"kind": "document_missing", "document_type": first.document_type, "line": line, "subject": eligible[0].subject, "steps": [], "supplier": document_supplier(requiring, &first.document_type), "depth": 0}));
         }
     }
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
     for item in &items {
-        let suppliers: Vec<&Value> = item["line"]["members"]
-            .as_array()
-            .map(|members| members.iter().map(|member| &member["supplier"]).collect())
-            .unwrap_or_else(|| vec![&item["supplier"]]);
+        let suppliers: Vec<&Value> = if let Some(alternatives) = item["alternatives"].as_array() {
+            alternatives
+                .iter()
+                .filter(|alternative| alternative["waiting"].is_null())
+                .map(|alternative| &alternative["supplier"])
+                .collect()
+        } else {
+            item["line"]["members"]
+                .as_array()
+                .map(|members| members.iter().map(|member| &member["supplier"]).collect())
+                .unwrap_or_else(|| vec![&item["supplier"]])
+        };
         let mut seen = Vec::new();
         for supplier in suppliers {
             let key = match group_by {
@@ -597,6 +672,26 @@ mod tests {
     }
 
     #[test]
+    fn same_label_document_lines_keep_distinct_line_ids() {
+        let mut requiring = requiring();
+        let lines = requiring.lines.get_mut("form-a").unwrap();
+        let mut second = lines[0].clone();
+        second.line = "line-2".into();
+        lines.push(second);
+        requiring.checks[0]
+            .requiring
+            .push(json!({"line":"line-2", "asked":true}));
+        let reply = evaluate_untyped(&requiring, &[], GroupBy::Supplier).unwrap();
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{reply}");
+        assert_eq!(
+            items[0]["line"]["item"], items[1]["line"]["item"],
+            "{reply}"
+        );
+        assert_ne!(items[0]["line"]["id"], items[1]["line"]["id"], "{reply}");
+    }
+
+    #[test]
     fn issuer_evidence_counts_lines_not_documents() {
         let mut requiring = requiring();
         let mut second_document = document();
@@ -734,6 +829,93 @@ mod tests {
             ..FormCheck::default()
         });
         assert!(evaluate_untyped(&requiring, &[], GroupBy::Supplier).is_err());
+    }
+
+    #[test]
+    fn missing_value_group_preserves_each_field_as_an_alternative() {
+        let mut requiring = Requiring::default();
+        requiring.checks.push(FormCheck {
+            form:"f".into(), revision:"r".into(),
+            items:HashMap::from([
+                ("one".into(),json!({"field":"first", "label":"First"})),
+                ("two".into(),json!({"field":"second", "label":"Second"})),
+            ]),
+            findings:vec![json!({"kind":"missing", "necessity":"one_of", "group":"g", "lines":[{"id":"one", "label":"First"},{"id":"two", "label":"Second"}]})],
+            ..FormCheck::default()
+        });
+        let reply = evaluate_untyped(&requiring, &[], GroupBy::Supplier).unwrap();
+        assert_eq!(reply["items"][0]["field"], Value::Null, "{reply}");
+        assert_eq!(
+            reply["items"][0]["alternatives"][0]["field"], "first",
+            "{reply}"
+        );
+        assert_eq!(
+            reply["items"][0]["alternatives"][1]["field"], "second",
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn value_group_waiting_members_are_not_supplier_groups() {
+        let mut requiring = Requiring::default();
+        requiring.checks.push(FormCheck {
+            form:"f".into(), revision:"r".into(),
+            slots:vec![("one".into(),Some("one".into())), ("two".into(),Some("two".into()))],
+            items:HashMap::from([
+                ("a".into(),json!({"field":"first", "about":"one", "filled_by":"one"})),
+                ("b".into(),json!({"field":"second", "about":"two", "filled_by":"two"})),
+            ]),
+            findings:vec![json!({"kind":"missing", "necessity":"one_of", "group":"g", "lines":[{"id":"a", "label":"A"},{"id":"b", "label":"B"}]})],
+            ..FormCheck::default()
+        });
+        let bind = |sequence, slot: &str| {
+            applied(
+                sequence,
+                slot,
+                Payload::Binding {
+                    slot: slot.into(),
+                    identity: Identity {
+                        kind: "person".into(),
+                        key: slot.into(),
+                        label: None,
+                        entity_id: None,
+                    },
+                    role: Some(slot.into()),
+                    qualifier: None,
+                },
+            )
+        };
+        let waiting = evaluate_untyped(&requiring, &[], GroupBy::Supplier).unwrap();
+        assert!(waiting["items"].as_array().unwrap().is_empty(), "{waiting}");
+        assert_eq!(waiting["lines_waiting"]["slot_unbound"], 1, "{waiting}");
+        let partial = evaluate_untyped(&requiring, &[bind(1, "two")], GroupBy::Supplier).unwrap();
+        assert_eq!(partial["items"].as_array().unwrap().len(), 1, "{partial}");
+        assert_eq!(
+            partial["items"][0]["alternatives"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{partial}"
+        );
+        assert_eq!(
+            partial["items"][0]["alternatives"][0]["waiting"]["reason"], "slot_unbound",
+            "{partial}"
+        );
+        assert!(
+            partial["items"][0]["alternatives"][1]["waiting"].is_null(),
+            "{partial}"
+        );
+        assert!(
+            partial["items"][0]["slot"].is_null() && partial["items"][0]["supplier"].is_null(),
+            "{partial}"
+        );
+        assert_eq!(partial["lines_waiting"]["slot_unbound"], 0, "{partial}");
+        assert_eq!(partial["groups"].as_array().unwrap().len(), 1, "{partial}");
+        assert_eq!(partial["groups"][0]["supplier"]["slot"], "two", "{partial}");
+        let both =
+            evaluate_untyped(&requiring, &[bind(1, "one"), bind(2, "two")], GroupBy::Via).unwrap();
+        assert_eq!(both["groups"].as_array().unwrap().len(), 2, "{both}");
     }
 
     #[test]

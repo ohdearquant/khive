@@ -1125,21 +1125,43 @@ async fn untyped_frontier_checks_the_selected_binding_rows_and_facts() {
         "terms":{"kinds":["person"], "roles":["applicant"]},
         "subjects":[{"id":"applicant", "kind":"person", "role":"applicant", "repeats":2}],
         "fields":[{"name":"full name", "definition":"Name of an applicant", "value_type":"text"},
-                  {"name":"gate", "definition":"Whether names are needed", "value_type":"text"}],
+                  {"name":"gate", "definition":"Whether names are needed", "value_type":"choice", "aliases":["gate alias"], "values":[{"name":"yes", "definition":"Names required"}, {"name":"no", "definition":"Names optional"}]}],
         "items":[{"label":"Name", "page":1, "order":1, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"full name", "necessity":"optional"},
                  {"label":"Gate", "page":1, "order":2, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"gate", "necessity":"optional"}],
-        "rules":[{"text":"When gate is answered, names are required", "page":1, "depends_on":[{"field":"gate"}], "enables":[{"item":"Name"}], "necessity":"required"}]
+        "rules":[{"text":"When gate is answered, names are required", "page":1, "depends_on":[{"field":"gate", "value":"yes"}], "enables":[{"item":"Name"}], "necessity":"required"}]
     });
     store
         .call(clerk(), "forms.load", json!({"document":document}))
         .await
         .expect("load form");
+    store.call(clerk(), "forms.load", json!({"document": {
+        "form_id":"gate", "revision":"1", "title":"A form sharing a field name",
+        "source":{"url":"https://forms.example/gate.pdf", "sha256":"9".repeat(64)},
+        "document_type":{"id":"gate-form", "name":"Gate form", "origin":"applicant"}, "items":[]
+    }})).await.expect("load same-name form");
+    let fields = store
+        .call(
+            clerk(),
+            "forms.resolve",
+            json!({"text":"gate", "types":["field"], "min_rung":"exact"}),
+        )
+        .await
+        .expect("resolve field ID");
+    let gate_id = fields["hits"][0]["id"]
+        .as_str()
+        .expect("field ID")
+        .to_owned();
+    let alternate_gate_id = gate_id.to_uppercase().replace('-', "");
     let operation = id(&store.open(json!({})).await.expect("open untyped"));
     store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
         {"kind":"binding", "key":"a", "slot":"applicant", "role":"applicant", "identity":person("a")},
         {"kind":"binding", "key":"b", "slot":"applicant", "role":"applicant", "identity":person("b")},
         {"kind":"fact", "key":"a-name", "field":"full name", "value":"Ada", "identity":person("a")},
-        {"kind":"fact", "key":"gate", "field":"gate", "value":"yes", "identity":person("a")}
+        {"kind":"fact", "key":"gate-old", "field":"gate", "value":"no", "identity":person("a")},
+        {"kind":"fact", "key":"gate-alias", "field":"GATE---ALIAS", "value":"no", "identity":person("a")},
+        {"kind":"fact", "key":"gate-uuid-alt", "field":alternate_gate_id, "value":"no", "identity":person("a")},
+        {"kind":"fact", "key":"gate-uuid", "field":gate_id, "value":"yes", "identity":person("a")},
+        {"kind":"fact", "key":"unknown", "field":"11111111-1111-4111-8111-111111111111", "value":"unknown"}
     ]})).await.expect("bindings and fact");
     let reply = store
         .call(
@@ -1161,4 +1183,147 @@ async fn untyped_frontier_checks_the_selected_binding_rows_and_facts() {
     assert_eq!(missing[0]["line"]["necessity"], "required", "{reply}");
     assert_eq!(missing[0]["identity"]["key"], "b", "{reply}");
     assert_eq!(reply["assessment"]["type"], "not_assessed", "{reply}");
+    assert_eq!(reply["assessment"]["forms"], "incomplete", "{reply}");
+    assert!(
+        reply["forms_uncertainty"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|form| form["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason["kind"] == "unresolved_answers")),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn untyped_frontier_reports_unanswered_choice_options_as_one_missing_value() {
+    let store = Store::new().await;
+    store.call(clerk(), "forms.load", json!({"document":{
+        "form_id":"untyped-choice", "revision":"1", "title":"Choice form",
+        "source":{"url":"https://forms.example/choice.pdf", "sha256":"c".repeat(64)},
+        "document_type":{"id":"untyped-choice-type", "name":"Choice form", "origin":"applicant"},
+        "terms":{"kinds":["person"], "roles":["applicant"]},
+        "subjects":[{"id":"applicant", "kind":"person", "role":"applicant"}],
+        "fields":[{"name":"response", "definition":"The response selected", "value_type":"choice", "values":[{"name":"yes", "definition":"Yes"}, {"name":"no", "definition":"No"}]}],
+        "items":[
+            {"label":"Yes", "page":1, "order":1, "item_kind":"choice", "about":"applicant", "filled_by":"applicant", "field":"response", "value":"yes", "necessity":"one_of", "group":"response"},
+            {"label":"No", "page":1, "order":2, "item_kind":"choice", "about":"applicant", "filled_by":"applicant", "field":"response", "value":"no", "necessity":"one_of", "group":"response"}
+        ]
+    }})).await.expect("load choice form");
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation, "items":[{"kind":"binding", "key":"bind", "slot":"applicant", "role":"applicant", "identity":person("a")}]})).await.expect("bind applicant");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation, "forms":["untyped-choice"], "as_of":AS_OF}),
+        )
+        .await
+        .expect("choice frontier");
+    let missing: Vec<&Value> = reply["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "value_missing")
+        .collect();
+    assert_eq!(missing.len(), 1, "{reply}");
+    assert!(missing[0]["field"].is_null(), "{reply}");
+    assert_eq!(missing[0]["subject"], "applicant", "{reply}");
+    assert_eq!(
+        missing[0]["alternatives"].as_array().unwrap().len(),
+        2,
+        "{reply}"
+    );
+    assert!(
+        missing[0]["alternatives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|option| option["field"].is_null()),
+        "{reply}"
+    );
+    assert_eq!(missing[0]["line"]["necessity"], "one_of", "{reply}");
+    assert_eq!(
+        missing[0]["line"]["items"].as_array().unwrap().len(),
+        2,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn untyped_value_group_with_two_subjects_stays_one_alternative_set() {
+    let store = Store::new().await;
+    store.call(clerk(), "forms.load", json!({"document":{
+        "form_id":"mixed-group", "revision":"1", "title":"Mixed group",
+        "source":{"url":"https://forms.example/mixed.pdf", "sha256":"d".repeat(64)},
+        "document_type":{"id":"mixed-group-type", "name":"Mixed group", "origin":"applicant"},
+        "terms":{"kinds":["person"], "roles":["first", "second"]},
+        "subjects":[{"id":"first", "kind":"person", "role":"first"},{"id":"second", "kind":"person", "role":"second"}],
+        "fields":[{"name":"first response", "definition":"First response", "value_type":"text"},{"name":"second response", "definition":"Second response", "value_type":"text"}],
+        "items":[
+            {"label":"First", "page":1, "order":1, "item_kind":"text", "about":"first", "filled_by":"first", "field":"first response", "necessity":"one_of", "group":"responses"},
+            {"label":"Second", "page":1, "order":2, "item_kind":"text", "about":"second", "filled_by":"second", "field":"second response", "necessity":"one_of", "group":"responses"}
+        ]
+    }})).await.expect("load mixed group");
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+        {"kind":"binding", "key":"a", "slot":"first", "role":"first", "identity":person("a")},
+        {"kind":"binding", "key":"b", "slot":"second", "role":"second", "identity":person("b")}
+    ]})).await.expect("bind both subjects");
+    let read = || {
+        store.call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation, "forms":["mixed-group"], "as_of":AS_OF}),
+        )
+    };
+    let absent = read().await.expect("missing group");
+    let groups: Vec<&Value> = absent["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "value_missing")
+        .collect();
+    assert_eq!(groups.len(), 1, "{absent}");
+    assert!(groups[0]["subject"].is_null(), "{absent}");
+    assert_eq!(groups[0]["alternatives"][0]["subject"], "first", "{absent}");
+    assert_eq!(
+        groups[0]["alternatives"][1]["subject"], "second",
+        "{absent}"
+    );
+    assert_eq!(
+        groups[0]["alternatives"][0]["field"], "first response",
+        "{absent}"
+    );
+    assert_eq!(
+        groups[0]["alternatives"][1]["field"], "second response",
+        "{absent}"
+    );
+    let suppliers = absent["groups"].as_array().unwrap();
+    assert_eq!(suppliers.len(), 2, "{absent}");
+    assert!(suppliers
+        .iter()
+        .any(|group| group["supplier"]["slot"] == "first"));
+    assert!(suppliers
+        .iter()
+        .any(|group| group["supplier"]["slot"] == "second"));
+    assert!(
+        suppliers
+            .iter()
+            .all(|group| group["items"][0]["alternatives"] == groups[0]["alternatives"]),
+        "{absent}"
+    );
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[{"kind":"fact", "key":"answer", "field":"first response", "value":"yes", "identity":person("a")}]})).await.expect("answer one alternative");
+    let satisfied = read().await.expect("group satisfied");
+    assert!(
+        !satisfied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "value_missing"),
+        "{satisfied}"
+    );
 }

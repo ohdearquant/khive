@@ -5,6 +5,243 @@ use crate::resolve::{resolve_bindings, BoundSlot};
 
 pub(super) const LIMIT: usize = 1_000;
 
+/// Forms compares field wordings as lowercase alphanumeric words.
+fn field_wording(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            word.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Resolve the field exactly as Forms does, using caller-authorized Forms reads. A name hit
+/// outranks aliases; printed-label hits do not identify a field. Ambiguous or unknown fields
+/// remain unresolved for forms.check. UUID reads cannot be shadowed by a same-name form.
+pub(super) async fn resolve_field(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    wording: &str,
+) -> Result<Option<(String, String)>, RuntimeError> {
+    if let Ok(requested_id) = uuid::Uuid::parse_str(wording) {
+        return match forms_read(
+            registry,
+            token,
+            "forms.neighbourhood",
+            json!({"node":wording,"namespace":namespace}),
+        )
+        .await
+        {
+            Ok(reply) => {
+                let id = reply["node"]["id"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .filter(|id| *id == requested_id)
+                    .ok_or_else(|| {
+                        RuntimeError::Internal(format!(
+                            "forms.neighbourhood of {wording:?} gave the wrong field id"
+                        ))
+                    })?;
+                let kind = reply["node"]["type"].as_str().ok_or_else(|| {
+                    RuntimeError::Internal(format!(
+                        "forms.neighbourhood of {wording:?} gave no node type"
+                    ))
+                })?;
+                if kind != "field" {
+                    return Ok(None);
+                }
+                let name = reply["node"]["name"].as_str().ok_or_else(|| {
+                    RuntimeError::Internal(format!(
+                        "forms.neighbourhood of {wording:?} gave no field name"
+                    ))
+                })?;
+                Ok(Some((id.to_string(), name.to_owned())))
+            }
+            Err(RuntimeError::InvalidInput(message))
+                if message == format!("no forms node has id {wording}") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let folded = field_wording(wording);
+    if folded.is_empty() {
+        return match forms_read(
+            registry,
+            token,
+            "forms.neighbourhood",
+            json!({"node":wording,"namespace":namespace}),
+        )
+        .await
+        {
+            Ok(reply) if reply["node"]["type"] == "field" => {
+                let id = reply["node"]["id"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .ok_or_else(|| {
+                        RuntimeError::Internal(format!(
+                            "forms.neighbourhood of {wording:?} gave no valid field id"
+                        ))
+                    })?;
+                let name = reply["node"]["name"].as_str().ok_or_else(|| {
+                    RuntimeError::Internal(format!(
+                        "forms.neighbourhood of {wording:?} gave no field name"
+                    ))
+                })?;
+                Ok(Some((id.to_string(), name.to_owned())))
+            }
+            Ok(reply) if reply["node"]["type"].is_string() => {
+                Err(field_unresolved(wording, "shadowed by a non-field node"))
+            }
+            Ok(_) => Err(RuntimeError::Internal(format!(
+                "forms.neighbourhood of {wording:?} gave no node type"
+            ))),
+            Err(RuntimeError::InvalidInput(message))
+                if message == format!("no form, field or term is named \"{wording}\"") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let reply = forms_read(registry, token, "forms.resolve", json!({"text":wording,"types":["field"],"min_rung":"exact","limit":100,"namespace":namespace})).await?;
+    let hits = reply["hits"]
+        .as_array()
+        .ok_or_else(|| RuntimeError::Internal("forms.resolve gave no hits list".to_owned()))?;
+    let total = reply["total"]
+        .as_u64()
+        .ok_or_else(|| RuntimeError::Internal("forms.resolve gave no total".to_owned()))?;
+    let boundary = hits
+        .last()
+        .map(|hit| {
+            hit["rank"]
+                .as_u64()
+                .ok_or_else(|| RuntimeError::Internal("forms.resolve field has no rank".to_owned()))
+        })
+        .transpose()?;
+    let mut candidates: BTreeMap<String, Value> = BTreeMap::new();
+    for hit in hits {
+        let id = hit["id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(|| {
+                RuntimeError::Internal("forms.resolve field has no valid id".to_owned())
+            })?;
+        if hit["type"] != "field" || hit["rank"].as_u64().is_none() {
+            return Err(RuntimeError::Internal(
+                "forms.resolve returned a malformed field hit".to_owned(),
+            ));
+        }
+        candidates.insert(id.to_string(), hit.clone());
+    }
+    let general = reply["general"]
+        .as_array()
+        .ok_or_else(|| RuntimeError::Internal("forms.resolve gave no general list".to_owned()))?;
+    for field in general {
+        let id = field["id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(|| {
+                RuntimeError::Internal("forms.resolve general field has no valid id".to_owned())
+            })?;
+        let node = forms_read(
+            registry,
+            token,
+            "forms.neighbourhood",
+            json!({"node":id.to_string(),"namespace":namespace}),
+        )
+        .await?;
+        if node["node"]["type"] != "field"
+            || node["node"]["id"]
+                .as_str()
+                .and_then(|held| uuid::Uuid::parse_str(held).ok())
+                != Some(id)
+        {
+            return Err(RuntimeError::Internal(format!(
+                "forms.neighbourhood of {id} gave a different node"
+            )));
+        }
+        candidates.insert(id.to_string(), node["field"].clone());
+    }
+    let mut names = Vec::new();
+    let mut owners = Vec::new();
+    for (id, field) in candidates {
+        let name = field["name"]
+            .as_str()
+            .ok_or_else(|| RuntimeError::Internal("forms field has no name".to_owned()))?;
+        let aliases = field["aliases"]
+            .as_array()
+            .ok_or_else(|| RuntimeError::Internal("forms field has no aliases list".to_owned()))?;
+        if !aliases.iter().all(Value::is_string) {
+            return Err(RuntimeError::Internal(
+                "forms field has malformed aliases".to_owned(),
+            ));
+        }
+        let named = field_wording(name) == folded;
+        let aliased = aliases
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|alias| field_wording(alias) == folded);
+        if named {
+            names.push((id.clone(), name.to_owned()));
+        }
+        if named || aliased {
+            owners.push((id, name.to_owned()));
+        }
+    }
+    // Name matches rank before aliases, which rank before printed labels. A
+    // truncated page ending among labels still proves all names and aliases;
+    // a page ending among aliases proves all canonical names. General fields
+    // are returned separately and checked above even when their children fill
+    // the hit page. Only refuse when truncation can change the chosen field.
+    ensure_candidate_completeness(wording, total, hits.len(), boundary, names.len())?;
+    if names.len() == 1 {
+        return Ok(names.pop());
+    }
+    if owners.len() == 1 {
+        return Ok(owners.pop());
+    }
+    Ok(None)
+}
+
+fn ensure_candidate_completeness(
+    wording: &str,
+    total: u64,
+    returned: usize,
+    boundary: Option<u64>,
+    names: usize,
+) -> Result<(), RuntimeError> {
+    if total <= returned as u64 {
+        return Ok(());
+    }
+    let rank = boundary.ok_or_else(|| {
+        RuntimeError::Internal("forms.resolve truncated an empty page".to_owned())
+    })?;
+    let proven = names > 1 || (names == 1 && rank > 0) || (names == 0 && rank > 1);
+    if !proven {
+        return Err(field_unresolved(
+            wording,
+            &format!("truncated: {total} candidates"),
+        ));
+    }
+    Ok(())
+}
+
+fn field_unresolved(wording: &str, cause: &str) -> RuntimeError {
+    RuntimeError::InvalidInput(format!(
+        "operation.frontier: {}",
+        Refusal::new(
+            "untyped_frontier_field_unresolved",
+            format!("field {wording:?}: {cause}")
+        )
+    ))
+}
+
 /// Reject a partial vocabulary rather than silently resolving against guessed terms.
 pub(super) fn checked_terms(reply: &Value) -> Result<Terms, RuntimeError> {
     for key in ["kinds", "roles", "relations", "counting_qualifiers"] {
@@ -40,6 +277,10 @@ pub(super) fn checked_subjects(form: &str, views: &[Value]) -> Result<Vec<Subjec
                 view.get(key)
                     .is_none_or(|value| value.is_null() || value.is_string())
             };
+            let required_text = |key: &str| {
+                view.get(key)
+                    .is_some_and(|value| value.is_null() || value.is_string())
+            };
             let relations = view.get("relations").is_none_or(|value| {
                 value.as_array().is_some_and(|entries| {
                     entries.iter().all(|entry| {
@@ -50,8 +291,8 @@ pub(super) fn checked_subjects(form: &str, views: &[Value]) -> Result<Vec<Subjec
             let repeats = view
                 .get("repeats")
                 .is_none_or(|value| value.as_u64().is_some_and(|n| n > 0));
-            if !optional_text("kind")
-                || !optional_text("role")
+            if !required_text("kind")
+                || !required_text("role")
                 || !optional_text("qualifier")
                 || !relations
                 || !repeats
@@ -225,10 +466,6 @@ impl OperationPack {
                 .await?,
             )?)
         };
-        // A fact may use a field alias or another spelling. Resolve each applying
-        // field once so later facts for the same field and identity supersede earlier
-        // ones before forms.check receives its answers. Unknown names remain names:
-        // forms.check will report them as unresolved answers.
         let mut field_ids = HashMap::new();
         if !roots.is_empty() {
             let fields: BTreeSet<&str> = records
@@ -239,25 +476,8 @@ impl OperationPack {
                 })
                 .collect();
             for field in fields {
-                let reply = forms_reads::field_lines(registry, token, namespace, field).await?;
-                if !reply.is_null() {
-                    let id = reply["node"]["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(|| {
-                            RuntimeError::Internal(format!(
-                                "forms.neighbourhood of field {field:?} gave no node ID"
-                            ))
-                        })?;
-                    let name = reply["node"]["name"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .ok_or_else(|| {
-                            RuntimeError::Internal(format!(
-                                "forms.neighbourhood of field {field:?} gave no node name"
-                            ))
-                        })?;
-                    field_ids.insert(field.to_owned(), (id.to_owned(), name.to_owned()));
+                if let Some((id, name)) = resolve_field(registry, token, namespace, field).await? {
+                    field_ids.insert(field.to_owned(), (id, name));
                 }
             }
         }
@@ -476,10 +696,150 @@ impl OperationPack {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn exact_field_names_survive_form_collisions_and_many_label_hits() {
+        use khive_pack_forms as _;
+        use khive_pack_kg as _;
+        use khive_runtime::{
+            KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistryBuilder,
+        };
+        use khive_types::{Namespace, Pack};
+        let packs = vec![
+            "kg".to_owned(),
+            "forms".to_owned(),
+            OperationPack::NAME.to_owned(),
+        ];
+        let runtime = KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            packs: packs.clone(),
+            actor_id: Some("reader".into()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .unwrap();
+        let mut builder = VerbRegistryBuilder::new();
+        builder.with_actor_id(Some("reader".into()));
+        PackRegistry::register_packs(&packs, runtime.clone(), &mut builder).unwrap();
+        let registry = builder.build().unwrap();
+        registry
+            .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+            .unwrap();
+        runtime.install_edge_rules(registry.all_edge_rules());
+        let mut fields = vec![
+            json!({"name":"needle", "definition":"Chosen field", "value_type":"text", "aliases":["target field"]}),
+        ];
+        let mut items = vec![
+            json!({"label":"Primary", "page":1, "order":1, "item_kind":"text", "relation":"states", "field":"needle"}),
+        ];
+        for n in 0..101 {
+            let field = format!("decoy-{n}");
+            fields.push(json!({"name":field, "definition":format!("Unrelated field {n}"), "value_type":"text"}));
+            items.push(json!({"label":"needle", "page":1, "order":n+2, "item_kind":"text", "relation":"states", "field":field}));
+        }
+        items.push(json!({"label":"label only", "page":1, "order":200, "item_kind":"text", "relation":"states", "field":"decoy-0"}));
+        registry
+            .dispatch_with_identity(
+                "forms.load",
+                json!({"document":{
+                    "form_id":"needle", "revision":"1", "title":"Same name form",
+                    "source":{"url":"https://forms.example/needle.pdf", "sha256":"a".repeat(64)},
+                    "document_type":{"id":"needle-form", "name":"Needle form", "system":true},
+                    "fields":fields, "items":items
+                }}),
+                Some(RequestIdentity {
+                    namespace: "local".into(),
+                    actor_id: Some("reader".into()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let token = runtime
+            .authorize(Namespace::parse("local").unwrap())
+            .unwrap();
+        let canonical = resolve_field(&registry, &token, "local", "needle")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(canonical.1, "needle");
+        assert_eq!(
+            resolve_field(&registry, &token, "local", "TARGET---FIELD")
+                .await
+                .unwrap(),
+            Some(canonical.clone())
+        );
+        assert!(resolve_field(&registry, &token, "local", "label only")
+            .await
+            .unwrap()
+            .is_none());
+        let alternate = canonical.0.to_uppercase().replace('-', "");
+        assert_eq!(
+            resolve_field(&registry, &token, "local", &alternate)
+                .await
+                .unwrap(),
+            Some(canonical)
+        );
+        assert!(resolve_field(
+            &registry,
+            &token,
+            "local",
+            "11111111-1111-4111-8111-111111111111"
+        )
+        .await
+        .unwrap()
+        .is_none());
+        let identity = RequestIdentity {
+            namespace: "local".into(),
+            actor_id: Some("reader".into()),
+            ..Default::default()
+        };
+        registry.dispatch_with_identity("forms.load", json!({"document":{
+            "form_id":"punctuation", "revision":"1", "title":"Punctuation field",
+            "source":{"url":"https://forms.example/punctuation.pdf", "sha256":"b".repeat(64)},
+            "document_type":{"id":"punctuation-form", "name":"Punctuation form", "system":true},
+            "fields":[{"name":"---", "definition":"A punctuation field", "value_type":"text"}],
+            "items":[{"label":"Symbol", "page":1, "order":1, "item_kind":"text", "relation":"states", "field":"---"}]
+        }}), Some(identity.clone())).await.unwrap();
+        let punctuation = resolve_field(&registry, &token, "local", "...")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(punctuation.1, "---");
+        registry.dispatch_with_identity("forms.load", json!({"document":{
+            "form_id":"...", "revision":"1", "title":"Shadowing form",
+            "source":{"url":"https://forms.example/shadow.pdf", "sha256":"c".repeat(64)},
+            "document_type":{"id":"shadow-form", "name":"Shadow form", "system":true}, "items":[]
+        }}), Some(identity)).await.unwrap();
+        let refused = resolve_field(&registry, &token, "local", "...")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("untyped_frontier_field_unresolved") && refused.contains("shadowed"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn truncated_field_candidates_refuse_only_when_the_choice_is_unproved() {
+        assert!(ensure_candidate_completeness("field", 101, 100, Some(3), 1).is_ok());
+        assert!(ensure_candidate_completeness("field", 101, 100, Some(1), 1).is_ok());
+        let error = ensure_candidate_completeness("field", 101, 100, Some(0), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("untyped_frontier_field_unresolved")
+                && error.contains("truncated")
+                && error.contains("101"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn malformed_subject_relations_are_not_silently_dropped() {
         assert!(checked_subjects("F", &[json!({"id":"applicant", "kind":"person", "role":"applicant", "relations":[{"relation":"owns", "to":"asset"}]})]).is_ok());
         for bad in [
+            json!({"id":"applicant", "role":"applicant"}),
+            json!({"id":"applicant", "kind":"person"}),
             json!({"id":"applicant", "kind":"person", "role":"applicant", "relations":[{"relation":"owns"}]}),
             json!({"id":"applicant", "kind":"person", "role":"applicant", "relations":"owns"}),
             json!({"id":"applicant", "kind":"person", "role":"applicant", "repeats":0}),

@@ -110,7 +110,17 @@ impl OperationPack {
             let mut at = field.clone();
             loop {
                 if let Entry::Vacant(entry) = broader.entry(at.clone()) {
-                    let reply = field_lines(registry, token, forms_namespace, &at).await?;
+                    let resolved = super::untyped_frontier::resolve_field(
+                        registry,
+                        token,
+                        forms_namespace,
+                        &at,
+                    )
+                    .await?;
+                    let reply = match resolved {
+                        Some((id, _)) => field_lines(registry, token, forms_namespace, &id).await?,
+                        None => Value::Null,
+                    };
                     validate_field_reply(&at, &reply)?;
                     entry.insert(
                         reply["broader"]
@@ -351,19 +361,44 @@ fn sought_fields(view: &Value) -> Result<BTreeSet<(String, Option<String>)>, Run
         .ok_or_else(|| RuntimeError::Internal("untyped frontier has no items list".to_owned()))?;
     let mut sought = BTreeSet::new();
     for item in items.iter().filter(|item| item["kind"] == "value_missing") {
-        let field = item["field"].as_str().ok_or_else(|| {
-            RuntimeError::Internal("untyped value_missing has no field name".to_owned())
-        })?;
-        let slot = match item.get("slot") {
-            Some(Value::String(slot)) => Some(slot.clone()),
-            Some(Value::Null) => None,
+        let alternatives = match item.get("field") {
+            Some(Value::String(_)) => vec![item],
+            Some(Value::Null) => item["alternatives"]
+                .as_array()
+                .ok_or_else(|| {
+                    RuntimeError::Internal(
+                        "untyped one_of value_missing has no alternatives".to_owned(),
+                    )
+                })?
+                .iter()
+                .collect(),
             _ => {
-                return Err(RuntimeError::Internal(format!(
-                    "untyped value_missing for {field:?} has malformed slot"
-                )))
+                return Err(RuntimeError::Internal(
+                    "untyped value_missing has no field name".to_owned(),
+                ))
             }
         };
-        sought.insert((field.to_owned(), slot));
+        for alternative in alternatives {
+            let field = match alternative.get("field") {
+                Some(Value::String(field)) => field,
+                Some(Value::Null) => continue,
+                _ => {
+                    return Err(RuntimeError::Internal(
+                        "untyped value alternative has malformed field".to_owned(),
+                    ))
+                }
+            };
+            let slot = match alternative.get("slot") {
+                Some(Value::String(slot)) => Some(slot.clone()),
+                Some(Value::Null) => None,
+                _ => {
+                    return Err(RuntimeError::Internal(format!(
+                        "untyped value_missing for {field:?} has malformed slot"
+                    )))
+                }
+            };
+            sought.insert((field.clone(), slot));
+        }
     }
     Ok(sought)
 }
@@ -414,13 +449,21 @@ fn add_places(item: &mut Value, places: &Places) {
     if item["kind"] != "value_missing" {
         return;
     }
-    let Some(field) = item["field"].as_str() else {
-        return;
-    };
-    let key = (field.to_owned(), item["slot"].as_str().map(str::to_owned));
-    if let Some(found) = places.get(&key) {
-        item["places"] = json!(found.places);
-        item["stated_in_part"] = json!(found.stated_in_part);
+    fn add_one(item: &mut Value, places: &Places) {
+        let Some(field) = item["field"].as_str() else {
+            return;
+        };
+        let key = (field.to_owned(), item["slot"].as_str().map(str::to_owned));
+        if let Some(found) = places.get(&key) {
+            item["places"] = json!(found.places);
+            item["stated_in_part"] = json!(found.stated_in_part);
+        }
+    }
+    add_one(item, places);
+    if let Some(alternatives) = item["alternatives"].as_array_mut() {
+        for alternative in alternatives {
+            add_one(alternative, places);
+        }
     }
 }
 
@@ -444,6 +487,40 @@ mod tests {
         assert_eq!(matching["stated_in_part"][0]["stated"], "broad");
         assert_eq!(other["places"], json!([]));
     }
+    #[test]
+    fn value_alternatives_keep_their_own_places_and_nullable_fields() {
+        let mut item = json!({"kind":"value_missing", "field":null, "slot":null, "alternatives":[
+            {"field":"first", "slot":null, "places":[], "stated_in_part":[]},
+            {"field":"second", "slot":null, "places":[], "stated_in_part":[]},
+            {"field":null, "slot":null, "places":[], "stated_in_part":[]}
+        ]});
+        let fields = sought_fields(&json!({"items":[item]})).unwrap();
+        assert_eq!(
+            fields,
+            BTreeSet::from([("first".into(), None), ("second".into(), None)])
+        );
+        let places = HashMap::from([
+            (
+                ("first".into(), None),
+                Found {
+                    places: vec![json!({"document_type":"a"})],
+                    stated_in_part: vec![],
+                },
+            ),
+            (
+                ("second".into(), None),
+                Found {
+                    places: vec![json!({"document_type":"b"})],
+                    stated_in_part: vec![],
+                },
+            ),
+        ]);
+        add_places(&mut item, &places);
+        assert_eq!(item["alternatives"][0]["places"][0]["document_type"], "a");
+        assert_eq!(item["alternatives"][1]["places"][0]["document_type"], "b");
+        assert_eq!(item["alternatives"][2]["places"], json!([]));
+    }
+
     #[test]
     fn place_revision_budget_includes_already_read_forms() {
         let params = Params::new("operation.frontier", json!({})).unwrap();
