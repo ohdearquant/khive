@@ -667,6 +667,7 @@ impl KhiveMcpServer {
     /// The loop calls this before starting its drain pass, including passes
     /// that find no due rows or return an error. A pass that wedges after this
     /// point leaves a frozen timestamp for callers to classify as stale.
+    #[cfg(feature = "pack-schedule")]
     pub(crate) fn record_schedule_ticker_tick(&self) {
         self.schedule_ticker_last_tick_micros
             .store(chrono::Utc::now().timestamp_micros(), Ordering::Release);

@@ -4,10 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "full")]
 use khive_mcp::pack::{KhiveRuntime, PackRegistry, VerbRegistryBuilder};
+#[cfg(feature = "full")]
 use khive_runtime::RuntimeConfig;
 use khive_types::{IdResolutionMode, ParamDef};
 
+#[cfg(feature = "full")]
 #[path = "support/structural_collection_census.rs"]
 mod structural_collection_census;
 
