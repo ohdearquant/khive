@@ -643,7 +643,23 @@ fn type_not_found(
     ))
 }
 
-fn parse_identity(params: &Params, what: &str, value: &Value) -> Result<Identity, RuntimeError> {
+fn validate_identity_kind(
+    params: &Params,
+    what: &str,
+    identity: &Identity,
+) -> Result<(), RuntimeError> {
+    if identity.kind.contains(':') {
+        return Err(params.invalid(format!("{what}: identity kind must not contain ':'")));
+    }
+    Ok(())
+}
+
+// Read filters must still identify records written before the kind restriction was introduced.
+fn parse_read_identity(
+    params: &Params,
+    what: &str,
+    value: &Value,
+) -> Result<Identity, RuntimeError> {
     let identity: Identity = serde_json::from_value(value.clone()).map_err(|e| {
         params.invalid(format!(
             "{what}: identity must be {{kind, key, label?, entity_id?}} ({e})"
@@ -652,6 +668,12 @@ fn parse_identity(params: &Params, what: &str, value: &Value) -> Result<Identity
     if identity.kind.trim().is_empty() || identity.key.trim().is_empty() {
         return Err(params.invalid(format!("{what}: identity kind and key must not be empty")));
     }
+    Ok(identity)
+}
+
+fn parse_identity(params: &Params, what: &str, value: &Value) -> Result<Identity, RuntimeError> {
+    let identity = parse_read_identity(params, what, value)?;
+    validate_identity_kind(params, what, &identity)?;
     Ok(identity)
 }
 

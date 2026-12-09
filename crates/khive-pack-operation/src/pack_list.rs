@@ -6,7 +6,7 @@ use serde_json::json;
 use super::traces::{read_voided, Lines, MAX_TRACED_OPERATIONS};
 use super::{
     col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, format_time, newest_word_list,
-    parse_identity, stmt, text, HashMap, NamespaceToken, OperationPack, Params, Payload,
+    parse_read_identity, stmt, text, HashMap, NamespaceToken, OperationPack, Params, Payload,
     RuntimeError, SqlRow, SqlValue, Value, VerbRegistry, WordList,
 };
 
@@ -227,7 +227,7 @@ impl OperationPack {
         };
         let identity = params
             .opt_value("identity")
-            .map(|identity| parse_identity(&params, "identity", identity))
+            .map(|identity| parse_read_identity(&params, "identity", identity))
             .transpose()?;
         let trace = params.opt_str("trace")?;
         if trace.is_none() && params.opt_value("voided").is_some() {

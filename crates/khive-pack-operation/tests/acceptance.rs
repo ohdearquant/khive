@@ -2489,3 +2489,170 @@ async fn a_fact_value_above_the_size_limit_is_refused_and_its_call_records_nothi
     let frontier = store.frontier(&operation, json!({})).await;
     assert_eq!(frontier["records_applied"], 5, "{frontier}");
 }
+
+#[tokio::test]
+async fn a_definition_refuses_a_colon_in_a_slot_identity_kind() {
+    let store = Store::new();
+    let error = store
+        .refused(
+            author(),
+            "operation.define",
+            json!({"document": {"operation_types": [{
+                "id": "colon-kind", "version": 1,
+                "slots": [{"name": "applicant", "kind": "person:dept", "role": "applicant"}],
+                "steps": [{"name": "sign", "by": "applicant", "outcome": true}]
+            }]}}),
+        )
+        .await;
+    assert!(error.contains("slot applicant"), "{error}");
+    assert!(
+        error.contains("identity kind must not contain ':'"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn identity_kinds_with_a_colon_are_refused_without_writes() {
+    let store = Store::new();
+    store.defined().await;
+    let invalid = json!({"kind": "person:dept", "key": "boss"});
+    let before_open = store
+        .call(office(), "operation.export_records", json!({}))
+        .await;
+    let error = store
+        .refused(
+            office(),
+            "operation.open",
+            json!({"type": "joint-filing", "bindings": {"applicant": invalid}}),
+        )
+        .await;
+    // Without the identity-kind guard, this open is accepted, so this test fails.
+    assert!(
+        error.contains("identity kind must not contain ':'"),
+        "{error}"
+    );
+    assert_eq!(
+        store
+            .call(office(), "operation.export_records", json!({}))
+            .await,
+        before_open
+    );
+
+    let opened = store
+        .call(office(), "operation.open", json!({"type": "joint-filing"}))
+        .await;
+    let operation = opened["operation_id"].as_str().expect("id");
+    let before = store
+        .call(office(), "operation.export_records", json!({}))
+        .await;
+    let error = store
+        .refused(
+            office(),
+            "operation.bind",
+            json!({"operation": operation, "slot": "applicant", "identity": invalid}),
+        )
+        .await;
+    assert!(
+        error.contains("identity kind must not contain ':'"),
+        "{error}"
+    );
+    assert_eq!(
+        store
+            .call(office(), "operation.export_records", json!({}))
+            .await,
+        before
+    );
+
+    let error = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [
+                {"kind": "fact", "key": "valid-first", "field": "channel", "value": "online"},
+                {"kind": "fact", "key": "invalid-second", "field": "channel", "value": "paper", "identity": invalid}
+            ]}),
+        )
+        .await;
+    assert!(
+        error.contains("identity kind must not contain ':'"),
+        "{error}"
+    );
+    assert_eq!(
+        store
+            .call(office(), "operation.export_records", json!({}))
+            .await,
+        before
+    );
+}
+
+#[tokio::test]
+async fn colon_in_identity_key_keeps_bindings_and_facts_distinct() {
+    let store = Store::new();
+    let field = "tax number";
+    store
+        .load_fields("COLON-KEY", &[(field, "identifier")])
+        .await;
+    let mut document: Value =
+        serde_json::from_str(include_str!("fixtures/joint-filing.json")).expect("fixture");
+    document["operation_types"][0]["id"] = json!("colon-key-filing");
+    document["operation_types"][0]["steps"][3]["requires"] =
+        json!([{"field": field, "value_type": "identifier", "slot": "applicant"}]);
+    store
+        .call(author(), "operation.define", json!({"document": document}))
+        .await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({"type": "colon-key-filing", "bindings": {
+                "applicant": [person("dept:boss"), person("dept")],
+                "office": {"kind": "office", "key": "registry"},
+                "preparer": person(PREPARER)
+            }}),
+        )
+        .await;
+    let operation = opened["operation_id"].as_str().expect("id");
+    store
+        .record(
+            operation,
+            json!([
+                {"kind": "fact", "key": "channel", "field": "channel", "value": "online"},
+                act("request", "request", None),
+                act("sign-colon", "sign", Some("dept:boss")),
+                act("sign-plain", "sign", Some("dept"))
+            ]),
+        )
+        .await;
+    let missing_identities = |frontier: &Value| -> Vec<Value> {
+        items_of(frontier, "input_missing")
+            .iter()
+            .map(|item| item["identity"].clone())
+            .collect()
+    };
+    let none = store.frontier(operation, json!({})).await;
+    let mut missing = missing_identities(&none);
+    missing.sort_by_key(Value::to_string);
+    let mut expected = vec![person("dept:boss"), person("dept")];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(missing, expected, "{none}");
+
+    store
+        .record(
+            operation,
+            json!([{"kind": "fact", "key": "colon-tax", "field": field,
+        "value": "T-1", "identity": person("dept:boss")}]),
+        )
+        .await;
+    let one = store.frontier(operation, json!({})).await;
+    assert_eq!(missing_identities(&one), vec![person("dept")], "{one}");
+    store
+        .record(
+            operation,
+            json!([{"kind": "fact", "key": "plain-tax", "field": field,
+        "value": "T-2", "identity": person("dept")}]),
+        )
+        .await;
+    let both = store.frontier(operation, json!({})).await;
+    assert!(missing_identities(&both).is_empty(), "{both}");
+    assert_eq!(items_of(&both, "act_owed")[0]["step"], "issue", "{both}");
+}
