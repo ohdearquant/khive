@@ -676,3 +676,15 @@ Acceptance: a line required by its case is missing when the case holds and gives
 finding when it does not; an unconditional line keeps its existing behavior; when two holding
 rules give different necessities to one line, the stronger applies. Export and replay retain
 the necessity and its behavior.
+
+## Amendment 7 (2026-12-09): the words printed at an item
+
+An item may carry an optional `description` containing the exact text the form prints at it.
+`forms.load` and `forms.add_item` accept it on the item. Store it on the `form_item` entity,
+show it in item views when present, and preserve it through export and replay. An item without
+a description keeps its existing view shape. A line is an item on a form revision; the existing
+`constraints.lines` input key remains unchanged.
+
+The export format stays unchanged: descriptions already use a node field in both formats.
+Earlier replay implementations trim descriptions and refuse empty or whitespace-only text, so
+they cannot preserve every item description written under this amendment.

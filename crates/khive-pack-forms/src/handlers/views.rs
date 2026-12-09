@@ -58,12 +58,16 @@ pub(crate) fn field_reply(graph: &Graph, field: &Entity) -> Value {
 
 /// Where an item is printed: its form, label and page.
 pub(crate) fn usage(item: &Entity) -> Value {
-    json!({
+    let mut view = json!({
         "form": prop_text(item, "form_key"),
         "item": label(item),
         "item_id": item.id.to_string(),
         "page": prop(item, "page"),
-    })
+    });
+    if let Some(description) = &item.description {
+        view["description"] = json!(description);
+    }
+    view
 }
 
 /// Up to three live, non-general fields of `value_type` nearest to the

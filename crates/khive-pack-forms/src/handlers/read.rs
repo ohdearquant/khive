@@ -87,6 +87,9 @@ fn node_view(graph: &Graph, node: &Entity) -> Value {
         printed_identifiers(node, &mut view);
     }
     if type_of(node) == FORM_ITEM {
+        if let Some(description) = &node.description {
+            view["description"] = json!(description);
+        }
         if let Some(proposal) = prop(node, "proposed_field") {
             view["proposed_field"] = proposal.clone();
         }
@@ -103,6 +106,9 @@ fn item_view(graph: &Graph, item: &Entity) -> Value {
         "item_kind": prop_text(item, "item_kind"),
         "form": prop_text(item, "form_key"),
     });
+    if let Some(description) = &item.description {
+        view["description"] = json!(description);
+    }
     if let Some(target) = graph
         .out(item.id, EdgeRelation::VariantOf)
         .first()

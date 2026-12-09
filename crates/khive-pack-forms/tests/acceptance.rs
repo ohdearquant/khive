@@ -973,6 +973,145 @@ async fn case_7_two_competing_forms_in_one_set() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn item_descriptions_keep_the_printed_words() {
+    let store = Store::new();
+    let words = "  Enter the name\nexactly as printed.  ";
+    let mut document = form_a();
+    document["items"][0]["description"] = json!(words);
+    document["items"][1]["description"] = json!("");
+    document["items"][2]["description"] = Value::Null;
+    let loaded = store
+        .call("forms.load", json!({"document": document}))
+        .await;
+
+    let added = store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": A,
+                "item": {"label": "Another name", "page": 2, "order": 8,
+                    "item_kind": "text", "filled_by": "customer", "description": " \n "},
+                "same_as": "sender name"
+            }),
+        )
+        .await;
+    let around = store.call("forms.neighbourhood", json!({"node": A})).await;
+    let outline = around["outline"].as_array().expect("outline");
+    assert_eq!(outline[0]["description"], words, "{around}");
+    assert_eq!(outline[1]["description"], "", "{around}");
+    assert!(outline[2].get("description").is_none(), "{around}");
+    assert!(outline[3].get("description").is_none(), "{around}");
+    assert_eq!(outline[7]["description"], " \n ", "{around}");
+
+    let item = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": loaded["items"][0]["id"]}),
+        )
+        .await;
+    assert_eq!(item["node"]["description"], words, "{item}");
+    let item = store
+        .call("forms.neighbourhood", json!({"node": added["item"]["id"]}))
+        .await;
+    assert_eq!(item["node"]["description"], " \n ", "{item}");
+    let field = store
+        .call("forms.neighbourhood", json!({"node": "sender name"}))
+        .await;
+    let asked_by = field["asked_by"].as_array().expect("asked_by");
+    let first = asked_by
+        .iter()
+        .find(|row| row["item"] == "Sender name")
+        .expect("item");
+    assert_eq!(first["description"], words, "{field}");
+    let second = asked_by
+        .iter()
+        .find(|row| row["item"] == "Another name")
+        .expect("item");
+    assert_eq!(second["description"], " \n ", "{field}");
+
+    let exported = store.call("forms.export", json!({})).await;
+    let nodes = exported["nodes"].as_array().expect("nodes");
+    for (name, description) in [
+        ("Sender name", json!(words)),
+        ("Sender account number", json!("")),
+        ("Recipient name", Value::Null),
+        ("Another name", json!(" \n ")),
+    ] {
+        let node = nodes
+            .iter()
+            .find(|node| node["type"] == "form_item" && node["name"] == name)
+            .expect("item");
+        assert_eq!(node["description"], description, "{node}");
+    }
+    let empty = Store::new();
+    empty
+        .call("forms.replay", json!({"document": exported.clone()}))
+        .await;
+    assert_eq!(empty.call("forms.export", json!({})).await, exported);
+    let replayed = empty.call("forms.neighbourhood", json!({"node": A})).await;
+    assert_eq!(replayed["outline"][0]["description"], words, "{replayed}");
+    assert_eq!(replayed["outline"][1]["description"], "", "{replayed}");
+    assert!(
+        replayed["outline"][2].get("description").is_none(),
+        "{replayed}"
+    );
+    assert_eq!(replayed["outline"][7]["description"], " \n ", "{replayed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn item_description_must_be_text() {
+    let store = Store::new();
+    let mut document = form_a();
+    document["items"][0]["description"] = json!({"text": "Name"});
+    let refused = store
+        .refused("forms.load", json!({"document": document}))
+        .await;
+    assert!(
+        refused.contains("description must be a string"),
+        "{refused}"
+    );
+    store
+        .call("forms.load", json!({"document": form_a()}))
+        .await;
+    let before = store.call("forms.export", json!({})).await;
+    let refused = store
+        .refused(
+            "forms.add_item",
+            json!({
+                "form": A,
+                "item": {"label": "Another name", "page": 2, "order": 8,
+                    "item_kind": "text", "filled_by": "customer", "description": 123},
+                "same_as": "sender name"
+            }),
+        )
+        .await;
+    assert!(
+        refused.contains("description must be a string"),
+        "{refused}"
+    );
+    assert_eq!(store.call("forms.export", json!({})).await, before);
+
+    let mut document = before;
+    let item = document["nodes"]
+        .as_array_mut()
+        .expect("nodes")
+        .iter_mut()
+        .find(|node| node["type"] == "form_item")
+        .expect("item");
+    item["description"] = json!(123);
+    let empty = Store::new();
+    let before = empty.call("forms.export", json!({})).await;
+    let refused = empty
+        .refused("forms.replay", json!({"document": document}))
+        .await;
+    assert!(
+        refused.contains("description must be a string"),
+        "{refused}"
+    );
+    assert_eq!(empty.call("forms.export", json!({})).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn case_8_export_then_replay_into_an_empty_namespace_is_identical() {
     let scenario = Scenario::full().await;
     let exported = scenario.store.call("forms.export", json!({})).await;
