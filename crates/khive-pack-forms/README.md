@@ -28,6 +28,16 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 
 ## Types and edges
 
+A field's `value_type` is `text`, `date`, `amount`, `identifier`, `choice`, `boolean` or
+`list`. `forms.check` accepts JSON booleans for boolean fields and JSON arrays for list fields,
+including `false` and empty arrays. Choice values remain exclusive to choice fields.
+
+An export containing a `boolean` or `list` field uses `khive.forms/3`. Replay accepts this
+format and refuses either field type under an earlier marker, so older readers cannot silently
+replay fields whose answers they do not understand. Exports with only the earlier types retain
+their existing format selection. All readers of a shared store must support these types before
+they are loaded.
+
 When `forms.add_item` receives `field`, the reply and item detail keep the complete validated
 proposal as `proposed_field`: name, definition, value type, aliases, choice values and their
 definitions, exclusive (default false), and comparison when supplied. Empty lists are kept as
@@ -111,7 +121,8 @@ and subject to printed rule gates. A stating line still carries no necessity, an
 `one_of` carries a group. Omitting necessity or passing null defaults a written line to
 `required` when its form declares subjects; on a form with no subjects, it remains absent.
 
-An export containing explicit `not_stated` uses `khive.forms/2`. Replay accepts that format,
+An export containing explicit `not_stated` uses `khive.forms/2`, or version 3 when it also
+contains a boolean or list field. Replay accepts both formats,
 validates necessities and relation/group restrictions before writing, and refuses a version-1
 document carrying explicit `not_stated`. Legacy-only exports remain `khive.forms/1`.
 The Operation frontier counts otherwise-unmet non-owed requiring lines under
@@ -160,7 +171,8 @@ with one-based group numbers and the pending leaf's optional subject.
 or missing premise target on another form does not prevent the check; selecting that form
 still refuses.
 
-Scoped/grouped rules export as `khive.forms/2`. Replay remaps targets to fresh local IDs and
+Scoped/grouped rules export as `khive.forms/2`, or version 3 when the export contains a boolean
+or list field. Replay remaps targets to fresh local IDs and
 validates each leaf, its owning subject and exact agreement with premise edges before writing.
 A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.
 
@@ -187,7 +199,8 @@ required to give a learned rule authority.
 
 Rule and node views show learned evidence without a fabricated page. Lint requires learned
 evidence and an owning form, checking only their source shape. Semantic exports use
-`khive.forms/2`; replay preserves fresh local identities, provenance and advisory behavior,
+`khive.forms/2`, or version 3 when the export contains a boolean or list field; replay preserves
+fresh local identities, provenance and advisory behavior,
 and refuses learned semantics under a version-1 marker. Legacy printed rows without origin
 remain printed without a backfill. Every binary serving that store must be upgraded before
 the first rule using these features is loaded.

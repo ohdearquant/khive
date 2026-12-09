@@ -31,7 +31,8 @@ These fields describe the type published by `operation.define`.
   seconds. These produce `requirement_unmet`, `requirement_unknown` or `fact_stale` findings.
   A rule with `action: "require"` names one in `requirement` to hold back its step. Omitting that
   rule's `when` makes it apply whenever `unless` does not hold. A step's separate `requires`
-  entries describe input values as `{field, slot?, value_type}`.
+  entries describe input values as `{field, slot?, value_type}`. The `value_type` must match the
+  loaded field, including `boolean` and `list`.
 
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
@@ -48,6 +49,10 @@ another JSON type, `null` included (`fact_json_type_mismatch`), and writes nothi
 `operation.define` refuses such a type when its rules, requirements or steps read or write a fact
 it does not declare. A field name matches exactly as declared. A type without `facts` takes a
 fact about any field.
+
+A `boolean` form field can be declared as a `boolean` fact, and a `list` form field as an
+`array` fact. The declared JSON type is checked against recorded values; it is not checked
+against the form field's value type when the type is defined.
 
 `operation.frontier` reads, as of a time, every act owed now and who supplies it, every act
 blocked and what it waits on, and every required slot nobody has bound yet, grouped by

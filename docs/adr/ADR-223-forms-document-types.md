@@ -621,3 +621,18 @@ Acceptance:
 8. Two runs of the same document at once: no unit is written twice, and each run either finishes
    the replay or ends refused as a lost write, with the namespace equal to the document after the
    one that finishes.
+
+## Amendment 8 (2026-12-09): boolean and list fields
+
+Fields also accept `value_type` of `boolean` and `list`, in addition to the five types in
+A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
+A false boolean and an empty array are answers. Choice values remain available only to `choice` fields. Field views retain
+the declared type, and export and replay preserve it.
+
+An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
+alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older
+replay copies field properties without validating the value type, while older checking does not
+interpret these answers the same way. Version 3 therefore prevents an older reader from silently
+accepting the new semantics. Version 3 also carries the version 2 features described in A2.7;
+documents without these field types retain the existing version selection. All readers of a
+shared store must support the new types before they are loaded.

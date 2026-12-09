@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use super::super::super::{document_format, params, replay_premises, rule_origin};
-use crate::vocab::{FORM, FORM_ITEM, FORM_RULE, FORM_SUBJECT};
+use crate::vocab::{FIELD, FORM, FORM_ITEM, FORM_RULE, FORM_SUBJECT};
 
 fn rule(properties: Value) -> Value {
     let mut properties = properties.as_object().unwrap().clone();
@@ -219,6 +219,36 @@ fn valid_v2_features_pass_every_guard_without_erasing_shape_checks() {
         error.to_string().contains("stating line has no necessity"),
         "{error}"
     );
+}
+
+#[test]
+fn field_value_types_require_version_three_and_proposals_remain_passive() {
+    for value_type in ["boolean", "list"] {
+        for kind in [FIELD.to_owned(), format!(" {FIELD} ")] {
+            let node = json!({"key":"field:example", "type":kind,
+                "properties":{"value_type":value_type}});
+            assert_eq!(
+                document_format::export_format(&[node.clone()]),
+                "khive.forms/3"
+            );
+            for marker in ["khive.forms/1", "khive.forms/2"] {
+                for (guard, result) in guards(&document(node.clone(), marker)) {
+                    let error = result.expect_err(guard).to_string();
+                    assert!(
+                        error.contains("require document format khive.forms/3"),
+                        "{guard}: {error}"
+                    );
+                }
+            }
+            for (guard, result) in guards(&document(node, "khive.forms/3")) {
+                result.unwrap_or_else(|error| panic!("{guard}: {error}"));
+            }
+        }
+        let proposal = item(json!({"proposed_field": {
+            "name":"Example", "definition":"An example", "value_type":value_type
+        }}));
+        assert_eq!(document_format::export_format(&[proposal]), "khive.forms/1");
+    }
 }
 
 #[test]

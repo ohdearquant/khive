@@ -893,14 +893,24 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 continue;
             }
         };
-        let texts: Vec<String> = match &answer.value {
-            Value::Array(list) => list.iter().filter_map(scalar).collect(),
-            other => scalar(other).into_iter().collect(),
+        let value_type = prop_text(field, "value_type");
+        let texts: Vec<String> = match (&answer.value, value_type.as_deref()) {
+            (Value::Bool(value), Some("boolean")) => vec![value.to_string()],
+            (Value::Array(list), Some("list")) if list.is_empty() => vec!["[]".to_owned()],
+            (Value::Array(list), Some("list")) => list
+                .iter()
+                .map(|value| scalar(value).unwrap_or_else(|| value.to_string()))
+                .collect(),
+            (Value::Array(list), _) => list.iter().filter_map(scalar).collect(),
+            (other, _) => scalar(other).into_iter().collect(),
         };
         if texts.is_empty() {
-            unresolved.push(
-                json!({"answer": key, "reason": "an answer is text, a number or a list of them"}),
-            );
+            let reason = if matches!(value_type.as_deref(), Some("boolean" | "list")) {
+                "an answer is text, a number, a boolean for a boolean field, or a list of values"
+            } else {
+                "an answer is text, a number or a list of them"
+            };
+            unresolved.push(json!({"answer": key, "reason": reason}));
             continue;
         }
         let (slot, row, printed) = match place(&graph, &set, &lines, answer, field) {
@@ -952,7 +962,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             texts: texts.clone(),
             key: answer.key.clone(),
         };
-        if prop_text(field, "value_type").as_deref() != Some("choice") {
+        if value_type.as_deref() != Some("choice") {
             placed.push(entry);
             continue;
         }

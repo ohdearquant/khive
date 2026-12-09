@@ -4798,3 +4798,11 @@ Nothing. The gate classifies both as reads.
   `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
+
+## Amendment 27 (2026-12-09): boolean and list fields
+
+The requirement type equality in A2.2 includes the `boolean` and `list` form field types. A
+step can require a boolean field as `boolean` and a list field as `list`. A declared fact for
+those fields can take JSON types `boolean` and `array` respectively. As in A4.1, the declared
+JSON type is checked against the recorded value and is not checked against the form field type
+at definition time. The behavior of the five earlier field types is unchanged.

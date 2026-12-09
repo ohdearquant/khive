@@ -88,6 +88,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **Form fields can hold booleans and lists.** `forms.load` accepts `boolean` and `list`
+  fields, and `forms.check` accepts their JSON values. An operation step can require those
+  same types, and declared facts can use `boolean` and `array` respectively. Exports containing
+  either field type use `khive.forms/3`; replay refuses those fields under earlier markers
+  (#7606).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.

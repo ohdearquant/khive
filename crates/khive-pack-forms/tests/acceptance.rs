@@ -157,6 +157,74 @@ fn item(label: &str, page: u32, order: u32, item_kind: &str, field: &str) -> Val
     })
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn boolean_and_list_fields_survive_views_check_export_and_replay() {
+    let source = Store::new();
+    source
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "VALUE-TYPES", "revision": "1", "title": "Value types",
+                "source": {"url": "https://forms.example/values.pdf", "sha256": "a".repeat(64)},
+                "fields": [
+                    {"name": "Confirmed", "definition": "Whether the details are confirmed.", "value_type": "boolean"},
+                    {"name": "Entries", "definition": "The entries provided.", "value_type": "list"}
+                ],
+                "items": [
+                    {"label": "Confirmed", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "field": "Confirmed", "necessity": "not_stated"},
+                    {"label": "Entries", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer", "field": "Entries", "necessity": "required"}
+                ]
+            }}),
+        )
+        .await;
+    for (name, value_type) in [("Confirmed", "boolean"), ("Entries", "list")] {
+        let view = source
+            .call("forms.neighbourhood", json!({"node": name}))
+            .await;
+        assert_eq!(view["field"]["value_type"], value_type, "{view}");
+    }
+    let exported = source.call("forms.export", json!({})).await;
+    assert_eq!(exported["format"], "khive.forms/3");
+    for marker in ["khive.forms/1", "khive.forms/2"] {
+        let target = Store::new();
+        let before = target.call("forms.export", json!({})).await;
+        let mut downgraded = exported.clone();
+        downgraded["format"] = json!(marker);
+        let error = target
+            .refused("forms.replay", json!({"document": downgraded}))
+            .await;
+        assert!(
+            error.contains("require") && error.contains("document format"),
+            "{error}"
+        );
+        assert_eq!(target.call("forms.export", json!({})).await, before);
+    }
+    let target = Store::new();
+    target
+        .call("forms.replay", json!({"document": exported.clone()}))
+        .await;
+    assert_eq!(target.call("forms.export", json!({})).await, exported);
+    for store in [&source, &target] {
+        for (boolean, list) in [
+            (json!(false), json!([])),
+            (json!(true), json!(["first", 2, false, {"name": "third"}])),
+        ] {
+            let result = store
+                .call(
+                    "forms.check",
+                    json!({"forms": ["VALUE-TYPES"], "answers": {
+                        "Confirmed": boolean, "Entries": list
+                    }}),
+                )
+                .await;
+            assert_eq!(result["unresolved_answers"], json!([]), "{result}");
+            assert_eq!(result["unplaced_answers"], json!([]), "{result}");
+            assert_eq!(result["findings"], json!([]), "{result}");
+            assert_eq!(result["consistent"], true, "{result}");
+        }
+    }
+}
+
 fn form_a() -> Value {
     json!({
         "form_id": A,
