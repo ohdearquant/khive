@@ -398,7 +398,7 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
     }
     assert_eq!(store.operation_count().await, "0");
 
-    // Frontier reads an untyped operation; check remains typed until the next package.
+    // Both reads accept an untyped operation without claiming type conformance.
     let operation = id(&store.open(json!({})).await.expect("no type, no goals"));
     let frontier = store
         .call(
@@ -411,22 +411,17 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
     assert_eq!(frontier["type"], Value::Null, "{frontier}");
     assert_eq!(frontier["complete"], Value::Null, "{frontier}");
     assert_eq!(frontier["items"], json!([]), "{frontier}");
-    let refused = store
+    let checked = store
         .call(
             clerk(),
             "operation.check",
             json!({"operation": operation, "as_of": AS_OF}),
         )
         .await
-        .expect_err("check still requires a type");
-    assert!(
-        refused.contains(&format!("operation {operation} was opened with no type")),
-        "{refused}"
-    );
-    assert!(
-        refused.contains("use operation.trace or operation.traces to read its records"),
-        "{refused}"
-    );
+        .expect("check reads an untyped operation");
+    assert_eq!(checked["type"], Value::Null, "{checked}");
+    assert_eq!(checked["type_checks"], "not_assessed", "{checked}");
+    assert_eq!(checked["findings"], json!([]), "{checked}");
     store
         .call(clerk(), "operation.trace", json!({"operation": operation}))
         .await

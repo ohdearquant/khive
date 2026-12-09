@@ -396,7 +396,7 @@ fn the_records_verbs_state_the_document_bounds_they_enforce() {
 }
 
 #[test]
-fn help_describes_the_untyped_frontier_and_typed_check() {
+fn help_describes_the_untyped_frontier_and_check() {
     let help = |name| {
         super::OPERATION_HANDLERS
             .iter()
@@ -406,10 +406,11 @@ fn help_describes_the_untyped_frontier_and_typed_check() {
     };
     let open = help("operation.open");
     assert!(open.contains("operation.frontier reads its recorded and named forms"));
-    assert!(open.contains("operation.check still require"));
+    assert!(open.contains("operation.check reports facts on fields Forms has not loaded"));
     let frontier = help("operation.frontier");
     assert!(frontier.contains("additional forms named in forms"));
-    assert!(frontier.contains("operation.check still reads typed operations only"));
+    assert!(frontier.contains("operation.check also reports facts on unloaded fields"));
+    assert!(help("operation.check").contains("type_checks is not_assessed"));
     assert!(super::OPERATION_HANDLERS
         .iter()
         .find(|handler| handler.name == "operation.frontier")
@@ -417,4 +418,20 @@ fn help_describes_the_untyped_frontier_and_typed_check() {
         .params
         .iter()
         .any(|parameter| parameter.name == "forms"));
+}
+
+#[test]
+fn untyped_check_rejects_malformed_field_replies() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let valid = json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{"id":id,"name":"parcel","aliases":[]}});
+    assert!(super::validate_check_field(&Value::Null, "parcel", "local").is_ok());
+    assert!(super::validate_check_field(&valid, "parcel", "local").is_ok());
+    for invalid in [
+        json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{}}),
+        json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{"id":id,"name":"other","aliases":[]}}),
+        json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{"id":id,"name":"parcel","aliases":[1]}}),
+    ] {
+        let error = super::validate_check_field(&invalid, "parcel", "local").unwrap_err();
+        assert!(error.to_string().contains("malformed field"), "{error}");
+    }
 }
