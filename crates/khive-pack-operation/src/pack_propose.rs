@@ -230,7 +230,7 @@ pub(super) fn read_names(
         Target::Untyped { .. } => HashMap::new(),
     };
     let mut binding_names: HashMap<i64, Option<String>> = HashMap::new();
-    let mut by_identity: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut by_identity: HashMap<(String, String, String), Option<String>> = HashMap::new();
     let mut by_slot: HashMap<String, Option<String>> = HashMap::new();
     for record in &records {
         let Payload::Binding {
@@ -263,7 +263,7 @@ pub(super) fn read_names(
         binding_names.insert(record.sequence, choice.clone());
         common_choice(
             &mut by_identity,
-            (slot.clone(), identity.reference()),
+            (slot.clone(), identity.kind.clone(), identity.key.clone()),
             &choice,
         );
         common_choice(&mut by_slot, slot.clone(), &choice);
@@ -310,7 +310,7 @@ pub(super) fn read_names(
                         let from_binding = || {
                             if let Some(identity) = identity.as_ref() {
                                 by_identity
-                                    .get(&(by.clone(), identity.reference()))
+                                    .get(&(by.clone(), identity.kind.clone(), identity.key.clone()))
                                     .cloned()
                                     .flatten()
                             } else {
@@ -1099,5 +1099,69 @@ impl OperationPack {
             forms.stated.insert(folded, stated);
         }
         Ok(forms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colliding_identity_references_choose_their_own_slots() {
+        let version: OperationType = serde_json::from_value(json!({
+            "kind": "operation_type", "id": "signing", "version": 1,
+            "slots": [
+                {"name": "person", "kind": "person", "role": "applicant",
+                    "repeats": true, "required": true},
+                {"name": "department", "kind": "person:dept", "role": "applicant",
+                    "repeats": true, "required": true}
+            ],
+            "steps": [], "rules": []
+        }))
+        .expect("operation type");
+        let target = Target::Untyped {
+            operation_id: "operation".to_owned(),
+            namespace: "local".to_owned(),
+        };
+        let person = json!({"kind": "person", "key": "dept:boss"});
+        let department = json!({"kind": "person:dept", "key": "boss"});
+        let payloads = vec![
+            json!({"kind": "binding", "slot": "applicants", "role": "applicant",
+                "identity": person}),
+            json!({"kind": "binding", "slot": "applicants", "role": "applicant",
+                "identity": department}),
+            json!({"kind": "act", "placed": {"act_type": "sign", "by": "applicants"},
+                "identity": person}),
+            json!({"kind": "act", "placed": {"act_type": "sign", "by": "applicants"},
+                "identity": department}),
+            json!({"kind": "act", "placed": {"act_type": "sign", "by": "applicants"}}),
+        ];
+        let records = payloads
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| Applied {
+                sequence: index as i64 + 1,
+                observed_us: 0,
+                key: index.to_string(),
+                recorded_by: None,
+                payload: serde_json::from_value(payload).expect("payload"),
+            })
+            .collect();
+        let read: Vec<Value> = read_names(&target, &version, records)
+            .iter()
+            .map(|record| serde_json::to_value(&record.payload).expect("payload"))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                json!({"kind": "binding", "slot": "person", "identity": person}),
+                json!({"kind": "binding", "slot": "department", "identity": department}),
+                json!({"kind": "act", "placed": {"act_type": "sign", "by": "person"},
+                "identity": person}),
+                json!({"kind": "act", "placed": {"act_type": "sign", "by": "department"},
+                "identity": department}),
+                json!({"kind": "act", "placed": {"act_type": "sign"}}),
+            ]
+        );
     }
 }

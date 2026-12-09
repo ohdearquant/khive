@@ -369,6 +369,61 @@ async fn shared_step_keeps_the_selected_variants_predecessors() {
 }
 
 #[tokio::test]
+async fn a_later_recorded_variant_uses_its_observed_order() {
+    let store = Store::new().await;
+    store.define(overlapping_variants()).await;
+    for (observed_at, expected) in [("2001-01-01T12:00:00Z", "prepare-b"), (D2, "prepare-a")] {
+        let operation = store.typed("overlapping-variants").await;
+        store
+            .record(
+                &operation,
+                json!([{"kind": "fact", "key": "first", "field": "approval",
+                    "value": "a", "observed_at": D0}]),
+            )
+            .await;
+        let placed = store
+            .call(
+                LOCAL,
+                "operation.record",
+                json!({"operation": operation,
+                    "items": [{"kind": "act", "key": "review", "act_type": "review",
+                        "by": "office", "observed_at": D1}]}),
+            )
+            .await;
+        assert_eq!(
+            placed["recorded"][0]["steps"],
+            json!(["shared"]),
+            "{placed}"
+        );
+        let before = store
+            .conform(json!({"operation": operation}))
+            .await
+            .expect("conform");
+        let early = departures(&before, "before_precondition");
+        assert_eq!(early.len(), 1, "{before}");
+        assert_eq!(early[0]["step"], "shared", "{before}");
+        assert_eq!(early[0]["after"], json!(["prepare-a"]), "{before}");
+
+        store
+            .record(
+                &operation,
+                json!([{"kind": "variant", "key": "pin-b", "variant": "b",
+                    "observed_at": observed_at}]),
+            )
+            .await;
+        let read = store
+            .conform(json!({"operation": operation}))
+            .await
+            .expect("conform");
+        assert_eq!(read["pinned"], true, "{read}");
+        let early = departures(&read, "before_precondition");
+        assert_eq!(early.len(), 1, "{read}");
+        assert_eq!(early[0]["step"], "shared", "{read}");
+        assert_eq!(early[0]["after"], json!([expected]), "{read}");
+    }
+}
+
+#[tokio::test]
 async fn a_pinned_variant_and_an_exclusive_step_keep_their_predecessors() {
     let store = Store::new().await;
     store.define(overlapping_variants()).await;
