@@ -1772,7 +1772,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                         Some(value_name) => {
                             let value = values.get(&normalize(&value_name)).ok_or_else(|| {
                                 invalid(format!(
-                                    "item \"{}\" names value \"{value_name}\", which field \"{field_name}\" does not list",
+                                    "item \"{}\" names value \"{value_name}\", which field \"{field_name}\" does not list; name a value the field lists under document.fields, or add \"{value_name}\" to that field's values in the same load",
                                     spec.label
                                 ))
                             })?;
