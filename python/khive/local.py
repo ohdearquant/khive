@@ -6,10 +6,11 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
+from typing import BinaryIO
 
 from .binary import find_kkernel
 from .errors import KhiveError, TransportError
@@ -70,6 +71,28 @@ def _answers(socket_path: Path, timeout: float) -> bool:
     return True
 
 
+def _daemon_log(home: str | None) -> BinaryIO | None:
+    if home is None:
+        return None
+    path = Path(home) / ".khive" / "logs" / "khived.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    try:
+        if path.stat().st_size >= 16 * 1024 * 1024:
+            path.replace(path.with_name("khived.log.1"))
+    except OSError:
+        pass
+    try:
+        return path.open("a+b")
+    except OSError:
+        try:
+            return path.open("ab")
+        except OSError:
+            return None
+
+
 def ensure_daemon(
     *,
     socket_path: str | Path | None = None,
@@ -119,14 +142,19 @@ def ensure_daemon(
             raise ValueError("packs must contain at least one pack when specified")
         for pack in packs:
             command.extend(["--pack", pack])
-    with tempfile.TemporaryFile() as stderr:
+    with _daemon_log(env.get("HOME")) or nullcontext() as stderr:
+        if stderr is not None:
+            stderr.seek(0, os.SEEK_END)
+            start_offset = stderr.tell()
+        else:
+            start_offset = 0
         try:
             process = subprocess.Popen(
                 command,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=stderr,
+                stderr=stderr if stderr is not None else subprocess.DEVNULL,
                 start_new_session=True,
             )
         except OSError as exc:
@@ -134,15 +162,23 @@ def ensure_daemon(
         handle = DaemonHandle(path, process)
 
         def failure(message: str) -> LocalDaemonError:
-            stderr.seek(0, os.SEEK_END)
-            stderr.seek(max(0, stderr.tell() - 8000))
-            tail = stderr.read().decode("utf-8", errors="replace")[-2000:]
+            if stderr is None:
+                return LocalDaemonError(message)
+            try:
+                stderr.seek(0, os.SEEK_END)
+                stderr.seek(max(start_offset, stderr.tell() - 8000))
+                tail = stderr.read().decode("utf-8", errors="replace")[-2000:]
+            except OSError:
+                return LocalDaemonError(message)
             return LocalDaemonError(f"{message}\n{tail}" if tail else message)
 
         try:
             while True:
                 returncode = process.poll()
                 if returncode is not None:
+                    remaining = deadline - time.monotonic()
+                    if _answers(path, max(0.001, min(0.25, remaining))):
+                        return DaemonHandle(path)
                     raise failure(
                         f"Local daemon exited with status {returncode} "
                         f"before answering at {path}"
@@ -158,10 +194,7 @@ def ensure_daemon(
                         pid = None
                     returncode = process.poll()
                     if returncode is not None:
-                        raise failure(
-                            f"Local daemon exited with status {returncode} "
-                            f"before answering at {path}"
-                        )
+                        return DaemonHandle(path)
                     if pid == process.pid:
                         return handle
                     if pid is not None:

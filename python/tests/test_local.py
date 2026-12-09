@@ -18,6 +18,11 @@ import khive.local as local
 from khive.transport import Session, SocketTransport
 
 
+@pytest.fixture(autouse=True)
+def temporary_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+
 def _binary(
     directory: Path,
     *,
@@ -84,7 +89,7 @@ def test_start_reuse_and_stop_only_owned_process(monkeypatch):
     with tempfile.TemporaryDirectory(prefix="khive-local-", dir="/tmp") as tmp:
         root = Path(tmp)
         path = root / "s"
-        monkeypatch.setenv("KKERNEL", str(_binary(root, answer=True)))
+        monkeypatch.setenv("KKERNEL", str(_binary(root, answer=True, stderr_text="daemon started")))
         monkeypatch.setenv("KHIVE_SOCKET", str(path))
         monkeypatch.delenv("KHIVE_PID", raising=False)
         first = ensure_daemon(packs=["kg", "gtd"], timeout=5)
@@ -94,6 +99,8 @@ def test_start_reuse_and_stop_only_owned_process(monkeypatch):
             started = json.loads(Path(str(path) + ".args").read_text())
             assert started["args"] == ["mcp", "--daemon", "--pack", "kg", "--pack", "gtd"]
             assert started["pid_path"] == str(path) + ".pid"
+            log = Path(os.environ["HOME"]) / ".khive" / "logs" / "khived.log"
+            assert log.read_text() == "daemon started"
             second = ensure_daemon(timeout=2)
             assert not second.started
             second.stop()
@@ -119,6 +126,8 @@ def test_timeout_stops_child(monkeypatch):
         with pytest.raises(LocalDaemonError, match="did not answer") as exc:
             ensure_daemon(timeout=0.5)
         assert str(exc.value).split("\n", 1)[1] == stderr_text[-2000:]
+        log = Path(os.environ["HOME"]) / ".khive" / "logs" / "khived.log"
+        assert log.read_text() == stderr_text
         started = json.loads(Path(str(path) + ".args").read_text())
         assert started["args"] == ["mcp", "--daemon"]
         assert started["pid_path"] == str(root / "custom.pid")
@@ -131,6 +140,9 @@ def test_early_exit_reports_status_and_stderr(monkeypatch):
         return
     with tempfile.TemporaryDirectory(prefix="khive-local-", dir="/tmp") as tmp:
         root = Path(tmp)
+        log = Path(os.environ["HOME"]) / ".khive" / "logs" / "khived.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("previous output\n")
         monkeypatch.setenv(
             "KKERNEL", str(_binary(root, answer=False, stderr_text="daemon refused", exit_status=23))
         )
@@ -140,7 +152,35 @@ def test_early_exit_reports_status_and_stderr(monkeypatch):
         with pytest.raises(LocalDaemonError, match="exited with status 23") as exc:
             ensure_daemon(timeout=10)
         assert time.monotonic() - start < 5
-        assert "daemon refused" in str(exc.value)
+        assert str(exc.value).split("\n", 1)[1] == "daemon refused"
+        assert log.read_text() == "previous output\ndaemon refused"
+
+
+def test_log_rotates_at_size_limit(monkeypatch):
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory(prefix="khive-local-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        log = Path(os.environ["HOME"]) / ".khive" / "logs" / "khived.log"
+        log.parent.mkdir(parents=True)
+        with log.open("wb") as existing:
+            existing.seek(16 * 1024 * 1024 - 4)
+            existing.write(b"old!")
+        backup = log.with_name("khived.log.1")
+        backup.write_text("older output")
+        monkeypatch.setenv(
+            "KKERNEL", str(_binary(root, answer=False, stderr_text="new output", exit_status=23))
+        )
+        monkeypatch.setenv("KHIVE_SOCKET", str(root / "s"))
+        monkeypatch.delenv("KHIVE_PID", raising=False)
+        with pytest.raises(LocalDaemonError, match="exited with status 23") as exc:
+            ensure_daemon(timeout=5)
+        assert str(exc.value).split("\n", 1)[1] == "new output"
+        assert log.read_text() == "new output"
+        assert backup.stat().st_size == 16 * 1024 * 1024
+        with backup.open("rb") as rotated:
+            rotated.seek(-4, os.SEEK_END)
+            assert rotated.read() == b"old!"
 
 
 def test_windows_reports_unsupported(monkeypatch):
@@ -149,7 +189,8 @@ def test_windows_reports_unsupported(monkeypatch):
         ensure_daemon()
 
 
-def test_other_daemon_wins_startup_race(monkeypatch):
+@pytest.mark.parametrize("exit_status", [None, 23])
+def test_other_daemon_wins_startup_race(monkeypatch, exit_status):
     if os.name != "posix":
         return
     with tempfile.TemporaryDirectory(prefix="khive-local-", dir="/tmp") as tmp:
@@ -159,7 +200,9 @@ def test_other_daemon_wins_startup_race(monkeypatch):
         first_dir = root / "first"
         first_dir.mkdir()
         incumbent_binary = _binary(first_dir, answer=True)
-        child_binary = _binary(root, answer=False, claim_pid=False)
+        child_binary = _binary(
+            root, answer=False, claim_pid=False, stderr_text="already running", exit_status=exit_status
+        )
         monkeypatch.setenv("KHIVE_SOCKET", str(path))
         monkeypatch.setenv("KHIVE_PID", str(pid_path))
         popen = subprocess.Popen
@@ -179,6 +222,8 @@ def test_other_daemon_wins_startup_race(monkeypatch):
         def start_child(*args, **kwargs):
             child = popen(*args, **kwargs)
             children.append(child)
+            if exit_status is not None:
+                assert child.wait(timeout=5) == exit_status
             return child
 
         monkeypatch.setattr(local, "find_kkernel", find_after_incumbent_started)

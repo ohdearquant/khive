@@ -27,6 +27,11 @@ The wheel's `kkernel` is built with the `operations` Cargo feature, including th
 knowledge graph, forms and operation packs. The daemon chooses which of the included
 packs to load when it starts.
 
+The client searches for `kkernel` in the `KKERNEL` environment variable, then in
+the environment's normal and user scripts directories, and finally on `PATH`. When
+`KKERNEL` is unset, this order gives the wheel's binary precedence over another
+`kkernel` on `PATH`.
+
 `Khive.local()` is opt-in and POSIX-only. When no daemon answers on the socket, it
 starts `kkernel mcp --daemon` using the found binary; it never starts one over a live
 daemon. A handle stops only the daemon it started. If startup fails, the error reports
@@ -46,4 +51,5 @@ The pure wheel does not provide a local daemon binary.
 The wheel release produces and checks the pure wheel and each listed platform wheel,
 refuses binaries outside the specified Linux compatibility limits, and applies the
 publication gate above. Local startup reports daemon startup failures and preserves an
-existing daemon.
+existing daemon. On Windows, the pure `py3-none-any` wheel installs and
+`find_kkernel` raises `BinaryNotFoundError` when `KKERNEL` is unset and `PATH` is empty.
