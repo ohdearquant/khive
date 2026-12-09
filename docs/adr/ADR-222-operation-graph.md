@@ -4799,7 +4799,7 @@ Nothing. The gate classifies both as reads.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
 
-## Amendment 27 (2026-12-09): boolean and list fields
+## Amendment 30 (2026-12-09): boolean and list fields
 
 The requirement type equality in A2.2 includes the `boolean` and `list` form field types. A
 step can require a boolean field as `boolean` and a list field as `list`. A declared fact for

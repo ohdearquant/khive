@@ -228,7 +228,7 @@ fn field_value_types_require_version_three_and_proposals_remain_passive() {
             let node = json!({"key":"field:example", "type":kind,
                 "properties":{"value_type":value_type}});
             assert_eq!(
-                document_format::export_format(&[node.clone()]),
+                document_format::export_format(std::slice::from_ref(&node)),
                 "khive.forms/3"
             );
             for marker in ["khive.forms/1", "khive.forms/2"] {
