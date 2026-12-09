@@ -510,15 +510,26 @@ async fn mcp_boot_direct_roles_keep_default_pools() {
 #[tokio::test]
 #[serial]
 #[serial(config_ledger)]
-#[cfg(all(
-    feature = "pack-session",
-    feature = "pack-knowledge",
-    feature = "pack-comm"
-))]
 async fn forwarding_runtime_retains_pool_for_local_dispatch_and_save_to() {
     let _env = FixtureEnv::clear();
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(all(
+        feature = "pack-session",
+        feature = "pack-knowledge",
+        feature = "pack-comm"
+    ))]
     let (args, config, khive_cfg) = fixture(dir.path());
+    #[cfg(not(all(
+        feature = "pack-session",
+        feature = "pack-knowledge",
+        feature = "pack-comm"
+    )))]
+    let (args, config, khive_cfg) = {
+        let (args, mut config, mut khive_cfg) = fixture(dir.path());
+        config.packs = vec!["kg".into()];
+        khive_cfg.packs.clear();
+        (args, config, khive_cfg)
+    };
     let readers = mcp_max_readers(&args, &config, &khive_cfg.backends, None);
     let multi = build_registry_for_multi_backend_inner_with_max_readers(
         config, &khive_cfg, None, readers, None,

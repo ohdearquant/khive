@@ -265,8 +265,9 @@ async fn restricted_registry_pack_list_reaches_forward_seam() {
 #[cfg(unix)]
 mod read_replay_tests {
     use super::super::{ForwardFuture, KhiveMcpServer};
+    use super::forward_test_runtime;
     #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
-    use super::{clear_daemon_env, forward_test_runtime, stats_without_request_local_usage};
+    use super::{clear_daemon_env, stats_without_request_local_usage};
     use crate::tools::request::RequestParams;
     use khive_runtime::{RuntimeError, VerbRegistry, VerbRegistryBuilder};
     #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
@@ -384,9 +385,16 @@ mod read_replay_tests {
 
     #[tokio::test]
     #[serial_test::serial(config_ledger)]
-    #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
     async fn malformed_and_atomic_wrapper_requests_never_reach_forwarding() {
+        #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
         let (_dir, server) = live_server();
+        #[cfg(not(all(feature = "pack-comm", feature = "pack-memory")))]
+        let (_dir, server) = {
+            let dir = tempfile::tempdir().expect("replay fixture directory");
+            let runtime = forward_test_runtime(Some(dir.path().join("main.db")), &["kg"]);
+            let server = KhiveMcpServer::new(runtime).expect("live kg handlers");
+            (dir, server)
+        };
         for ops in [
             "",
             "stats(",

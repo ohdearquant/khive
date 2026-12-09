@@ -337,9 +337,13 @@ fn missing_pid_parent_is_treated_as_no_incumbent() {
 fn make_test_server() -> crate::server::KhiveMcpServer {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("test").unwrap();
-    config.packs = vec!["kg".to_string()];
+    config.packs = if cfg!(feature = "pack-gtd") {
+        vec!["kg".to_string(), "gtd".to_string()]
+    } else {
+        vec!["kg".to_string()]
+    };
     let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
-    crate::server::KhiveMcpServer::new(runtime).expect("server builds with kg")
+    crate::server::KhiveMcpServer::new(runtime).expect("server builds with linked packs")
 }
 
 /// Server whose pack set includes `brain`, which registers
@@ -3025,14 +3029,24 @@ async fn daemon_round_trip_dispatches_and_enforces_config_id() {
         Some(config_id.as_str())
     );
 
-    // (c) same namespace but different config (e.g. a `--pack kg` client
-    // hitting the broader daemon) → config_mismatch, no dispatch. The
-    // config_id reject stays hard under ADR-096 Fork 1 — only the
-    // namespace reject was softened.
+    // (c) Keep every identity component identical except the pack list. The
+    // alternate need not be linked: the daemon refuses the frame before dispatch.
+    let (current_packs, other_components) = config_id
+        .split_once(';')
+        .expect("config ID carries its pack list");
+    let other_packs = if cfg!(feature = "pack-gtd") {
+        assert_eq!(current_packs, "packs=[gtd,kg]");
+        "packs=[kg]"
+    } else {
+        assert_eq!(current_packs, "packs=[kg]");
+        "packs=[gtd,kg]"
+    };
+    let other_config_id = format!("{other_packs};{other_components}");
+    assert_ne!(other_config_id, config_id);
     let mismatched_config = DaemonRequestFrame {
         ops: "stats()".to_string(),
         namespace: "test".to_string(),
-        config_id: "packs=[kg];db=:memory:;embed=none;extra=[];backend=main".to_string(),
+        config_id: other_config_id,
         protocol_version: PROTOCOL_VERSION,
         from_wire: false,
         ..Default::default()
@@ -3618,9 +3632,11 @@ async fn daemon_round_trip_honors_from_wire_for_subhandlers() {
 // round-trip test above (which proves the daemon HONORS the bit) is paired
 // with proof that the tool SETS it.
 #[test]
-#[cfg(feature = "pack-brain")]
 fn wire_request_frame_sets_from_wire_true() {
+    #[cfg(feature = "pack-brain")]
     let server = make_subhandler_test_server();
+    #[cfg(not(feature = "pack-brain"))]
+    let server = make_test_server();
     let params = RequestParams {
         ops: "brain.state()".to_string(),
         ..Default::default()
@@ -3631,7 +3647,14 @@ fn wire_request_frame_sets_from_wire_true() {
         "request tool must set from_wire=true on the daemon forward-frame"
     );
     assert_eq!(frame.ops, "brain.state()");
-    assert_eq!(frame.namespace, "braintest");
+    assert_eq!(
+        frame.namespace,
+        if cfg!(feature = "pack-brain") {
+            "braintest"
+        } else {
+            "test"
+        }
+    );
 }
 
 // ── new-client + old-daemon regression (fix for #98 BLOCKER) ─────────────
