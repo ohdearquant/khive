@@ -275,6 +275,57 @@ async fn add_item_and_same_refuse_a_line_about_another_role() {
     assert_eq!(bound["status"], "bound", "{bound}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn added_option_obeys_the_fields_subject_roles() {
+    let store = Store::new();
+    let field = json!({
+        "name": "request decision", "definition": "The requester's decision.",
+        "value_type": "choice", "roles": ["requester"],
+        "values": [{"name": "yes", "definition": "The requester agrees."}]
+    });
+    let mut choice = line("Request decision", 1, "requester", "request decision");
+    choice["item_kind"] = json!("choice");
+    store
+        .load(form("ROLE-OPTION", 7, vec![field], vec![choice]))
+        .await;
+
+    let before = store.call("forms.export", json!({})).await;
+    let message = store
+        .refused(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-OPTION",
+                "item": {"label": "Reviewer's decision", "page": 1, "order": 2, "item_kind": "choice", "filled_by": "reviewer", "about": "reviewer"},
+                "value": {"field": "request decision", "value": "yes"}
+            }),
+        )
+        .await;
+    assert!(message.contains("field_role_refused"), "{message}");
+    assert_eq!(store.call("forms.export", json!({})).await, before);
+
+    store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-OPTION",
+                "item": {"label": "Requester's agreement", "page": 1, "order": 3, "item_kind": "choice", "filled_by": "requester", "about": "requester"},
+                "value": {"field": "request decision", "value": "yes"}
+            }),
+        )
+        .await;
+    let view = store
+        .call("forms.neighbourhood", json!({"node": "ROLE-OPTION"}))
+        .await;
+    assert!(
+        view["outline"]
+            .as_array()
+            .expect("outline")
+            .iter()
+            .any(|entry| { entry["label"] == "Requester's agreement" && entry["value"] == "yes" }),
+        "{view}"
+    );
+}
+
 /// A line about no subject holds no role, so it cannot bind a field declared
 /// for roles: on a form that declares no subjects, `forms.load`,
 /// `forms.add_item` with `same_as` and `forms.same` refuse it, while the same

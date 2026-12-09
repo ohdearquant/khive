@@ -88,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **`forms.add_item` can bind an option to a choice value.** Pass `value: {field, value}`
+  naming a field on the form and one of its values. Unknown fields or values, and values of
+  another field, are refused without writing. The item view and export retain the binding;
+  omitting `value` keeps the existing behavior (#7586).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.

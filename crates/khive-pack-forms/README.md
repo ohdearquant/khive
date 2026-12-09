@@ -28,6 +28,14 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 
 ## Types and edges
 
+To add an option for an existing choice, pass `value: {field, value}` to `forms.add_item`,
+with the field name and the name of one of its values. The field must be bound to an item
+on that form revision, and the value must belong to that field. An unknown field or value, or a
+value belonging to another field, refuses the request without writing. Pass `value` on its own,
+without `field` or `same_as`. The item view and export carry the binding as they do for a loaded option.
+Omitting `value` preserves the existing behavior. A non-choice item bound to a value is kept
+with a warning, as in `forms.load`.
+
 When `forms.add_item` receives `field`, the reply and item detail keep the complete validated
 proposal as `proposed_field`: name, definition, value type, aliases, choice values and their
 definitions, exclusive (default false), and comparison when supplied. Empty lists are kept as
@@ -74,7 +82,7 @@ A term may carry aliases (`{name, definition?, aliases?}`). A name or an alias r
 
 On a form that declares subjects, each item that asks for a field says which subject it is `about` and which subject writes it (`filled_by`); `forms.load` refuses an item that names an undeclared subject. An item may also carry a `state` (a former and a new value of one field), its own `repeats`, a `necessity` (`required`, the default on such a form, `optional`, `one_of` a named `group`, or `at_least_one_row`), and `selects`, the subjects its value may name. A printed rule may enable a subject as well as a section or an item.
 
-A field may be declared for roles (`roles: [role]` on a field of `forms.load`, each a loaded role). A line that binds such a field must be about a subject holding one of those roles: a line about a subject with another role, or about no subject, is refused as `field_role_refused`, naming the line, the field and the role, by `forms.load` and by `forms.add_item` with `same_as` and `forms.same`. A field with no roles binds a line about any subject. A reused field keeps the roles it was loaded with and refuses a document that gives it others, and only `forms.load` takes `roles`. `forms.split` leaves the field it splits declared for its roles; the field it creates for the moved line is declared for no role.
+A field may be declared for roles (`roles: [role]` on a field of `forms.load`, each a loaded role). A line that binds such a field must be about a subject holding one of those roles: a line about a subject with another role, or about no subject, is refused as `field_role_refused`, naming the line, the field and the role, by `forms.load`, by `forms.add_item` with `same_as` or `value`, and by `forms.same`. A field with no roles binds a line about any subject. A reused field keeps the roles it was loaded with and refuses a document that gives it others, and only `forms.load` takes `roles`. `forms.split` leaves the field it splits declared for its roles; the field it creates for the moved line is declared for no role.
 
 An item may say which subject already holds its value apart from the one who writes it (`known_to`): a declared subject, or `{"relation": ...}` for the subject its own subject names under that relation, so a line about an account held at a receiving party is known to that party. A form may declare the purposes it serves (`purposes`), each a term from the `purposes` list; the purpose term lists its forms in `forms.neighbourhood`.
 

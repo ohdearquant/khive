@@ -1803,6 +1803,198 @@ fn payment_form() -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn added_option_keeps_its_value_in_the_view_and_export() {
+    let store = Store::new();
+    store
+        .call("forms.load", json!({"document": payment_form()}))
+        .await;
+    let added = store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": "PAY-1",
+                "item": {"label": "By card", "page": 1, "order": 4, "item_kind": "choice", "filled_by": "customer"},
+                "value": {"field": "Payment Method", "value": "CARD"}
+            }),
+        )
+        .await;
+    let no_value = store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": "PAY-1",
+                "item": {"label": "Payment choice", "page": 1, "order": 5, "item_kind": "choice", "filled_by": "customer"},
+                "same_as": "payment method"
+            }),
+        )
+        .await;
+    assert_eq!(no_value["status"], "same", "{no_value}");
+
+    let view = store
+        .call("forms.neighbourhood", json!({"node": "PAY-1"}))
+        .await;
+    let outline = view["outline"].as_array().expect("outline");
+    let option = outline
+        .iter()
+        .find(|entry| entry["id"] == added["item"]["id"])
+        .expect("added option");
+    assert_eq!(option["value"], "card", "{view}");
+    let field_item = outline
+        .iter()
+        .find(|entry| entry["id"] == no_value["item"]["id"])
+        .expect("added field item");
+    assert_eq!(field_item["field"], "payment method", "{view}");
+    assert!(field_item.get("value").is_none(), "{view}");
+
+    let export = store.call("forms.export", json!({})).await;
+    let key = export["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|node| node["type"] == "form_item" && node["name"] == "By card")
+        .expect("added item")["key"]
+        .clone();
+    assert!(
+        export["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .any(|edge| {
+                edge["source"] == key
+                    && edge["relation"] == "variant_of"
+                    && edge["target"] == "field:payment method/value:card"
+            }),
+        "{export}"
+    );
+    let restored = Store::new();
+    restored
+        .call("forms.replay", json!({"document": export}))
+        .await;
+    let restored_view = restored
+        .call("forms.neighbourhood", json!({"node": "PAY-1"}))
+        .await;
+    assert!(
+        restored_view["outline"]
+            .as_array()
+            .expect("outline")
+            .iter()
+            .any(|entry| { entry["label"] == "By card" && entry["value"] == "card" }),
+        "{restored_view}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_option_refuses_values_outside_its_field_and_fields_outside_its_form() {
+    let store = Store::new();
+    store
+        .call("forms.load", json!({"document": payment_form()}))
+        .await;
+    store
+        .call("forms.load", json!({"document": form_b()}))
+        .await;
+    let before = store.call("forms.export", json!({})).await;
+    for binding in [
+        json!({"field": "payment method", "value": "unknown"}),
+        json!({"field": "payment method", "value": "some assets"}),
+        json!({"field": "transfer", "value": "some assets"}),
+    ] {
+        store
+            .refused(
+                "forms.add_item",
+                json!({
+                    "form": "PAY-1",
+                    "item": {"label": "Invalid option", "page": 1, "order": 4, "item_kind": "choice", "filled_by": "customer"},
+                    "value": binding
+                }),
+            )
+            .await;
+        assert_eq!(store.call("forms.export", json!({})).await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_option_finds_a_field_represented_only_by_another_option() {
+    let mut document = payment_form();
+    document["items"] = json!([document["items"][1].clone()]);
+    let store = Store::new();
+    store
+        .call("forms.load", json!({"document": document.clone()}))
+        .await;
+    let added = store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": "PAY-1",
+                "item": {"label": "By card", "page": 1, "order": 4, "item_kind": "text", "filled_by": "customer"},
+                "value": {"field": "payment method", "value": "card"}
+            }),
+        )
+        .await;
+    assert_eq!(added["status"], "bound", "{added}");
+    let view = store
+        .call("forms.neighbourhood", json!({"node": "PAY-1"}))
+        .await;
+    assert!(
+        view["outline"]
+            .as_array()
+            .expect("outline")
+            .iter()
+            .any(|entry| { entry["label"] == "By card" && entry["value"] == "card" }),
+        "{view}"
+    );
+
+    let mut loaded_item = item("By card", 1, 4, "text", "payment method");
+    loaded_item["value"] = json!("card");
+    document["items"]
+        .as_array_mut()
+        .expect("items")
+        .push(loaded_item);
+    let other = Store::new();
+    let loaded = other
+        .call("forms.load", json!({"document": document}))
+        .await;
+    let warning = "item \"By card\" has kind \"text\" but binds a choice value of field \"payment method\" with value_type \"choice\"";
+    assert!(
+        added["warnings"]
+            .as_array()
+            .expect("warnings")
+            .contains(&json!(warning)),
+        "{added}"
+    );
+    assert!(
+        loaded["warnings"]
+            .as_array()
+            .expect("warnings")
+            .contains(&json!(warning)),
+        "{loaded}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_option_refuses_conflicting_binding_arguments_without_writing() {
+    let store = Store::new();
+    store
+        .call("forms.load", json!({"document": payment_form()}))
+        .await;
+    let before = store.call("forms.export", json!({})).await;
+    for extra in [
+        json!({"field": {"name": "payment method", "definition": "How the payment is made.", "value_type": "choice"}}),
+        json!({"same_as": "payment method"}),
+    ] {
+        let mut args = json!({
+            "form": "PAY-1",
+            "item": {"label": "Invalid option", "page": 1, "order": 4, "item_kind": "choice", "filled_by": "customer"},
+            "value": {"field": "payment method", "value": "card"}
+        });
+        args.as_object_mut()
+            .expect("arguments")
+            .extend(extra.as_object().expect("extra arguments").clone());
+        store.refused("forms.add_item", args).await;
+        assert_eq!(store.call("forms.export", json!({})).await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resolve_orders_every_hit_by_rank_and_names_the_wording_that_matched() {
     let store = Store::new();
     store
