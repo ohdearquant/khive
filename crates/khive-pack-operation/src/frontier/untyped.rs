@@ -159,11 +159,22 @@ fn value_items(
     let mut items = Vec::new();
     counts.rule += check.not_asked;
     for finding in &check.findings {
-        let printed: Vec<&Value> = match finding["kind"].as_str() {
+        let mut printed: Vec<&Value> = match finding["kind"].as_str() {
             Some("missing") => finding["lines"].as_array().into_iter().flatten().collect(),
             Some("line_without_field") => vec![&finding["line"]],
             _ => continue,
         };
+        // forms.check groups by answer slot; lines from interleaved slots can
+        // arrive out of print order even within one one_of group.
+        if finding["group"].is_string() {
+            printed.sort_by_key(|line| {
+                line["id"]
+                    .as_str()
+                    .and_then(|id| check.printed.get(id))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
         let ids: Vec<&str> = printed
             .iter()
             .filter_map(|line| line["id"].as_str())
@@ -853,6 +864,51 @@ mod tests {
             reply["items"][0]["alternatives"][1]["field"], "second",
             "{reply}"
         );
+    }
+
+    #[test]
+    fn value_group_uses_printed_order_not_answer_slot_order() {
+        let mut requiring = Requiring::default();
+        requiring.checks.push(FormCheck {
+            form:"f".into(), revision:"r".into(),
+            items:HashMap::from([
+                ("a".into(),json!({"field":"first", "label":"A"})),
+                ("b".into(),json!({"field":"second", "label":"B"})),
+                ("c".into(),json!({"field":"first", "label":"C"})),
+            ]),
+            printed:HashMap::from([("a".into(),0), ("b".into(),1), ("c".into(),2)]),
+            findings:vec![json!({"kind":"missing", "necessity":"one_of", "group":"g", "lines":[{"id":"a", "label":"A"},{"id":"c", "label":"C"},{"id":"b", "label":"B"}]})],
+            ..FormCheck::default()
+        });
+        let reply = evaluate_untyped(&requiring, &[], GroupBy::Supplier).unwrap();
+        let labels: Vec<&str> = reply["items"][0]["alternatives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|alt| alt["line"]["item"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["A", "B", "C"], "{reply}");
+    }
+
+    #[test]
+    fn all_waiting_value_group_uses_first_printed_reason() {
+        let mut requiring = Requiring::default();
+        requiring.checks.push(FormCheck {
+            form:"f".into(), revision:"r".into(),
+            slots:vec![("one".into(),Some("one".into())), ("two".into(),None)],
+            items:HashMap::from([
+                ("a".into(),json!({"field":"first", "about":"one"})),
+                ("b".into(),json!({"field":"second", "about":"two"})),
+                ("c".into(),json!({"field":"first", "about":"two"})),
+            ]),
+            printed:HashMap::from([("a".into(),0), ("b".into(),1), ("c".into(),2)]),
+            findings:vec![json!({"kind":"missing", "necessity":"one_of", "group":"g", "lines":[{"id":"c"},{"id":"b"},{"id":"a"}]})],
+            ..FormCheck::default()
+        });
+        let reply = evaluate_untyped(&requiring, &[], GroupBy::Supplier).unwrap();
+        assert_eq!(reply["lines_waiting"]["slot_unbound"], 1, "{reply}");
+        assert_eq!(reply["lines_waiting"]["subject_unresolved"], 0, "{reply}");
+        assert!(reply["items"].as_array().unwrap().is_empty(), "{reply}");
     }
 
     #[test]
