@@ -191,7 +191,7 @@ fn trace_of(records: &[TraceRecord], needs: &[(&str, &[&str])], voided: Voided) 
         })
         .collect();
     let read = read("op", records, None, voided).expect("read");
-    let (before, _) = before(&read.elements, &needs).expect("order");
+    let (before, _, _) = before(&read.elements, &needs).expect("order");
     let key = key(voided, &pairs(&read.elements, &before)).expect("key");
     (read, key)
 }
@@ -236,12 +236,12 @@ fn order_is_transitive_and_direct_names_the_nearest() {
         ("t2".to_owned(), BTreeSet::from(["t1".to_owned()])),
     ]);
     let chain = read("op", &records, None, Voided::Keep).expect("read");
-    let (all, _) = before(&chain.elements, &needs).expect("order");
+    let (all, _, rows) = before(&chain.elements, &needs).expect("order");
     assert_eq!(
         all,
         [BTreeSet::new(), BTreeSet::from([0]), BTreeSet::from([0, 1])]
     );
-    assert_eq!(direct(&all), [vec![], vec![0], vec![1]]);
+    assert_eq!(direct(&rows), [vec![], vec![0], vec![1]]);
     // With no t1 element between them, two t2 elements are unordered.
     let alone = [
         record(1, 10, 100, "a", None, document("t2", None)),
@@ -320,7 +320,7 @@ fn dense_order_closure_contains_every_earlier_element() {
         needs.insert(format!("type-{later}"), needed);
     }
     let expected: Vec<BTreeSet<usize>> = (0..N).map(|later| (0..later).collect()).collect();
-    let (all, merges) = before(&elements, &needs).expect("order");
+    let (all, merges, _) = before(&elements, &needs).expect("order");
     assert_eq!(all, expected);
     assert_eq!(merges, N * (N - 1) / 2);
 }
@@ -345,14 +345,14 @@ fn order_closure_follows_a_long_chain() {
             )
         })
         .collect();
-    let (all, merges) = before(&elements, &needs).expect("order");
+    let (all, merges, rows) = before(&elements, &needs).expect("order");
     let expected: Vec<BTreeSet<usize>> = (0..N).map(|later| (0..later).collect()).collect();
     assert_eq!(all, expected);
     assert_eq!(merges, N - 1);
     let expected_direct: Vec<Vec<usize>> = (0..N)
         .map(|later| later.checked_sub(1).into_iter().collect())
         .collect();
-    assert_eq!(direct(&all), expected_direct);
+    assert_eq!(direct(&rows), expected_direct);
 }
 
 #[test]
@@ -372,7 +372,7 @@ fn order_closure_follows_both_sides_of_a_diamond() {
         ),
     ]);
     let read = read("op", &records, None, Voided::Keep).expect("read");
-    let (all, merges) = before(&read.elements, &needs).expect("order");
+    let (all, merges, rows) = before(&read.elements, &needs).expect("order");
     assert_eq!(
         all,
         [
@@ -383,7 +383,7 @@ fn order_closure_follows_both_sides_of_a_diamond() {
         ]
     );
     assert_eq!(merges, 4);
-    assert_eq!(direct(&all), [vec![], vec![0], vec![0], vec![1, 2]]);
+    assert_eq!(direct(&rows), [vec![], vec![0], vec![0], vec![1, 2]]);
 }
 
 #[test]
@@ -405,7 +405,7 @@ fn trace_element_limit_accepts_the_bound_and_refuses_one_more() {
         .contains(&(MAX_TRACE_ELEMENTS + 1).to_string()));
     assert!(refusal.message.contains(&MAX_TRACE_ELEMENTS.to_string()));
     elements.pop();
-    let (all, merges) = before(&elements, &needs).expect("at the limit");
+    let (all, merges, _) = before(&elements, &needs).expect("at the limit");
     assert_eq!(all.len(), MAX_TRACE_ELEMENTS);
     assert!(all.iter().all(BTreeSet::is_empty));
     assert_eq!(merges, 0);
@@ -469,6 +469,78 @@ fn sent_back(key: &str) -> Value {
 
 fn act_on(document: &str) -> Value {
     json!({"kind": "act", "placed": {"act_type": "file", "role": "clerk"}, "document": document})
+}
+
+#[test]
+fn element_bound_counts_named_and_sent_back_records_in_each_mode() {
+    let mut records: Vec<TraceRecord> = (0..MAX_TRACE_ELEMENTS - 1)
+        .map(|index| {
+            record(
+                index as i64 + 1,
+                10,
+                100,
+                &format!("a{index}"),
+                None,
+                act_by("file", "s"),
+            )
+        })
+        .collect();
+    records.push(record(1024, 20, 200, "d", None, document("w2", None)));
+    records.push(record(1025, 30, 300, "x", None, act_on("d")));
+    records.push(record(1026, 40, 400, "o1", None, sent_back("x")));
+
+    // The act names the document under keep; under drop the document gives the element.
+    for voided in [Voided::Keep, Voided::Drop] {
+        assert_eq!(
+            read("op", &records, None, voided)
+                .expect("at the bound")
+                .elements
+                .len(),
+            MAX_TRACE_ELEMENTS
+        );
+    }
+
+    records.push(record(1027, 50, 500, "e", None, document("w2", None)));
+    records.push(record(1028, 60, 600, "o2", None, sent_back("e")));
+    let refusal = read("op", &records, None, Voided::Keep).expect_err("over the bound");
+    assert_eq!(refusal.code, "trace_too_many_elements");
+    assert!(refusal.message.contains("1025"));
+    assert_eq!(
+        read("op", &records, None, Voided::Drop)
+            .expect("at the bound")
+            .elements
+            .len(),
+        MAX_TRACE_ELEMENTS
+    );
+
+    records.push(record(1029, 70, 700, "o3", None, sent_back("d")));
+    assert_eq!(
+        read("op", &records, None, Voided::Drop)
+            .expect("below the bound")
+            .elements
+            .len(),
+        MAX_TRACE_ELEMENTS - 1
+    );
+}
+
+#[test]
+fn element_bound_is_checked_before_resolving_element_roles() {
+    let mut records = vec![
+        record(1, 1, 1, "b1", None, binding("s", "a", "applicant")),
+        record(2, 2, 2, "b2", None, binding("s", "b", "preparer")),
+    ];
+    records.extend((0..=MAX_TRACE_ELEMENTS).map(|index| {
+        record(
+            index as i64 + 3,
+            3,
+            3,
+            &format!("a{index}"),
+            None,
+            act_by("file", "s"),
+        )
+    }));
+    let refusal = read("op", &records, None, Voided::Keep).expect_err("over the bound");
+    assert_eq!(refusal.code, "trace_too_many_elements");
 }
 
 #[test]
@@ -552,10 +624,31 @@ fn direct_leaves_out_every_element_before_an_earlier_one() {
         BTreeSet::from([0, 1, 2]),
         BTreeSet::from([0, 1, 2, 3]),
     ];
+    let rows: Vec<Vec<u64>> = before
+        .iter()
+        .map(|set| vec![set.iter().fold(0u64, |word, &index| word | (1u64 << index))])
+        .collect();
     assert_eq!(
-        direct(&before),
+        direct(&rows),
         [vec![], vec![0], vec![0], vec![1, 2], vec![3]]
     );
+}
+
+#[test]
+fn direct_finds_each_link_of_a_chain_at_the_element_limit() {
+    let rows: Vec<Vec<u64>> = (0..MAX_TRACE_ELEMENTS)
+        .map(|later| {
+            let mut row = vec![0u64; MAX_TRACE_ELEMENTS.div_ceil(64)];
+            for earlier in 0..later {
+                row[earlier / 64] |= 1u64 << (earlier % 64);
+            }
+            row
+        })
+        .collect();
+    let expected: Vec<Vec<usize>> = (0..MAX_TRACE_ELEMENTS)
+        .map(|later| later.checked_sub(1).into_iter().collect())
+        .collect();
+    assert_eq!(direct(&rows), expected);
 }
 
 /// A step of a typed operation: its name, its step type's act, the slot it is done by and its

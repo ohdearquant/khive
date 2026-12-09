@@ -60,7 +60,7 @@ fn traced(records: Vec<TraceRecord>, needs: &[(&str, &str)]) -> Op {
             .insert((*earlier).to_owned());
     }
     let read = trace::read("op", &records, None, Voided::Keep).expect("read");
-    let (before, _) = trace::before(&read.elements, &needed).unwrap();
+    let (before, _, _) = trace::before(&read.elements, &needed).unwrap();
     let pairs = trace::pairs(&read.elements, &before);
     Op {
         records,
