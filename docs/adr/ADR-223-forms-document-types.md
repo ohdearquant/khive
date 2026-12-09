@@ -632,6 +632,7 @@ and `revision` used to identify its loaded revision. A `forms.load` document may
 whitespace and empty strings. An omitted or null member is absent; a non-string value is refused.
 
 The properties belong to the form revision and appear in its views when present. Export keeps
-them as form properties and replay restores them unchanged. These optional properties alone do
-not change the export format from `khive.forms/1`. A revision loaded without them reads as before;
-the existing rule for loading an already loaded revision is unchanged.
+them as form properties and replay restores them unchanged. Replay refuses a non-null, non-text
+value for either property. These optional properties alone do not change the export format from
+`khive.forms/1`. A revision loaded without them reads as before; the existing rule for loading an
+already loaded revision is unchanged.
