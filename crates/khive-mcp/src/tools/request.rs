@@ -55,12 +55,16 @@ pub struct RequestParams {
     /// When set, the full results are written as JSONL to this path and the
     /// caller receives a self-describing manifest instead of the raw results:
     /// `{path, rows, per_column_null_counts, schema_fingerprint, checksum,
-    /// summary, failures?}`. Each failure retains its `error` payload and
+    /// summary, failures?, served_by}`. Each failure retains its `error` payload and
     /// optional stable refusal `reason`.
     ///
-    /// The manifest lets agents detect bulk-export corruption (e.g. 10 000 null
-    /// rows) in one call rather than after a downstream judgment fleet has graded
-    /// blind. Parent directories are created if absent.
+    /// `served_by` is `daemon` when the daemon executes the operations and
+    /// `local` when they execute in the bridge. The bridge writes the file.
+    /// Strict daemon mode refuses an unavailable daemon instead of dispatching
+    /// locally. Daemon replies are limited to 8 MiB; a response that exceeds
+    /// the limit fails after execution and no result file is published.
+    /// The daemon protocol requires matching bridge and daemon versions.
+    /// Parent directories are created if absent.
     ///
     /// The resolved destination MUST stay within the allowed export root
     /// (default `~/.khive/exports`, overridable via `KHIVE_SAVE_TO_ROOT`).
@@ -71,7 +75,7 @@ pub struct RequestParams {
     /// When omitted, results are returned inline (default behaviour).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "File path to sink results as JSONL (returns manifest, not raw results)"
+        description = "Save JSONL under KHIVE_SAVE_TO_ROOT and return a manifest with served_by (daemon or local). Daemon replies are limited to 8 MiB and may fail after execution."
     )]
     pub save_to: Option<String>,
 

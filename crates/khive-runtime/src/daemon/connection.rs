@@ -462,6 +462,7 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
                                     frame.format_per_op,
                                     frame.from_wire,
                                     Some(identity),
+                                    frame.save_response,
                                 ),
                             ),
                         ),

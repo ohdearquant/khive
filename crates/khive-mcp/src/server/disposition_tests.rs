@@ -1958,6 +1958,7 @@ impl khive_runtime::daemon::DaemonDispatch for A3CapturingDispatch {
         format_per_op: Option<Vec<Option<String>>>,
         from_wire: bool,
         identity: Option<khive_runtime::RequestIdentity>,
+        save_response: bool,
     ) -> Result<String, khive_runtime::daemon::DaemonDispatchError> {
         assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0, "no replay");
         let payload = self
@@ -1970,6 +1971,7 @@ impl khive_runtime::daemon::DaemonDispatch for A3CapturingDispatch {
                 format_per_op,
                 from_wire,
                 identity,
+                save_response,
             )
             .await?;
         assert!(self

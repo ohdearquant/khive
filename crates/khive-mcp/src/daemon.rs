@@ -6,7 +6,7 @@
 //! return `None` so the caller can dispatch locally. `KHIVE_DAEMON_STRICT=1`
 //! (#947) is the exception: it turns a recordable fallback into a
 //! caller-visible per-op error instead, via `fallback_or_reject`.
-//! `KHIVE_NO_DAEMON` and `crate::server`'s `save_to` bypass remain
+//! `KHIVE_NO_DAEMON` and local fallback remain
 //! intentional, unconditional local paths — neither is affected by strict
 //! mode, since nothing is ever recorded or falls back for them.
 //!

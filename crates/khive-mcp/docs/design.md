@@ -172,9 +172,9 @@ delivery and acknowledgement rules.
   error types. Ordinary fallback paths return `None` so the caller dispatches
   locally. Strict mode (#947; `KHIVE_DAEMON_STRICT=1`, or unset while a daemon
   socket or PID file is on disk, ADR-049 Amendment 14) turns a recordable
-  fallback into a caller-visible per-op error instead of completing it locally; `KHIVE_NO_DAEMON`
-  and the `request` tool's `save_to` bypass remain intentional local paths,
-  unaffected by strict mode.
+  fallback into a caller-visible per-op error instead of completing it locally;
+  `KHIVE_NO_DAEMON` remains an intentional local path. A `save_to` request uses
+  the same dispatch policy, and the bridge writes the response to the sink.
 - The daemon is bound to `~/.khive/khived.sock`. Namespace mismatches trigger
   local-dispatch fallback.
 - `warm_all` is called in a background task after the daemon socket is bound so

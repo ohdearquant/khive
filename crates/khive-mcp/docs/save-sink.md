@@ -22,6 +22,17 @@ defined in `crates/kkernel/docs/usage.md`. For `kkernel exec --strict
 manifest projection, canonical JSONL rows, and checksum all describe the same
 classified data.
 
+For an MCP request, the manifest's `served_by` is `daemon` when the daemon
+executed the operations and `local` when the bridge executed them. The bridge
+validates the destination before dispatch and writes the returned results.
+Daemon-bound requests use the normal forwarding and fallback policy: strict
+mode refuses an unavailable daemon rather than executing locally. A response
+exceeding the 8 MiB daemon frame limit fails after the operations have run;
+no partial file is published. A caller must account for possible effects before
+retrying. The command-line `--save-file` manifest has its existing shape.
+The bridge requires confirmation of a complete reply before publication. The
+daemon protocol is version 9; upgrade and restart the bridge and daemon together.
+
 For an atomic ops-file envelope, `write_envelope` also copies the complete
 top-level `atomic` object into the stdout manifest. This unit-level commit and
 retry contract cannot be reconstructed from independent JSONL rows. In

@@ -12,6 +12,9 @@ use super::{DAEMON_LEXICAL_TIMEOUT_MARKER, MAX_FRAME_BYTES};
 #[derive(Serialize, Deserialize, Default)]
 pub struct DaemonRequestFrame {
     pub ops: String,
+    /// Request an unabridged JSON envelope for a client-side file sink.
+    #[serde(default)]
+    pub save_response: bool,
     /// Parse and inspect the catalog without dispatch, identity, or storage access.
     #[serde(default)]
     pub plan: bool,

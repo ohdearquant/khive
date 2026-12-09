@@ -665,13 +665,7 @@ async fn forwarded_cancellation_returns_the_actual_partial_envelope() {
     assert_eq!(response["results"][1]["error"], "invalid endpoint pair");
 }
 
-/// The pre-admission cancellation check must run before the `save_to`
-/// bypass branch, not inside it: a cancelled request that happens to
-/// carry `save_to` must never fall through to local dispatch and start
-/// mutating work before cancellation is ever checked. `save_to` bypasses
-/// daemon forwarding either way (MCP-AUD-002), so the forward seam here
-/// exists only to prove it is never reached; the real assertion is that
-/// nothing was created.
+/// Cancellation before admission must prevent both forwarding and local dispatch.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
@@ -683,7 +677,7 @@ async fn cancelled_request_with_save_to_refuses_before_local_dispatch() {
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
     ) -> ForwardFuture {
-        panic!("save_to must bypass daemon forwarding regardless of cancellation");
+        panic!("a cancelled request must not be forwarded");
     }
 
     let dir = tempfile::tempdir().expect("forwarding fixture directory");
@@ -3200,10 +3194,40 @@ async fn invalid_save_to_refuses_before_create_on_wire_and_cli() {
     }
 
     clear_daemon_env();
+    std::env::set_var("KHIVE_NO_DAEMON", "1");
     let dir = tempfile::tempdir().expect("save_to fixture directory");
     std::env::set_var("KHIVE_SAVE_TO_ROOT", dir.path());
     let server = make_daemon_save_to_test_server(Some(dir.path().join("main.db")));
     let create = "create(kind=\"concept\", name=\"save-to-preflight\")";
+
+    #[cfg(unix)]
+    {
+        fn unreachable_forward(
+            _frame: khive_runtime::DaemonRequestFrame,
+            _config: Option<crate::args::DaemonConfigSelection>,
+            _db: Option<String>,
+            _packs: Option<Vec<String>>,
+            _replay_read_only: bool,
+        ) -> ForwardFuture {
+            panic!("an invalid destination must be refused before dispatch");
+        }
+
+        let outside = tempfile::tempdir().unwrap();
+        let destination = outside.path().join("missing").join("out.jsonl");
+        let error = server
+            .request_with_forward(
+                RequestParams {
+                    ops: create.to_string(),
+                    save_to: Some(destination.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                unreachable_forward,
+            )
+            .await
+            .expect_err("a destination outside the root must fail before forwarding");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(!destination.parent().unwrap().exists());
+    }
 
     let wire_error = server
         .request(
@@ -3275,6 +3299,7 @@ async fn invalid_save_to_refuses_before_create_on_wire_and_cli() {
     assert_eq!(stats["results"][0]["result"]["entities"], 1);
 
     std::env::remove_var("KHIVE_SAVE_TO_ROOT");
+    clear_daemon_env();
 }
 
 #[test]
@@ -6203,7 +6228,7 @@ async fn request_boundary_raw_control_bytes_reach_handler() {
     assert_eq!(results[0]["result"]["name"], json!("line1\nline2"));
 }
 
-// ── MCP-AUD-002 regression: save_to must bypass daemon forwarding ────────
+// ── Requests with saved results ─────────────────────────────────────────
 
 fn make_daemon_save_to_test_server(db_path: Option<std::path::PathBuf>) -> KhiveMcpServer {
     let config = RuntimeConfig {
@@ -6337,24 +6362,23 @@ async fn request_no_daemon_fallback_preserves_request_id_in_audit_event() {
     clear_daemon_env();
 }
 
-/// khive#948: the `save_to` bypass (MCP-AUD-002) also routes through
-/// `dispatch_request_wire`'s local dispatch — this proves the id
-/// survives that path too.
+/// A locally served request retains its request ID in the audit event.
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
-async fn request_save_to_bypass_preserves_request_id_in_audit_event() {
+async fn request_save_to_local_preserves_request_id_in_audit_event() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
     }
 
     clear_daemon_env();
+    std::env::set_var("KHIVE_NO_DAEMON", "1");
     let dir = tempfile::tempdir().expect("tempdir");
     std::env::set_var("KHIVE_SAVE_TO_ROOT", dir.path());
 
     let server = make_daemon_save_to_test_server(Some(dir.path().join("main.db")));
     let sink_path = dir.path().join("out.jsonl");
-    server
+    let response = server
         .request(
             Parameters(RequestParams {
                 ops: "stats(namespace=\"test\")".to_string(),
@@ -6366,6 +6390,8 @@ async fn request_save_to_bypass_preserves_request_id_in_audit_event() {
         )
         .await
         .expect("request() with save_to must succeed");
+    let manifest: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(manifest["served_by"], "local");
 
     let store = server
         .event_store()
@@ -6373,7 +6399,7 @@ async fn request_save_to_bypass_preserves_request_id_in_audit_event() {
     let matched = find_audit_event_with_request_id(&store, 9002).await;
     assert!(
         matched.is_some(),
-        "save_to local-dispatch bypass must stamp request_id onto the persisted \
+        "local dispatch must stamp request_id onto the persisted \
              audit event"
     );
 
@@ -6396,31 +6422,24 @@ async fn connect_when_daemon_ready(sock: &std::path::Path) {
     }
 }
 
-/// Regression for MCP-AUD-002 / #440: `request()` must NOT forward a
-/// `save_to`-bearing call to a warm daemon (whose wire frame has no
-/// `save_to` field and would silently return the inline result instead of
-/// writing the sink). With a real daemon reachable at `KHIVE_SOCKET`, a
-/// `save_to` request must still take the local path and return the
-/// manifest with the file actually written — proving the daemon was
-/// bypassed rather than silently dropping the sink.
+/// A reachable daemon serves the operations while the bridge writes the result.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
-async fn request_save_to_bypasses_daemon_forwarding_and_writes_manifest() {
+async fn request_save_to_forwards_to_daemon_and_writes_manifest() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
     }
 
     clear_daemon_env();
+    crate::daemon::reset_fallback_counters();
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("khived.sock");
     let pid = dir.path().join("khived.pid");
     std::env::set_var("KHIVE_SOCKET", &sock);
     std::env::set_var("KHIVE_PID", &pid);
     std::env::remove_var("KHIVE_NO_DAEMON");
-    // save_to destinations must resolve inside the allowed export root
-    // (crate::save_sink); scope it to this test's tempdir.
     std::env::set_var("KHIVE_SAVE_TO_ROOT", dir.path());
 
     let server = make_daemon_save_to_test_server(Some(dir.path().join("main.db")));
@@ -6435,11 +6454,11 @@ async fn request_save_to_bypasses_daemon_forwarding_and_writes_manifest() {
         .request(
             Parameters(RequestParams {
                 plan: None,
-                ops: "stats()".to_string(),
+                ops: "[stats(), stats()]".to_string(),
                 presentation: None,
                 presentation_per_op: None,
                 save_to: Some(sink_path.to_string_lossy().to_string()),
-                format: None,
+                format: Some("table".to_string()),
                 format_per_op: None,
                 request_id: None,
             }),
@@ -6454,19 +6473,160 @@ async fn request_save_to_bypasses_daemon_forwarding_and_writes_manifest() {
         manifest.get("rows").is_some() && manifest.get("path").is_some(),
         "response must be the save_to manifest, not an inline daemon result; got: {resp}"
     );
+    assert_eq!(manifest["served_by"], "daemon");
+    assert_eq!(manifest["rows"], 2);
+    assert_eq!(manifest["summary"]["succeeded"], 2);
+    assert_eq!(crate::daemon::fallback_total(), 0);
     assert!(
         sink_path.exists(),
         "save_to file must be written even when a daemon is reachable"
     );
     let contents = std::fs::read_to_string(&sink_path).expect("read sink file");
-    assert!(
-        !contents.trim().is_empty(),
-        "sink file must contain JSONL content"
-    );
+    let rows: Vec<Value> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row["tool"] == "stats" && row["ok"] == true));
 
     handle.abort();
     let _ = handle.await;
     clear_daemon_env();
+    std::env::remove_var("KHIVE_SAVE_TO_ROOT");
+}
+
+/// Saved results retain their full contents when they exceed the inline budget.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+#[serial_test::serial(config_ledger)]
+async fn request_save_to_preserves_large_daemon_results() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+
+    clear_daemon_env();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("khived.sock");
+    std::env::set_var("KHIVE_SOCKET", &sock);
+    std::env::set_var("KHIVE_PID", dir.path().join("khived.pid"));
+    std::env::set_var("KHIVE_SAVE_TO_ROOT", dir.path());
+    let server = large_result_test_server();
+    let daemon_server = server.clone();
+    let handle = tokio::spawn(async move {
+        let _ = khive_runtime::daemon::run_daemon(daemon_server).await;
+    });
+    connect_when_daemon_ready(&sock).await;
+
+    for (name, count, result_bytes) in [
+        ("single", 1, BATCH_RESPONSE_BUDGET_BYTES * 5 / 4),
+        ("batch", 2, BATCH_RESPONSE_BUDGET_BYTES * 3 / 4),
+    ] {
+        let op = format!("memory.large_result(bytes={result_bytes})");
+        let ops = if count == 1 {
+            op.clone()
+        } else {
+            format!("[{op}, {op}]")
+        };
+        let path = dir.path().join(format!("{name}.jsonl"));
+        let response = server
+            .request(
+                Parameters(RequestParams {
+                    ops,
+                    save_to: Some(path.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("save result from daemon");
+        let manifest: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(manifest["served_by"], "daemon");
+        assert_eq!(manifest["rows"], count);
+        assert_eq!(manifest["summary"]["succeeded"], count);
+        let contents = std::fs::read_to_string(path).unwrap();
+        let rows: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), count);
+        for row in rows {
+            assert_eq!(row["ok"], true);
+            assert_eq!(row["result"].as_str().unwrap().len(), result_bytes);
+        }
+    }
+
+    let path = dir.path().join("oversized.jsonl");
+    std::fs::write(&path, b"existing\n").unwrap();
+    let error = server
+        .request(
+            Parameters(RequestParams {
+                ops: format!(
+                    "memory.large_write(bytes={}) | memory.record_write(marker=\"after\")",
+                    khive_runtime::daemon::MAX_FRAME_BYTES
+                ),
+                save_to: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect_err("a response exceeding the daemon frame limit must fail");
+    let detail = error.data.expect("the operation outcomes are retained");
+    assert_eq!(detail["domain_disposition"], "unknown");
+    assert_eq!(detail["results"][0]["ok"], true);
+    assert_eq!(detail["results"][0]["result_omitted"], true);
+    assert_eq!(detail["results"][1]["result"]["marker"], "after");
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
+
+    handle.abort();
+    let _ = handle.await;
+    clear_daemon_env();
+    std::env::remove_var("KHIVE_SAVE_TO_ROOT");
+}
+
+/// A response without full-result support must not replace the destination.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+#[serial_test::serial(config_ledger)]
+async fn request_save_to_refuses_unmarked_daemon_response() {
+    fn old_response(
+        _frame: khive_runtime::DaemonRequestFrame,
+        _config: Option<crate::args::DaemonConfigSelection>,
+        _db: Option<String>,
+        _packs: Option<Vec<String>>,
+        _replay_read_only: bool,
+    ) -> ForwardFuture {
+        Box::pin(async {
+            Some(Ok(json!({
+                "results": [{"ok": true, "tool": "stats", "result": {"entities": 0}}],
+                "summary": {"total": 1, "succeeded": 1, "failed": 0, "aborted": 0}
+            })
+            .to_string()))
+        })
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("KHIVE_SAVE_TO_ROOT", dir.path());
+    let path = dir.path().join("existing.jsonl");
+    std::fs::write(&path, b"existing\n").unwrap();
+    let server = large_result_test_server();
+    let error = server
+        .request_with_forward(
+            RequestParams {
+                ops: "memory.large_result(bytes=1)".to_string(),
+                save_to: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            old_response,
+        )
+        .await
+        .expect_err("an unmarked response must be refused");
+    assert!(!error.message.is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), b"existing\n");
     std::env::remove_var("KHIVE_SAVE_TO_ROOT");
 }
 
@@ -6767,6 +6927,24 @@ async fn request_strict_fallback_lands_as_failed_op_envelope_not_rpc_error() {
         json!({ "total": 1, "succeeded": 0, "failed": 1, "aborted": 0 })
     );
 
+    std::env::set_var("KHIVE_SAVE_TO_ROOT", dir.path());
+    let sink_path = dir.path().join("strict.jsonl");
+    let save_response = server
+        .request(
+            Parameters(RequestParams {
+                ops: "comm.send(to=\"bob\", content=\"strict-save\")".to_string(),
+                save_to: Some(sink_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("strict refusal returns an operation envelope");
+    let saved: Value = serde_json::from_str(&save_response).unwrap();
+    assert_fallback_error(&saved["results"][0], "comm.send");
+    assert!(!sink_path.exists());
+    std::env::remove_var("KHIVE_SAVE_TO_ROOT");
+
     // ── parallel batch ─────────────────────────────────────────────────
     let batch_resp = server
         .request(
@@ -6854,6 +7032,7 @@ async fn request_strict_fallback_lands_as_failed_op_envelope_not_rpc_error() {
 
     crate::daemon::reset_fallback_counters();
     clear_daemon_env();
+    std::env::remove_var("KHIVE_DAEMON_STRICT");
 }
 
 // ── #1220: top-level `status` distinguishes a partially-failed batch ──────

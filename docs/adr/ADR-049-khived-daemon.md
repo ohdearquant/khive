@@ -1713,13 +1713,15 @@ legacy quarantine repair was skipped in forwarding clients, a client start took 
 and pulled the comm and main stores through the page cache; the repair skip removes the scan, not
 the opens, migrations and maps.
 
-A forwarding client serves a request itself in exactly these cases today
+A forwarding client served a request itself in these cases at the time of this amendment
 (`crates/khive-mcp/src/server/bridge.rs`, `request_with_forward`):
 
 - the request carries `save_to`, which the daemon frame cannot carry, so it is always local;
 - the main backend is in memory, so no daemon can own it;
 - forwarding returned no response and Amendment 2's policy admitted local dispatch: a `no_socket`
   outcome outside strict mode.
+
+Amendment 18 changes the `save_to` route to use ordinary forwarding and fallback.
 
 `bridge.diagnostics` (Amendment 12) and request planning read process memory and the pack verb
 catalog, not a store.
@@ -1822,7 +1824,7 @@ write is blocked by a held store lock.
   measured numbers are in Decision 1.
 - **Forward `save_to` requests and write the sink in the client.** Removes the most common local
   case, but changes the daemon frame; it is compatible with this amendment and left to its own
-  change.
+  change; Amendment 18 adopts it.
 
 ### Out of scope
 
@@ -2054,7 +2056,7 @@ conditional boot, not zero operating-system writes. Lease counts do not prove fi
 the acceptance checks observe database contents, paths and permissions separately. Do not weaken
 read-only snapshot, daemon-ownership or file-pinning guards to obtain a green count.
 
-Requests local by design (`save_to`, request planning and bridge diagnostics) retain their normal
+Requests local by design (request planning and bridge diagnostics) retain their normal
 routes on the read-validated runtime. A local request that writes acquires its ordinary lease and
 retains its audit obligations. A successful forward executes in the daemon and does not append a
 second client dispatch audit. These request effects are outside the boot-only no-write claim.
@@ -2205,8 +2207,8 @@ existing host validation queue; this Proposed text claims no native result.
    backend's notes sequence repair count both zero, a local `save_to` request carrying
    `list(kind="note", after=<the sequenced note's id>)` must run the repair on its notes
    acquisition, through the ordinary writer and its lease, before the sequence-cursor query reads,
-   and the saved result must contain the unsequenced note. `save_to` keeps the request local under
-   the preserved forwarding policy, and the `after` argument selects the cursor read. The same
+   and the saved result must contain the unsequenced note. Arrange an admitted local fallback
+   under the forwarding policy in Amendment 18; the `after` argument selects the cursor read. The same
    request after ordinary boot is the control. Marking the repair as already run during
    conditional construction alone must make this witness fail.
 
@@ -2488,7 +2490,7 @@ fails on the code at the inspected revision unless stated otherwise.
   time and writer waits of their boots are recorded. This is a measurement, not a test that fails today.
 
 Compatibility controls, which need not fail today: with no declaration, forwarding, strictness configuration,
-permitted no-socket fallback, local `save_to` manifests, in-memory operation, configuration identity, catalog
+permitted no-socket fallback, `save_to` manifests, in-memory operation, configuration identity, catalog
 filtering and protocol-mismatch loop breaking are unchanged. A deterministic two-frame pipelining probe runs against
 the base and the candidate; any loss on the base is recorded, and a loss only on the candidate blocks the change.
 
@@ -2624,3 +2626,32 @@ calling that verb. Help for an admitted verb keeps its existing description.
 - Retain the existing CLI refusal text and copied-store witness in
   `zero_declared_backends_reads_explicit_existing_file_without_changing_store_tree`.
   Check startup flag and file-setting precedence and the non-stdio refusal.
+
+## Amendment 18 (2026-12-09): save forwarded results
+
+**Status**: Accepted. Addresses #7606.
+
+An MCP `request` carrying `save_to` follows the same forwarding and fallback
+policy as a request without it. The bridge validates and reserves the
+destination before dispatch, forwards the operations when a daemon is
+available, and writes the resulting JSONL itself. The daemon does not receive
+the destination path. A strict-mode refusal does not publish a file; a
+permitted local fallback executes and saves locally.
+
+The MCP manifest adds `served_by`, with `daemon` or `local` naming the process
+that executed the operations. Destination policy remains unchanged: relative
+paths resolve under `KHIVE_SAVE_TO_ROOT` (default `~/.khive/exports`), and
+absolute paths must resolve within it. Traversal and a symlinked destination are
+refused before operations run. This amendment does not change the unrestricted
+operator `kkernel exec --save-file` destination policy.
+
+The daemon response has an 8 MiB frame limit. If the serialized response exceeds
+it, the call fails after execution and the bridge does not publish a partial
+file. Operations may already have had effects, so callers must account for
+their individual retry contracts. This amendment changes the `save_to` route
+described in Amendment 14 and the local-request assumptions in Amendments 15
+and 16; their other decisions remain unchanged.
+
+The bridge requires confirmation of a complete reply before publication. The
+daemon protocol advances to version 9, with version mismatch handled by the
+existing refusal and recovery rules. Upgrade and restart both sides together.

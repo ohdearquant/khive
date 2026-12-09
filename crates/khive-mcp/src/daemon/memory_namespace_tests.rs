@@ -24,7 +24,7 @@ async fn request(
     ops: String,
 ) -> Vec<Value> {
     let frame = DaemonRequestFrame {
-        ops,
+            ops,
         presentation: Some("verbose".into()),
         namespace: "local".into(),
         actor_id: actor.map(str::to_owned),

@@ -48,6 +48,7 @@ impl KhiveMcpServer {
     #[cfg(unix)]
     pub(crate) fn wire_daemon_frame(&self, p: &RequestParams) -> khive_runtime::DaemonRequestFrame {
         khive_runtime::DaemonRequestFrame {
+            save_response: p.save_to.is_some(),
             plan: false,
             ops: p.ops.clone(),
             presentation: p.presentation.clone(),
@@ -278,7 +279,7 @@ impl KhiveMcpServer {
     /// visibility does not imply that the response travels through the daemon.
     ///
     /// khive#948: when `identity` is `None` (every local-dispatch call —
-    /// `KHIVE_NO_DAEMON`/soft daemon-fallback and the `save_to` bypass both
+    /// `KHIVE_NO_DAEMON` and soft daemon fallback
     /// route here via `dispatch_request_wire`) and the caller supplied a
     /// `request_id`, a `RequestIdentity` is synthesized so the audit row
     /// stamped by this dispatch is still correlatable. The synthesized
@@ -380,6 +381,7 @@ impl KhiveMcpServer {
             read_deadline_per_op: _,
         } = policy;
         let save_to = p.save_to.clone();
+        let daemon_save = origin == DispatchOrigin::DaemonSave;
         let identity = identity.or_else(|| self.local_request_identity(p.request_id));
 
         // Parse presentation strings → PresentationMode.
@@ -448,16 +450,16 @@ impl KhiveMcpServer {
                 presentation,
                 presentation_per_op.clone(),
                 RunParsedContext {
-                    enforce_response_budget: save_to.is_none(),
+                    enforce_response_budget: save_to.is_none() && !daemon_save,
                     max_batch_concurrency,
                     from_wire,
                     identity: identity.as_ref(),
-                    batch_format: if save_to.is_some() {
+                    batch_format: if save_to.is_some() || daemon_save {
                         OutputFormat::Json
                     } else {
                         batch_format
                     },
-                    format_per_op: if save_to.is_some() {
+                    format_per_op: if save_to.is_some() || daemon_save {
                         None
                     } else {
                         format_per_op.as_deref()
@@ -474,16 +476,31 @@ impl KhiveMcpServer {
         }
 
         if let Some(sink) = save_sink {
-            let manifest = sink
+            let mut manifest = sink
                 .write_envelope(&result)
                 .map_err(|error| save_to_write_error(format!("save_to: {error}"), &result))?;
+            if from_wire {
+                manifest["served_by"] = serde_json::json!("local");
+            }
             // Manifests are always compact JSON regardless of format (lossless metadata).
             return serde_json::to_string(&manifest)
                 .map_err(|e| request_internal_error(format!("serialize manifest: {e}")));
         }
 
-        if origin == DispatchOrigin::Daemon {
+        if origin == DispatchOrigin::Daemon || daemon_save {
             mark_daemon_lexical_timeout(&mut result);
+        }
+        if daemon_save {
+            result["__khive_save_response"] = serde_json::json!(true);
+            let payload = serde_json::to_string(&result)
+                .map_err(|e| request_internal_error(format!("serialize response: {e}")))?;
+            if !super::rendering::rendered_response_fits_daemon_frame(&payload, &self.config_id) {
+                return Err(save_to_write_error(
+                    "save_to: response exceeds the daemon frame limit".into(),
+                    &result,
+                ));
+            }
+            return Ok(payload);
         }
 
         // Apply per-op format rendering (ADR-078 §8.4 and §9).

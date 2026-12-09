@@ -20,6 +20,7 @@ pub(crate) async fn ensure_stdio_pack_compatibility(
         return Ok(());
     }
     let probe = DaemonRequestFrame {
+        save_response: false,
         owned_namespaces: Vec::new(),
         plan: false,
         ops: String::new(),
