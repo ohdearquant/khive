@@ -2036,7 +2036,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          for feature in pack-agent pack-telemetry pack-web pack-formal pack-moodboard; do
+          for feature in pack-gtd pack-memory pack-brain pack-comm pack-schedule pack-code pack-knowledge pack-session pack-tool pack-exec pack-git pack-blob pack-workspace pack-charter pack-forms pack-operation pack-projects pack-agent pack-telemetry pack-web pack-formal pack-moodboard; do
             started=$SECONDS
             if cargo check -p kkernel --no-default-features --features "$feature" --locked; then
               result=passed

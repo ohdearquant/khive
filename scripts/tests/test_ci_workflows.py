@@ -2372,10 +2372,8 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
                 "cargo", "test", "-p", "kkernel", "-p", "khive-mcp",
                 "--no-default-features", "--lib", "--locked",
             ],
-            "Run the pack composition tests without the optional packs": [
+            "Run all available kkernel tests without the optional packs": [
                 "cargo", "test", "-p", "kkernel", "--no-default-features", "--locked",
-                "--test", "optional_pack_features", "--test", "gate_operation_census",
-                "--test", "descriptions_are_written_for_callers",
             ],
         }
         for name, argv in expected.items():
