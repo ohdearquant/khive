@@ -4831,7 +4831,7 @@ Nothing. The gate classifies both as reads.
 
 ## Amendment 25 (2026-12-08): who holds an approving role
 
-**Status**: Proposed 2026-12-08. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
 
 Serves #7237 point 11:
 
@@ -4948,7 +4948,7 @@ Tests:
 
 ## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
 
-**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
 
 An `operation.approve` that finds a version already published from its proposal must pass the
 checks in A21.3 and A25.2 before it may return the published version, derive the working graph
