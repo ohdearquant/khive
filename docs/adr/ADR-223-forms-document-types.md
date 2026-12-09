@@ -622,7 +622,6 @@ Acceptance:
    the replay or ends refused as a lost write, with the namespace equal to the document after the
    one that finishes.
 
-
 ## Amendment 7 (2026-12-09): the words printed at an item
 
 An item may carry an optional `description` containing the exact text the form prints at it.
