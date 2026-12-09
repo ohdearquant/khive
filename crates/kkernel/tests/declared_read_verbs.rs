@@ -47,6 +47,7 @@ use khive_pack_workspace::WorkspacePack as _;
 /// ADR-007 arms run for it.
 const DECLARED: &[&str] = &[
     "operation.approve",
+    "operation.conform",
     "operation.contract",
     "operation.import_records",
     "operation.open",

@@ -48,13 +48,13 @@ fn exact_work_bound_and_arithmetic_overflow_refuse_without_partial_measure() {
 fn real_prefixes_cross_the_bound_and_definition_complexity_counts() {
     let mut definition = definition();
     // Weight 2: two complete reads plus each act's strict prefix.
-    assert!(check_work(&definition, &acts(998)).is_ok());
-    assert!(check_work(&definition, &acts(999)).is_err());
+    assert!(check_work(&definition, &acts(998), false).is_ok());
+    assert!(check_work(&definition, &acts(999), false).is_err());
     // Adding a step raises the actual replay work even with the same history.
     let mut other = definition.steps[0].clone();
     other.name = "another".into();
     definition.steps.push(other);
-    assert!(check_work(&definition, &acts(998)).is_err());
+    assert!(check_work(&definition, &acts(998), false).is_err());
 }
 
 #[test]
@@ -80,10 +80,16 @@ fn variant_selection_charges_its_additional_common_history_prefix_pass() {
     .definition;
     // Weight 4: (2*n + 2*(0 + ... + n-1))*4 is 998000 at n=499,
     // and 1002000 at n=500. Neither path evaluates or truncates a partial history.
-    assert!(check_work(&definition, &acts(499)).is_ok());
-    assert!(check_work(&definition, &acts(500))
+    assert!(check_work(&definition, &acts(499), false).is_ok());
+    assert!(check_work(&definition, &acts(500), false)
+        .unwrap_err()
+        .contains("work limit exceeded"));
+    // Recorded placement adds a third prefix pass for each act.
+    assert!(check_work(&definition, &acts(408), true).is_ok());
+    assert!(check_work(&definition, &acts(409), true)
         .unwrap_err()
         .contains("work limit exceeded"));
     definition.variants.clear();
-    assert!(check_work(&definition, &acts(500)).is_ok());
+    assert!(check_work(&definition, &acts(500), false).is_ok());
+    assert!(check_work(&definition, &acts(500), true).is_ok());
 }

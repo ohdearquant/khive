@@ -109,6 +109,15 @@ One more read handler followed:
   is looked up and `proposal` chooses the candidate in place of a published version. It writes
   nothing; `operation.approve`, a write, is the handler that records approvals.
 
+One more read handler followed:
+
+- `operation.conform` (`operation`, `type`, `version`, `type_namespace`, `proposal`):
+  `pack_conform.rs::conform` reads one operation's records through the SQL reader and the version it
+  is read against: the one the operation pins, a published version as `operation.contract` reads it,
+  or the candidate of a version 1 proposal from the kg change set. `type`, `version` and
+  `type_namespace` name a published version and `proposal` names a candidate in its place. It writes
+  nothing.
+
 ## Validation
 
 Run the existing census target both with default features and with the linked
