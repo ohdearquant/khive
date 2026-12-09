@@ -157,6 +157,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `word_list.words[0].means: unknown variant`, and a term that does not parse names its path
   inside the term. The `document` help ends with one small complete example document (#7568).
 
+### Fixed
+
+- `operation.approve` checks the proposer, the newest approver list and the allowed role before
+  recovering a published proposal. A refused call leaves the working graph and proposal unchanged.
+
 ## [0.27.0] - 2026-12-07
 
 ### Upgrade notes

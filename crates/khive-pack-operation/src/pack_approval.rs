@@ -577,6 +577,16 @@ impl OperationPack {
                     ))
                     .await?;
                 if let Some(row) = from.first() {
+                    let list = newest_approver_list(&mut *writer, &call.namespace).await?;
+                    check_approver(
+                        &verb,
+                        list,
+                        &call.actor,
+                        &call.role,
+                        &call.part,
+                        &allowed,
+                        Some(&proposer),
+                    )?;
                     // No row is written for this call: `already_approved` says whether its row
                     // was held already, and the version is approved.
                     let held = call.held(&mut *writer).await?;

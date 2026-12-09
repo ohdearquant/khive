@@ -804,6 +804,124 @@ async fn a_stop_before_the_settling_review_is_settled_by_approving_again() {
     assert_eq!(store.approvals().await, approvals);
 }
 
+#[tokio::test]
+async fn published_proposal_recovery_requires_a_valid_approver() {
+    let (store, id) = proposed_store().await;
+    store
+        .list(
+            2,
+            json!([
+                {"actor": APPROVER, "roles": ["clerk", "auditor"]},
+                {"actor": SECOND, "roles": ["clerk"]},
+                {"actor": PROPOSER, "roles": ["clerk"]}
+            ]),
+        )
+        .await
+        .expect("list v2");
+    let contract = store.contract(&id).await;
+    let cases = [
+        (proposer(), "clerk", "approver_is_author"),
+        (
+            caller("unlisted", TYPES, &[OFFICE]),
+            "clerk",
+            "role_not_held",
+        ),
+        (approver(), "auditor", "role_not_allowed"),
+    ];
+    let mut refusals = Vec::new();
+    for (who, role, code) in &cases {
+        let refusal = store
+            .approve(who.clone(), &id, &contract, "outcome", role)
+            .await
+            .expect_err("invalid approver before publication");
+        assert!(refusal.contains(*code), "{refusal}");
+        refusals.push(refusal);
+    }
+
+    store.gate.stop_review.store(true, Ordering::SeqCst);
+    let published = approve_all(&store, &id).await;
+    assert_eq!(published["review"]["sent"], false, "{published}");
+    assert_eq!(store.status(&id).await, "open");
+    store.gate.stop_review.store(false, Ordering::SeqCst);
+    store
+        .list(
+            3,
+            json!([
+                {"actor": APPROVER, "roles": ["clerk", "auditor"]},
+                {"actor": PROPOSER, "roles": ["clerk"]}
+            ]),
+        )
+        .await
+        .expect("list v3");
+
+    // Leave a graph property in need of repair so a rewrite cannot go unnoticed.
+    let changed = store
+        .runtime
+        .sql()
+        .writer()
+        .await
+        .expect("sql writer")
+        .execute(SqlStatement::new(
+            "UPDATE entities SET properties=json_set(properties, '$.digest', 'missing'), \
+             version=version+1 WHERE namespace=?1 AND entity_type='operation_type' AND name='permit-filing'",
+            vec![SqlValue::Text(TYPES.to_owned())],
+        ))
+        .await
+        .expect("graph property changed");
+    assert_eq!(changed, 1);
+    let graph = store.graph().await;
+    assert!(graph.contains("missing"), "{graph}");
+    let definitions = store.definitions().await;
+    let approvals = store.approvals().await;
+
+    for ((who, role, code), before) in cases.iter().zip(&refusals) {
+        let after = store
+            .approve(who.clone(), &id, &contract, "outcome", role)
+            .await
+            .expect_err("invalid approver after publication");
+        assert!(after.contains(*code), "{after}");
+        assert_eq!(
+            after.replace("approver_list v3", "approver_list v2"),
+            *before
+        );
+        assert_eq!(store.status(&id).await, "open");
+        assert_eq!(store.graph().await, graph);
+        assert_eq!(store.definitions().await, definitions);
+        assert_eq!(store.approvals().await, approvals);
+    }
+    let removed = store
+        .approve(second(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect_err("the newest list removed this approver");
+    assert!(removed.contains("role_not_held"), "{removed}");
+    assert!(removed.contains("approver_list v3"), "{removed}");
+    assert_eq!(store.status(&id).await, "open");
+    assert_eq!(store.graph().await, graph);
+    assert_eq!(store.definitions().await, definitions);
+    assert_eq!(store.approvals().await, approvals);
+
+    let recovered = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect("valid approver recovers the published proposal");
+    assert_eq!(recovered["already_published"], true, "{recovered}");
+    assert_eq!(recovered["written"], false, "{recovered}");
+    assert_eq!(recovered["already_approved"], true, "{recovered}");
+    assert_eq!(recovered["approved"], true, "{recovered}");
+    assert_eq!(recovered["published"], published["published"]);
+    assert_eq!(recovered["review"], json!({"sent": true}), "{recovered}");
+    assert!(
+        recovered["graph"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["status"] == "written")),
+        "{recovered}"
+    );
+    assert!(!store.graph().await.contains("missing"));
+    assert_ne!(store.status(&id).await, "open");
+    assert_eq!(store.definitions().await, definitions);
+    assert_eq!(store.approvals().await, approvals);
+}
+
 // A kg review that approves first applies the note and publishes nothing; approve then publishes.
 #[tokio::test]
 async fn a_kg_review_first_publishes_nothing_and_approve_then_publishes() {

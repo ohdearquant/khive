@@ -4945,3 +4945,9 @@ Tests:
   (vi) and (ix) have no subject, as `contract` appends to no operation and writes nothing, and (vii)
   has none, as what it dispatches names its namespace. Arm (iv) waits as for the other declared
   verbs.
+
+## Amendment 31: recovery of a published proposal keeps the approver checks
+
+An `operation.approve` that finds a version already published from its proposal must pass the
+checks in A21.3 and A25.2 before it may return the published version, derive the working graph
+again, or send the settling review.
