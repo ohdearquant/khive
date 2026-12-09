@@ -71,6 +71,11 @@ fn fixture(dir: &std::path::Path) -> (Args, RuntimeConfig, KhiveConfig) {
     (args, config, khive_cfg)
 }
 
+#[cfg(all(
+    feature = "pack-session",
+    feature = "pack-knowledge",
+    feature = "pack-comm"
+))]
 fn assert_store_readers(multi: &MultiBackendRegistry, expected: usize) {
     for (name, runtime) in std::iter::once(("main", &multi.default_runtime)).chain(
         multi
@@ -110,6 +115,11 @@ fn assert_store_readers(multi: &MultiBackendRegistry, expected: usize) {
 #[tokio::test]
 #[serial]
 #[serial(config_ledger)]
+#[cfg(all(
+    feature = "pack-session",
+    feature = "pack-knowledge",
+    feature = "pack-comm"
+))]
 async fn forwarding_runtime_uses_one_reader_on_every_store() {
     let _env = FixtureEnv::clear();
     let dir = tempfile::tempdir().unwrap();
@@ -131,6 +141,11 @@ async fn forwarding_runtime_uses_one_reader_on_every_store() {
 #[tokio::test]
 #[serial]
 #[serial(config_ledger)]
+#[cfg(all(
+    feature = "pack-session",
+    feature = "pack-knowledge",
+    feature = "pack-comm"
+))]
 async fn direct_hosts_keep_default_readers() {
     let _env = FixtureEnv::clear();
     for daemon in [true, false] {
@@ -173,6 +188,11 @@ fn each_boot_records_its_own_forwarding_role() {
 #[tokio::test]
 #[serial]
 #[serial(config_ledger)]
+#[cfg(all(
+    feature = "pack-session",
+    feature = "pack-knowledge",
+    feature = "pack-comm"
+))]
 async fn explicit_reader_count_wins_for_forwarding_runtime() {
     let _env = FixtureEnv::clear();
     let dir = tempfile::tempdir().unwrap();
@@ -490,6 +510,11 @@ async fn mcp_boot_direct_roles_keep_default_pools() {
 #[tokio::test]
 #[serial]
 #[serial(config_ledger)]
+#[cfg(all(
+    feature = "pack-session",
+    feature = "pack-knowledge",
+    feature = "pack-comm"
+))]
 async fn forwarding_runtime_retains_pool_for_local_dispatch_and_save_to() {
     let _env = FixtureEnv::clear();
     let dir = tempfile::tempdir().unwrap();

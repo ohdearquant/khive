@@ -4103,6 +4103,7 @@ async fn multi_backend_boot_returns_error_for_incompatible_reduced_secondary_ind
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-code")]
 async fn code_pack_runtime_receives_every_declared_sqlite_backend_path() {
     let temp = tempfile::tempdir().unwrap();
     let main_path = temp.path().join("main.db");

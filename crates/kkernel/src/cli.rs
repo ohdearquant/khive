@@ -2417,8 +2417,10 @@ no_embed = true
         }
     }
 
+    #[cfg(feature = "pack-comm")]
     struct RegistryTestEmbedder;
 
+    #[cfg(feature = "pack-comm")]
     #[async_trait::async_trait]
     impl lattice_embed::EmbeddingService for RegistryTestEmbedder {
         async fn embed(
@@ -2441,6 +2443,7 @@ no_embed = true
         }
     }
 
+    #[cfg(feature = "pack-comm")]
     #[async_trait::async_trait]
     impl khive_runtime::EmbedderProvider for RegistryTestEmbedder {
         fn name(&self) -> &str {

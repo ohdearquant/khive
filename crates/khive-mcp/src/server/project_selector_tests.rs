@@ -331,6 +331,7 @@ async fn an_identity_without_an_actor_is_not_the_server_actor() {
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-git")]
 async fn a_verb_of_another_pack_that_declares_project_keeps_it() {
     let fixture = fixture_with_packs(MAINTAINER, &["kg", "git"]);
     let server = server(&fixture, serving(&fixture, &["alpha"]));
@@ -741,5 +742,6 @@ async fn unstampable_creates_paged_fusion_and_unserved_projects_are_refused() {
     );
 }
 
+#[cfg(feature = "pack-projects")]
 #[path = "projects_pack_tests.rs"]
 mod projects_pack;

@@ -476,10 +476,26 @@ fn every_repository_pack_schema_stays_auxiliary() {
     assert_eq!(owners.len(), plans.len());
     assert_eq!(owners.iter().copied().collect::<BTreeSet<_>>(), discovered);
     let runtime_statements: usize = plans.iter().map(|(plan, _)| plan.statements.len()).sum();
-    assert!(runtime_statements > 0, "non-vacuous actual plan census");
-    assert!(
-        plans.iter().any(|(_, columns)| !columns.is_empty()),
-        "nullable upgrades included"
+    if cfg!(feature = "full") {
+        assert!(runtime_statements > 0, "non-vacuous full plan census");
+        assert!(
+            plans.iter().any(|(_, columns)| !columns.is_empty()),
+            "full build includes nullable upgrades"
+        );
+    }
+    let declared_statements: usize = declarations
+        .iter()
+        .map(|row| row.plan.as_ref().map_or(0, |plan| plan.statements.len()))
+        .sum();
+    let runtime_columns: usize = plans.iter().map(|(_, columns)| columns.len()).sum();
+    let declared_columns: usize = declarations.iter().map(|row| row.columns.len()).sum();
+    assert_eq!(
+        runtime_statements, declared_statements,
+        "runtime schema statement census"
+    );
+    assert_eq!(
+        runtime_columns, declared_columns,
+        "runtime schema column census"
     );
     eprintln!("schema scope: {} factories, {} declarations, {runtime_statements} runtime statement batches", owners.len(), declarations.len());
     for migrated in [true, false] {

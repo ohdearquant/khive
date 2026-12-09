@@ -193,6 +193,34 @@ required-features = ["pack-telemetry"]
 name = "web_backend_routing"
 required-features = ["pack-web"]
 
+[[test]]
+name = "missing_object_errors"
+required-features = ["pack-exec"]
+
+[[test]]
+name = "agenda_continuation"
+required-features = ["pack-comm", "pack-schedule"]
+
+[[test]]
+name = "brain_event_page"
+required-features = ["pack-brain", "pack-gtd"]
+
+[[test]]
+name = "brain_event_page_transport"
+required-features = ["pack-brain"]
+
+[[test]]
+name = "operation_presentation"
+required-features = ["pack-operation"]
+
+[[test]]
+name = "gtd_page_presentation"
+required-features = ["pack-gtd"]
+
+[[test]]
+name = "component_start_order"
+required-features = ["pack-schedule"]
+
 [[bench]]
 name = "serve_startup"
 harness = false

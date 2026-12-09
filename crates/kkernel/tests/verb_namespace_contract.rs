@@ -289,7 +289,11 @@ fn foreign_pack_cannot_borrow_kg_bare_or_another_pack_prefix() {
         violations(&live).is_empty(),
         "control: the live registry must pass before decoys are judged"
     );
-    for (owner, verb) in [("kg", "create"), ("memory", "memory.recall")] {
+    let mut examples = vec![("kg", "create")];
+    if cfg!(feature = "pack-memory") {
+        examples.push(("memory", "memory.recall"));
+    }
+    for &(owner, verb) in &examples {
         assert!(
             live.iter()
                 .any(|(pack, name)| pack == owner && name == verb),
@@ -297,7 +301,8 @@ fn foreign_pack_cannot_borrow_kg_bare_or_another_pack_prefix() {
         );
     }
 
-    for decoy in [("probe", "create"), ("probe", "memory.recall")] {
+    for (_, verb) in examples {
+        let decoy = ("probe", verb);
         let mut handlers = live.clone();
         handlers.push((decoy.0.to_string(), decoy.1.to_string()));
         let found = violations(&handlers);

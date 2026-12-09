@@ -146,7 +146,7 @@ pub fn capture_bridge_executable() {
 #[cfg(test)]
 mod bridge_diagnostics_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-memory"))]
 mod memory_namespace_tests;
 
 #[cfg(test)]
