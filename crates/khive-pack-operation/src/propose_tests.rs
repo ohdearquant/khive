@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::definition::{compile_document, Available};
 use crate::trace::{self, Read, Voided};
 
 fn record(sequence: i64, observed_us: i64, change: Option<&str>, payload: Value) -> TraceRecord {
@@ -313,6 +314,131 @@ fn a_product_whose_edge_the_trace_does_not_show_is_left_out_and_its_requirement_
     );
     assert_eq!(step(&built, "y").after, ["x"]);
     assert!(built.order_not_observed.is_empty());
+}
+
+/// The candidate document `build` gives, in `define`'s grammar, each requirement typed text.
+fn document_of(built: &Built) -> Value {
+    let steps: Vec<Value> = built
+        .steps
+        .iter()
+        .map(|step| {
+            let requires: Vec<Value> = step
+                .requires
+                .iter()
+                .map(|(field, _)| json!({"field": field, "value_type": "text"}))
+                .collect();
+            let produces: Vec<Value> = step
+                .produces
+                .iter()
+                .map(|(field, _, class)| json!({"field": field, "class": class}))
+                .collect();
+            let mut view = json!({"name": step.name, "act": step.act, "by": step.by,
+                "after": step.after, "outcome": step.outcome, "requires": requires,
+                "produces": produces});
+            if let Some(document_type) = &step.document_type {
+                view["document_type"] = json!(document_type);
+            }
+            view
+        })
+        .collect();
+    json!({"operation_types": [{"id": "t", "version": 1, "slots": built.slots, "steps": steps}]})
+}
+
+#[test]
+fn the_unordered_candidate_compiles_with_its_steps_unordered() {
+    let op = producer_then_requirer(&[]);
+    let built = build("key", &[member(&op, "op-1", &forms(), Some((30, 9)))]).expect("built");
+    assert!(step(&built, "y").after.is_empty() && step(&built, "x").after.is_empty());
+    compile_document(&document_of(&built), &Available::new())
+        .unwrap_or_else(|refusal| panic!("define refuses the candidate: {refusal}"));
+}
+
+#[test]
+fn a_product_against_the_traces_order_is_left_out_and_define_refuses_no_cycle() {
+    // y on app asks income in c1, x on draft states it in c2, and draft needs app: the trace
+    // places y before x, and the edge from x's product to y's requirement would close a cycle.
+    let records = vec![
+        record(1, 1, None, binding("me", "person", "a", "applicant")),
+        record(2, 10, Some("c1"), act("y", "me", "app")),
+        record(3, 10, Some("c1"), fact("income")),
+        record(4, 20, Some("c2"), act("x", "me", "draft")),
+        record(5, 20, Some("c2"), fact("income")),
+    ];
+    let op = traced(records, &[("draft", "app")]);
+    let built = build("key", &[member(&op, "op-1", &forms(), Some((30, 9)))]).expect("built");
+    assert!(step(&built, "x").produces.is_empty(), "{:?}", built.steps);
+    assert_eq!(step(&built, "x").after, ["y"]);
+    assert_eq!(step(&built, "y").requires, [("income".to_owned(), None)]);
+    assert_eq!(
+        built.order_not_observed,
+        [
+            json!({"step": "x", "produces": "income", "class": "stated", "required_by": "y", "reason": "order_not_observed"})
+        ]
+    );
+    let document = document_of(&built);
+    compile_document(&document, &Available::new())
+        .unwrap_or_else(|refusal| panic!("define refuses the candidate: {refusal}"));
+
+    // Control: with the product put back, define refuses the cycle its edge closes.
+    let mut cyclic = document;
+    for held in cyclic["operation_types"][0]["steps"]
+        .as_array_mut()
+        .expect("steps")
+    {
+        if held["name"] == "x" {
+            held["produces"] = json!([{"field": "income", "class": "stated"}]);
+        }
+    }
+    let refused = compile_document(&cyclic, &Available::new()).expect_err("a cycle");
+    assert_eq!(refused.code, "derived_cycle", "{refused}");
+}
+
+#[test]
+fn two_copies_with_the_same_elements_before_them_are_numbered_by_the_elements_after() {
+    // file on c needs b: the inspect at 5 is before it, the inspect at 7 after. Neither inspect
+    // has an element before it, so the elements after them order the two.
+    let records = vec![
+        record(1, 1, None, binding("me", "person", "a", "applicant")),
+        record(2, 5, None, act("inspect", "me", "b")),
+        record(3, 6, None, act("file", "me", "c")),
+        record(4, 7, None, act("inspect", "me", "b")),
+    ];
+    let op = traced(records, &[("c", "b")]);
+    let built = build("key", &[member(&op, "op-1", &forms(), Some((30, 9)))]).expect("built");
+    let names: Vec<&str> = built.steps.iter().map(|step| step.name.as_str()).collect();
+    assert_eq!(names, ["file", "inspect#1", "inspect#2"]);
+    assert!(step(&built, "inspect#1").after.is_empty());
+    assert!(step(&built, "inspect#2").after.is_empty());
+    // The copy with file after it sorts first: the canonical form of [file] before that of [].
+    assert_eq!(step(&built, "file").after, ["inspect#1"]);
+    assert!(step(&built, "inspect#2").outcome);
+}
+
+#[test]
+fn a_field_two_operations_spell_in_two_cases_gives_one_line() {
+    let one = filing(true);
+    let two = traced(
+        vec![
+            record(1, 10, None, binding("me", "person", "a", "applicant")),
+            record(2, 20, Some("c"), act("submit", "me", "app")),
+            record(3, 20, Some("c"), fact("Income")),
+            record(4, 20, Some("c"), document("report")),
+            record(5, 20, Some("c"), fact("SCORE")),
+        ],
+        &[],
+    );
+    let built = build(
+        "key",
+        &[
+            member(&one, "op-1", &forms(), Some((30, 9))),
+            member(&two, "op-2", &forms(), Some((30, 9))),
+        ],
+    )
+    .expect("built");
+    let submit = step(&built, "submit");
+    assert_eq!(submit.requires, [("income".to_owned(), None)]);
+    assert_eq!(submit.produces, [("score".to_owned(), None, "read")]);
+    assert!(built.partial.is_empty(), "{:?}", built.partial);
 }
 
 #[test]
