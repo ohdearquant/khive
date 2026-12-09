@@ -12,15 +12,15 @@ use super::{
 use crate::trace::{self, Element, Filter, Read, TraceRecord, TypedSteps, Voided};
 
 /// The most operations one `traces` read groups.
-const MAX_TRACED_OPERATIONS: usize = 10_000;
+pub(super) const MAX_TRACED_OPERATIONS: usize = 10_000;
 
 /// An operation's trace: its elements, every element before each one, the pairs its key is
 /// taken over, and the key.
-struct Traced {
+pub(super) struct Traced {
     read: Read,
     before: Vec<BTreeSet<usize>>,
     pairs: Vec<(Element, Vec<Element>, usize)>,
-    key: String,
+    pub(super) key: String,
 }
 
 fn typed_steps(target: &Target) -> Option<TypedSteps<'_>> {
@@ -42,14 +42,14 @@ fn forms_namespace(target: &Target) -> &str {
     }
 }
 
-fn read_voided(params: &Params) -> Result<Voided, RuntimeError> {
+pub(super) fn read_voided(params: &Params) -> Result<Voided, RuntimeError> {
     Voided::parse(params.opt_str("voided")?.as_deref()).map_err(|message| params.invalid(message))
 }
 
 /// The lines of the forms pack a trace reads, kept across the operations of one call. Each is
 /// read as the caller, in the namespace that holds the document types.
 #[derive(Default)]
-struct Lines {
+pub(super) struct Lines {
     /// A document type's node, or none when the forms pack holds no document type by the id.
     nodes: HashMap<(String, String), Option<Value>>,
     /// A form's current revision (A15.11) and the fields its asking lines name.
@@ -268,7 +268,10 @@ impl Group {
 
 impl OperationPack {
     /// An operation's records in sequence, each with the change key its bytes carry.
-    async fn trace_records(&self, operation_id: &str) -> Result<Vec<TraceRecord>, RuntimeError> {
+    pub(super) async fn trace_records(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<TraceRecord>, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
         let rows = reader
             .query_all(stmt(
@@ -299,7 +302,7 @@ impl OperationPack {
     }
 
     /// An operation's trace, or the refusal `trace` gives for it.
-    async fn traced(
+    pub(super) async fn traced(
         &self,
         target: &Target,
         records: &[TraceRecord],

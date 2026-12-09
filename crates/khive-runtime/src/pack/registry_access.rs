@@ -683,6 +683,8 @@ impl VerbRegistry {
         ("operation", "operation.export_records"),
         ("operation", "operation.trace"),
         ("operation", "operation.traces"),
+        ("operation", "operation.list"),
+        ("operation", "operation.get"),
         // projects (reads of the server's project directory and counts over
         // each project store; no writes)
         ("projects", "projects.list"),
