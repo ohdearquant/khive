@@ -1667,8 +1667,8 @@ async fn recursive_one_of_traverses_each_member_without_requiring_both() {
         "terms":{"kinds":["person"],"roles":["applicant"]},
         "subjects":[{"id":"applicant","kind":"person","role":"applicant"}],
         "items":[
-            {"label":"A","page":1,"order":1,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":"alt-a","necessity":"one_of","group":"proof"},
-            {"label":"B","page":1,"order":2,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":"alt-b","necessity":"one_of","group":"proof"}
+            {"label":"A","page":1,"order":1,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":"alt-a","necessity":"one_of","group":"Proof of ID"},
+            {"label":"B","page":1,"order":2,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":"alt-b","necessity":"one_of","group":"PROOF---OF id"}
         ]
     }})).await.expect("load alternative root");
     let operation = id(&store.open(json!({})).await.expect("open untyped"));
@@ -1687,6 +1687,7 @@ async fn recursive_one_of_traverses_each_member_without_requiring_both() {
         .filter(|item| item["line"]["form"] == "alt-root")
         .collect();
     assert_eq!(root.len(), 1, "{reply}");
+    assert_eq!(root[0]["line"]["group"], "Proof of ID", "{reply}");
     assert_eq!(
         root[0]["line"]["members"].as_array().unwrap().len(),
         2,
@@ -1709,6 +1710,39 @@ async fn recursive_one_of_traverses_each_member_without_requiring_both() {
             "{reply}"
         );
     }
+
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+        {"kind":"document","key":"present-a","document_type":"alt-a","reference":"a", "digest":format!("sha256:{}","6".repeat(64))}
+    ]})).await.expect("record a group member");
+    let present = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["alt-root"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("frontier with present alternative");
+    let items = present["items"].as_array().unwrap();
+    assert!(
+        !items.iter().any(|item| item["line"]["form"] == "alt-root"),
+        "{present}"
+    );
+    assert!(
+        !items.iter().any(|item| item["line"]["form"] == "alt-b"),
+        "{present}"
+    );
+    assert!(
+        items.iter().any(|item| item["line"]["form"] == "alt-a"),
+        "{present}"
+    );
+    assert_eq!(
+        present["lines_waiting"]["issuer_unresolved"], 1,
+        "{present}"
+    );
+    assert_eq!(
+        present["issuer_unresolved"][0]["group"], "Proof of ID",
+        "{present}"
+    );
 }
 
 /// Current revisions can form a cycle; its closing edge is retained once.

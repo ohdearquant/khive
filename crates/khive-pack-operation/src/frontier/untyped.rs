@@ -8,6 +8,19 @@ fn same_identity(a: &Identity, b: &Identity) -> bool {
     a.kind == b.kind && a.key == b.key
 }
 
+/// Forms identifies one-of groups by lowercase alphanumeric words.
+fn group_key(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            word.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn bindings(records: &[Applied]) -> BTreeMap<String, Vec<Identity>> {
     let mut out: BTreeMap<String, Vec<Identity>> = BTreeMap::new();
     for record in records {
@@ -437,7 +450,7 @@ pub(crate) fn evaluate_untyped(
                 .filter(|_| line.necessity.as_deref() == Some("one_of"))
             {
                 groups
-                    .entry((group.clone(), subject.map(crate::definition::fold)))
+                    .entry((group_key(group), subject.map(crate::definition::fold)))
                     .or_default()
                     .push(candidate);
             } else {
@@ -455,6 +468,11 @@ pub(crate) fn evaluate_untyped(
                     .get(&candidate.line.line)
                     .copied()
                     .unwrap_or(usize::MAX)
+            });
+            let printed_group = candidates.first().and_then(|candidate| {
+                (candidate.line.necessity.as_deref() == Some("one_of"))
+                    .then(|| candidate.line.group.clone())
+                    .flatten()
             });
             let mut eligible = Vec::new();
             let mut waiting = Vec::new();
@@ -503,6 +521,9 @@ pub(crate) fn evaluate_untyped(
             let first = eligible[0].line;
             let mut line = document_line(first);
             if first.necessity.as_deref() == Some("one_of") && first.group.is_some() {
+                if let Some(group) = printed_group {
+                    line["group"] = json!(group);
+                }
                 line["members"] = json!(eligible.iter().map(|candidate| json!({"id": candidate.line.line, "item": candidate.line.item, "document_type": candidate.line.document_type, "supplier": document_supplier(requiring, &candidate.line.document_type)})).collect::<Vec<_>>());
             }
             items.push(json!({"kind": "document_missing", "document_type": first.document_type, "line": line, "subject": eligible[0].subject, "steps": [], "supplier": document_supplier(requiring, &first.document_type), "depth": 0}));
