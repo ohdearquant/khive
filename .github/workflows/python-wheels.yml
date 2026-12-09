@@ -8,11 +8,6 @@ on:
         required: false
         type: string
         default: ""
-      dry_run:
-        description: "Build and check wheels without publishing"
-        required: false
-        type: boolean
-        default: true
   release:
     types: [published]
 
@@ -215,10 +210,11 @@ jobs:
 
   # A published release always builds and checks the wheels. It uploads them only when the
   # repository variable PYPI_PUBLISH is 'true', and authenticates with the repository secret PYPI_API_KEY.
+  # A manual run builds and checks the ref it is given and never uploads.
   publish:
     name: Publish Python wheels
     needs: [build-wheels, check-wheels]
-    if: ${{ (github.event_name == 'release' && vars.PYPI_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    if: ${{ github.event_name == 'release' && vars.PYPI_PUBLISH == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

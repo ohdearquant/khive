@@ -38,7 +38,8 @@ daemon. A handle stops only the daemon it started. If startup fails, the error r
 the daemon's own refusal text. The cloud transport remains separate and unchanged.
 
 PyPI publication uses the repository's PyPI token from the wheel workflow. A published release
-uploads only when the repository variable `PYPI_PUBLISH` is `true`.
+uploads only when the repository variable `PYPI_PUBLISH` is `true`. A manual run of the workflow
+builds and checks the ref it is given and never uploads.
 
 ## Consequences
 

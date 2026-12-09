@@ -287,13 +287,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         matrix = set(re.findall(r"- platform: (\S+)\n", self.workflow))
         self.assertEqual(matrix, set(pw.PLATFORMS))
 
-    def test_dry_run_publishes_nothing(self):
+    def test_only_a_published_release_uploads(self):
         publish = self.workflow.index("  publish:\n")
         self.assertIn(
-            "    if: ${{ (github.event_name == 'release' && vars.PYPI_PUBLISH == 'true') "
-            "|| (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}\n",
+            "    if: ${{ github.event_name == 'release' && vars.PYPI_PUBLISH == 'true' }}\n",
             self.workflow[publish : publish + 400],
         )
+        # A manual run takes a free-text ref, so no input may reach the upload condition.
+        self.assertNotIn("inputs.", self.workflow[publish:])
+        self.assertNotIn("dry_run", self.workflow)
         self.assertEqual(self.workflow.count("uses: pypa/gh-action-pypi-publish@"), 1)
 
 if __name__ == "__main__":
