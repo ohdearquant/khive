@@ -30,6 +30,9 @@ fn v2_requirement(node: &Value) -> Option<&'static str> {
         return Some("grouped or scoped premises require document format khive.forms/2");
     }
     if kind == Some(FORM_RULE) {
+        if properties.contains_key("necessity") {
+            return Some("rule necessity requires document format khive.forms/2");
+        }
         if properties.get("origin").is_some_and(|v| v == "learned") {
             return Some("learned rules require document format khive.forms/2");
         }

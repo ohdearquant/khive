@@ -612,6 +612,7 @@ pub(super) fn asked_requiring(
 ) -> Requiring {
     let mut dropped: HashSet<(String, String, String)> = HashSet::new();
     let mut printed: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut necessities: HashMap<(String, String, String), Option<String>> = HashMap::new();
     for check in &requiring.checks {
         for (line, place) in &check.printed {
             printed.insert(
@@ -632,6 +633,10 @@ pub(super) fn asked_requiring(
                 Some(_) => continue,
             };
             let line = entry["line"].as_str().unwrap_or_default().to_owned();
+            necessities.insert(
+                (check.form.clone(), check.revision.clone(), line.clone()),
+                entry["necessity"].as_str().map(str::to_owned),
+            );
             let about = entry["about"].as_str();
             let reason = if entry["asked"].as_bool() == Some(false) {
                 Some(LeftOutBy::Rule)
@@ -705,7 +710,17 @@ pub(super) fn asked_requiring(
                         line.line.clone(),
                     ))
                 })
-                .cloned()
+                .map(|line| {
+                    let mut line = line.clone();
+                    if let Some(necessity) = necessities.get(&(
+                        line.form.clone(),
+                        line.revision.clone(),
+                        line.line.clone(),
+                    )) {
+                        line.necessity = necessity.clone();
+                    }
+                    line
+                })
                 .collect();
             (document_type.clone(), kept)
         })

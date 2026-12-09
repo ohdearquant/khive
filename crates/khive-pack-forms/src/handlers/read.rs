@@ -336,6 +336,9 @@ fn rules_of(graph: &Graph, form_key: &str) -> Result<Vec<Value>, RuntimeError> {
                 "premises": names(graph, &graph.out(rule.id, EdgeRelation::DependsOn)),
                 "conclusions": names(graph, &graph.out(rule.id, EdgeRelation::Enables)),
             });
+            if let Some(necessity) = prop_text(rule, "necessity") {
+                view["necessity"] = json!(necessity);
+            }
             if let Some(groups) = premises::of(rule)? {
                 view["when"] = premises::view(graph, &groups)?;
             }

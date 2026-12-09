@@ -111,6 +111,17 @@ and subject to printed rule gates. A stating line still carries no necessity, an
 `one_of` carries a group. Omitting necessity or passing null defaults a written line to
 `required` when its form declares subjects; on a form with no subjects, it remains absent.
 
+A printed rule may carry a `necessity` for the items it directly enables. For each asked
+item, the strongest necessity on a holding printed rule that directly enables it takes
+effect; if none of those rules carries one, the item's own necessity applies. The order is
+`required`, `at_least_one_row`, `one_of`, `not_stated`, then `optional`, strongest first.
+An item with enabling rules but no holding rule is not asked and gives no missing finding.
+A rule carrying a necessity must directly enable at least one asking or requiring item. Its
+`one_of` necessity uses the enabled item's existing group. A rule enabling a section or subject
+gates its lines as before; its necessity applies to directly enabled items. An item governed by
+an active rule necessity is reported through its effective necessity, rather than as an unfilled
+rule conclusion. The `requiring` list reports the effective necessity for an asked requiring line.
+
 An export containing explicit `not_stated` uses `khive.forms/2`. Replay accepts that format,
 validates necessities and relation/group restrictions before writing, and refuses a version-1
 document carrying explicit `not_stated`. Legacy-only exports remain `khive.forms/1`.
@@ -165,10 +176,11 @@ validates each leaf, its owning subject and exact agreement with premise edges b
 A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.
 
 Export and replay use the same semantic-format guard. A rule carrying `premise_groups`,
-`when`, learned origin or `evidence`, or an item carrying `not_stated`, requires version 2.
+`when`, learned origin, `evidence` or `necessity`, or an item carrying `not_stated`, requires version 2.
 Property presence includes null or malformed values; the version marker never replaces the
 feature's own validation. Legacy-only documents and passive `proposed_field` evidence keep
-version 1.
+version 1. Upgrade every reader before loading a rule necessity: an older reader that already
+accepts version 2 may ignore this property.
 
 ## Learned rule evidence
 
