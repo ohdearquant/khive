@@ -225,6 +225,9 @@ again. An existing operation id in a namespace the caller reads is refused as `o
 a collision outside that read scope receives `not_found`, naming only the supplied id. Operation
 ids remain globally unique, and import never replaces a held operation.
 
+`operation.trace` orders at most 1024 elements. A trace with more is refused as
+`trace_too_many_elements`, naming the count and the bound.
+
 | Verb                       | Writes                                            |
 | -------------------------- | ------------------------------------------------- |
 | `operation.define`         | operation types and their step types              |

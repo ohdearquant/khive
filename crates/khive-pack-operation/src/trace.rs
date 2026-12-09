@@ -15,6 +15,19 @@ use crate::graph::definition_key;
 /// value of its own: it differs from every name (A20.2).
 pub(crate) type Element = (Option<String>, Option<String>, Option<String>);
 
+// One record call takes up to 1000 items, while an operation can receive further calls.
+pub(crate) const MAX_TRACE_ELEMENTS: usize = 1024;
+
+pub(crate) fn check_element_count(count: usize) -> Result<(), Refusal> {
+    if count > MAX_TRACE_ELEMENTS {
+        return Err(Refusal::new(
+            "trace_too_many_elements",
+            format!("trace has {count} elements; one trace orders at most {MAX_TRACE_ELEMENTS}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the act and document records an observation sent back stay in the trace (A15.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Voided {
@@ -452,8 +465,10 @@ pub(crate) fn read(
 pub(crate) fn before(
     elements: &[TraceElement],
     needs: &BTreeMap<String, BTreeSet<String>>,
-) -> Vec<BTreeSet<usize>> {
-    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); elements.len()];
+) -> Result<(Vec<BTreeSet<usize>>, usize), Refusal> {
+    check_element_count(elements.len())?;
+    let mut rows = vec![vec![0u64; elements.len().div_ceil(64)]; elements.len()];
+    let mut merges = 0;
     for later in 0..elements.len() {
         let Some(needed) = elements[later]
             .element
@@ -463,8 +478,13 @@ pub(crate) fn before(
         else {
             continue;
         };
-        for earlier in 0..later {
-            let held = &elements[earlier];
+        let (earlier_rows, later_rows) = rows.split_at_mut(later);
+        let row = &mut later_rows[0];
+        for (earlier, (held, predecessor)) in elements[..later]
+            .iter()
+            .zip(earlier_rows.iter())
+            .enumerate()
+        {
             if held.observed_us < elements[later].observed_us
                 && held
                     .element
@@ -472,24 +492,28 @@ pub(crate) fn before(
                     .as_ref()
                     .is_some_and(|document_type| needed.contains(document_type))
             {
-                predecessors[later].push(earlier);
+                row[earlier / 64] |= 1u64 << (earlier % 64);
+                for (word, predecessor_word) in row.iter_mut().zip(predecessor) {
+                    *word |= *predecessor_word;
+                }
+                merges += 1;
             }
         }
     }
-    (0..elements.len())
-        .map(|later| {
+    let before = rows
+        .into_iter()
+        .map(|row| {
             let mut reached = BTreeSet::new();
-            let mut pending = vec![later];
-            while let Some(current) = pending.pop() {
-                for &earlier in &predecessors[current] {
-                    if reached.insert(earlier) {
-                        pending.push(earlier);
-                    }
+            for (index, mut word) in row.into_iter().enumerate() {
+                while word != 0 {
+                    reached.insert(index * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
                 }
             }
             reached
         })
-        .collect()
+        .collect();
+    Ok((before, merges))
 }
 
 /// The elements directly before each element, which `trace` returns as `directly_before`:

@@ -88,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **Trace ordering is bounded and uses bit rows.** A trace over 1024 elements is refused as `trace_too_many_elements` (#7590).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.

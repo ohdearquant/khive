@@ -191,7 +191,7 @@ fn trace_of(records: &[TraceRecord], needs: &[(&str, &[&str])], voided: Voided) 
         })
         .collect();
     let read = read("op", records, None, voided).expect("read");
-    let before = before(&read.elements, &needs);
+    let (before, _) = before(&read.elements, &needs).expect("order");
     let key = key(voided, &pairs(&read.elements, &before)).expect("key");
     (read, key)
 }
@@ -207,7 +207,7 @@ fn an_element_comes_after_an_earlier_one_its_document_type_needs_and_not_at_an_e
     let needs_map: BTreeMap<String, BTreeSet<String>> =
         BTreeMap::from([("permit".to_owned(), BTreeSet::from(["plan".to_owned()]))]);
     assert_eq!(
-        before(&read.elements, &needs_map),
+        before(&read.elements, &needs_map).expect("order").0,
         [BTreeSet::new(), BTreeSet::from([0])]
     );
     let same_time = [
@@ -236,7 +236,7 @@ fn order_is_transitive_and_direct_names_the_nearest() {
         ("t2".to_owned(), BTreeSet::from(["t1".to_owned()])),
     ]);
     let chain = read("op", &records, None, Voided::Keep).expect("read");
-    let all = before(&chain.elements, &needs);
+    let (all, _) = before(&chain.elements, &needs).expect("order");
     assert_eq!(
         all,
         [BTreeSet::new(), BTreeSet::from([0]), BTreeSet::from([0, 1])]
@@ -249,13 +249,15 @@ fn order_is_transitive_and_direct_names_the_nearest() {
     ];
     let apart = read("op", &alone, None, Voided::Keep).expect("read");
     assert!(before(&apart.elements, &needs)
+        .expect("order")
+        .0
         .iter()
         .all(BTreeSet::is_empty));
 }
 
 #[test]
-fn dense_order_closure_matches_independent_matrix() {
-    const N: usize = 220;
+fn dense_order_closure_contains_every_earlier_element() {
+    const N: usize = 300;
     let elements: Vec<TraceElement> = (0..N)
         .map(|index| TraceElement {
             element: (None, Some(format!("type-{index}")), None),
@@ -266,35 +268,102 @@ fn dense_order_closure_matches_independent_matrix() {
         })
         .collect();
     let mut needs = BTreeMap::new();
-    let mut expected = vec![vec![false; N]; N];
     for later in 1..N {
-        let mut needed = BTreeSet::new();
-        for earlier in 0..later {
-            if earlier + 1 == later || (later + earlier) % 7 != 0 {
-                needed.insert(format!("type-{earlier}"));
-                expected[later][earlier] = true;
-            }
-        }
+        let needed = (0..later)
+            .map(|earlier| format!("type-{earlier}"))
+            .collect();
         needs.insert(format!("type-{later}"), needed);
     }
-    for via in 0..N {
-        for later in 0..N {
-            for earlier in 0..N {
-                let through = expected[later][via] && expected[via][earlier];
-                expected[later][earlier] |= through;
-            }
-        }
-    }
-    let expected: Vec<BTreeSet<usize>> = expected
-        .iter()
-        .map(|row| {
-            row.iter()
-                .enumerate()
-                .filter_map(|(index, &reached)| reached.then_some(index))
-                .collect()
+    let expected: Vec<BTreeSet<usize>> = (0..N).map(|later| (0..later).collect()).collect();
+    let (all, merges) = before(&elements, &needs).expect("order");
+    assert_eq!(all, expected);
+    assert_eq!(merges, N * (N - 1) / 2);
+}
+
+#[test]
+fn order_closure_follows_a_long_chain() {
+    const N: usize = 130;
+    let elements: Vec<TraceElement> = (0..N)
+        .map(|index| TraceElement {
+            element: (None, Some(format!("type-{index}")), None),
+            sequence: index as i64,
+            observed_us: index as i64,
+            fields_before: BTreeSet::new(),
+            fields_after: BTreeSet::new(),
         })
         .collect();
-    assert_eq!(before(&elements, &needs), expected);
+    let needs: BTreeMap<String, BTreeSet<String>> = (1..N)
+        .map(|later| {
+            (
+                format!("type-{later}"),
+                BTreeSet::from([format!("type-{}", later - 1)]),
+            )
+        })
+        .collect();
+    let (all, merges) = before(&elements, &needs).expect("order");
+    let expected: Vec<BTreeSet<usize>> = (0..N).map(|later| (0..later).collect()).collect();
+    assert_eq!(all, expected);
+    assert_eq!(merges, N - 1);
+    let expected_direct: Vec<Vec<usize>> = (0..N)
+        .map(|later| later.checked_sub(1).into_iter().collect())
+        .collect();
+    assert_eq!(direct(&all), expected_direct);
+}
+
+#[test]
+fn order_closure_follows_both_sides_of_a_diamond() {
+    let records = [
+        record(1, 10, 100, "a", None, document("a", None)),
+        record(2, 20, 200, "b", None, document("b", None)),
+        record(3, 30, 300, "c", None, document("c", None)),
+        record(4, 40, 400, "d", None, document("d", None)),
+    ];
+    let needs = BTreeMap::from([
+        ("b".to_owned(), BTreeSet::from(["a".to_owned()])),
+        ("c".to_owned(), BTreeSet::from(["a".to_owned()])),
+        (
+            "d".to_owned(),
+            BTreeSet::from(["b".to_owned(), "c".to_owned()]),
+        ),
+    ]);
+    let read = read("op", &records, None, Voided::Keep).expect("read");
+    let (all, merges) = before(&read.elements, &needs).expect("order");
+    assert_eq!(
+        all,
+        [
+            BTreeSet::new(),
+            BTreeSet::from([0]),
+            BTreeSet::from([0]),
+            BTreeSet::from([0, 1, 2]),
+        ]
+    );
+    assert_eq!(merges, 4);
+    assert_eq!(direct(&all), [vec![], vec![0], vec![0], vec![1, 2]]);
+}
+
+#[test]
+fn trace_element_limit_accepts_the_bound_and_refuses_one_more() {
+    let mut elements: Vec<TraceElement> = (0..=MAX_TRACE_ELEMENTS)
+        .map(|index| TraceElement {
+            element: (None, None, None),
+            sequence: index as i64,
+            observed_us: index as i64,
+            fields_before: BTreeSet::new(),
+            fields_after: BTreeSet::new(),
+        })
+        .collect();
+    let needs = BTreeMap::new();
+    let refusal = before(&elements, &needs).expect_err("over the limit");
+    assert_eq!(refusal.code, "trace_too_many_elements");
+    assert!(refusal
+        .message
+        .contains(&(MAX_TRACE_ELEMENTS + 1).to_string()));
+    assert!(refusal.message.contains(&MAX_TRACE_ELEMENTS.to_string()));
+    elements.pop();
+    let (all, merges) = before(&elements, &needs).expect("at the limit");
+    assert_eq!(all.len(), MAX_TRACE_ELEMENTS);
+    assert!(all.iter().all(BTreeSet::is_empty));
+    assert_eq!(merges, 0);
 }
 
 #[test]

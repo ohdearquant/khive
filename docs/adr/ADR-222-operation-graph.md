@@ -4798,3 +4798,7 @@ Nothing. The gate classifies both as reads.
   `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
+
+## Amendment 29 (2026-12-09): trace element bound
+
+A trace orders at most 1024 elements; a larger trace is refused as `trace_too_many_elements`, naming the count and the bound.

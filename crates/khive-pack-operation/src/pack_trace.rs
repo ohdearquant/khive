@@ -391,6 +391,9 @@ impl OperationPack {
             Ok(read) => read,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if let Err(refusal) = trace::check_element_count(read.elements.len()) {
+            return Ok(Err(refusal));
+        }
         let named = named_forms(records);
         let namespace = forms_namespace(target);
         let document_types: BTreeSet<String> = read
@@ -405,7 +408,10 @@ impl OperationPack {
                 .await?;
             needs.insert(document_type, needed);
         }
-        let before = trace::before(&read.elements, &needs);
+        let (before, _) = match trace::before(&read.elements, &needs) {
+            Ok(before) => before,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let pairs = trace::pairs(&read.elements, &before);
         let key = trace::key(voided, &pairs)
             .map_err(|error| RuntimeError::Internal(format!("trace key: {error}")))?;
