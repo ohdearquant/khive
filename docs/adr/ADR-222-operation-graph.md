@@ -4502,9 +4502,9 @@ the candidate. After it is applied, the note is a record like any other, and an 
 `delete` of it changes that record and not the change set. `contract`, `conform` and `approve` read
 the change set, never the note record. `approve` computes the digest of the candidate document it
 reads there and refuses with `proposal_digest_mismatch`, writing nothing, when it differs from the
-digest `propose` returned, which the proposal's row holds. No sequence of verbs reaches that refusal today, as kg keeps the change
-set as submitted: the check guards the stored candidate, and is tested at the function that
-compares the two digests.
+digest `propose` returned, which the proposal's row holds. No sequence of verbs reaches that
+refusal today, as kg keeps the change set as submitted: the check guards the stored candidate,
+and is tested at the function that compares the two digests.
 
 Only `operation.approve` publishes. The approval that completes the last part (A15.7) writes, in one
 transaction, its approval row and the definitions of the candidate through `define`'s path; the
@@ -4522,11 +4522,15 @@ applies the note and publishes nothing; `operation.approve` still publishes from
 kg cannot sit in `approve`'s transaction either, so `approve` reads the proposal's kg status at the
 call, as late as it can before that transaction. A proposal the status read gives as withdrawn or
 rejected publishes no version and writes nothing in the type's graph: `approve` refuses it with
-`proposal_closed`, and `contract` and `conform` over it still read the candidate, marked closed. A
+`proposal_closed`, and `contract` and `conform` over it still read the candidate, marked closed.
+For a proposal kg no longer lists, the status is the decision kg's event log holds for it, as in
+`propose`'s check below: one applied and then archived by kg's cleanup is not closed and still
+publishes, one withdrawn or rejected is closed, and one whose log holds no decision is closed. A
 withdrawal or rejection that commits after that read does not stop the publish, and one that lands
-after the publishing transaction commits and before the settling review does not undo it. The version stands, `approve` on the proposal answers with that version, writes
-nothing and sends no review, and the version's sources are still read from the proposal's change
-set (A23.2), which the kg event log keeps whatever the proposal's state.
+after the publishing transaction commits and before the settling review does not undo it. The
+version stands, and `approve` on the proposal answers with that version, writes no row, derives the
+working graph again as after a crash, and sends no review; the version's sources are still read
+from the proposal's change set (A23.2), which the kg event log keeps whatever the proposal's state.
 
 `propose` accepts a second version 1 proposal for a type while an earlier one is open: two groups
 of one goal may each be proposed, and approval decides between them. Once one of them publishes,
@@ -4534,7 +4538,7 @@ every `approve` through another version 1 proposal for that type refuses `type_p
 its transaction and writes no approval row. The check and the approval row are in that one
 transaction, so of two approvals that would complete both proposals at once, one publishes and the
 other refuses. Of two approvals that complete the same proposal at once, one publishes and the
-other finds, inside its transaction, the version published from that proposal, writes nothing and
+other finds, inside its transaction, the version published from that proposal, writes no row and
 answers with it.
 
 Section 12's "the same change against the same base" is, for a version 1, a proposal for the same
@@ -4543,9 +4547,9 @@ same digest; its evidence is the digest of the set counted. `propose` refuses `p
 naming the earlier proposal, for every such proposal except one withdrawn and one rejected over a
 set counted with another digest. So it refuses for one that is open, and for one kg approved or
 applied: the type is not yet published, as `type_published` is refused first, and
-`operation.approve` still publishes from it. A withdrawal records no judgment, so a proposal withdrawn, by mistake or not, may be
-made again at once. A rejected one is made again once the set counted changes, or under another
-type id.
+`operation.approve` still publishes from it. A withdrawal records no judgment, so a proposal
+withdrawn, by mistake or not, may be made again at once. A rejected one is made again once the
+set counted changes, or under another type id.
 
 `propose` submits the kg proposal, then writes the row of `operation_proposals` that names it in a
 unit of its own: kg cannot write inside another pack's transaction. A proposal of this pack is a kg
@@ -4718,13 +4722,17 @@ another proposal for the type has published (A23.1).
 - Step 5: a crash between the publishing transaction and the settling review, simulated by
   stopping before the review, leaves the version published and the kg proposal open; `approve` again
   settles it, derives the working graph again and writes no second version. A kg `review` that
-  approves first applies the note and publishes nothing, and `approve` then publishes. A withdrawn
+  approves first applies the note and publishes nothing, and `approve` then publishes; after kg's
+  cleanup archives that applied proposal it is still not closed and `approve` publishes, while a
+  rejection the cleanup archives stays `proposal_closed`. A withdrawn
   proposal is refused as `proposal_closed`, and the type's working graph holds no node of it. A
   rejection that lands after the publishing transaction and before the settling review leaves the
-  version published; `approve` answers with it, writes nothing, and its sources are still read from
-  the change set. Two approvals completing one proposal at once publish it once: the other answers
-  with the version. A kg proposal made by hand with the note `propose` writes is refused
-  `proposal_unknown` by `contract` and `approve`.
+  version published; `approve` answers with it, writes no row and sends no review, and its sources
+  are still read from the change set. Two approvals completing one proposal at once publish it
+  once: the other answers with the version, writing no row, with `approved` true. A kg proposal
+  made by hand with the note `propose` writes, or with a malformed note, is refused
+  `proposal_unknown` by `contract` and `approve`. A contract through a proposal lists the approvals
+  of the namespace the proposal is kept in, before it publishes and after.
 
 ## Amendment 24 (2026-12-08): what `list` and `get` read
 
@@ -4920,9 +4928,9 @@ list the office's approvals of it.
 type or the proposal up in that namespace and the caller's default read set. For a published type it
 lists the approvals of the namespace named. For a proposal it lists the approvals of the namespace
 the proposal is kept in, where every approval through it is written (A23.7), whichever namespace
-the call names. `approvals_namespace` names the namespace listed. It writes nothing. The limit of #7237 point 10 holds: the
-declaration gives no caller a read it did not have, and a type in a namespace outside the default
-read set is refused as not found, as before.
+the call names. `approvals_namespace` names the namespace listed. It writes nothing. The limit of
+#7237 point 10 holds: the declaration gives no caller a read it did not have, and a type in a
+namespace outside the default read set is refused as not found, as before.
 
 Tests:
 

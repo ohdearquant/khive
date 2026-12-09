@@ -270,8 +270,10 @@ fn parse_proposal(
     })
 }
 
-/// A closed proposal publishes nothing (A23.1). kg's cleanup removes only closed proposals, so
-/// one its list no longer holds is closed.
+/// A closed proposal publishes nothing (A23.1): one withdrawn or rejected, or one kg no longer
+/// lists whose event log holds no decision. kg's cleanup archives applied proposals as well as
+/// rejected ones, so `proposal_status` reads the decision of an archived one from that log, and
+/// one applied and then archived is not closed.
 fn closed(status: Option<&str>) -> bool {
     matches!(status, None | Some("withdrawn" | "rejected"))
 }
@@ -293,8 +295,16 @@ impl OperationPack {
                 .opt_i64("version")?
                 .ok_or_else(|| params.invalid("version is required"))?;
             let type_namespace = params.opt_str("type_namespace")?;
+            let approvals_namespace = token.namespace().as_str().to_owned();
             return self
-                .published_contract(&params, token, &type_id, version, type_namespace.as_deref())
+                .published_contract(
+                    &params,
+                    token,
+                    &type_id,
+                    version,
+                    type_namespace.as_deref(),
+                    &approvals_namespace,
+                )
                 .await;
         };
         if params.opt_value("type_namespace").is_some() {
@@ -311,10 +321,18 @@ impl OperationPack {
             "candidate_digest": proposal.candidate_digest,
         });
 
-        // A version published from the proposal is read from its published bytes (A23.1).
+        // A version published from the proposal is read from its published bytes (A23.1), with
+        // the approvals of the namespace the proposal is kept in, as before it published (A25.5).
         if let Some((namespace, version, _)) = self.published_from(&proposal.id).await? {
             let mut view = self
-                .published_contract(&params, token, &proposal.type_id, version, Some(&namespace))
+                .published_contract(
+                    &params,
+                    token,
+                    &proposal.type_id,
+                    version,
+                    Some(&namespace),
+                    &proposal.namespace,
+                )
                 .await?;
             view["proposal"] = proposal_view;
             view["published_from_proposal"] = json!(true);
@@ -346,7 +364,8 @@ impl OperationPack {
         }))
     }
 
-    /// A published version's contract with the approvals of the namespace the call writes.
+    /// A published version's contract with the approvals of `approvals_namespace`: the namespace
+    /// the call writes for a type, the one a proposal is kept in for a proposal (A25.5).
     async fn published_contract(
         &self,
         params: &Params,
@@ -354,6 +373,7 @@ impl OperationPack {
         type_id: &str,
         version: i64,
         type_namespace: Option<&str>,
+        approvals_namespace: &str,
     ) -> Result<Value, RuntimeError> {
         let mut view = self
             .contract_view(params, type_id, version, type_namespace, token)
@@ -362,10 +382,9 @@ impl OperationPack {
         let (author, from_proposal) = self
             .definition_author(&publishing, type_id, version)
             .await?;
-        let approvals_namespace = token.namespace().as_str().to_owned();
         let mut reader = self.runtime.sql().reader().await?;
         let rows = reader
-            .query_all(approvals_of_type(&approvals_namespace, type_id))
+            .query_all(approvals_of_type(approvals_namespace, type_id))
             .await?;
         drop(reader);
         let rows = approvals(&rows)?;
@@ -558,7 +577,12 @@ impl OperationPack {
                     ))
                     .await?;
                 if let Some(row) = from.first() {
+                    // No row is written for this call: `already_approved` says whether its row
+                    // was held already, and the version is approved.
+                    let held = call.held(&mut *writer).await?;
                     let mut reply = call.view(false);
+                    reply["already_approved"] = json!(held);
+                    reply["approved"] = json!(true);
                     reply["proposal"] = json!(proposal_id);
                     reply["published"] = version_view(
                         &call.type_id,
@@ -703,7 +727,9 @@ impl OperationPack {
         }
     }
 
-    /// The proposal's kg status, or none when kg no longer lists it.
+    /// The proposal's kg status. For a proposal kg no longer lists, the decision kg's event log
+    /// holds for it in the namespace it is kept in (`withdrawn`, `rejected` or `applied`), as
+    /// `propose`'s repeat check reads it; none when the log holds none (A23.1).
     async fn proposal_status(
         &self,
         registry: &VerbRegistry,
@@ -712,7 +738,19 @@ impl OperationPack {
     ) -> Result<Option<String>, RuntimeError> {
         let wanted = BTreeSet::from([proposal.id.as_str()]);
         let mut statuses = proposal_statuses(registry, token, &proposal.namespace, &wanted).await?;
-        Ok(statuses.remove(&proposal.id))
+        if let Some(status) = statuses.remove(&proposal.id) {
+            return Ok(Some(status));
+        }
+        let Some(kept) = std::iter::once(token.namespace())
+            .chain(token.visible_namespaces())
+            .find(|namespace| namespace.as_str() == proposal.namespace)
+        else {
+            return Ok(None);
+        };
+        let decision = self
+            .logged_decision(&token.with_namespace(kept.clone()), &proposal.id)
+            .await?;
+        Ok(decision.map(str::to_owned))
     }
 
     /// A proposal read from kg's event log in the namespaces the call reads, the namespace it
@@ -756,7 +794,7 @@ impl OperationPack {
                 .await
                 .map_err(RuntimeError::Storage)?;
             if let Some(event) = page.items.into_iter().next() {
-                let mut proposal = parse_proposal(params, &id, &name, &event.payload)?;
+                // The row first: a kg proposal no row names is unknown, whatever its note holds.
                 let mut reader = self.runtime.sql().reader().await?;
                 let row = reader
                     .query_row(stmt(
@@ -771,6 +809,7 @@ impl OperationPack {
                 if col_text(&row, "namespace")? != name {
                     return Err(proposal_unknown(params, &id));
                 }
+                let mut proposal = parse_proposal(params, &id, &name, &event.payload)?;
                 proposal.type_id = col_text(&row, "type_id")?;
                 proposal.version = col_i64(&row, "version")?;
                 proposal.candidate_digest = col_text(&row, "candidate_digest")?;
@@ -871,12 +910,8 @@ struct Call {
 }
 
 impl Call {
-    /// Write the approval row, or nothing when the same row is held (A15.7). True when written.
-    async fn write(
-        &self,
-        writer: &mut dyn khive_storage::SqlWriter,
-        proposal: Option<&str>,
-    ) -> StorageResult<bool> {
+    /// True when the namespace holds this call's approval row already.
+    async fn held(&self, writer: &mut dyn khive_storage::SqlWriter) -> StorageResult<bool> {
         let held = writer
             .query_all(stmt(
                 include_str!("../sql/approval-held.sql"),
@@ -891,7 +926,16 @@ impl Call {
                 ],
             ))
             .await?;
-        if !held.is_empty() {
+        Ok(!held.is_empty())
+    }
+
+    /// Write the approval row, or nothing when the same row is held (A15.7). True when written.
+    async fn write(
+        &self,
+        writer: &mut dyn khive_storage::SqlWriter,
+        proposal: Option<&str>,
+    ) -> StorageResult<bool> {
+        if self.held(&mut *writer).await? {
             return Ok(false);
         }
         writer

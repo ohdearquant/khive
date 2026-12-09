@@ -198,6 +198,43 @@ impl Store {
         held["changeset"]["note"]["properties"]["operation_proposal"]["sources"].clone()
     }
 
+    /// Dates the proposal `id` in kg's projection old enough for a cleanup of one day, runs that
+    /// cleanup, and checks kg no longer lists it.
+    async fn archive(&self, id: &str) {
+        let dated = self
+            .runtime
+            .sql()
+            .writer()
+            .await
+            .expect("sql writer")
+            .execute(SqlStatement::new(
+                "UPDATE proposals_open SET updated_at=?1 WHERE proposal_id=?2",
+                vec![SqlValue::Integer(1_000_000), SqlValue::Text(id.to_owned())],
+            ))
+            .await
+            .expect("dated");
+        assert_eq!(dated, 1);
+        self.call(
+            proposer(),
+            "kg.proposal_cleanup",
+            json!({"older_than": "1d"}),
+        )
+        .await;
+        let listed = self
+            .call(
+                approver(),
+                "list",
+                json!({"kind": "proposal", "actor": "*", "limit": 500}),
+            )
+            .await;
+        assert!(
+            !listed["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["id"] == json!(id))),
+            "cleanup archives {id}: {listed}"
+        );
+    }
+
     async fn contract(&self, id: &str) -> Value {
         self.call(approver(), "operation.contract", json!({"proposal": id}))
             .await
@@ -446,6 +483,33 @@ async fn a_kg_proposal_made_by_hand_with_the_note_shape_is_unknown() {
     assert_eq!(store.approvals().await, 0);
     assert_eq!(store.definitions().await, 0);
 
+    // A kg proposal no row names is unknown whatever its note holds, a malformed one included.
+    let mut broken = note.clone();
+    broken["properties"]["operation_proposal"] = json!({"candidate": "not a document"});
+    let made = store
+        .call(
+            proposer(),
+            "propose",
+            json!({"title": "permit-filing version 1", "description": "made by hand",
+                "changeset": {"kind": "add_note", "note": broken}}),
+        )
+        .await;
+    let malformed = made["full_id"].as_str().expect("kg proposal id").to_owned();
+    let read = store
+        .refused(
+            approver(),
+            "operation.contract",
+            json!({"proposal": malformed}),
+        )
+        .await;
+    assert!(read.contains("proposal_unknown"), "{read}");
+    let approved = store
+        .approve(approver(), &malformed, &contract, "outcome", "clerk")
+        .await
+        .expect_err("no row names it");
+    assert!(approved.contains("proposal_unknown"), "{approved}");
+    assert_eq!(store.approvals().await, 0);
+
     assert_eq!(store.contract(&id).await["proposal"]["id"], json!(id));
 }
 
@@ -479,6 +543,23 @@ async fn a_contract_through_a_proposal_lists_the_approvals_where_the_proposal_is
         "{elsewhere}"
     );
     assert_eq!(store.approvals().await, 1);
+
+    // After the proposal publishes, its contract still lists the approvals of the namespace it is
+    // kept in, whichever namespace the call names.
+    store
+        .approve(second(), &id, &contract, "slot:applicant", "clerk")
+        .await
+        .expect("slot approved");
+    let read = store
+        .call(office(), "operation.contract", json!({"proposal": id}))
+        .await;
+    assert_eq!(read["published_from_proposal"], true, "{read}");
+    assert_eq!(read["approvals_namespace"], TYPES, "{read}");
+    assert_eq!(read["approved"], true, "{read}");
+    let outcome = &part_of(&read, "outcome")["approvals"];
+    assert_eq!(outcome[0]["actor"], APPROVER, "{read}");
+    let slot = &part_of(&read, "slot:applicant")["approvals"];
+    assert_eq!(slot[0]["actor"], SECOND, "{read}");
 }
 
 #[tokio::test]
@@ -706,6 +787,8 @@ async fn a_stop_before_the_settling_review_is_settled_by_approving_again() {
         .expect("approve again");
     assert_eq!(settled["already_published"], true, "{settled}");
     assert_eq!(settled["written"], false, "{settled}");
+    assert_eq!(settled["already_approved"], true, "{settled}");
+    assert_eq!(settled["approved"], true, "{settled}");
     assert_eq!(settled["review"], json!({"sent": true}), "{settled}");
     // The graph is derived again: here it already holds the version, so nothing changes.
     let graph = settled["graph"]
@@ -736,6 +819,49 @@ async fn a_kg_review_first_publishes_nothing_and_approve_then_publishes() {
     assert!(store.definitions().await > 0);
 }
 
+// A23.1: kg's cleanup archives applied proposals as well as rejected ones. A proposal a kg review
+// approved first and the cleanup then archived is read as applied from kg's event log: it is not
+// closed, and approve still publishes from it. Control: a rejection the cleanup archives is read
+// as rejected and stays closed.
+#[tokio::test]
+async fn an_applied_proposal_kg_archived_still_publishes() {
+    let (store, id) = proposed_store().await;
+    store
+        .call(second(), "review", json!({"id": id, "decision": "approve"}))
+        .await;
+    store.archive(&id).await;
+    let contract = store.contract(&id).await;
+    assert_eq!(contract["proposal"]["status"], "applied", "{contract}");
+    assert_eq!(contract["proposal"]["closed"], false, "{contract}");
+    let published = approve_all(&store, &id).await;
+    assert_eq!(published["published"]["version"], 1, "{published}");
+    assert_eq!(published["review"], Value::Null, "{published}");
+    assert!(store.definitions().await > 0);
+    assert!(store.graph().await.contains("permit-filing"));
+
+    let (store, id) = proposed_store().await;
+    let contract = store.contract(&id).await;
+    store
+        .call(
+            caller("reviewer-v", TYPES, &[]),
+            "review",
+            json!({"id": id, "decision": "reject"}),
+        )
+        .await;
+    store.archive(&id).await;
+    let read = store.contract(&id).await;
+    assert_eq!(read["proposal"]["status"], "rejected", "{read}");
+    assert_eq!(read["proposal"]["closed"], true, "{read}");
+    let closed = store
+        .approve(approver(), &id, &contract, "outcome", "clerk")
+        .await
+        .expect_err("rejected");
+    assert!(closed.contains("proposal_closed"), "{closed}");
+    assert_eq!(store.approvals().await, 0);
+    assert_eq!(store.definitions().await, 0);
+    assert!(!store.graph().await.contains("permit-filing"));
+}
+
 // A withdrawn proposal is refused as proposal_closed and the type's graph is unchanged; its
 // contract still reads the candidate, marked closed.
 #[tokio::test]
@@ -758,7 +884,7 @@ async fn a_withdrawn_proposal_is_closed_and_publishes_nothing() {
 }
 
 // A rejection that lands after the publishing unit and before the settling review leaves the
-// version published; approve answers with it, writes nothing and sends no review, and the
+// version published; approve answers with it, writes no row and sends no review, and the
 // contract over the proposal still reads.
 #[tokio::test]
 async fn a_rejection_after_the_publish_leaves_the_version_published() {
@@ -792,6 +918,7 @@ async fn a_rejection_after_the_publish_leaves_the_version_published() {
         .expect("the published version");
     assert_eq!(answered["already_published"], true, "{answered}");
     assert_eq!(answered["written"], false, "{answered}");
+    assert_eq!(answered["approved"], true, "{answered}");
     assert_eq!(answered["review"], Value::Null, "{answered}");
     assert_eq!(store.definitions().await, definitions);
     assert_eq!(store.approvals().await, approvals);
@@ -801,7 +928,8 @@ async fn a_rejection_after_the_publish_leaves_the_version_published() {
 
 // A23.1: two approvals that complete one proposal at once. The publish check and the from-proposal
 // check are inside the unit, so one publishes and the other answers with that version, writing
-// nothing, rather than refusing type_published.
+// no row, rather than refusing type_published. The other's row was never written, so its reply
+// says it was not approved already, and that the version is approved.
 #[tokio::test]
 async fn two_approvals_completing_one_proposal_at_once_publish_it_once() {
     let (store, id) = proposed_store().await;
@@ -826,6 +954,8 @@ async fn two_approvals_completing_one_proposal_at_once_publish_it_once() {
         .find(|reply| reply["already_published"] == true)
         .unwrap_or_else(|| panic!("one answered with the version: {replies:?}"));
     assert_eq!(answered["written"], false, "{replies:?}");
+    assert_eq!(answered["already_approved"], false, "{replies:?}");
+    assert_eq!(answered["approved"], true, "{replies:?}");
     assert_eq!(answered["published"], publishing[0]["published"]);
     assert_eq!(store.approvals().await, 2);
 }
