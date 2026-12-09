@@ -26,12 +26,11 @@ use rmcp::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "pack-schedule")]
+use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicI64, Ordering},
-        Arc,
-    },
+    sync::{atomic::AtomicI64, Arc},
 };
 
 const _: () = assert!(
