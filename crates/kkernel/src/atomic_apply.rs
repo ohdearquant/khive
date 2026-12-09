@@ -763,7 +763,7 @@ fn describe_failure(failure: &AtomicOpFailure) -> String {
 /// id-rewritten form `resolve_kg_ids_in_args` produces, carried forward so
 /// the post-commit result-rendering pass can re-derive natural
 /// keys (e.g. a link's canonical edge lookup) without re-resolving ids.
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-gtd"))]
 async fn prepare_one(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,

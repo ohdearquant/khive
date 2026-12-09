@@ -665,6 +665,7 @@ fn tool_invalidation_exception_4137_is_byte_pinned_and_pack_scoped() {
     }
 }
 
+#[cfg(feature = "pack-tool")]
 #[test]
 fn tool_schema_scope_accepts_installed_trigger_replay() {
     let tool = declared::<khive_pack_tool::ToolPack>();

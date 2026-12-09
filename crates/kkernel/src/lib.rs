@@ -4,7 +4,7 @@ mod sql;
 
 #[cfg(all(test, feature = "pack-memory"))]
 mod daemon_recall_stack_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-memory"))]
 #[path = "../../khive-runtime/tests/support/receipt_credentials.rs"]
 mod receipt_credentials;
 #[cfg(test)]
