@@ -32,9 +32,13 @@ fn check_ann(path: &Path) -> Result<()> {
         let entry = entry.context("inspect reindex ANN entry")?;
         let name = entry.file_name();
         let Some(hex) = name.to_str() else {
-            anyhow::bail!("cannot classify ANN segment name; link pack-memory and pack-knowledge before reindex");
+            anyhow::bail!(
+                "cannot classify ANN segment name; link pack-memory and pack-knowledge before reindex"
+            );
         };
-        let decoded = (hex.len() % 2 == 0)
+        let decoded = hex
+            .len()
+            .is_multiple_of(2)
             .then(|| {
                 (0..hex.len())
                     .step_by(2)
@@ -44,7 +48,9 @@ fn check_ann(path: &Path) -> Result<()> {
             .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let Some(key) = decoded else {
-            anyhow::bail!("cannot classify ANN segment {hex:?}; link pack-memory and pack-knowledge before reindex");
+            anyhow::bail!(
+                "cannot classify ANN segment {hex:?}; link pack-memory and pack-knowledge before reindex"
+            );
         };
         if key.contains("::memory_vamana::") && missing("memory") {
             return Err(unavailable("memory"));
@@ -88,9 +94,12 @@ fn refuse_daemon_claim(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let canonical = path;
     match std::fs::metadata(canonical) {
-        Ok(metadata) => anyhow::ensure!(metadata.is_file() && metadata.nlink() == 1,
-            "cannot safely inspect daemon claim for database {}; a hard link can name a different claim", canonical.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "cannot safely inspect daemon claim for database {}; a hard link can name a different claim",
+            canonical.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("inspect canonical claim database"),
     }
     let filename = canonical
@@ -155,8 +164,12 @@ fn refuse_daemon_claim(path: &Path) -> Result<()> {
     match file.try_lock_shared() {
         Ok(()) => file.unlock().context("release daemon store claim probe")?,
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "reindex cannot inspect {} while its daemon store claim is held; stop the daemon and retry", canonical.display()),
-        Err(std::fs::TryLockError::Error(error)) => return Err(error).context("probe daemon store claim"),
+            "reindex cannot inspect {} while its daemon store claim is held; stop the daemon and retry",
+            canonical.display()
+        ),
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(error).context("probe daemon store claim");
+        }
     }
     ensure_parent()?;
     Ok(())
