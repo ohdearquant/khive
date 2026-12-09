@@ -4463,7 +4463,7 @@ measure or change them.
 
 ## Amendment 24 (2026-12-08): what `list` and `get` read
 
-**Status**: Proposed 2026-12-08. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08 (#7593). It does not change the status of the base ADR.
 
 Serves #7235. A15.5 names `list`'s filters and the header `list` and `get` return. This amendment
 says what each filter reads, what the header holds where A15.5 leaves it open, and how a page is
