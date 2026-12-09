@@ -230,8 +230,7 @@ pub(crate) async fn preflight(path: Option<&Path>) -> Result<()> {
         if let Some(pack) = owner.filter(|pack| missing(pack)) {
             // Identifier is sourced from SQLite's schema, quoted as an identifier, not a value.
             let quoted = name.replace('"', "\"\"");
-            let query = crate::sql::sql!("reindex_guard_pack_table")
-                .replace("\"notes\"", &format!("\"{quoted}\""));
+            let query = format!("SELECT 1 AS present FROM \"{quoted}\" LIMIT 1");
             let present = reader
                 .query_row(SqlStatement {
                     sql: query,
@@ -273,8 +272,9 @@ pub(crate) async fn preflight(path: Option<&Path>) -> Result<()> {
             ] {
                 if missing(pack) {
                     let quoted = name.replace('"', "\"\"");
-                    let query = crate::sql::sql!("reindex_guard_consumer")
-                        .replace("\"ann_consumer_watermark\"", &format!("\"{quoted}\""));
+                    let query = format!(
+                        "SELECT 1 AS present FROM \"{quoted}\" WHERE consumer = ?1 LIMIT 1"
+                    );
                     if reader
                         .query_row(SqlStatement {
                             sql: query,
