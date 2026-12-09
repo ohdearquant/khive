@@ -2370,17 +2370,17 @@ impl OperationPack {
                 namespace,
             } => {
                 return self
-                    .frontier_untyped(
-                        &params,
-                        &operation_id,
-                        &namespace,
+                    .frontier_untyped(untyped_frontier::UntypedFrontierContext {
+                        params: &params,
+                        operation: &operation_id,
+                        namespace: &namespace,
                         as_of,
-                        &basis,
+                        basis: &basis,
                         by_recorded,
                         group_by,
                         registry,
                         token,
-                    )
+                    })
                     .await;
             }
         };

@@ -338,19 +338,34 @@ fn explicit_forms(params: &Params) -> Result<Vec<String>, RuntimeError> {
         .collect()
 }
 
+pub(super) struct UntypedFrontierContext<'a> {
+    pub(super) params: &'a Params,
+    pub(super) operation: &'a str,
+    pub(super) namespace: &'a str,
+    pub(super) as_of: Option<i64>,
+    pub(super) basis: &'a str,
+    pub(super) by_recorded: bool,
+    pub(super) group_by: GroupBy,
+    pub(super) registry: &'a VerbRegistry,
+    pub(super) token: &'a NamespaceToken,
+}
+
 impl OperationPack {
     pub(super) async fn frontier_untyped(
         &self,
-        params: &Params,
-        operation: &str,
-        namespace: &str,
-        as_of: Option<i64>,
-        basis: &str,
-        by_recorded: bool,
-        group_by: GroupBy,
-        registry: &VerbRegistry,
-        token: &NamespaceToken,
+        context: UntypedFrontierContext<'_>,
     ) -> Result<Value, RuntimeError> {
+        let UntypedFrontierContext {
+            params,
+            operation,
+            namespace,
+            as_of,
+            basis,
+            by_recorded,
+            group_by,
+            registry,
+            token,
+        } = context;
         let named = explicit_forms(params)?;
         let mut reader = self.runtime.sql().reader().await?;
         let row = reader
@@ -619,14 +634,16 @@ impl OperationPack {
             .collect();
         let (source_order, place_revisions) = self
             .untyped_places(
-                params,
-                namespace,
-                &records,
-                &named,
-                &known_forms,
+                &super::untyped_places::UntypedPlacesContext {
+                    params,
+                    namespace,
+                    records: &records,
+                    explicit_forms: &named,
+                    known_forms: &known_forms,
+                    registry,
+                    token,
+                },
                 &mut view,
-                registry,
-                token,
             )
             .await?;
         let mut all_revisions: BTreeSet<(String, Option<String>)> = BTreeSet::new();

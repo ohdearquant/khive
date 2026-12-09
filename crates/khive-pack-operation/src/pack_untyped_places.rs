@@ -5,32 +5,26 @@ use super::forms_reads::field_lines;
 use super::*;
 use crate::resolve::{resolve_bindings, BoundSlot};
 
+#[derive(Clone, Copy)]
+pub(super) struct UntypedPlacesContext<'a> {
+    pub(super) params: &'a Params,
+    pub(super) namespace: &'a str,
+    pub(super) records: &'a [Applied],
+    pub(super) explicit_forms: &'a [String],
+    pub(super) known_forms: &'a BTreeSet<String>,
+    pub(super) registry: &'a VerbRegistry,
+    pub(super) token: &'a NamespaceToken,
+}
+
 impl OperationPack {
     /// Populate item and group copies consistently; return the order and current forms read.
     pub(super) async fn untyped_places(
         &self,
-        params: &Params,
-        namespace: &str,
-        records: &[Applied],
-        explicit_forms: &[String],
-        known_forms: &BTreeSet<String>,
+        context: &UntypedPlacesContext<'_>,
         view: &mut Value,
-        registry: &VerbRegistry,
-        token: &NamespaceToken,
     ) -> Result<(Value, Vec<Value>), RuntimeError> {
         let sought = sought_fields(view)?;
-        let (places, order, revisions) = self
-            .collect_untyped_places(
-                params,
-                namespace,
-                records,
-                explicit_forms,
-                known_forms,
-                sought,
-                registry,
-                token,
-            )
-            .await?;
+        let (places, order, revisions) = self.collect_untyped_places(context, sought).await?;
         if let Some(items) = view["items"].as_array_mut() {
             for item in items {
                 add_places(item, &places);
@@ -50,15 +44,18 @@ impl OperationPack {
 
     async fn collect_untyped_places(
         &self,
-        params: &Params,
-        namespace: &str,
-        records: &[Applied],
-        explicit_forms: &[String],
-        known_forms: &BTreeSet<String>,
+        context: &UntypedPlacesContext<'_>,
         sought: BTreeSet<(String, Option<String>)>,
-        registry: &VerbRegistry,
-        token: &NamespaceToken,
     ) -> Result<(Places, Value, Vec<Value>), RuntimeError> {
+        let UntypedPlacesContext {
+            params,
+            namespace,
+            records,
+            explicit_forms,
+            known_forms,
+            registry,
+            token,
+        } = *context;
         if sought.is_empty() {
             return Ok((Places::new(), Value::Null, Vec::new()));
         }
@@ -663,14 +660,16 @@ mod tests {
         let params = Params::new("operation.frontier", json!({})).unwrap();
         let (order, revisions) = pack
             .untyped_places(
-                &params,
-                "local",
-                &records,
-                &[],
-                &BTreeSet::new(),
+                &UntypedPlacesContext {
+                    params: &params,
+                    namespace: "local",
+                    records: &records,
+                    explicit_forms: &[],
+                    known_forms: &BTreeSet::new(),
+                    registry: &registry,
+                    token: &token,
+                },
                 &mut view,
-                &registry,
-                &token,
             )
             .await
             .unwrap();
@@ -691,14 +690,16 @@ mod tests {
         assert_eq!(revisions.len(), 3);
         let mut without_binding = json!({"items": [{"kind":"value_missing", "field":"child", "slot":"holder", "places":[], "stated_in_part":[]}], "groups":[]});
         pack.untyped_places(
-            &params,
-            "local",
-            &[],
-            &[],
-            &BTreeSet::new(),
+            &UntypedPlacesContext {
+                params: &params,
+                namespace: "local",
+                records: &[],
+                explicit_forms: &[],
+                known_forms: &BTreeSet::new(),
+                registry: &registry,
+                token: &token,
+            },
             &mut without_binding,
-            &registry,
-            &token,
         )
         .await
         .unwrap();

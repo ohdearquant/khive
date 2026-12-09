@@ -2,6 +2,8 @@
 
 use super::*;
 
+type FieldIdentity = (String, Option<(String, String)>);
+
 fn same_identity(a: &Identity, b: &Identity) -> bool {
     a.kind == b.kind && a.key == b.key
 }
@@ -27,7 +29,7 @@ pub(crate) fn form_answers_untyped(
     field_ids: &HashMap<String, (String, String)>,
 ) -> Vec<Value> {
     let bound = bindings(records);
-    let mut facts: BTreeMap<(String, Option<(String, String)>), (String, &Value)> = BTreeMap::new();
+    let mut facts: BTreeMap<FieldIdentity, (String, &Value)> = BTreeMap::new();
     for record in records {
         if let Payload::Fact {
             field,
