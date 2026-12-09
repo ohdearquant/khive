@@ -201,7 +201,12 @@ fn note_namespace_count(runtime: &KhiveRuntime, namespace: &str, content: &str) 
         .expect("count note")
 }
 
-async fn assert_pinned(runtime: &KhiveRuntime, server: &KhiveMcpServer, table: &str) {
+async fn assert_pinned(
+    runtime: &KhiveRuntime,
+    server: &KhiveMcpServer,
+    table: &str,
+    expected_rows: u64,
+) {
     result(
         server,
         r#"create(kind="observation", content="must remain")"#,
@@ -223,8 +228,8 @@ async fn assert_pinned(runtime: &KhiveRuntime, server: &KhiveMcpServer, table: &
         .expect("transaction")
         .expect_err("pinned pack state refuses");
     assert!(
-        matches!(&error, MoveError::PinnedPackTable { table: actual, rows: 1, reason }
-        if actual == table && !reason.is_empty()),
+        matches!(&error, MoveError::PinnedPackTable { table: actual, rows, reason }
+        if actual == table && *rows == expected_rows && !reason.is_empty()),
         "{error}"
     );
     let pack = if table.starts_with("charter_") {
@@ -236,7 +241,12 @@ async fn assert_pinned(runtime: &KhiveRuntime, server: &KhiveMcpServer, table: &
         error.to_string().contains(&format!("{pack} pack")),
         "{error}"
     );
-    assert!(error.to_string().contains("1 row(s)"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("{expected_rows} row(s)")),
+        "{error}"
+    );
     assert_eq!(note_namespace_count(runtime, "local", "must remain"), 1);
     assert_eq!(
         note_namespace_count(runtime, "destination", "must remain"),
@@ -252,7 +262,8 @@ async fn an_operation_definition_without_instances_refuses_the_move() {
         "slots": [{"name": "office"}],
         "steps": [{"name": "issue", "by": "office", "outcome": true}]}]});
     result(&server, &format!("operation.define(document={document})")).await;
-    assert_pinned(&runtime, &server, "operation_definitions").await;
+    // The operation type and its inline step type each have a definition row.
+    assert_pinned(&runtime, &server, "operation_definitions", 2).await;
 }
 
 #[tokio::test]
@@ -262,5 +273,5 @@ async fn a_charter_vocabulary_refuses_the_move() {
     let source = "vocabulary acme v1\nphrase acme.deploy_gate \"the deployment gate passed\":\n    producer instrument\n    ceiling advisory\n";
     let encoded = serde_json::to_string(source).expect("JSON string");
     result(&server, &format!("charter.vocabulary(source={encoded})")).await;
-    assert_pinned(&runtime, &server, "charter_vocabularies").await;
+    assert_pinned(&runtime, &server, "charter_vocabularies", 1).await;
 }
