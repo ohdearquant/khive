@@ -294,7 +294,7 @@ async fn an_approval_without_other_operation_rows_refuses_the_move() {
         conn.execute(
             "INSERT INTO operation_approvals (namespace, definition_id, version, part, part_digest, actor, role, proposal_id, approved_at_us) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params!["local", "permit", 1, "outcome", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "actor:reviewer", "reviewer", Option::<String>::None, 1_i64],
-        ).map_err(Into::into)?;
+        ).map_err(khive_db::error::SqliteError::from)?;
         Ok(())
     }).unwrap();
     assert_pinned(&runtime, &server, "operation_approvals", 1).await;

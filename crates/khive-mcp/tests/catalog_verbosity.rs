@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::Parser;
+#[cfg(feature = "pack-memory")]
+use khive_mcp::pack::PackRegistry;
 use khive_mcp::{
     args::{Args, CatalogVerbosity},
-    pack::PackRegistry,
     serve::build_server,
     server::KhiveMcpServer,
 };

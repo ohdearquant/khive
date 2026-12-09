@@ -145,11 +145,11 @@ pub use events_socket_preflight::{
     preflight_daemon_configuration, preflight_events_socket_for_boot,
     prepare_preflighted_daemon_store_plan,
 };
+#[cfg(all(test, unix))]
+pub(crate) use project_installs::kg_registry_over;
 pub use project_installs::project_install;
-#[cfg(test)]
-pub(crate) use project_installs::project_serving_for;
-#[cfg(test)]
-pub(crate) use project_installs::{find_or_create_project_entity, kg_registry_over};
+#[cfg(all(test, unix, feature = "pack-projects"))]
+pub(crate) use project_installs::{find_or_create_project_entity, project_serving_for};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;

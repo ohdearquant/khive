@@ -31,7 +31,9 @@ use khive_runtime::{
     render_format, DomainDisposition, KhiveRuntime, Namespace, OutputFormat, PresentationMode,
     RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
 };
-use rmcp::{handler::server::wrapper::Parameters, ErrorData as McpError};
+use rmcp::handler::server::wrapper::Parameters;
+#[cfg(all(unix, feature = "pack-comm"))]
+use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 include!("server/plan_tests.rs");

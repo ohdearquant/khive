@@ -392,6 +392,7 @@ const NS: &str = "test";
 
 mod handover {
     use super::*;
+    #[cfg(feature = "pack-comm")]
     include!("daemon/long_poll_tests.rs");
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
