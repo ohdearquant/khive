@@ -71,7 +71,10 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("memory.recall", &["results"]),
     ("moodboard.search", &["hits"]),
     ("operation.frontier", &["groups", "items"]),
+    ("operation.list", &["headers"]),
     ("operation.resolve", &["lapsed", "subjects"]),
+    ("operation.trace", &["elements", "left_out", "sent_back"]),
+    ("operation.traces", &["groups", "refused"]),
     ("session.list", &["sessions"]),
     ("telemetry.channels", &["channels"]),
     ("telemetry.read", &["events"]),
@@ -96,7 +99,7 @@ fn handler(name: &'static str) -> HandlerDef {
 
 #[test]
 fn paired_collection_census_has_exact_root_declarations() {
-    assert_eq!(COLLECTIONS.len(), 49);
+    assert_eq!(COLLECTIONS.len(), 52);
     assert!(COLLECTIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     for &(name, fields) in COLLECTIONS {
         assert_eq!(

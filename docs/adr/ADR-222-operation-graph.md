@@ -3929,7 +3929,7 @@ accepted (controls).
 
 ## Amendment 20 (2026-12-05): what a trace element reads
 
-**Status**: Accepted 2026-12-08. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08 (#7589). It does not change the status of the base ADR.
 
 A15.4 defines a trace element and the order between elements, and leaves five readings open: where
 before and after an element fall for its field names, which role a binding lookup gives when
@@ -4460,3 +4460,96 @@ measure or change them.
   a field, a value type mismatch, an unknown place, a place naming a form revision and an unknown
   document type keep their codes and messages; a document with two of these faults is refused with
   the same one as before.
+
+## Amendment 24 (2026-12-08): what `list` and `get` read
+
+**Status**: Accepted 2026-12-08 (#7593). It does not change the status of the base ADR.
+
+Serves #7235. A15.5 names `list`'s filters and the header `list` and `get` return. This amendment
+says what each filter reads, what the header holds where A15.5 leaves it open, and how a page is
+cut. It is numbered after Amendment 23, which step 4's pull request carries.
+
+### A24.1 The header
+
+`get` returns one header and `list` a page of them. A header is
+`{operation_id, namespace, type, parent, opened_at, goals, latest}`:
+
+- `namespace` is the namespace the operation is written in. `list` reads every namespace the call
+  reads, so the header names it; A15.5's list of fields did not.
+- `type` is null for an operation opened with no type, else `{namespace, id, version, digest}` as
+  `open` returns it.
+- `opened_at` is the time `open` stated (A15.1), else the time it was recorded.
+- `goals` are the terms of the operation's goal records, those `open` was given and those a `goal`
+  item added, in sequence, each once.
+- `latest` is the latest observation in section 9's order (observed time, then sequence) that no
+  record supersedes, whatever it is about, as `{word, means, observed_at}`, or null when the
+  operation holds none. On an operation opened with no type, `means` is what the newest word list
+  of the operation's namespace says the word means when the call is made: `reached`, `abandoned`,
+  `sent_back` or `none`, and null when that list does not hold the word. A type's status words carry
+  no meaning (section 6), so on a typed operation `means` is null. A later word list that gives a
+  word another meaning changes what `list` and `get` say of an observation recorded before it; the
+  word recorded does not change.
+
+`get(id)` answers an id held by no operation, and one held by an operation in a namespace the call
+does not read, with the same not found, as every read of one operation does.
+
+### A24.2 What each filter reads
+
+Every filter given must hold.
+
+- `goal`: a goal record of that term.
+- `opened_from` and `opened_to`, RFC 3339 times: `opened_from` <= `opened_at` < `opened_to`. An
+  `opened_from` that is not earlier than `opened_to` is invalid input.
+- `typed`: `true` selects operations opened with a type, `false` those opened with none.
+- `identity`, `{kind, key}`: a binding record whose identity has that kind and key and that no
+  record supersedes (`supersedes_sequence`, which only `import_records` writes). A fact or an
+  observation about the identity does not select the operation.
+- `trace`, with `voided`: the operations whose trace under `voided` (default `keep`) has that key.
+  An operation `trace` refuses has no key, so none selects it. A key taken under the other mode
+  selects nothing (A15.4), so a wrong mode gives an empty page rather than a refusal. `voided`
+  without `trace` is invalid input.
+
+A15.5's order of precedence is kept this way: the filters the store answers from its rows, `goal`,
+the opened range, `typed` and `identity`, are applied in its query, and `trace`, which needs each
+operation traced, after it. The store holds no index on `(namespace, opened_at)` and this amendment
+adds none: `list` reads one namespace's operations in that order as `traces` does, and an index
+waits for a measured need.
+
+### A24.3 Pages
+
+`page` is `{size?, after?}`. `size` runs from 1 to 200, default 50. Headers come in order of
+`opened_at`, then `operation_id`. The reply is `{headers, next}`. `next` is null when no operation
+past the page is left to read; otherwise it names the place the page ended, and `after` takes it to
+read the next page. `next` names a place and not the filters: the same `after` under other filters
+continues from the same place under those. An `after` that `list` did not return is invalid input.
+
+With `trace`, one page traces at most 10,000 operations, the cap `traces` reads under (A20.6). A
+page that reaches that many before it holds `size` headers ends there with a `next`, so a page may
+hold fewer headers than `size`, or none, and still give a `next`.
+
+`open` takes a stated time, so an operation opened after a walk began may sort before the place the
+walk has reached, and that walk does not reach it. A read of the range again from the start finds
+it.
+
+### A24.4 What they write
+
+Nothing. The gate classifies both as reads.
+
+### A24.5 Tests
+
+- `get` on an operation opened with no type gives its goals in sequence, each once, its parent, its
+  stated `opened_at`, and `latest` with the meaning the word list gives, and `list` gives the same
+  header; on a typed operation `type` names the pinned version and `means` is null; an unknown id
+  and an operation in a namespace the call does not read get the same not found, and `list` does
+  not reach the second.
+- `latest` is the observation observed last though it was recorded first; a newer word list that
+  gives the word another meaning changes `means`, and one that drops the word gives null.
+- `list` with each filter alone and with two together selects the operations the filter names; an
+  identity bound only by a binding record that a later record supersedes is not selected, with a
+  control imported the same way in which that record supersedes nothing.
+- Pages of 2 over 5 operations, two of them opened at one time and split by the first page's end,
+  give 2, 2 and 1 headers and then a null `next`, together the one-page list in its order; a
+  `size` of 0 or 201, an `after` that `list` did not return, an unknown `page` member, an
+  `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
+- `trace` with a key from `traces` selects that group's operations, also one header a page past an
+  operation of another key; the same key under the other mode selects none.

@@ -71,7 +71,7 @@ const VOIDED: ParamDef = param(
     "keep (default): the act and document records an observation sent back stay in the trace; drop: they are left out before the order is read. A trace key taken under one mode selects nothing under the other.",
 );
 
-pub(crate) static OPERATION_HANDLERS: [HandlerDef; 12] = [
+pub(crate) static OPERATION_HANDLERS: [HandlerDef; 14] = [
     HandlerDef {
         name: "operation.define",
         description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), type-level requirements, and rules that activate, skip, hold or require a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. Exactly one step of a type must set outcome to true. It defaults to false. Its completion is the type's outcome. act names the act type, such as sign. On an inline step it defaults to the step name, and on a standalone step type to its name (or id when name is omitted). The steps array lists declarations. Explicit after and value-flow dependencies determine their order. A rule's status is proposed, active (default) or retired. Only active rules are evaluated. owner is an opaque reference to the person responsible, required for hold and optional for other actions. A hold names that owner in held_by. A require rule names a type-level requirement in requirement. It may omit when to apply whenever unless does not hold. Each entry of the type's requirements gives name, level hard|soft|advisory, resolved_by slot, optional repeating per slot, holds as one conjunction, and optional max_age mapping fact fields to durations such as P30D. They report unmet, unknown or stale findings. A require rule connects a requirement to the step it holds back. A step that requires a value another step produces comes after it. A step input, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A field a type names that the namespace's forms pack does not hold is refused as unknown_field. A field is declared in one of two ways: forms.load a document that lists it under fields and has an item stating it (document_type {id, name, system: true} for a record a system keeps) or asking for it (a document type with an origin for a line a person fills in), or forms.add_item an item proposing it on a form already loaded, then forms.same with new_field when the reply is no_match. For example, forms.load {document: {form_id: \"permit-register\", revision: \"1\", title: \"Permit register\", source: {url, sha256}, document_type: {id: \"permit-register\", name: \"Permit register\", system: true}, fields: [{name: \"permits issued\", definition: \"How many permits the office has issued\", value_type: \"amount\"}], items: [{label: \"Permits issued\", page: 1, order: 1, item_kind: \"text\", relation: \"states\", field: \"permits issued\"}]}} declares the field, and then operation.define {document: {operation_types: [{id: \"permit-count\", version: 1, slots: [{name: \"office\"}], steps: [{name: \"count\", by: \"office\", produces: [{field: \"permits issued\", class: \"read\"}], outcome: true}]}]}} publishes, where before the load it is refused as unknown_field. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
@@ -216,6 +216,29 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 12] = [
             VOIDED,
         ],
     },
+    HandlerDef {
+        name: "operation.list",
+        description: "Headers of the operations the call reads, each as operation.get gives one, a page at a time, in order of opened_at, then operation id. Every filter given must hold: goal (a goal record of that term), opened_from and opened_to (opened_from <= opened_at < opened_to, opened_from earlier than opened_to), typed (true: opened with a type; false: opened with none), identity ({kind, key}: a binding record of that identity that no record supersedes; a fact or observation about it does not select) and trace (a key from operation.traces: the operations whose trace under voided has that key; an operation trace refuses is not selected, and a key taken under the other mode selects nothing). goal, the opened range, typed and identity are applied in the store's query, trace after it. page is {size?, after?}: size from 1 to 200, default 50; after, the next a previous page returned. The reply is {headers, next}: next is null when no operation past the page is left to read. With trace one page traces at most 10000 operations and ends there with a next, so a page may hold fewer headers than size, or none, and still give a next. next names a place, not the filters. An operation opened later with a stated time before a walk's place is not reached by that walk. Writes nothing.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[
+            param("goal", "string", false, "A goal term: the operations holding a goal record of it."),
+            param("opened_from", "string", false, "RFC 3339: the operations opened at or after it."),
+            param("opened_to", "string", false, "RFC 3339: the operations opened before it."),
+            param("typed", "boolean", false, "true: operations of a published type only; false: operations opened with no type only."),
+            param("trace", "string", false, "A trace key from operation.traces: the operations whose trace has it."),
+            param("voided", "string", false, "With trace only: the mode the key was taken in, keep (default) or drop."),
+            param("identity", "object", false, "{kind, key}: the operations where a binding record binds it."),
+            param("page", "object", false, "{size?, after?}: size 1 to 200, default 50; after, the next a previous page returned."),
+        ],
+    },
+    HandlerDef {
+        name: "operation.get",
+        description: "One operation's header: {operation_id, namespace, type ({namespace, id, version, digest}, or null for an operation opened with no type), parent, opened_at (the time open stated, else the time it was recorded), goals (the terms of its goal records in sequence, each once), latest}. latest is the latest observation in observed time, then sequence, that no record supersedes, whatever it is about, as {word, means, observed_at}, or null when the operation holds none. means is what the newest word list of the operation's namespace says the word means when the call is made (reached, abandoned, sent_back or none), null where that list does not hold the word, and null on a typed operation, whose status words carry no meaning. An operation in a namespace the call does not read is not found. Records are read with operation.trace or operation.export_records. Writes nothing.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[param("id", "string", true, "The operation id that operation.open returned.")],
+    },
 ];
 
 /// Operation graphs: published operation types, operations recorded against them, and the
@@ -301,6 +324,8 @@ impl PackRuntime for OperationPack {
             "operation.import_records" => self.import_records(params, token).await,
             "operation.trace" => self.trace(params, registry, token).await,
             "operation.traces" => self.traces(params, registry, token).await,
+            "operation.list" => self.list(params, registry, token).await,
+            "operation.get" => self.get(params, token).await,
             _ => Err(RuntimeError::InvalidInput(format!(
                 "operation pack does not handle verb {verb:?}"
             ))),
@@ -725,6 +750,9 @@ mod contract_projection;
 
 #[path = "pack_trace.rs"]
 mod traces;
+
+#[path = "pack_list.rs"]
+mod listing;
 
 impl OperationPack {
     async fn define(

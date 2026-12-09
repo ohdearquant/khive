@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **`operation.list` and `operation.get` find operations.** `operation.get` returns one
+  operation's header: its namespace, its type and version or null, its parent, the time it was
+  opened, its goals, and its latest observation's word with what the namespace's newest word list
+  says the word means. `operation.list` returns those headers a page at a time in order of opened
+  time, filtered by goal, an opened range, typed, an identity a binding names, and a trace key from
+  `operation.traces`. Both write nothing; the gate classifies them as reads (#7235).
 - **`operation.trace` and `operation.traces` read the order an operation's records took.**
   `operation.trace` gives an operation's elements, each an act type, document type and role
   (any of them null), the order between them that the forms graph allows, and a trace key; beside

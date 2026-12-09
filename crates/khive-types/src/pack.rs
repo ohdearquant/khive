@@ -401,6 +401,13 @@ impl HandlerDef {
             "operation.resolve" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["lapsed", "subjects"])
             }
+            "operation.list" => VerbPresentationPolicy::StructuralRootArrays(&["headers"]),
+            "operation.trace" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["elements", "left_out", "sent_back"])
+            }
+            "operation.traces" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["groups", "refused"])
+            }
             "charter.waiting" => VerbPresentationPolicy::StructuralRootArrays(&["waiting"]),
             "charter.list" => VerbPresentationPolicy::StructuralRootArrays(&["charters"]),
             "moodboard.search" => VerbPresentationPolicy::StructuralRootArrays(&["hits"]),

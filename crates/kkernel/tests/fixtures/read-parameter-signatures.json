@@ -533,6 +533,19 @@
     ["group_by", "string", false],
     ["operation", "string", true]
   ],
+  "operation.get": [
+    ["id", "string", true]
+  ],
+  "operation.list": [
+    ["goal", "string", false],
+    ["identity", "object", false],
+    ["opened_from", "string", false],
+    ["opened_to", "string", false],
+    ["page", "object", false],
+    ["trace", "string", false],
+    ["typed", "boolean", false],
+    ["voided", "string", false]
+  ],
   "operation.resolve": [
     ["form", "string", true],
     ["operation", "string", false],
