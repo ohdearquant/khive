@@ -343,5 +343,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(self.workflow.count("secrets.PYPI_API_KEY"), 1)
         self.assertIn("secrets.PYPI_API_KEY", publish)
 
+    def test_every_action_is_pinned_to_a_commit(self):
+        uses = re.findall(r"^\s+(?:- )?uses: (\S+)", self.workflow, re.M)
+        self.assertGreater(len(uses), 5)
+        for action in uses:
+            self.assertRegex(action, r"@[0-9a-f]{40}$", f"{action} is not pinned to a commit")
+        # A commit pin of the toolchain action names no toolchain, so the step must.
+        toolchain = re.search(r"uses: dtolnay/rust-toolchain@\S+.*\n        with:\n((?:          .*\n)+)", self.workflow)
+        self.assertIsNotNone(toolchain)
+        self.assertIn("          toolchain: 1.95.0\n", toolchain.group(1))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
