@@ -621,3 +621,16 @@ Acceptance:
 8. Two runs of the same document at once: no unit is written twice, and each run either finishes
    the replay or ends refused as a lost write, with the namespace equal to the document after the
    one that finishes.
+
+
+## Amendment 7 (2026-12-09): the words printed at an item
+
+An item may carry an optional `description` containing the exact text the form prints at it.
+`forms.load` and `forms.add_item` accept it on the item. Store it on the `form_item` entity,
+show it in item views when present, and preserve it through export and replay. An item without
+a description keeps its existing view shape. A line is an item on a form revision; the existing
+`constraints.lines` input key remains unchanged.
+
+The export format stays unchanged: descriptions already use a node field in both formats.
+Earlier replay implementations trim descriptions and refuse empty or whitespace-only text, so
+they cannot preserve every item description written under this amendment.

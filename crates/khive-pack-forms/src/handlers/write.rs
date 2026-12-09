@@ -653,6 +653,7 @@ fn stage_field(
 
 struct ItemSpec {
     label: String,
+    description: Option<String>,
     page: Value,
     order: Value,
     item_kind: String,
@@ -667,6 +668,11 @@ struct ItemSpec {
 }
 
 fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
+    let description = match obj.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(invalid("description must be a string")),
+    };
     let widget = match obj.get("widget") {
         None | Some(Value::Null) => None,
         Some(widget @ Value::Object(_)) => Some(widget.clone()),
@@ -734,6 +740,7 @@ fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
     };
     Ok(ItemSpec {
         label,
+        description,
         page: params::number(obj, "page")?,
         order: params::number(obj, "order")?,
         item_kind,
@@ -1744,7 +1751,12 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             };
             printed.push((folded("about"), *field, folded("state")));
         }
-        let id = writes.create_entity(FORM_ITEM, &spec.label, None, item_properties)?;
+        let id = writes.create_entity(
+            FORM_ITEM,
+            &spec.label,
+            spec.description.as_deref(),
+            item_properties,
+        )?;
         writes.link(parent, EdgeRelation::Contains, id);
         counts.items += 1;
 
@@ -2355,7 +2367,12 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     };
     let mut writes = Writes::new(ctx.token);
     let mut warnings = Vec::new();
-    let item = writes.create_entity(FORM_ITEM, &spec.label, None, properties)?;
+    let item = writes.create_entity(
+        FORM_ITEM,
+        &spec.label,
+        spec.description.as_deref(),
+        properties,
+    )?;
     writes.link(parent, EdgeRelation::Contains, item);
 
     let mut reply = json!({

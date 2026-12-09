@@ -88,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **Form items can retain the words printed at them.** `forms.load` and `forms.add_item` accept
+  an optional item `description` as exact text; item views, export and replay preserve it. The
+  forms documentation explains grouping, issuer edges and the line/item terminology (#7606).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.
