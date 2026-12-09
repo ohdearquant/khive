@@ -458,7 +458,7 @@ fn a_common_later_act_can_infer_the_common_step_a_selector_reads() {
 }
 
 #[test]
-fn an_observation_needs_a_recording_actor_bound_to_by() {
+fn an_observation_needs_its_producer_identity_bound_to_by() {
     let source = json!({"id": "review", "version": 1,
         "slots": [{"name": "office"}, {"name": "owner", "required": false}],
         "steps": [{"name": "issue", "by": "office", "outcome": true}],
@@ -475,27 +475,30 @@ fn an_observation_needs_a_recording_actor_bound_to_by() {
         ),
         record(2, json!({"kind": "fact", "field": "paused", "value": true})),
     ];
-    let mut observation = record(
+    records.push(record(
         3,
-        json!({"kind": "observation", "word": "released", "producer": "person:b"}),
-    );
-    observation.recorded_by = Some("person:b".to_owned());
-    records.push(observation);
+        json!({"kind": "observation", "word": "released", "producer": "person:b",
+            "by": {"kind": "person", "key": "b"}}),
+    ));
     let view = frontier(&definition, &steps, &records);
     assert_eq!(view["steps"][0]["status"], "held", "{view}");
 
+    // A later binding is considered when the frontier is read.
     records.push(record(
         4,
         json!({"kind": "binding", "slot": "owner", "identity": {"kind": "person", "key": "b"}}),
     ));
-    records[2].recorded_by = None;
-    let view = frontier(&definition, &steps, &records);
-    assert_eq!(view["steps"][0]["status"], "held", "{view}");
-
-    // Actor IDs use the same kind:key reference as the bound identity here.
-    records[2].recorded_by = Some("person:b".to_owned());
     let view = frontier(&definition, &steps, &records);
     assert_eq!(view["steps"][0]["status"], "owed", "{view}");
+
+    // Neither the audit actor nor free-text producer substitutes for the identity.
+    records[2] = record(
+        3,
+        json!({"kind": "observation", "word": "released", "producer": "person:b"}),
+    );
+    records[2].recorded_by = Some("person:b".to_owned());
+    let view = frontier(&definition, &steps, &records);
+    assert_eq!(view["steps"][0]["status"], "held", "{view}");
 }
 
 #[test]
@@ -512,11 +515,11 @@ fn a_condition_uses_the_asked_identity_for_a_repeating_by_slot() {
             "unless": [[{"condition": {"name": "released-by-owner"}}]]}]
     });
     let (definition, steps) = compile(source);
-    let mut observation = record(
+    let observation = record(
         4,
-        json!({"kind": "observation", "word": "released", "producer": "owner"}),
+        json!({"kind": "observation", "word": "released", "producer": "owner",
+            "by": {"kind": "person", "key": "b"}}),
     );
-    observation.recorded_by = Some("person:b".to_owned());
     let records = vec![
         record(
             1,

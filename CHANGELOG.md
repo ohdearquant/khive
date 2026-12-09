@@ -88,9 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
-- **Observation terms can restrict who recorded them.** An observation in a rule may name a
-  slot with `by`; only a record made by that slot's bound identity meets it. Existing terms
-  without `by` keep their behavior and type digests (#7606).
+- **Observation terms can restrict their producer identity.** An observation item may name its
+  producer with `by: {kind, key}`. A rule's `by` slot matches that identity against the current
+  binding. Existing terms without `by` keep their behavior and type digests (#7606).
 
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per

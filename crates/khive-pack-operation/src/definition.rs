@@ -114,7 +114,7 @@ pub(crate) use conditions::Condition;
 use conditions::{condition_leaves, parse_conditions, ConditionInput};
 
 /// Holds when an observation with `word`, about the subject, applies at the as-of time. The
-/// subject is found as for a fact term.
+/// subject is found as for a fact term; `by`, when given, names the producing identity's slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ObservationTerm {
@@ -1603,7 +1603,7 @@ impl Scope<'_> {
                 match what {
                     "fact" => "a fact",
                     "observation" => "an observation",
-                    "observation.by" => "an observation's recorder",
+                    "observation.by" => "an observation's producer",
                     _ => "a check result",
                 }
             ),

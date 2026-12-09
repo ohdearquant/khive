@@ -81,7 +81,7 @@ impl Term {
         }
     }
 
-    pub(super) fn recorder_slot(&self) -> Option<&str> {
+    pub(super) fn producer_slot(&self) -> Option<&str> {
         match self {
             Self::Observation(term) => term.by.as_deref(),
             _ => None,
@@ -134,7 +134,7 @@ impl OperationType {
         condition: &'a Condition,
     ) -> Option<&'a str> {
         self.condition_leaves(&condition.holds)
-            .flat_map(|term| term.subject_slot().into_iter().chain(term.recorder_slot()))
+            .flat_map(|term| term.subject_slot().into_iter().chain(term.producer_slot()))
             .find(|name| self.slot(name).is_some_and(|slot| slot.repeats))
     }
 }
@@ -176,7 +176,7 @@ impl<'a> Scope<'a> {
                 Term::Condition { name } => {
                     [self.condition_slots.get(name.as_str()).copied(), None]
                 }
-                other => [other.subject_slot(), other.recorder_slot()],
+                other => [other.subject_slot(), other.producer_slot()],
             };
             slots
                 .into_iter()

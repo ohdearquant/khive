@@ -696,20 +696,20 @@ async fn skip_and_activation_gate_hold_while_hold_precedes_require() {
 }
 
 #[tokio::test]
-async fn a_hold_is_lifted_only_by_an_observation_recorded_by_its_owner() {
+async fn a_hold_is_lifted_only_by_an_observation_produced_by_its_owner() {
     let store = Store::new();
     let operation = open_rule_case(
         &store,
         json!({
             "id": "owner-hold", "version": 1,
-            "slots": [{"name": "clerk"}, {"name": "owner"}],
+            "slots": [{"name": "clerk"}, {"name": "owner"}, {"name": "other"}],
             "status_words": ["released"],
             "steps": [{"name": "issue", "by": "clerk", "outcome": true}],
             "rules": [{"step": "issue", "action": "hold", "owner": "owner",
                 "when": [[{"fact": {"field": "paused", "present": true}}]],
                 "unless": [[{"observation": {"word": "released", "by": "owner"}}]]}]
         }),
-        json!({"clerk": person(PREPARER), "owner": person("owner-1")}),
+        json!({"clerk": person(PREPARER), "owner": person("owner-1"), "other": person("other-1")}),
     )
     .await;
     store
@@ -725,30 +725,100 @@ async fn a_hold_is_lifted_only_by_an_observation_recorded_by_its_owner() {
         .await;
     assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
 
-    // The producer named in the payload does not replace the caller that recorded it.
-    store.call(who("person:other", None, &[TYPES]), "operation.record", json!({
-        "operation": operation, "items": [{"kind": "observation", "key": "other-release",
-            "word": "released", "producer": "person:owner-1", "observed_at": "2030-01-01T00:00:00Z"}]
-    })).await;
-    let frontier = store
-        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
-        .await;
-    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
-
+    // The same clerk records both people's observations. Free text does not name the producer.
     store
-        .call(
-            who("person:owner-1", None, &[TYPES]),
-            "operation.record",
-            json!({
-                "operation": operation, "items": [{"kind": "observation", "key": "owner-release",
-                    "word": "released", "producer": "other", "observed_at": "2030-01-02T00:00:00Z"}]
-            }),
+        .record(
+            &operation,
+            json!([
+                {"kind": "observation", "key": "unattributed-release", "word": "released",
+                    "producer": "person:owner-1", "identity": person("owner-1"),
+                    "observed_at": "2030-01-01T00:00:00Z"}
+            ]),
         )
         .await;
     let frontier = store
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
+    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+
+    store.record(&operation, json!([
+        {"kind": "observation", "key": "other-release", "word": "released",
+            "producer": "other", "by": person("other-1"), "observed_at": "2030-01-01T00:00:00Z"}
+    ])).await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+
+    store.record(&operation, json!([
+        {"kind": "observation", "key": "owner-release", "word": "released",
+            "by": person("owner-1"), "producer": "other", "observed_at": "2030-01-02T00:00:00Z"}
+    ])).await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
     assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+
+    let header = store
+        .call(office(), "operation.get", json!({"id": operation}))
+        .await;
+    assert_eq!(header["latest"]["by"], person("owner-1"));
+    let listed = store.call(office(), "operation.list", json!({})).await;
+    assert!(
+        listed["headers"].as_array().unwrap().contains(&header),
+        "{listed}"
+    );
+    let exported = store
+        .call(
+            office(),
+            "operation.export_records",
+            json!({"ids": [operation]}),
+        )
+        .await;
+    let records = exported["operations"][0]["records"].as_array().unwrap();
+    for (key, identity) in [
+        ("other-release", person("other-1")),
+        ("owner-release", person("owner-1")),
+    ] {
+        let record = records.iter().find(|r| r["caller_key"] == key).unwrap();
+        assert_eq!(record["payload"]["by"], identity);
+        assert_eq!(record["recorded_by"], PREPARER);
+    }
+}
+
+#[tokio::test]
+async fn an_observation_producer_identity_needs_a_kind_and_key() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        json!({
+            "id": "validate-observation", "version": 1,
+            "slots": [{"name": "clerk"}], "status_words": ["released"],
+            "steps": [{"name": "issue", "by": "clerk", "outcome": true}]
+        }),
+        json!({"clerk": person(PREPARER)}),
+    )
+    .await;
+    for by in [
+        json!({"key": "a"}),
+        json!({"kind": "person"}),
+        json!({"kind": "", "key": "a"}),
+        json!({"kind": "person", "key": " "}),
+        json!("person:a"),
+    ] {
+        let refusal = store
+            .refused(
+                office(),
+                "operation.record",
+                json!({
+                    "operation": operation, "items": [{"kind": "observation", "key": "release",
+                        "word": "released", "producer": "registry", "by": by,
+                        "observed_at": "2030-01-01T00:00:00Z"}]
+                }),
+            )
+            .await;
+        assert!(refusal.contains("items[0].by"), "{refusal}");
+    }
 }
 
 #[tokio::test]
@@ -826,7 +896,7 @@ async fn a_when_observation_can_be_restricted_to_a_slot() {
             "operation.record",
             json!({
                 "operation": operation, "items": [{"kind": "observation", "key": "owner-pause",
-                    "word": "paused", "producer": "other", "observed_at": "2030-01-02T00:00:00Z"}]
+                    "word": "paused", "by": person("owner-1"), "producer": "other", "observed_at": "2030-01-02T00:00:00Z"}]
             }),
         )
         .await;

@@ -96,13 +96,15 @@ pub(crate) enum Payload {
     Variant {
         variant: String,
     },
-    /// A dated statement by `producer` that a status word holds, about the operation or about
-    /// `identity`; with `check`, a result of that check (ADR-222 A3.1).
+    /// A dated statement that a status word holds, about the operation or about `identity`;
+    /// `by` names its producing identity, and `check` names a check result (ADR-222 A3.1).
     Observation {
         word: String,
         producer: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Identity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,7 +402,7 @@ struct ActHeld {
 struct ObservationHeld {
     word: String,
     identity: Option<String>,
-    recorded_by: Option<String>,
+    by: Option<Identity>,
     check: Option<String>,
     sequence: i64,
 }
@@ -500,6 +502,7 @@ impl State {
                 Payload::Observation {
                     word,
                     identity,
+                    by,
                     check,
                     ..
                 } => {
@@ -518,7 +521,7 @@ impl State {
                     state.observations.push(ObservationHeld {
                         word: word.clone(),
                         identity: about,
-                        recorded_by: recorded_by.clone(),
+                        by: by.clone(),
                         check: check.clone(),
                         sequence: *sequence,
                     });
@@ -768,17 +771,18 @@ impl Context<'_> {
             }
             Term::Observation(observation) => {
                 let subject = self.subject(&observation.slot, asked, unit);
-                let recorder = observation
+                let producer = observation
                     .by
                     .as_ref()
                     .map(|_| self.subject(&observation.by, asked, unit));
                 let Some(held) = self.state.observations.iter().find(|held| {
                     held.word == observation.word
                         && subject.matches(held.identity.as_deref())
-                        && recorder.as_ref().is_none_or(|recorder| match recorder {
-                            Subject::Identity { identity, .. } => {
-                                held.recorded_by.as_deref() == Some(identity.reference().as_str())
-                            }
+                        && producer.as_ref().is_none_or(|producer| match producer {
+                            Subject::Identity { identity, .. } => held
+                                .by
+                                .as_ref()
+                                .is_some_and(|by| by.reference() == identity.reference()),
                             Subject::Operation | Subject::Unbound { .. } => false,
                         })
                 }) else {
