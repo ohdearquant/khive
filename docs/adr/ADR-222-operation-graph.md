@@ -2928,6 +2928,9 @@ Each `missing` finding of A12.1 gives one item for the operation:
 `{kind: "value_missing", field, line: {form, revision, items, necessity, row?, group?, state?},
 subject, slot, identity?, steps, supplier}`
 
+The item's necessity is the effective necessity reported by the finding, or is inferred from the
+stored line necessities and group when the finding does not report one.
+
 - `field`, `subject`, `row` and `state` are the finding's, and `items` its printed lines.
 - The finding for a `one_of` group carries its form, `group` and printed lines only. The item
   gives `group`, and reads `field`, `subject` and `state` from the item of the group's first

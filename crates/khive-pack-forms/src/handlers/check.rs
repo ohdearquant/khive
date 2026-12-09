@@ -537,6 +537,11 @@ enum Need {
 
 fn missing(graph: &Graph, lines: &[Line<'_>], members: &[usize], need: Need) -> Value {
     let first = &lines[members[0]];
+    let necessity = match &need {
+        Need::Row(_) => "required",
+        Need::AnyRow => "at_least_one_row",
+        Need::Group => "one_of",
+    };
     let printed: Vec<Value> = members
         .iter()
         .map(|i| {
@@ -561,6 +566,7 @@ fn missing(graph: &Graph, lines: &[Line<'_>], members: &[usize], need: Need) -> 
             return json!({
                 "kind": "missing",
                 "form": cite(first.form),
+                "necessity": necessity,
                 "group": group,
                 "lines": printed,
                 "message": format!("{form} asks for one line of the group \"{group}\" ({labels}); no answer gives any of them"),
@@ -591,6 +597,7 @@ fn missing(graph: &Graph, lines: &[Line<'_>], members: &[usize], need: Need) -> 
     json!({
         "kind": "missing",
         "form": cite(first.form),
+        "necessity": necessity,
         "subject": first.subject,
         "field": field,
         "state": state,
@@ -853,8 +860,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
     }
 
-    let (lines, unbound) = lines_of(&graph, &set);
-    let by_item: HashMap<Uuid, &Line<'_>> = lines.iter().map(|l| (l.item.id, l)).collect();
+    let (mut lines, unbound) = lines_of(&graph, &set);
     // The subjects each checked form declares, by folded id.
     let subjects: HashMap<Uuid, HashMap<String, Uuid>> = set
         .iter()
@@ -1063,7 +1069,45 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
 
     // Each node a rule of the set enables, and whether a rule enabling it holds.
     let gates = rule_gates(&graph, &in_set, &given);
+    let rank = |necessity: &str| match necessity {
+        "required" => 5,
+        "at_least_one_row" => 4,
+        "one_of" => 3,
+        "not_stated" => 2,
+        "optional" => 1,
+        _ => 0,
+    };
+    let mut necessities: HashMap<Uuid, String> = HashMap::new();
+    for rule in graph.of_type(FORM_RULE) {
+        if rule_origin::learned(rule)
+            || !graph.form_of(rule).is_some_and(|f| in_set.contains(&f.id))
+            || !pending_premises(rule).is_empty()
+            || !premises_hold(&graph, rule, &given)
+        {
+            continue;
+        }
+        let Some(necessity) = prop_text(rule, "necessity") else {
+            continue;
+        };
+        for target in graph.out(rule.id, EdgeRelation::Enables) {
+            if !graph.is(target, FORM_ITEM) {
+                continue;
+            }
+            let held = necessities
+                .entry(target)
+                .or_insert_with(|| necessity.clone());
+            if rank(&necessity) > rank(held) {
+                *held = necessity.clone();
+            }
+        }
+    }
+    for line in &mut lines {
+        if let Some(necessity) = necessities.get(&line.item.id) {
+            line.necessity = Some(necessity.clone());
+        }
+    }
     let mut unchecked = Vec::new();
+    let by_item: HashMap<Uuid, &Line<'_>> = lines.iter().map(|l| (l.item.id, l)).collect();
     let mut learned_rules = Vec::new();
     for rule in graph.of_type(FORM_RULE) {
         let Some(form) = graph.form_of(rule) else {
@@ -1117,6 +1161,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
         let unmet: Vec<&Entity> = conclusions
             .into_iter()
+            .filter(|c| !necessities.contains_key(c))
             .filter(|c| !met(&graph, *c, &given, &by_item, &in_set))
             .filter_map(|c| graph.get(c))
             .collect();
@@ -1186,6 +1231,9 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         // A one_of line belongs to its group whatever else shares its slot.
         for i in members {
             let line = &lines[*i];
+            if line.necessity.as_deref() != Some("one_of") {
+                continue;
+            }
             let Some(group) = &line.group else {
                 continue;
             };
@@ -1218,7 +1266,10 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     // A line asked of someone that no field backs yet stays open.
     for (form, item) in &unbound {
         if !matches!(
-            prop_text(item, "necessity").as_deref(),
+            necessities
+                .get(&item.id)
+                .map(String::as_str)
+                .or_else(|| prop(item, "necessity").and_then(Value::as_str)),
             Some("required" | "one_of" | "at_least_one_row")
         ) {
             continue;
@@ -1245,6 +1296,15 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 continue;
             }
             let about = prop_text(item, "about").map(|s| normalize(&s));
+            let asked = asked_item(&graph, form.id, item.id, about.as_ref(), &gates, &subjects);
+            let necessity = if asked {
+                necessities
+                    .get(&item.id)
+                    .cloned()
+                    .or_else(|| prop_text(item, "necessity"))
+            } else {
+                prop_text(item, "necessity")
+            };
             // `line` names the line itself: two lines of one revision may share a label and
             // a document type, and differ by subject.
             let mut row = json!({
@@ -1253,8 +1313,8 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 "line": item.id.to_string(),
                 "item": label(item),
                 "document_type": prop_text(item, "document_type"),
-                "necessity": prop_text(item, "necessity"),
-                "asked": asked_item(&graph, form.id, item.id, about.as_ref(), &gates, &subjects),
+                "necessity": necessity,
+                "asked": asked,
             });
             if let Some(subject) = prop_text(item, "about") {
                 row["about"] = json!(subject);

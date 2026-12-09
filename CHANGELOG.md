@@ -106,6 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text members `printed_number` and `printed_edition` on the document. Form views show the
   supplied values, and export and replay preserve them. Replay refuses non-null, non-text values
   for these members; `form_id` and `revision` continue to identify the loaded revision (#7587).
+- **A printed rule can give an enabled line its necessity.** When the rule holds, its
+  `necessity` applies to each item it directly enables. If several holding rules give one,
+  the strongest applies; otherwise the line keeps its own necessity. The order is
+  `required`, `at_least_one_row`, `one_of`, `not_stated`, then `optional`. Export and replay
+  preserve the property, using `khive.forms/2` when it is present (#7588).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.

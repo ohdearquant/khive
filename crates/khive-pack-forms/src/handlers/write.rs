@@ -1677,6 +1677,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // and its folded state, for the constraints below.
     let mut printed: Vec<(Option<String>, Uuid, Option<String>)> = Vec::new();
     let mut items = item_selectors::Items::default();
+    let mut item_rule_properties = HashMap::new();
     let mut pending_links = Vec::new();
     let mut item_replies = Vec::new();
     for item in params::list(doc, "items")? {
@@ -1756,7 +1757,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             };
             printed.push((folded("about"), *field, folded("state")));
         }
+        let accepts_necessity = spec.relation != "states"
+            && (vocab::item_needs_field(&spec.item_kind) || spec.relation == "requires");
+        let has_group = item_properties.contains_key("group");
         let id = writes.create_entity(FORM_ITEM, &spec.label, None, item_properties)?;
+        item_rule_properties.insert(id, (accepts_necessity, has_group));
         writes.link(parent, EdgeRelation::Contains, id);
         counts.items += 1;
 
@@ -1891,7 +1896,13 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             &declared,
             &mut warnings,
         )?;
+        let necessity = params::opt_text(obj, "necessity")?
+            .map(|n| params::one_of(n, "necessity", &vocab::NECESSITIES))
+            .transpose()?;
         let mut rule_properties = map([("text", json!(text)), ("form_key", json!(key))]);
+        if let Some(necessity) = &necessity {
+            rule_properties.insert("necessity".to_owned(), json!(necessity));
+        }
         rule_properties.extend(provenance);
         if !built.pending.is_empty() {
             rule_properties.insert("premises_pending".to_owned(), json!(built.pending));
@@ -1908,6 +1919,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             }
         }
         linked.clear();
+        let mut enables_item = false;
         for conclusion in params::list(obj, "enables")? {
             let conclusion = params::entry(conclusion, "conclusion")?;
             let target = if let Some(section) = params::opt_text(conclusion, "section")? {
@@ -1935,9 +1947,27 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                     "each conclusion of rule \"{text}\" names a section, an item, a subject or a form"
                 )));
             };
+            if let Some((accepts_necessity, has_group)) = item_rule_properties.get(&target) {
+                enables_item = true;
+                if necessity.is_some() && !accepts_necessity {
+                    return Err(invalid(format!(
+                        "rule \"{text}\" gives a necessity to a line that has none"
+                    )));
+                }
+                if necessity.as_deref() == Some("one_of") && !has_group {
+                    return Err(invalid(format!(
+                        "rule \"{text}\" gives one_of to a line without a group"
+                    )));
+                }
+            }
             if linked.insert(target) {
                 writes.link(id, EdgeRelation::Enables, target);
             }
+        }
+        if necessity.is_some() && !enables_item {
+            return Err(invalid(format!(
+                "rule \"{text}\" gives a necessity but enables no line"
+            )));
         }
     }
 

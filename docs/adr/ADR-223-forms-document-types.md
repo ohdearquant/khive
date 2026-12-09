@@ -651,3 +651,28 @@ another field, is refused without writing. `value` is given without `field` or `
 view and export carry the binding as they do for a loaded option. A non-choice item bound to a value is
 kept with a warning, and the field's role restriction applies as it does at load. The existing
 omitted-value behavior is unchanged.
+
+## Amendment 6 (2026-12-09): necessity for a printed case
+
+**Status**: Accepted 2026-12-09 (#7588). This does not change the status of the base ADR or earlier
+amendments.
+
+A printed rule may give an optional `necessity`, using the same values as a line. It applies
+to each item the rule directly enables. When a line is asked, the strongest necessity supplied
+by a holding printed rule that directly enables it applies; if no such rule supplies one,
+the line's own necessity applies. The strength order is `required`, `at_least_one_row`,
+`one_of`, `not_stated`, then `optional`. A rule's `one_of` uses the item's existing group;
+the line's existing group validation remains in force. Rules that enable a section or subject
+continue to gate its lines, and their necessity applies to items they directly enable.
+Learned rules remain advisory.
+
+A line with enabling rules but no holding rule is not asked and gives no missing finding.
+An unconditional line keeps its own necessity. A requiring line's effective necessity is
+reported in `forms.check` when it is asked. Each asking line `missing` finding reports the
+effective necessity of the obligation in its `necessity` field. Export and replay preserve the
+rule property; a document carrying it uses `khive.forms/2`, and replay refuses it under version 1.
+
+Acceptance: a line required by its case is missing when the case holds and gives no missing
+finding when it does not; an unconditional line keeps its existing behavior; when two holding
+rules give different necessities to one line, the stronger applies. Export and replay retain
+the necessity and its behavior.

@@ -108,7 +108,7 @@ An item may say which subject already holds its value apart from the one who wri
 
 A form may hold two of its lines to match or to differ (`constraints`: `must` is `match` or `differ`, `lines` names two lines by subject, field and state, `text` is optional). Each field compares its answers one way (`comparison`): `exact`, `folded` (case and spacing ignored), `digits` (only the digits count, and a pair where an answer holds no digit is not compared), or `key`, where each answer carries a caller-supplied `key`. A field that states no comparison compares exactly. `forms.load` refuses a constraint whose lines are not printed on the form or compare differently, and a field reused with another comparison than the one it was loaded with, no comparison counting as `exact`, so a later form never changes what an earlier form's constraint means.
 
-`forms.check` takes answers keyed by subject, field, row and state, fills only the lines they belong to, and reports each line a necessity leaves open as a `missing` finding. An answer that names no subject fills only lines about none; where the checked forms ask for its field only of subjects, it comes back unplaced. A line whose subject, section or item is enabled by a rule whose premise does not hold is not asked, and counted apart. An answer that fills only lines that are not asked comes back under `answers_not_asked` and holds no premise, so it brings nothing else into play. This holds for forms loaded without subjects as well: an answer to a line that a printed rule brings into play, given while the rule's premise does not hold, makes the check inconsistent. A required line that is bound to no field yet is reported as `line_without_field`. A constraint whose two lines are answered and asked, and whose answers break it, is reported as `constraint_unmet` naming both lines; one that cannot be compared, such as a `key` comparison with an answer that gives no key, comes back under `constraints_unchecked`. A `missing` finding names who writes the line and who already holds it. Answers that fit no subject or line come back with the reason.
+`forms.check` takes answers keyed by subject, field, row and state, fills only the lines they belong to, and reports each line a necessity leaves open as a `missing` finding. Each `missing` finding reports its effective obligation in `necessity`: `required`, `at_least_one_row` or `one_of`. An answer that names no subject fills only lines about none; where the checked forms ask for its field only of subjects, it comes back unplaced. A line whose subject, section or item is enabled by a rule whose premise does not hold is not asked, and counted apart. An answer that fills only lines that are not asked comes back under `answers_not_asked` and holds no premise, so it brings nothing else into play. This holds for forms loaded without subjects as well: an answer to a line that a printed rule brings into play, given while the rule's premise does not hold, makes the check inconsistent. A required line that is bound to no field yet is reported as `line_without_field`. A constraint whose two lines are answered and asked, and whose answers break it, is reported as `constraint_unmet` naming both lines; one that cannot be compared, such as a `key` comparison with an answer that gives no key, comes back under `constraints_unchecked`. A `missing` finding names who writes the line and who already holds it. Answers that fit no subject or line come back with the reason.
 
 A rule conclusion may select a printed item by an unambiguous label (`{"item":"Name"}`), or by
 label and order (`{"item":{"label":"Name","order":7}}`) when the label repeats. Both identify
@@ -138,6 +138,17 @@ no necessity-derived missing finding and owes no attached document. It remains a
 and subject to printed rule gates. A stating line still carries no necessity, and only
 `one_of` carries a group. Omitting necessity or passing null defaults a written line to
 `required` when its form declares subjects; on a form with no subjects, it remains absent.
+
+A printed rule may carry a `necessity` for the items it directly enables. For each asked
+item, the strongest necessity on a holding printed rule that directly enables it takes
+effect; if none of those rules carries one, the item's own necessity applies. The order is
+`required`, `at_least_one_row`, `one_of`, `not_stated`, then `optional`, strongest first.
+An item with enabling rules but no holding rule is not asked and gives no missing finding.
+A rule carrying a necessity must directly enable at least one asking or requiring item. Its
+`one_of` necessity uses the enabled item's existing group. A rule enabling a section or subject
+gates its lines as before; its necessity applies to directly enabled items. An item governed by
+an active rule necessity is reported through its effective necessity, rather than as an unfilled
+rule conclusion. The `requiring` list reports the effective necessity for an asked requiring line.
 
 An export containing explicit `not_stated` uses `khive.forms/2`. Replay accepts that format,
 validates necessities and relation/group restrictions before writing, and refuses a version-1
@@ -193,10 +204,11 @@ validates each leaf, its owning subject and exact agreement with premise edges b
 A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.
 
 Export and replay use the same semantic-format guard. A rule carrying `premise_groups`,
-`when`, learned origin or `evidence`, or an item carrying `not_stated`, requires version 2.
+`when`, learned origin, `evidence` or `necessity`, or an item carrying `not_stated`, requires version 2.
 Property presence includes null or malformed values; the version marker never replaces the
 feature's own validation. Legacy-only documents and passive `proposed_field` evidence keep
-version 1.
+version 1. Upgrade every reader before loading a rule necessity: an older reader that already
+accepts version 2 may ignore this property.
 
 ## Learned rule evidence
 
