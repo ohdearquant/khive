@@ -26,6 +26,9 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
     // A namespace's goal list and word list (ADR-222 A15.2), each versioned as a source order
     // is, kept in one table told apart by `list`.
     include_str!("../sql/007-operation-namespace-lists.sql"),
+    // The version 1 proposals made from trace groups (ADR-222 A23.1), each named by its kg
+    // proposal, kept to find the same change made again.
+    include_str!("../sql/008-operation-proposals.sql"),
 ];
 
 /// Nullable columns added to an existing store's tables before the statements run. An operation

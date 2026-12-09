@@ -1,6 +1,6 @@
-//! `operation.open`, `operation.record` and `operation.import_records` as declared verbs (ADR-007,
-//! declared verbs): called with a namespace named, each writes that namespace alone and reads the
-//! caller's default read set beside it. Run against an in-memory store with the joint filing of the
+//! `operation.open`, `operation.record`, `operation.import_records` and `operation.propose` as
+//! declared verbs (ADR-007, declared verbs): called with a namespace named, each writes that
+//! namespace alone and reads the caller's default read set beside it. Run against an in-memory store with the joint filing of the
 //! acceptance cases.
 
 use std::collections::BTreeMap;
@@ -27,6 +27,8 @@ const SECOND_OFFICE: &str = "office-3";
 const OFFICE_OWNER: &str = "office-owner";
 const DECLARED_DENIAL: &str = "declared requests are refused";
 const OFFICE_DENIAL: &str = "actor may not write this office";
+const TYPES_DENIAL: &str = "actor may not propose these types";
+const GOAL: &str = "zoning permit";
 
 #[derive(Debug, Default, Clone, Copy)]
 enum Policy {
@@ -34,6 +36,7 @@ enum Policy {
     Allow,
     RefuseDeclared,
     OfficeOwner,
+    TypesOwner,
 }
 
 /// Keeps the verb, the namespace and the declared flag of every request the gate is asked about.
@@ -69,6 +72,13 @@ impl Gate for Seen {
                     ) =>
             {
                 Ok(GateDecision::deny(OFFICE_DENIAL))
+            }
+            Policy::TypesOwner
+                if request.namespace.as_str() == TYPES
+                    && request.actor.binding_id() != Some(OFFICE_OWNER)
+                    && request.verb.as_str() == "operation.propose" =>
+            {
+                Ok(GateDecision::deny(TYPES_DENIAL))
             }
             _ => AllowAllGate.check(request),
         }
@@ -144,6 +154,33 @@ fn reader_of_both() -> Caller {
         actor: PREPARER,
         named: Some(OFFICE),
         visible: &[TYPES, OTHER_TYPES],
+    }
+}
+
+/// Names the type namespace and reads the office by default.
+fn proposer() -> Caller {
+    Caller {
+        actor: "type-author",
+        named: Some(TYPES),
+        visible: &[OFFICE],
+    }
+}
+
+/// The same actor naming no namespace.
+fn proposer_unnamed() -> Caller {
+    Caller {
+        actor: "type-author",
+        named: None,
+        visible: &[OFFICE],
+    }
+}
+
+/// Names the type namespace and does not read the office.
+fn proposer_outside() -> Caller {
+    Caller {
+        actor: "type-author",
+        named: Some(TYPES),
+        visible: &[],
     }
 }
 
@@ -246,6 +283,10 @@ impl Store {
                 "records",
                 "SELECT o.namespace AS namespace, COUNT(*) AS count FROM operation_records r \
                  JOIN operations o ON o.operation_id = r.operation_id GROUP BY o.namespace",
+            ),
+            (
+                "proposals",
+                "SELECT namespace, COUNT(*) AS count FROM operation_proposals GROUP BY namespace",
             ),
         ] {
             let rows = reader
@@ -753,5 +794,237 @@ async fn defining_in_an_existing_operations_namespace_preserves_earlier_operatio
     assert_eq!(
         exported["operations"][0]["records"][0]["caller_key"],
         "already-open"
+    );
+}
+
+/// The office's one operation of the goal, opened with no type: an applicant bound, a submission,
+/// then the goal reached. Gives the key of its trace group.
+async fn office_trace(store: &Store) -> String {
+    // A form of the office, whose terms make applicant a role there.
+    store
+        .call(
+            &office(),
+            "forms.load",
+            json!({"document": {
+                "form_id": "PR-1",
+                "revision": "2030-01",
+                "title": "Permit",
+                "source": {"url": "https://forms.example/PR-1.pdf", "sha256": "6".repeat(64)},
+                "document_type": {"id": "permit", "name": "Permit", "origin": "applicant"},
+                "subjects": [{"id": "applicant", "kind": "person", "role": "applicant"}],
+                "terms": {"kinds": ["person"], "roles": ["applicant"]},
+                "fields": [{"name": "parcel number", "definition": "The number of the parcel.",
+                    "value_type": "text"}],
+                "items": [{"label": "Field", "page": 1, "order": 1, "item_kind": "text",
+                    "about": "applicant", "filled_by": "applicant", "field": "parcel number"}]
+            }}),
+        )
+        .await;
+    for document in [
+        json!({"goal_list": {"version": 1, "goals": [{"term": GOAL}]}}),
+        json!({"word_list": {"version": 1, "words": [{"word": "granted", "means": "reached"}]}}),
+    ] {
+        store
+            .call(&office(), "operation.define", json!({"document": document}))
+            .await;
+    }
+    let opened = store
+        .call(&office(), "operation.open", json!({"goals": [GOAL]}))
+        .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    store
+        .call(
+            &office(),
+            "operation.record",
+            json!({"operation": operation, "items": [
+                {"kind": "binding", "key": "b1", "slot": "applicant",
+                    "identity": {"kind": "person", "key": "a1"}, "role": "applicant",
+                    "observed_at": "2030-01-01T00:00:00Z"},
+                {"kind": "act", "key": "a1", "act_type": "submit", "by": "applicant",
+                    "observed_at": "2030-01-02T00:00:00Z"},
+                {"kind": "observation", "key": "o1", "word": "granted", "producer": "registry",
+                    "observed_at": "2030-01-03T00:00:00Z"},
+            ]}),
+        )
+        .await;
+    let traces = store
+        .call(&office(), "operation.traces", json!({"goal": GOAL}))
+        .await;
+    traces["groups"][0]["key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a group in {traces}"))
+        .to_owned()
+}
+
+fn proposing(trace: &str) -> Value {
+    json!({"goal": GOAL, "trace": trace, "type": "permit-filing",
+        "approvers": {"slot:applicant": ["clerk"], "outcome": ["clerk"]}})
+}
+
+/// The ids of the kg proposals a call naming `caller`'s namespace lists.
+async fn proposal_ids(store: &Store, caller: &Caller) -> Vec<String> {
+    let listed = store
+        .call(caller, "list", json!({"kind": "proposal", "actor": "*"}))
+        .await;
+    listed["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("items in {listed}"))
+        .iter()
+        .map(|item| item["id"].as_str().expect("id").to_owned())
+        .collect()
+}
+
+// Propose reads operations and writes a proposal of a type. Arm (vi) has no subject here, as
+// propose appends to no operation, and neither has arm (x), as propose names a type to propose
+// in the namespace it writes and resolves none in the read set. Arm (iv) waits as above.
+
+// Arm (i) for propose: a caller naming the type namespace whose default read set does not hold
+// the office reads no trace of the office's operations, names nothing of it, and writes nothing.
+#[tokio::test]
+async fn a_named_propose_reads_no_operation_outside_the_default_read_set() {
+    let store = Store::new();
+    let trace = office_trace(&store).await;
+    let before = store.rows().await;
+    let refused = store
+        .refused(&proposer_outside(), "operation.propose", proposing(&trace))
+        .await;
+    assert!(refused.contains("trace_unknown"), "{refused}");
+    assert!(!refused.contains(OFFICE), "{refused}");
+    assert_eq!(store.rows().await, before);
+    assert_eq!(
+        proposal_ids(&store, &author(TYPES)).await,
+        Vec::<String>::new()
+    );
+}
+
+// Arms (iii) and (vii) for propose: the proposal and its row land in the type namespace alone, the
+// Gate is told the call is declared, and what propose dispatches stays in the type namespace.
+#[tokio::test]
+async fn a_named_propose_writes_the_type_namespace_alone() {
+    let store = Store::new();
+    let trace = office_trace(&store).await;
+    let before = store.rows().await;
+    store.seen.take();
+    let proposed = store
+        .call(&proposer(), "operation.propose", proposing(&trace))
+        .await;
+    assert_eq!(proposed["namespace"], TYPES, "{proposed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("proposals".to_owned(), TYPES.to_owned())]
+    );
+    let seen = store.seen.take();
+    assert_eq!(
+        seen[0],
+        ("operation.propose".to_owned(), TYPES.to_owned(), true),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, namespace, _)| namespace == TYPES),
+        "{seen:?}"
+    );
+    let id = proposed["proposal"].as_str().expect("proposal id");
+    assert_eq!(
+        proposal_ids(&store, &author(TYPES)).await,
+        vec![id.to_owned()]
+    );
+    assert_eq!(proposal_ids(&store, &office()).await, Vec::<String>::new());
+}
+
+// Arm (v) for propose: with no namespace named it writes local, as an undeclared verb does, and
+// the Gate is told the call is not declared.
+#[tokio::test]
+async fn an_unnamed_propose_writes_local_as_before() {
+    let store = Store::new();
+    let trace = office_trace(&store).await;
+    let before = store.rows().await;
+    store.seen.take();
+    let proposed = store
+        .call(&proposer_unnamed(), "operation.propose", proposing(&trace))
+        .await;
+    assert_eq!(proposed["namespace"], "local", "{proposed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("proposals".to_owned(), "local".to_owned())]
+    );
+    let seen = store.seen.take();
+    assert_eq!(seen[0].0, "operation.propose", "{seen:?}");
+    assert!(!seen[0].2, "{seen:?}");
+}
+
+async fn assert_propose_refused(store: &Store, caller: &Caller, trace: &str, reason: &str) {
+    let before = store.rows().await;
+    let error = store
+        .dispatch_result(caller, "operation.propose", proposing(trace))
+        .await
+        .expect_err("the gate must refuse before the handler runs");
+    match error {
+        RuntimeError::PermissionDenied {
+            verb: denied,
+            reason: actual,
+            ..
+        } => {
+            assert_eq!(denied, "operation.propose");
+            assert_eq!(actual, reason);
+        }
+        other => panic!("expected the exact policy refusal, got {other:?}"),
+    }
+    assert_eq!(
+        store.rows().await,
+        before,
+        "a policy refusal writes no rows"
+    );
+    assert_eq!(
+        store.seen.take(),
+        vec![("operation.propose".to_owned(), TYPES.to_owned(), true)],
+        "no nested handler read may run after a denied request"
+    );
+    assert_eq!(
+        proposal_ids(store, &author(TYPES)).await,
+        Vec::<String>::new()
+    );
+    store.seen.take();
+}
+
+// Arm (viii) for propose: a Gate refusing declared requests refuses the named call, with nothing
+// written. Control: the same call with no namespace named passes that Gate.
+#[tokio::test]
+async fn declared_gate_refuses_propose_but_allows_the_same_unnamed_call() {
+    let store = Store::new();
+    let trace = office_trace(&store).await;
+    set_policy(&store, Policy::RefuseDeclared);
+    assert_propose_refused(&store, &proposer(), &trace, DECLARED_DENIAL).await;
+    let before = store.rows().await;
+    let proposed = store
+        .call(&proposer_unnamed(), "operation.propose", proposing(&trace))
+        .await;
+    assert_eq!(proposed["namespace"], "local", "{proposed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("proposals".to_owned(), "local".to_owned())]
+    );
+}
+
+// Arm (ix) for propose: a Gate refusing this actor's writes to the type namespace refuses the named
+// call, with nothing written there. Control: the actor the Gate admits proposes there.
+#[tokio::test]
+async fn a_gate_refusing_the_type_namespace_refuses_propose_but_allows_the_authorized_actor() {
+    let store = Store::new();
+    let trace = office_trace(&store).await;
+    set_policy(&store, Policy::TypesOwner);
+    assert_propose_refused(&store, &proposer(), &trace, TYPES_DENIAL).await;
+    let admitted = Caller {
+        actor: OFFICE_OWNER,
+        named: Some(TYPES),
+        visible: &[OFFICE],
+    };
+    let before = store.rows().await;
+    let proposed = store
+        .call(&admitted, "operation.propose", proposing(&trace))
+        .await;
+    assert_eq!(proposed["namespace"], TYPES, "{proposed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("proposals".to_owned(), TYPES.to_owned())]
     );
 }

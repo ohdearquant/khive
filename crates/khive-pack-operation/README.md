@@ -241,6 +241,7 @@ ids remain globally unique, and import never replaces a held operation.
 | `operation.traces`         | nothing                                           |
 | `operation.list`           | nothing                                           |
 | `operation.get`            | nothing                                           |
+| `operation.propose`        | a kg proposal and one row of its proposal index   |
 
 ## Rust history measure
 

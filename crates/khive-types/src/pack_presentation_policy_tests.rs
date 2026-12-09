@@ -72,6 +72,10 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("moodboard.search", &["hits"]),
     ("operation.frontier", &["groups", "items"]),
     ("operation.list", &["headers"]),
+    (
+        "operation.propose",
+        &["order_not_observed", "partial", "sources", "unbound"],
+    ),
     ("operation.resolve", &["lapsed", "subjects"]),
     ("operation.trace", &["elements", "left_out", "sent_back"]),
     ("operation.traces", &["groups", "refused"]),
@@ -99,7 +103,7 @@ fn handler(name: &'static str) -> HandlerDef {
 
 #[test]
 fn paired_collection_census_has_exact_root_declarations() {
-    assert_eq!(COLLECTIONS.len(), 52);
+    assert_eq!(COLLECTIONS.len(), 53);
     assert!(COLLECTIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     for &(name, fields) in COLLECTIONS {
         assert_eq!(

@@ -6,8 +6,61 @@ use super::{
     check_document_types, check_places, check_terms, check_value_types, col_bytes, col_i64,
     col_opt_text, col_text, compile_document, digest, named_fields, read_fields, step_type_refs,
     stmt, text, write_canonical_field_names, Applied, Available, BTreeMap, Document, HashMap,
-    NamespaceToken, OperationPack, Params, RuntimeError, SqlValue, StepType, Value, VerbRegistry,
+    NamespaceToken, OperationPack, OperationType, Params, RuntimeError, SqlValue, StepType, Value,
+    VerbRegistry,
 };
+
+/// The one operation type of a compiled candidate, with the step type of each of its steps read
+/// against its pin.
+pub(super) fn measured_type(
+    params: &Params,
+    document: &Document,
+    held: &Available,
+) -> Result<(OperationType, HashMap<String, StepType>), RuntimeError> {
+    if document.operation_types.len() != 1 {
+        return Err(params.invalid("a measure requires exactly one operation type"));
+    }
+    let compiled = &document.operation_types[0];
+    let mut step_types = HashMap::new();
+    for step in &compiled.definition.steps {
+        let pin = &step.step_type;
+        let local = compiled
+            .step_types
+            .iter()
+            .chain(&document.step_types)
+            .find(|stored| stored.id == pin.id && stored.version == pin.version);
+        let step_type = if let Some(stored) = local {
+            if stored.digest != pin.digest || digest(&stored.bytes) != pin.digest {
+                return Err(RuntimeError::Internal(
+                    "candidate step type digest does not match its pin".into(),
+                ));
+            }
+            serde_json::from_slice::<StepType>(&stored.bytes)
+                .map_err(|error| RuntimeError::Internal(format!("candidate step type: {error}")))?
+        } else {
+            let (step_type, _) = held
+                .get(&(pin.id.clone(), pin.version))
+                .filter(|(_, digest)| *digest == pin.digest)
+                .ok_or_else(|| {
+                    RuntimeError::Internal("candidate pinned step type is missing".into())
+                })?;
+            step_type.clone()
+        };
+        step_types.insert(step.name.clone(), step_type);
+    }
+    Ok((compiled.definition.clone(), step_types))
+}
+
+/// The measure of one operation's records against a compiled candidate, within the work bound.
+pub(super) fn measure_applied(
+    params: &Params,
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    applied: &[Applied],
+) -> Result<Value, RuntimeError> {
+    crate::frontier::check_work(definition, applied).map_err(|message| params.invalid(message))?;
+    crate::frontier::measure(definition, step_types, applied).map_err(RuntimeError::Internal)
+}
 
 impl OperationPack {
     /// Measure one visible operation against an unpublished candidate in the caller's namespace.
@@ -31,50 +84,16 @@ impl OperationPack {
         let (document, held) = self
             .compile_for_read(&params, document.clone(), registry, token)
             .await?;
-        if document.operation_types.len() != 1 {
-            return Err(params.invalid("a measure requires exactly one operation type"));
-        }
-        let compiled = &document.operation_types[0];
-        let mut step_types = HashMap::new();
-        for step in &compiled.definition.steps {
-            let pin = &step.step_type;
-            let local = compiled
-                .step_types
-                .iter()
-                .chain(&document.step_types)
-                .find(|stored| stored.id == pin.id && stored.version == pin.version);
-            let step_type = if let Some(stored) = local {
-                if stored.digest != pin.digest || digest(&stored.bytes) != pin.digest {
-                    return Err(RuntimeError::Internal(
-                        "candidate step type digest does not match its pin".into(),
-                    ));
-                }
-                serde_json::from_slice::<StepType>(&stored.bytes).map_err(|error| {
-                    RuntimeError::Internal(format!("candidate step type: {error}"))
-                })?
-            } else {
-                let (step_type, _) = held
-                    .get(&(pin.id.clone(), pin.version))
-                    .filter(|(_, digest)| *digest == pin.digest)
-                    .ok_or_else(|| {
-                        RuntimeError::Internal("candidate pinned step type is missing".into())
-                    })?;
-                step_type.clone()
-            };
-            step_types.insert(step.name.clone(), step_type);
-        }
+        let (definition, step_types) = measured_type(&params, &document, &held)?;
         let applied = self
             .measure_records(target.operation_id(), as_of_us, &params)
             .await?;
-        crate::frontier::check_work(&compiled.definition, &applied)
-            .map_err(|message| params.invalid(message))?;
-        crate::frontier::measure(&compiled.definition, &step_types, &applied)
-            .map_err(RuntimeError::Internal)
+        measure_applied(&params, &definition, &step_types, &applied)
     }
 
     /// Bounded observed-cut reader for this staged measure only. Ordinary frontier/check reads
     /// keep their existing loader and limits. The extra row detects overflow without truncation.
-    async fn measure_records(
+    pub(super) async fn measure_records(
         &self,
         operation_id: &str,
         as_of_us: i64,
