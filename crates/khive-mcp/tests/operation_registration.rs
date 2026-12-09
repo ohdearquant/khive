@@ -47,6 +47,8 @@ fn operation_is_linked_for_explicit_selection_and_exposes_its_verbs() {
             "operation.import_records",
             "operation.trace",
             "operation.traces",
+            "operation.list",
+            "operation.get",
         ]
     );
 }

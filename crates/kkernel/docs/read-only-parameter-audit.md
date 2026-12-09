@@ -93,6 +93,14 @@ Two read handlers were added after it:
 
 The git, memory, kg, forms and operation paths are within the correspondingly named pack crates.
 
+Two more read handlers followed:
+
+- `operation.get` (`id`) and `operation.list` (`goal`, `opened_from`, `opened_to`, `typed`,
+  `identity`, `trace`, `voided`, `page`): `pack_list.rs` reads operation rows and their goal and
+  observation records in the namespaces the caller reads, and with `trace` traces each candidate as
+  `operation.trace` does. `page` bounds the rows read and names where the next page starts. Neither
+  writes.
+
 ## Validation
 
 Run the existing census target both with default features and with the linked
