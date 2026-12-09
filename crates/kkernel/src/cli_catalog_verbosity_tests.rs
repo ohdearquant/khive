@@ -3,6 +3,7 @@ use clap::Parser;
 use khive_mcp::serve;
 #[cfg(feature = "pack-gtd")]
 use khive_mcp::server::KhiveMcpServer;
+#[cfg(feature = "pack-gtd")]
 use khive_runtime::KhiveConfig;
 #[cfg(feature = "pack-gtd")]
 use rmcp::{
@@ -11,10 +12,10 @@ use rmcp::{
 };
 #[cfg(feature = "pack-gtd")]
 use serde_json::{json, Value};
+use std::time::Duration;
 #[cfg(feature = "pack-gtd")]
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf};
 
-#[cfg(feature = "pack-gtd")]
 const WAIT: Duration = Duration::from_secs(10);
 #[cfg(feature = "pack-gtd")]
 const HEADING: &str = "\n\nVerbs registered on this server:\n";
