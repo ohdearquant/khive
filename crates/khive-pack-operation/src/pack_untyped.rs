@@ -3,7 +3,69 @@
 use super::*;
 use crate::resolve::{resolve_bindings, BoundSlot};
 
-const LIMIT: usize = 1_000;
+pub(super) const LIMIT: usize = 1_000;
+
+/// Reject a partial vocabulary rather than silently resolving against guessed terms.
+pub(super) fn checked_terms(reply: &Value) -> Result<Terms, RuntimeError> {
+    for key in ["kinds", "roles", "relations", "counting_qualifiers"] {
+        let entries = reply["terms"][key]
+            .as_array()
+            .ok_or_else(|| RuntimeError::Internal(format!("forms.terms gave no {key} list")))?;
+        for term in entries {
+            let valid = term["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+                && term["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| aliases.iter().all(Value::is_string))
+                && term["carries"].is_boolean()
+                && term
+                    .get("definition")
+                    .is_some_and(|definition| definition.is_null() || definition.is_string());
+            if !valid {
+                return Err(RuntimeError::Internal(format!(
+                    "forms.terms gave a malformed {key} term"
+                )));
+            }
+        }
+    }
+    Ok(Terms::from_reply(reply))
+}
+
+pub(super) fn checked_subjects(form: &str, views: &[Value]) -> Result<Vec<Subject>, RuntimeError> {
+    views
+        .iter()
+        .map(|view| {
+            let optional_text = |key: &str| {
+                view.get(key)
+                    .is_none_or(|value| value.is_null() || value.is_string())
+            };
+            let relations = view.get("relations").is_none_or(|value| {
+                value.as_array().is_some_and(|entries| {
+                    entries.iter().all(|entry| {
+                        entry["relation"].as_str().is_some() && entry["to"].as_str().is_some()
+                    })
+                })
+            });
+            let repeats = view
+                .get("repeats")
+                .is_none_or(|value| value.as_u64().is_some_and(|n| n > 0));
+            if !optional_text("kind")
+                || !optional_text("role")
+                || !optional_text("qualifier")
+                || !relations
+                || !repeats
+            {
+                return Err(RuntimeError::Internal(format!(
+                    "forms.subjects of {form} gave a malformed subject"
+                )));
+            }
+            Subject::from_view(view).ok_or_else(|| {
+                RuntimeError::Internal(format!("forms.subjects of {form} gave a malformed subject"))
+            })
+        })
+        .collect()
+}
 
 fn explicit_forms(params: &Params) -> Result<Vec<String>, RuntimeError> {
     let Some(value) = params.opt_value("forms") else {
@@ -153,7 +215,7 @@ impl OperationPack {
         let terms = if roots.is_empty() {
             None
         } else {
-            Some(Terms::from_reply(
+            Some(checked_terms(
                 &forms_read(
                     registry,
                     token,
@@ -161,8 +223,44 @@ impl OperationPack {
                     json!({"namespace": namespace}),
                 )
                 .await?,
-            ))
+            )?)
         };
+        // A fact may use a field alias or another spelling. Resolve each applying
+        // field once so later facts for the same field and identity supersede earlier
+        // ones before forms.check receives its answers. Unknown names remain names:
+        // forms.check will report them as unresolved answers.
+        let mut field_ids = HashMap::new();
+        if !roots.is_empty() {
+            let fields: BTreeSet<&str> = records
+                .iter()
+                .filter_map(|record| match &record.payload {
+                    Payload::Fact { field, .. } => Some(field.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for field in fields {
+                let reply = forms_reads::field_lines(registry, token, namespace, field).await?;
+                if !reply.is_null() {
+                    let id = reply["node"]["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            RuntimeError::Internal(format!(
+                                "forms.neighbourhood of field {field:?} gave no node ID"
+                            ))
+                        })?;
+                    let name = reply["node"]["name"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(|| {
+                            RuntimeError::Internal(format!(
+                                "forms.neighbourhood of field {field:?} gave no node name"
+                            ))
+                        })?;
+                    field_ids.insert(field.to_owned(), (id.to_owned(), name.to_owned()));
+                }
+            }
+        }
         for (form_id, document_types) in roots {
             let declared = forms_read(
                 registry,
@@ -176,12 +274,7 @@ impl OperationPack {
             let views = declared["subjects"].as_array().ok_or_else(|| {
                 RuntimeError::Internal(format!("forms.subjects of {form_id} gave no subjects list"))
             })?;
-            let subjects: Vec<Subject> = views.iter().filter_map(Subject::from_view).collect();
-            if subjects.len() != views.len() {
-                return Err(RuntimeError::Internal(format!(
-                    "forms.subjects of {form_id} gave a malformed subject"
-                )));
-            }
+            let subjects = checked_subjects(&form_id, views)?;
             let resolution = resolve_bindings(
                 &bindings,
                 terms.as_ref().expect("terms read for roots"),
@@ -226,7 +319,7 @@ impl OperationPack {
                 printed,
                 ..FormCheck::default()
             };
-            let reply = forms_read(registry, token, "forms.check", json!({"forms": [id], "answers": crate::frontier::untyped::form_answers_untyped(&records, &check, id), "namespace": namespace})).await?;
+            let reply = forms_read(registry, token, "forms.check", json!({"forms": [id], "answers": crate::frontier::untyped::form_answers_untyped(&records, &check, id, &field_ids), "namespace": namespace})).await?;
             read_check_reply(&mut check, &reply).map_err(RuntimeError::Internal)?;
             for key in [
                 "rules_unchecked",
@@ -300,8 +393,21 @@ impl OperationPack {
         }
         let mut view = crate::frontier::untyped::evaluate_untyped(&requiring, &records, group_by)
             .map_err(RuntimeError::Internal)?;
+        let known_forms: BTreeSet<String> = revisions
+            .iter()
+            .filter_map(|value| value["form"].as_str().map(str::to_owned))
+            .collect();
         let (source_order, place_revisions) = self
-            .untyped_places(namespace, &records, &named, &mut view, registry, token)
+            .untyped_places(
+                params,
+                namespace,
+                &records,
+                &named,
+                &known_forms,
+                &mut view,
+                registry,
+                token,
+            )
             .await?;
         let mut all_revisions: BTreeSet<(String, Option<String>)> = BTreeSet::new();
         for value in revisions.iter().chain(&place_revisions) {
@@ -363,5 +469,36 @@ impl OperationPack {
             map.insert("form_revisions".into(), json!(revisions));
         }
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_subject_relations_are_not_silently_dropped() {
+        assert!(checked_subjects("F", &[json!({"id":"applicant", "kind":"person", "role":"applicant", "relations":[{"relation":"owns", "to":"asset"}]})]).is_ok());
+        for bad in [
+            json!({"id":"applicant", "kind":"person", "role":"applicant", "relations":[{"relation":"owns"}]}),
+            json!({"id":"applicant", "kind":"person", "role":"applicant", "relations":"owns"}),
+            json!({"id":"applicant", "kind":"person", "role":"applicant", "repeats":0}),
+        ] {
+            assert!(checked_subjects("F", &[bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_terms_are_refused_instead_of_guessed() {
+        let empty =
+            json!({"terms":{"kinds":[],"roles":[],"relations":[],"counting_qualifiers":[]}});
+        assert!(checked_terms(&empty).is_ok());
+        for bad in [
+            json!({"terms":{"kinds":[],"roles":[],"relations":[]}}),
+            json!({"terms":{"kinds":[],"roles":[{"name":"applicant"}],"relations":[],"counting_qualifiers":[]}}),
+            json!({"terms":{"kinds":[],"roles":[{"name":"applicant","aliases":[7],"carries":false,"definition":null}],"relations":[],"counting_qualifiers":[]}}),
+        ] {
+            assert!(checked_terms(&bad).is_err(), "accepted {bad}");
+        }
     }
 }

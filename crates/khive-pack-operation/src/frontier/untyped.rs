@@ -24,9 +24,10 @@ pub(crate) fn form_answers_untyped(
     records: &[Applied],
     check: &FormCheck,
     form: &str,
+    field_ids: &HashMap<String, (String, String)>,
 ) -> Vec<Value> {
     let bound = bindings(records);
-    let mut facts: BTreeMap<(String, Option<(String, String)>), &Value> = BTreeMap::new();
+    let mut facts: BTreeMap<(String, Option<(String, String)>), (String, &Value)> = BTreeMap::new();
     for record in records {
         if let Payload::Fact {
             field,
@@ -34,19 +35,23 @@ pub(crate) fn form_answers_untyped(
             identity,
         } = &record.payload
         {
+            let (field_id, field_name) = field_ids
+                .get(field)
+                .cloned()
+                .unwrap_or_else(|| (field.clone(), field.clone()));
             facts.insert(
                 (
-                    field.clone(),
+                    field_id,
                     identity
                         .as_ref()
                         .map(|id| (id.kind.clone(), id.key.clone())),
                 ),
-                value,
+                (field_name, value),
             );
         }
     }
     let mut answers = Vec::new();
-    for ((field, identity), value) in facts {
+    for ((_, identity), (field, value)) in facts {
         let Some((kind, key)) = identity else {
             answers.push(json!({"field": field, "value": value}));
             continue;
@@ -183,17 +188,21 @@ fn value_items(
             continue;
         }
         let group = finding["group"].as_str();
-        let necessity = if group.is_some() {
-            "one_of"
-        } else if ids
-            .iter()
-            .filter_map(|id| check.items.get(*id))
-            .any(|view| view["necessity"] == "required")
-        {
-            "required"
-        } else {
-            "at_least_one_row"
+        let necessity = match finding["necessity"].as_str() {
+            Some(necessity @ ("required" | "at_least_one_row" | "one_of")) => necessity,
+            _ => {
+                return Err(format!(
+                    "forms.check of {} gave a missing finding without a valid necessity",
+                    check.form
+                ))
+            }
         };
+        if (necessity == "one_of") != group.is_some() {
+            return Err(format!(
+                "forms.check of {} gave inconsistent necessity and group",
+                check.form
+            ));
+        }
         let row = finding["row"].as_u64();
         let identity = match placed {
             Some((_, identities)) if group.is_none() && necessity != "at_least_one_row" => {
@@ -301,7 +310,7 @@ pub(crate) fn evaluate_untyped(
     let mut seen_lines: HashSet<(String, String, String)> = HashSet::new();
     for check in &requiring.checks {
         items.extend(value_items(check, &bound, &mut counts)?);
-        let mut groups: BTreeMap<String, Vec<Candidate<'_>>> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, Option<String>), Vec<Candidate<'_>>> = BTreeMap::new();
         let mut single: Vec<Candidate<'_>> = Vec::new();
         for entry in &check.requiring {
             let line_id = entry["line"].as_str().ok_or_else(|| {
@@ -327,18 +336,15 @@ pub(crate) fn evaluate_untyped(
                 continue;
             }
             let subject = entry["about"].as_str();
-            let present = documents.iter().any(|record| matches!(&record.payload, Payload::Document { document_type, .. } if document_type == &line.document_type));
             match line.necessity.as_deref() {
                 Some("optional") => {
-                    if !present {
-                        counts.optional += 1;
-                    }
+                    // An untyped issuer cannot be checked, so no present document is
+                    // known to meet even a line that owes no document.
+                    counts.optional += 1;
                     continue;
                 }
                 None | Some("not_stated") => {
-                    if !present {
-                        counts.no_necessity += 1;
-                    }
+                    counts.no_necessity += 1;
                     continue;
                 }
                 Some("required" | "at_least_one_row" | "one_of") => {}
@@ -350,7 +356,10 @@ pub(crate) fn evaluate_untyped(
                 .as_ref()
                 .filter(|_| line.necessity.as_deref() == Some("one_of"))
             {
-                groups.entry(group.clone()).or_default().push(candidate);
+                groups
+                    .entry((group.clone(), subject.map(crate::definition::fold)))
+                    .or_default()
+                    .push(candidate);
             } else {
                 single.push(candidate);
             }
@@ -416,7 +425,7 @@ pub(crate) fn evaluate_untyped(
             if first.necessity.as_deref() == Some("one_of") && first.group.is_some() {
                 line["members"] = json!(eligible.iter().map(|candidate| json!({"item": candidate.line.item, "document_type": candidate.line.document_type, "supplier": document_supplier(requiring, &candidate.line.document_type)})).collect::<Vec<_>>());
             }
-            items.push(json!({"kind": "document_missing", "document_type": first.document_type, "line": line, "steps": [], "supplier": document_supplier(requiring, &first.document_type), "depth": 0}));
+            items.push(json!({"kind": "document_missing", "document_type": first.document_type, "line": line, "subject": eligible[0].subject, "steps": [], "supplier": document_supplier(requiring, &first.document_type), "depth": 0}));
         }
     }
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
@@ -525,6 +534,7 @@ mod tests {
                 word: "returned".to_owned(),
                 producer: "office".to_owned(),
                 identity: None,
+                by: None,
                 check: None,
                 text: None,
                 about: Some(vec!["doc-1".to_owned()]),
@@ -534,6 +544,56 @@ mod tests {
             evaluate_untyped(&requiring, &[document(), sent_back], GroupBy::Supplier).unwrap();
         assert_eq!(voided["items"][0]["kind"], "document_missing");
         assert_eq!(voided["issuer_unresolved"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn one_of_groups_keep_subjects_distinct() {
+        let mut requiring = requiring();
+        let lines = requiring.lines.get_mut("form-a").unwrap();
+        lines[0].necessity = Some("one_of".into());
+        lines[0].group = Some("g".into());
+        let mut second = lines[0].clone();
+        second.line = "line-2".into();
+        second.document_type = "letter".into();
+        lines.push(second);
+        requiring.checks[0].requiring = vec![
+            json!({"line":"line-1", "asked":true, "about":"one"}),
+            json!({"line":"line-2", "asked":true, "about":"two"}),
+        ];
+        requiring.checks[0].slots = vec![
+            ("one".into(), Some("one".into())),
+            ("two".into(), Some("two".into())),
+        ];
+        let bind = |seq, slot: &str| {
+            applied(
+                seq,
+                slot,
+                Payload::Binding {
+                    slot: slot.into(),
+                    identity: Identity {
+                        kind: "person".into(),
+                        key: slot.into(),
+                        label: None,
+                        entity_id: None,
+                    },
+                    role: Some(slot.into()),
+                    qualifier: None,
+                },
+            )
+        };
+        let reply = evaluate_untyped(
+            &requiring,
+            &[bind(1, "one"), bind(2, "two")],
+            GroupBy::Supplier,
+        )
+        .unwrap();
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{reply}");
+        assert!(items.iter().any(|item| item["subject"] == "one"));
+        assert!(items.iter().any(|item| item["subject"] == "two"));
+        assert!(items
+            .iter()
+            .all(|item| item["line"]["members"].as_array().unwrap().len() == 1));
     }
 
     #[test]
@@ -614,8 +674,8 @@ mod tests {
             slots: vec![("owner".into(), Some("owner".into()))],
             items: HashMap::from([("line".into(), json!({"about":"owner", "field":"name", "necessity":"required"}))]),
             findings: vec![
-                json!({"kind":"missing", "field":"name", "subject":"owner", "row":2, "lines":[{"id":"line"}]}),
-                json!({"kind":"missing", "field":"name", "subject":"owner", "row":3, "lines":[{"id":"line"}]}),
+                json!({"kind":"missing", "necessity":"required", "field":"name", "subject":"owner", "row":2, "lines":[{"id":"line"}]}),
+                json!({"kind":"missing", "necessity":"required", "field":"name", "subject":"owner", "row":3, "lines":[{"id":"line"}]}),
             ],
             ..FormCheck::default()
         });
@@ -639,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_one_of_uses_first_printed_member_not_alphabetical_input() {
+    fn one_of_waiting_is_counted_separately_for_each_subject() {
         let mut requiring = requiring();
         let lines = requiring.lines.get_mut("form-a").unwrap();
         lines[0].necessity = Some("one_of".into());
@@ -658,7 +718,7 @@ mod tests {
         requiring.checks[0].printed = HashMap::from([("line-1".into(), 1), ("line-2".into(), 0)]);
         let reply = evaluate_untyped(&requiring, &[], GroupBy::Supplier).unwrap();
         assert_eq!(reply["lines_waiting"]["slot_unbound"], 1, "{reply}");
-        assert_eq!(reply["lines_waiting"]["subject_unresolved"], 0, "{reply}");
+        assert_eq!(reply["lines_waiting"]["subject_unresolved"], 1, "{reply}");
     }
 
     #[test]
@@ -668,10 +728,86 @@ mod tests {
             form: "f".into(),
             revision: "r".into(),
             items: HashMap::from([("line".into(), json!({"necessity":"required"}))]),
-            findings: vec![json!({"kind":"missing", "lines":[{"id":"line"}]})],
+            findings: vec![
+                json!({"kind":"missing", "necessity":"required", "lines":[{"id":"line"}]}),
+            ],
             ..FormCheck::default()
         });
         assert!(evaluate_untyped(&requiring, &[], GroupBy::Supplier).is_err());
+    }
+
+    #[test]
+    fn effective_required_necessity_attributes_the_missing_row() {
+        let identity = Identity {
+            kind: "person".into(),
+            key: "a".into(),
+            label: None,
+            entity_id: None,
+        };
+        let record = applied(
+            1,
+            "b",
+            Payload::Binding {
+                slot: "owner".into(),
+                identity: identity.clone(),
+                role: Some("owner".into()),
+                qualifier: None,
+            },
+        );
+        let mut requiring = Requiring::default();
+        requiring.checks.push(FormCheck {
+            form:"f".into(), revision:"r".into(), slots:vec![("owner".into(),Some("owner".into()))],
+            items:HashMap::from([("line".into(),json!({"about":"owner", "field":"name", "necessity":"optional"}))]),
+            findings:vec![json!({"kind":"missing", "necessity":"required", "field":"name", "subject":"owner", "row":1, "lines":[{"id":"line"}]})],
+            ..FormCheck::default()
+        });
+        let reply = evaluate_untyped(&requiring, &[record], GroupBy::Supplier).unwrap();
+        assert_eq!(
+            reply["items"][0]["line"]["necessity"], "required",
+            "{reply}"
+        );
+        assert_eq!(reply["items"][0]["identity"]["key"], "a", "{reply}");
+    }
+
+    #[test]
+    fn latest_fact_wins_across_aliases_for_the_same_field_identity() {
+        let records = vec![
+            applied(
+                1,
+                "old",
+                Payload::Fact {
+                    field: "Full name".into(),
+                    value: json!("old"),
+                    identity: None,
+                },
+            ),
+            applied(
+                2,
+                "new",
+                Payload::Fact {
+                    field: "name alias".into(),
+                    value: json!("new"),
+                    identity: None,
+                },
+            ),
+        ];
+        let field_ids = HashMap::from([
+            ("Full name".into(), ("field-id".into(), "Full name".into())),
+            ("name alias".into(), ("field-id".into(), "Full name".into())),
+        ]);
+        let answers = form_answers_untyped(&records, &FormCheck::default(), "form", &field_ids);
+        assert_eq!(answers, vec![json!({"field":"Full name","value":"new"})]);
+    }
+
+    #[test]
+    fn optional_and_unstated_lines_remain_not_owed_with_present_document() {
+        let mut requiring = requiring();
+        requiring.lines.get_mut("form-a").unwrap()[0].necessity = Some("optional".into());
+        let optional = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
+        assert_eq!(optional["lines_not_owed"]["optional"], 1, "{optional}");
+        requiring.lines.get_mut("form-a").unwrap()[0].necessity = None;
+        let unstated = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
+        assert_eq!(unstated["lines_not_owed"]["no_necessity"], 1, "{unstated}");
     }
 
     #[test]
@@ -733,7 +869,7 @@ mod tests {
             )]),
             ..FormCheck::default()
         };
-        let answers = form_answers_untyped(&records, &check, "form-a");
+        let answers = form_answers_untyped(&records, &check, "form-a", &HashMap::new());
         assert!(answers
             .iter()
             .any(|row| row["row"] == 1 && row["value"] == "first"));

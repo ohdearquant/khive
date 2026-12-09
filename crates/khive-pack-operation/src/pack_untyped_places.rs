@@ -9,16 +9,27 @@ impl OperationPack {
     /// Populate item and group copies consistently; return the order and current forms read.
     pub(super) async fn untyped_places(
         &self,
+        params: &Params,
         namespace: &str,
         records: &[Applied],
         explicit_forms: &[String],
+        known_forms: &BTreeSet<String>,
         view: &mut Value,
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<(Value, Vec<Value>), RuntimeError> {
         let sought = sought_fields(view)?;
         let (places, order, revisions) = self
-            .collect_untyped_places(namespace, records, explicit_forms, sought, registry, token)
+            .collect_untyped_places(
+                params,
+                namespace,
+                records,
+                explicit_forms,
+                known_forms,
+                sought,
+                registry,
+                token,
+            )
             .await?;
         if let Some(items) = view["items"].as_array_mut() {
             for item in items {
@@ -39,9 +50,11 @@ impl OperationPack {
 
     async fn collect_untyped_places(
         &self,
+        params: &Params,
         namespace: &str,
         records: &[Applied],
         explicit_forms: &[String],
+        known_forms: &BTreeSet<String>,
         sought: BTreeSet<(String, Option<String>)>,
         registry: &VerbRegistry,
         token: &NamespaceToken,
@@ -146,6 +159,7 @@ impl OperationPack {
             .flatten()
             .filter_map(|row| row["form"].as_str().map(str::to_owned))
             .collect();
+        enforce_form_budget(params, known_forms, &forms)?;
         let mut current = BTreeMap::new();
         for form in forms {
             let declared = forms_read(
@@ -181,7 +195,7 @@ impl OperationPack {
         let terms = if current.is_empty() {
             Terms::default()
         } else {
-            Terms::from_reply(
+            super::untyped_frontier::checked_terms(
                 &forms_read(
                     registry,
                     token,
@@ -189,7 +203,7 @@ impl OperationPack {
                     json!({ "namespace": forms_namespace }),
                 )
                 .await?,
-            )
+            )?
         };
         let bindings: Vec<BoundSlot> = records
             .iter()
@@ -213,12 +227,7 @@ impl OperationPack {
             let views = declared["subjects"].as_array().ok_or_else(|| {
                 RuntimeError::Internal(format!("forms.subjects of {form} gave no subjects list"))
             })?;
-            let subjects: Vec<Subject> = views.iter().filter_map(Subject::from_view).collect();
-            if subjects.len() != views.len() {
-                return Err(RuntimeError::Internal(format!(
-                    "forms.subjects of {form} gave a malformed subject"
-                )));
-            }
+            let subjects = super::untyped_frontier::checked_subjects(form, views)?;
             let resolution = resolve_bindings(&bindings, &terms, &subjects);
             let slots = resolution
                 .subjects
@@ -315,6 +324,24 @@ impl OperationPack {
             .collect();
         Ok((places, order_view, read))
     }
+}
+
+/// A current-revision read contributes at most one revision for each form ID.
+/// Refuse before dispatching any candidate form reads beyond the shared limit.
+fn enforce_form_budget(
+    params: &Params,
+    known: &BTreeSet<String>,
+    candidates: &BTreeSet<String>,
+) -> Result<(), RuntimeError> {
+    let count = known.union(candidates).count();
+    let limit = super::untyped_frontier::LIMIT;
+    if count > limit {
+        return Err(params.refused(Refusal::new(
+            "untyped_frontier_too_large",
+            format!("{count} form revisions consulted; the limit is {limit}"),
+        )));
+    }
+    Ok(())
 }
 
 /// Reject malformed evaluator items rather than silently omitting their place reads.
@@ -417,6 +444,20 @@ mod tests {
         assert_eq!(matching["stated_in_part"][0]["stated"], "broad");
         assert_eq!(other["places"], json!([]));
     }
+    #[test]
+    fn place_revision_budget_includes_already_read_forms() {
+        let params = Params::new("operation.frontier", json!({})).unwrap();
+        let known = BTreeSet::from(["already".to_owned()]);
+        let at_limit: BTreeSet<String> = (0..999).map(|n| format!("F{n}")).collect();
+        assert!(enforce_form_budget(&params, &known, &at_limit).is_ok());
+        let mut above = at_limit;
+        above.insert("one-more".to_owned());
+        assert!(enforce_form_budget(&params, &known, &above)
+            .unwrap_err()
+            .to_string()
+            .contains("untyped_frontier_too_large"));
+    }
+
     #[test]
     fn malformed_place_sources_refuse_but_an_absent_field_and_nullable_type_are_valid() {
         assert!(validate_field_reply("f", &Value::Null).is_ok());
@@ -542,8 +583,18 @@ mod tests {
                 qualifier: None,
             },
         }];
+        let params = Params::new("operation.frontier", json!({})).unwrap();
         let (order, revisions) = pack
-            .untyped_places("local", &records, &[], &mut view, &registry, &token)
+            .untyped_places(
+                &params,
+                "local",
+                &records,
+                &[],
+                &BTreeSet::new(),
+                &mut view,
+                &registry,
+                &token,
+            )
             .await
             .unwrap();
         assert_eq!(order["version"], 1);
@@ -562,9 +613,18 @@ mod tests {
         );
         assert_eq!(revisions.len(), 3);
         let mut without_binding = json!({"items": [{"kind":"value_missing", "field":"child", "slot":"holder", "places":[], "stated_in_part":[]}], "groups":[]});
-        pack.untyped_places("local", &[], &[], &mut without_binding, &registry, &token)
-            .await
-            .unwrap();
+        pack.untyped_places(
+            &params,
+            "local",
+            &[],
+            &[],
+            &BTreeSet::new(),
+            &mut without_binding,
+            &registry,
+            &token,
+        )
+        .await
+        .unwrap();
         assert_eq!(without_binding["items"][0]["places"], json!([]));
     }
 }

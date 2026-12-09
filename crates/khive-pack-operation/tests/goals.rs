@@ -1068,10 +1068,12 @@ async fn untyped_frontier_reads_named_forms_and_the_selected_history() {
             .expect("load form");
     }
     let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    let cutoff = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let observed = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339();
     store.call(clerk(), "operation.record", json!({"operation": operation, "items": [{
         "kind": "document", "key": "doc", "document_type": "untyped-packet", "form": "first",
         "revision": "r1", "reference": "copy", "digest": format!("sha256:{}", "4".repeat(64)),
-        "observed_at": "2030-01-01T00:00:00Z"
+        "observed_at": observed
     }]})).await.expect("record form");
     let read = |extra: Value| {
         let mut args = json!({"operation": operation});
@@ -1094,10 +1096,18 @@ async fn untyped_frontier_reads_named_forms_and_the_selected_history() {
         json!([{"form":"first", "revision":"r2"}, {"form":"second", "revision":"r1"}]),
         "{union}"
     );
-    let before = read(json!({"as_of": "2029-01-01T00:00:00Z"}))
+    let before = read(json!({"as_of": cutoff}))
         .await
         .expect("cut before document");
     assert_eq!(before["form_revisions"], json!([]), "{before}");
+    let recorded = read(json!({"as_of": cutoff, "basis": "recorded"}))
+        .await
+        .expect("recorded cutoff includes the already-written future observation");
+    assert_eq!(
+        recorded["form_revisions"],
+        json!([{"form":"first", "revision":"r2"}]),
+        "{recorded}"
+    );
     let refused = read(json!({"forms": ["first@r1"]}))
         .await
         .expect_err("revision selector refused");
@@ -1114,8 +1124,11 @@ async fn untyped_frontier_checks_the_selected_binding_rows_and_facts() {
         "document_type":{"id":"untyped-values-type", "name":"Values", "origin":"applicant"},
         "terms":{"kinds":["person"], "roles":["applicant"]},
         "subjects":[{"id":"applicant", "kind":"person", "role":"applicant", "repeats":2}],
-        "fields":[{"name":"full name", "definition":"Name of an applicant", "value_type":"text"}],
-        "items":[{"label":"Name", "page":1, "order":1, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"full name", "necessity":"required"}]
+        "fields":[{"name":"full name", "definition":"Name of an applicant", "value_type":"text"},
+                  {"name":"gate", "definition":"Whether names are needed", "value_type":"text"}],
+        "items":[{"label":"Name", "page":1, "order":1, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"full name", "necessity":"optional"},
+                 {"label":"Gate", "page":1, "order":2, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"gate", "necessity":"optional"}],
+        "rules":[{"text":"When gate is answered, names are required", "page":1, "depends_on":[{"field":"gate"}], "enables":[{"item":"Name"}], "necessity":"required"}]
     });
     store
         .call(clerk(), "forms.load", json!({"document":document}))
@@ -1125,7 +1138,8 @@ async fn untyped_frontier_checks_the_selected_binding_rows_and_facts() {
     store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
         {"kind":"binding", "key":"a", "slot":"applicant", "role":"applicant", "identity":person("a")},
         {"kind":"binding", "key":"b", "slot":"applicant", "role":"applicant", "identity":person("b")},
-        {"kind":"fact", "key":"a-name", "field":"full name", "value":"Ada", "identity":person("a")}
+        {"kind":"fact", "key":"a-name", "field":"full name", "value":"Ada", "identity":person("a")},
+        {"kind":"fact", "key":"gate", "field":"gate", "value":"yes", "identity":person("a")}
     ]})).await.expect("bindings and fact");
     let reply = store
         .call(
@@ -1144,6 +1158,7 @@ async fn untyped_frontier_checks_the_selected_binding_rows_and_facts() {
     assert_eq!(missing.len(), 1, "{reply}");
     assert_eq!(missing[0]["field"], "full name", "{reply}");
     assert_eq!(missing[0]["line"]["row"], 2, "{reply}");
+    assert_eq!(missing[0]["line"]["necessity"], "required", "{reply}");
     assert_eq!(missing[0]["identity"]["key"], "b", "{reply}");
     assert_eq!(reply["assessment"]["type"], "not_assessed", "{reply}");
 }
