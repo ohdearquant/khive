@@ -75,3 +75,81 @@ async fn empty_operation_read_arrays_survive_every_presentation() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn empty_propose_arrays_survive_every_presentation() {
+    let server = server();
+    let form = json!({
+        "form_id": "PR-1",
+        "revision": "2030-01",
+        "title": "Permit",
+        "source": {"url": "https://forms.example/PR-1.pdf", "sha256": "6".repeat(64)},
+        "document_type": {"id": "permit", "name": "Permit", "origin": "applicant"},
+        "subjects": [{"id": "applicant", "kind": "person", "role": "applicant"}],
+        "terms": {"kinds": ["person"], "roles": ["applicant"]},
+        "fields": [{"name": "parcel number", "definition": "The number of the parcel.",
+            "value_type": "text"}],
+        "items": [{"label": "Field", "page": 1, "order": 1, "item_kind": "text",
+            "about": "applicant", "filled_by": "applicant", "field": "parcel number"}]
+    });
+    result(&server, &format!("forms.load(document={form})"), "verbose").await;
+    for document in [
+        json!({"goal_list": {"version": 1, "goals": [{"term": "zoning permit"}]}}),
+        json!({"word_list": {"version": 1, "words": [{"word": "granted", "means": "reached"}]}}),
+    ] {
+        result(
+            &server,
+            &format!("operation.define(document={document})"),
+            "verbose",
+        )
+        .await;
+    }
+    let opened = result(
+        &server,
+        r#"operation.open(goals=["zoning permit"])"#,
+        "verbose",
+    )
+    .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let items = json!([
+        {"kind": "binding", "key": "b1", "slot": "applicant",
+            "identity": {"kind": "person", "key": "a1"}, "role": "applicant",
+            "observed_at": "2030-01-01T00:00:00Z"},
+        {"kind": "act", "key": "a1", "act_type": "submit", "by": "applicant",
+            "observed_at": "2030-01-02T00:00:00Z"},
+        {"kind": "observation", "key": "o1", "word": "granted", "producer": "registry",
+            "observed_at": "2030-01-03T00:00:00Z"},
+    ]);
+    result(
+        &server,
+        &format!(r#"operation.record(operation="{operation}", items={items})"#),
+        "verbose",
+    )
+    .await;
+    let traces = result(
+        &server,
+        r#"operation.traces(goal="zoning permit")"#,
+        "verbose",
+    )
+    .await;
+    let key = traces["groups"][0]["key"].as_str().expect("trace key");
+    // A whole group, no unbound fact and a single step: three of the four roots are empty. Each
+    // presentation proposes another type, as the same proposal made again is refused.
+    for presentation in ["agent", "verbose", "human"] {
+        let reply = result(
+            &server,
+            &format!(
+                r#"operation.propose(goal="zoning permit", trace="{key}", type="permit-{presentation}", approvers={{"slot:applicant": ["clerk"], "outcome": ["clerk"]}})"#
+            ),
+            presentation,
+        )
+        .await;
+        for member in ["order_not_observed", "partial", "unbound"] {
+            assert_eq!(
+                reply.get(member),
+                Some(&json!([])),
+                "propose under {presentation} gives {member} empty: {reply}"
+            );
+        }
+    }
+}

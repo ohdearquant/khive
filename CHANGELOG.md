@@ -88,6 +88,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
+  the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
+  role and qualifier, one step per element named by its act type, and the order the trace shows.
+  A fact in an act's own change is a requirement where the step's form asks it and a product
+  otherwise (`read` where a document of that change states it). Lines only part of the group
+  gives, facts about an identity no slot binds, and products whose order the group did not show
+  are listed beside the candidate rather than put in it. Each line carries the traces read that
+  counted it and, where a form states it, that form's page, label and source digest. The
+  candidate is measured against all N operations of the goal and submitted as a kg proposal of
+  one note; the same proposal made again is refused while the first is open, or after it was
+  rejected over the same operations. Called with a namespace named, it writes the proposal there
+  and reads the operations in the caller's default read set (#7237).
 - **`operation.list` and `operation.get` find operations.** `operation.get` returns one
   operation's header: its namespace, its type and version or null, its parent, the time it was
   opened, its goals, and its latest observation's word with what the namespace's newest word list

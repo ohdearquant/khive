@@ -259,9 +259,10 @@ A declared verb called with no namespace named behaves exactly as an undeclared 
 verb that does not declare keeps Rule 3 unchanged when a caller calls it:
 `list(namespace="ns-beta")` returns only `ns-beta`.
 
-The declared verbs are `operation.open`, `operation.record` and `operation.import_records` (ADR-222
+The declared verbs are `operation.open`, `operation.record`, `operation.import_records` (ADR-222
 A10.5), which writes the named namespace and finds the types its operations pin in the default read
-set. Declaring any other verb is a change that names that verb in its own pull request, with the
+set, and `operation.propose` (ADR-222 A15.6, Amendment 23), which writes a proposal of a type in the
+named namespace and reads the operations of the default read set. Declaring any other verb is a change that names that verb in its own pull request, with the
 arms below run for it.
 
 Arms:
@@ -289,9 +290,8 @@ Arms:
   ambiguous, and the refusal names both.
 
 This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`.
-The tokens `operation.replay` and `operation.propose` need, which write the type namespace and read
-operation namespaces, are the same declaration applied to those verbs when they land, each in its own
-pull request.
+`operation.propose` writes the type namespace and reads operation namespaces under this declaration;
+`operation.replay`, which needs the same, takes it when it lands, in its own pull request.
 
 **Alternatives considered.**
 

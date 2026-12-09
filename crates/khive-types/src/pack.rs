@@ -408,6 +408,12 @@ impl HandlerDef {
             "operation.traces" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["groups", "refused"])
             }
+            "operation.propose" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "order_not_observed",
+                "partial",
+                "sources",
+                "unbound",
+            ]),
             "charter.waiting" => VerbPresentationPolicy::StructuralRootArrays(&["waiting"]),
             "charter.list" => VerbPresentationPolicy::StructuralRootArrays(&["charters"]),
             "moodboard.search" => VerbPresentationPolicy::StructuralRootArrays(&["hits"]),

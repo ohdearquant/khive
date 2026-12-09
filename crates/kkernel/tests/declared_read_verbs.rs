@@ -48,6 +48,7 @@ use khive_pack_workspace::WorkspacePack as _;
 const DECLARED: &[&str] = &[
     "operation.import_records",
     "operation.open",
+    "operation.propose",
     "operation.record",
 ];
 
