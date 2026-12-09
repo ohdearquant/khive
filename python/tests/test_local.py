@@ -18,7 +18,14 @@ import khive.local as local
 from khive.transport import Session, SocketTransport
 
 
-def _binary(directory: Path, *, answer: bool, claim_pid: bool = True) -> Path:
+def _binary(
+    directory: Path,
+    *,
+    answer: bool,
+    claim_pid: bool = True,
+    stderr_text: str = "",
+    exit_status: int | None = None,
+) -> Path:
     path = directory / "kkernel"
     script = '''\
 import json, os, socket, struct, sys, time
@@ -28,6 +35,10 @@ path = os.environ["KHIVE_SOCKET"]
 Path(path + ".args").write_text(json.dumps({
     "args": sys.argv[1:], "pid_path": os.environ["KHIVE_PID"], "pid": os.getpid()
 }))
+sys.stderr.write(STDERR_TEXT)
+sys.stderr.flush()
+if EXIT_STATUS is not None:
+    sys.exit(EXIT_STATUS)
 if CLAIM_PID:
     Path(os.environ["KHIVE_PID"]).write_text(str(os.getpid()))
 if not ANSWER:
@@ -58,6 +69,7 @@ while True:
 '''
     path.write_text(
         f"#!{sys.executable}\nANSWER = {answer!r}\nCLAIM_PID = {claim_pid!r}\n"
+        f"STDERR_TEXT = {stderr_text!r}\nEXIT_STATUS = {exit_status!r}\n"
         + textwrap.dedent(script)
     )
     path.chmod(0o755)
@@ -100,16 +112,35 @@ def test_timeout_stops_child(monkeypatch):
     with tempfile.TemporaryDirectory(prefix="khive-local-", dir="/tmp") as tmp:
         root = Path(tmp)
         path = root / "s"
-        monkeypatch.setenv("KKERNEL", str(_binary(root, answer=False)))
+        stderr_text = "discarded prefix" + "a" * 2000 + " end"
+        monkeypatch.setenv("KKERNEL", str(_binary(root, answer=False, stderr_text=stderr_text)))
         monkeypatch.setenv("KHIVE_SOCKET", str(path))
         monkeypatch.setenv("KHIVE_PID", str(root / "custom.pid"))
-        with pytest.raises(LocalDaemonError, match="did not answer"):
+        with pytest.raises(LocalDaemonError, match="did not answer") as exc:
             ensure_daemon(timeout=0.5)
+        assert str(exc.value).split("\n", 1)[1] == stderr_text[-2000:]
         started = json.loads(Path(str(path) + ".args").read_text())
         assert started["args"] == ["mcp", "--daemon"]
         assert started["pid_path"] == str(root / "custom.pid")
         with pytest.raises(ProcessLookupError):
             os.kill(started["pid"], 0)
+
+
+def test_early_exit_reports_status_and_stderr(monkeypatch):
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory(prefix="khive-local-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        monkeypatch.setenv(
+            "KKERNEL", str(_binary(root, answer=False, stderr_text="daemon refused", exit_status=23))
+        )
+        monkeypatch.setenv("KHIVE_SOCKET", str(root / "s"))
+        monkeypatch.delenv("KHIVE_PID", raising=False)
+        start = time.monotonic()
+        with pytest.raises(LocalDaemonError, match="exited with status 23") as exc:
+            ensure_daemon(timeout=10)
+        assert time.monotonic() - start < 5
+        assert "daemon refused" in str(exc.value)
 
 
 def test_windows_reports_unsupported(monkeypatch):

@@ -21,7 +21,7 @@ Subcommands:
       release workflow runs this on every Linux gnu build.
   build --pure-wheel WHEEL --artifacts DIR --out DIR
       Write one platform wheel per release platform. DIR holds the release
-      artifacts as kernel-<platform>/bin/kkernel[.exe].
+      artifacts as kernel-<platform>/bin/kkernel.
 
 Standard library only.
 """
@@ -78,7 +78,6 @@ PLATFORMS = {
     "darwin-x64": ("kkernel", "macho", "x86_64"),
     "linux-x64-gnu": ("kkernel", "elf-gnu", "x86_64"),
     "linux-arm64-gnu": ("kkernel", "elf-gnu", "aarch64"),
-    "win32-x64-msvc": ("kkernel.exe", "pe", "amd64"),
 }
 
 _GLIBC_RE = re.compile(r"^GLIBC_(\d+)\.(\d+)(?:\.\d+)?$")
@@ -224,8 +223,7 @@ def platform_tag(platform: str, data: bytes) -> str:
     if fmt == "elf-static":
         check_static_binary(data, arch)
         return f"musllinux_1_2_{arch}"
-    check_pe_amd64(data)
-    return "win_amd64"
+    raise BinaryError(f"unsupported binary format: {fmt}")
 
 
 def _record_hash(data: bytes) -> str:

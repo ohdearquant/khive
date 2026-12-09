@@ -58,9 +58,6 @@ jobs:
           - platform: darwin-x64
             runner: macos-15-intel
             target: x86_64-apple-darwin
-          - platform: win32-x64-msvc
-            runner: windows-2022
-            target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
         with:
@@ -82,14 +79,14 @@ jobs:
         env:
           CFLAGS_x86_64_unknown_linux_gnu: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int32_t=uint32_t -Du_int64_t=uint64_t"
           CFLAGS_aarch64_unknown_linux_gnu: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int32_t=uint32_t -Du_int64_t=uint64_t"
-        run: cargo zigbuild --locked --release --target ${{ matrix.target }}.2.31 -p kkernel
+        run: cargo zigbuild --locked --release --target ${{ matrix.target }}.2.31 -p kkernel --features operations
       - name: Check the glibc floor
         if: ${{ endsWith(matrix.target, '-linux-gnu') }}
         run: python3 scripts/python-wheels.py check-glibc "crates/target/${{ matrix.target }}/release/kkernel"
-      - name: Build macOS and Windows binaries
+      - name: Build macOS binary
         if: ${{ !endsWith(matrix.target, '-linux-gnu') }}
         working-directory: crates
-        run: cargo build --locked --release --target ${{ matrix.target }} -p kkernel
+        run: cargo build --locked --release --target ${{ matrix.target }} -p kkernel --features operations
       - name: Stage binary
         shell: bash
         env:
@@ -98,11 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "stage/kernel-$PLATFORM/bin"
-          if [[ "$TARGET" == *windows* ]]; then
-            cp "crates/target/$TARGET/release/kkernel.exe" "stage/kernel-$PLATFORM/bin/kkernel.exe"
-          else
-            cp "crates/target/$TARGET/release/kkernel" "stage/kernel-$PLATFORM/bin/kkernel"
-          fi
+          cp "crates/target/$TARGET/release/kkernel" "stage/kernel-$PLATFORM/bin/kkernel"
       - uses: actions/upload-artifact@v4
         with:
           name: kernel-${{ matrix.platform }}
@@ -180,7 +173,7 @@ jobs:
         with:
           name: python-wheels
           path: dist
-      - name: Install selected wheel and run kkernel
+      - name: Install and check selected wheel
         shell: bash
         run: |
           set -euo pipefail
@@ -188,7 +181,6 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             bin="$RUNNER_TEMP/smoke/Scripts"
             python="$bin/python.exe"
-            kernel="$bin/kkernel.exe"
           else
             bin="$RUNNER_TEMP/smoke/bin"
             python="$bin/python"
@@ -197,9 +189,29 @@ jobs:
           "$python" -m pip download --no-index --no-deps --find-links dist --dest "$RUNNER_TEMP/selected" khive
           wheels=("$RUNNER_TEMP"/selected/*.whl)
           test "${#wheels[@]}" -eq 1
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            [[ "${wheels[0]}" == *-py3-none-any.whl ]]
+          fi
           "$python" -m pip install "${wheels[0]}"
-          "$kernel" --version
-          "$python" -c "import khive; print(khive.find_kkernel())"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "$python" -c "import khive"
+            "$python" - <<'PY'
+          import os
+          import khive
+
+          os.environ.pop('KKERNEL', None)
+          os.environ['PATH'] = ''
+          try:
+              khive.find_kkernel()
+          except khive.BinaryNotFoundError:
+              pass
+          else:
+              raise AssertionError('pure wheel unexpectedly provides kkernel')
+          PY
+          else
+            "$kernel" --version
+            "$python" -c "import khive; print(khive.find_kkernel())"
+          fi
 
   # A published release always builds and checks the wheels. It uploads them only when the
   # repository variable PYPI_PUBLISH is 'true', which is set once the PyPI trusted publisher exists.

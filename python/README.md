@@ -6,6 +6,9 @@ Install the package with `pip install khive` or `uv add khive`.
 On Linux and macOS, `Khive.local()` connects to a running local daemon or
 starts one if needed. It searches for `kkernel` in `KKERNEL`, the Python
 environment's scripts directories, and `PATH`, in that order.
+Linux and macOS platform wheels include `kkernel` with the knowledge graph,
+forms, and operation packs. The daemon chooses which available packs to load
+when it starts.
 
 ```python
 from khive import Khive
@@ -26,7 +29,7 @@ to an existing daemon without starting one.
 | --- | --- | --- |
 | Linux | Supported | Supported with the `cloud` extra |
 | macOS | Supported | Supported with the `cloud` extra |
-| Windows | Not supported | Supported with the `cloud` extra |
+| Windows (pure wheel) | Not supported | Remote HTTP transport only, with the `cloud` extra |
 
 The local client uses the daemon's Unix socket and never opens the database
 file itself. On Windows, use `HttpTransport` or `khive.cloud` to connect to a

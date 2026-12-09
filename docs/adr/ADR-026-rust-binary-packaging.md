@@ -1,6 +1,6 @@
 # ADR-026: Rust Binary Packaging via Per-Platform npm Subpackages
 
-**Status**: deprecated\
+**Status**: deprecated (superseded by [ADR-227](ADR-227-python-distribution.md), 2026-12-09)\
 **Date**: 2026-05-23\
 **Authors**: khive maintainers
 
@@ -448,25 +448,3 @@ executable payload at all.
 Nothing in this amendment authorizes implementation, and none of ADR-026's original
 performance figures were re-measured for it.
 
-## Amendment 5 (2026-12-09): Python distribution
-
-**Status**: proposed
-
-Publish one distribution, `khive`, on PyPI at the workspace version. Platform wheels
-carry the `kkernel` release binary in the wheel scripts directory, placing it alongside
-the environment's Python executable when installed. A pure wheel is also published for
-other platforms; it does not contain the binary. Packs are chosen when the daemon starts,
-not when the package is installed.
-
-The release derives platform tags from each binary. Linux builds target glibc 2.31 and
-are refused if they require a newer glibc or shared libraries outside the manylinux set.
-The release includes wheels for x86-64 and ARM64 Linux and macOS, and x86-64 Windows.
-The Windows wheel carries `kkernel.exe`; other Windows architectures receive the pure
-wheel. PyPI publication uses trusted publishing from the wheel release workflow.
-A published release uploads only when the repository variable `PYPI_PUBLISH` is `true`;
-without it the release run builds and checks the wheels and uploads nothing.
-
-This supersedes the npm distribution and release arrangements described above, including
-the platform subpackages, umbrella package, and compatibility alias in Amendment 3. Those
-npm packages are retired. The local source-build verification in Amendment 2 remains
-separate from the Python wheel release.

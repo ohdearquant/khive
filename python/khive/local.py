@@ -6,6 +6,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -118,39 +119,55 @@ def ensure_daemon(
             raise ValueError("packs must contain at least one pack when specified")
         for pack in packs:
             command.extend(["--pack", pack])
-    try:
-        process = subprocess.Popen(
-            command,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise LocalDaemonError(f"Could not start the local daemon: {exc}") from exc
-    handle = DaemonHandle(path, process)
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                if process.poll() is not None:
-                    raise LocalDaemonError(
-                        f"Local daemon exited with status {process.returncode} "
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            process = subprocess.Popen(
+                command,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise LocalDaemonError(f"Could not start the local daemon: {exc}") from exc
+        handle = DaemonHandle(path, process)
+
+        def failure(message: str) -> LocalDaemonError:
+            stderr.seek(0, os.SEEK_END)
+            stderr.seek(max(0, stderr.tell() - 8000))
+            tail = stderr.read().decode("utf-8", errors="replace")[-2000:]
+            return LocalDaemonError(f"{message}\n{tail}" if tail else message)
+
+        try:
+            while True:
+                returncode = process.poll()
+                if returncode is not None:
+                    raise failure(
+                        f"Local daemon exited with status {returncode} "
                         f"before answering at {path}"
                     )
-                raise LocalDaemonError(f"Local daemon did not answer at {path} within {timeout}s")
-            if _answers(path, min(0.25, remaining)):
-                try:
-                    pid = int(pid_path.read_text().strip())
-                except (OSError, ValueError):
-                    pid = None
-                if pid == process.pid and process.poll() is None:
-                    return handle
-                if pid is not None or process.poll() is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     handle.stop()
-                    return DaemonHandle(path)
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-    except BaseException:
-        handle.stop()
-        raise
+                    raise failure(f"Local daemon did not answer at {path} within {timeout}s")
+                if _answers(path, min(0.25, remaining)):
+                    try:
+                        pid = int(pid_path.read_text().strip())
+                    except (OSError, ValueError):
+                        pid = None
+                    returncode = process.poll()
+                    if returncode is not None:
+                        raise failure(
+                            f"Local daemon exited with status {returncode} "
+                            f"before answering at {path}"
+                        )
+                    if pid == process.pid:
+                        return handle
+                    if pid is not None:
+                        handle.stop()
+                        return DaemonHandle(path)
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        except BaseException:
+            handle.stop()
+            raise

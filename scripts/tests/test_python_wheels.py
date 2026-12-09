@@ -105,7 +105,6 @@ def release_binaries() -> dict[str, bytes]:
         "darwin-x64": make_macho(pw.MACHO_CPU["x86_64"], (10, 12), build_version=False),
         "linux-x64-gnu": make_elf(X86, ["GLIBC_2.2.5", "GLIBC_2.29", "GLIBC_2.30"], GNU_LIBS),
         "linux-arm64-gnu": make_elf(ARM, ["GLIBC_2.17", "GLIBC_2.28"], GNU_LIBS),
-        "win32-x64-msvc": make_pe(pw.PE_MACHINE_AMD64),
     }
 
 
@@ -119,7 +118,6 @@ class PlatformTagTests(unittest.TestCase):
                 "darwin-x64": "macosx_10_12_x86_64",
                 "linux-x64-gnu": "manylinux_2_30_x86_64",
                 "linux-arm64-gnu": "manylinux_2_28_aarch64",
-                "win32-x64-msvc": "win_amd64",
             },
         )
 
@@ -157,7 +155,7 @@ class PlatformTagTests(unittest.TestCase):
         with self.assertRaisesRegex(pw.BinaryError, "is not arm64"):
             pw.platform_tag("darwin-arm64", make_macho(pw.MACHO_CPU["x86_64"], (11, 0)))
         with self.assertRaisesRegex(pw.BinaryError, "is not amd64"):
-            pw.platform_tag("win32-x64-msvc", make_pe(0xAA64))
+            pw.check_pe_amd64(make_pe(0xAA64))
 
     def test_macos_minor_version_after_11_has_no_tag(self):
         binary = make_macho(pw.MACHO_CPU["arm64"], (12, 3))
@@ -205,7 +203,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(len(names), len(pw.PLATFORMS) + 1)
         self.assertIn("khive-1.2.3-py3-none-any.whl", names)
         self.assertIn("khive-1.2.3-py3-none-manylinux_2_30_x86_64.whl", names)
-        self.assertIn("khive-1.2.3-py3-none-win_amd64.whl", names)
+        self.assertFalse(any("win_amd64" in name for name in names))
 
     def test_platform_wheel_contents(self):
         self.assertEqual(self.build(), 0)
@@ -223,8 +221,6 @@ class BuildTests(unittest.TestCase):
             )
             self.assertEqual({r[0] for r in rows}, set(wheel.namelist()))
             self.assertIn(["khive-1.2.3.dist-info/RECORD", "", ""], rows)
-        with zipfile.ZipFile(self.out / "khive-1.2.3-py3-none-win_amd64.whl") as wheel:
-            self.assertIn("khive-1.2.3.data/scripts/kkernel.exe", wheel.namelist())
 
     def test_a_refused_binary_writes_no_wheels(self):
         bad = make_elf(X86, ["GLIBC_2.39"], GNU_LIBS)
@@ -239,7 +235,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(list(self.out.iterdir()), [])
 
     def test_a_missing_platform_is_refused(self):
-        (self.artifacts / "kernel-win32-x64-msvc" / "bin" / "kkernel.exe").unlink()
+        (self.artifacts / "kernel-linux-x64-gnu" / "bin" / "kkernel").unlink()
         self.assertEqual(self.build(), 1)
         self.assertEqual(list(self.out.iterdir()), [])
 
