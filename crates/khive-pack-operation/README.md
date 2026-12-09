@@ -29,10 +29,15 @@ These fields describe the type published by `operation.define`.
   repeating slot and asks the requirement once per bound identity. `holds` is one conjunction.
   `max_age` maps fact field names to durations such as `P30D`, using days, hours, minutes and
   seconds. These produce `requirement_unmet`, `requirement_unknown` or `fact_stale` findings.
-  A rule with `action: "require"` names one in `requirement` to hold back its step. Omitting that
-  rule's `when` makes it apply whenever `unless` does not hold. A step's separate `requires`
-  entries describe input values as `{field, slot?, value_type}`. The `value_type` must match the
-  loaded field, including `boolean` and `list`.
+  A requirement reports these findings; a rule with `action: "require"` names it in
+  `requirement` to hold back its step. Omitting that rule's `when` makes it apply whenever
+  `unless` does not hold. A step's separate `requires` entries describe input values as
+  `{field, slot?, value_type}`; products also name fields, as `{field, slot?, class}`.
+  The `value_type` must match the loaded field, including `boolean` and `list`.
+- A `hold` rule has `{step, action: "hold", owner, when, unless?}`. An observation that meets
+  `unless` lifts the hold. The frontier reports the held act as `act_blocked` with `held_by`
+  naming the owner. A held act can still be recorded and counts; conformance lists it as
+  `done_while_held`.
 
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
@@ -59,6 +64,10 @@ blocked and what it waits on, and every required slot nobody has bound yet, grou
 supplier. A step every rule skips is bypassed, and the steps after it wait on what it waited on.
 An act on a step whose required slot nobody has bound is refused as `act_slot_unbound`; a
 binding earlier in the same call counts.
+An applying, non-void act is proof that its step was done; there is no option to demand a second
+confirmation. On a type with variants, an act naming its `step` can share a record call with
+facts. A new act given by act type cannot share a call with another new record except goals
+(`act_placement_mixed`).
 
 A step type, or an inline step, may name `via`, the non-repeating slot whose system carries
 its act. A pinned step inherits its step type's carrier and cannot override it
@@ -171,6 +180,8 @@ requiring line of its type gives `document_missing`: the frontier lists it as `a
 those suppliers as well as under the suppliers of the steps it waits on. The step's status is
 `blocked` when every asked unit without an act is held back. The hold refuses nothing: an act
 recorded on a held unit counts.
+To order an earlier step that produces a required document, give that step the document's
+`document_type` and name the step in the later step's `after`.
 
 Every record keeps `recorded_by`, the actor whose call wrote it, in `operation_record_actors`, a
 table beside `operation_records` that refuses an update, a delete and a second row for one record.

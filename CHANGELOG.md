@@ -131,6 +131,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preserve element types and distinguish an empty list from a list containing `[]` as text.
   Exports containing either field type or a proposal of one use `khive.forms/3`; replay refuses
   those fields and proposals under earlier markers (#7606).
+- **Operation help explains requirements, holds and recorded acts.** `operation.define` shows
+  conditional requirements and hold rules, and explains how steps name fields and documents.
+  `operation.frontier` explains how requirements hold steps back and how recorded acts count;
+  `operation.record` clarifies which acts can share a call with facts (#7606).
 - **`operation.propose` proposes version 1 of an operation type from one trace group.** It reads
   the operations of a goal whose trace has the key `operation.traces` gave, and builds one slot per
   role and qualifier, one step per element named by its act type, and the order the trace shows.
