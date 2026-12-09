@@ -122,6 +122,7 @@ phase_lint() {
 
     echo "=== CI Workflow Contract Tests ==="
     python3 "$SCRIPT_DIR/tests/test_ci_workflows.py"
+    python3 "$SCRIPT_DIR/tests/test_python_wheels.py"
     python3 "$SCRIPT_DIR/tests/test_ci_clippy.py"
     python3 "$SCRIPT_DIR/tests/test_ci_infra_retry.py"
 
