@@ -5103,3 +5103,84 @@ uses of an observation term.
 An observation recorded before a typing record keeps its `by`: reading the operation as typed drops only
 what the observation is about (A27.2). A release recorded while the operation was untyped with `by`
 asserting the owner therefore lifts a hold restricted to the owner's slot once the operation is typed.
+
+## Amendment 32: A frontier and check without a type
+
+**Status: Proposed.** This amendment serves #7236. It defines a read of recorded work opened without a type. It changes no stored operation, Forms record, definition, digest or schema.
+
+### A32.1 Accepted baseline
+
+A15.10 remains accepted unchanged, including requiring-line traversal to any depth and a depth on each item. Its text is:
+
+> After the chain. `frontier` on an untyped operation reads the forms its document records name (by
+> `form`, or every form of the type when none is named) and the forms the call names. For each it
+> gives `value_missing` and `document_missing` as A8.3 and Amendment 12 give them, with the
+> operation's facts as answers, from the revision loaded last. A missing document's supplier is its
+> issuer class, with the identity bound under a role that carries it when there is one. Several
+> document types that state a missing field come in the namespace's `source_order`, then those it
+> does not list, in name order, as A1.4 point 3 orders places, and the frontier names the
+> `source_order` version it read. From each document type it adds, it follows that type's requiring
+> lines, read exactly as A8.3 reads a line under a step, to any depth, with a visited guard, and each
+> item gives the depth it was reached at. The typed frontier is unchanged: a type that wants the
+> second hop names an issue step on that document type (A8.3, A14.1).
+
+A15.11 governs current form revisions. This amendment supplies the following decisions for those reads; it does not amend the quoted text.
+
+### A32.2 Scope and history
+
+`operation.frontier` and `operation.check` accept an operation opened without a type. Typed operations retain their existing behavior for existing inputs. Neither read changes operation or Forms domain records; normal read-dispatch audit records may be written. A goal names no form.
+
+The frontier's initial forms are the union of forms named by applying document records and forms named in the call. For a document type with any applying document that names no form, the initial set contains every form of that type. Multiple named forms are a union. A document's stored form and revision remain historical content; they do not pin the Forms revision read.
+
+`operation.frontier` takes optional `forms`, an array of form IDs. Omission or an empty array adds no roots. It refuses `forms` on a typed frontier as `invalid_input`. A member is a form ID, not a `form_id@revision` selector; invalid members and revision selectors are refused as `invalid_input`, naming the member. `forms.subjects(form=...)` resolves the current revision in the operation's namespace, as the caller. An absent form gives the Forms read's refusal; a denied or malformed Forms response is an error.
+
+As in section 9, observed basis applies records observed at or before `as_of` in observed-time, sequence order; recorded basis applies records recorded at or before it in sequence order. Without `as_of`, the cut is the read time and the reply's `as_of` is null. Equal observed times use sequence. An in-cut observation that sends back a document makes that document ineligible to satisfy or wait on a requiring line; its record still contributes its named form as a root. An observation outside the cut has no effect on it. Frontier has no `voided` parameter.
+
+The cut selects operation records. Forms are read at the time of the read, not at the operation cutoff. The current revision is the one with greatest stored creation time, ties broken by the greater revision string in byte order, with an absent revision below a present one (A15.11). A current revision that dropped a line does not fall back to an older revision. A failed current-revision read is an error.
+
+### A32.3 Forms, values and suppliers
+
+Each form is checked at its current revision in the operation namespace under the caller's identity. `forms.check` decides which lines its rules ask and supplies the missing findings and requiring lines. Required, `at_least_one_row` and `one_of` lines, optional and unstated lines, rule-excluded lines, and waiting lines follow A12 and A13. One unmet `one_of` group gives one `document_missing` item, with asked members in printed order; one qualifying member meets the group.
+
+Applying bindings supply slot, identity kind, role and qualifier to A15.3's untyped subject resolution. Each untyped slot repeats. A subject matching entries of different slot names remains unresolved; no type-level decision is read or made. Binding order under the selected basis supplies rows. The latest applying fact for a field and bound identity answers that identity's row; an operation-wide fact answers a line about no subject, not each subject's line.
+
+Each asked missing value gives `value_missing` with `field`, `line` (`form`, current `revision`, `items`, `necessity`, and applicable `row`, `group` and `state`), `subject`, resolved `slot`, applicable `identity`, `steps: []`, and `supplier`. It omits the type-specific `fact_declared` member. The supplier is the slot and applicable identity of `known_to`, otherwise `filled_by`; an unresolved supplier subject is `{subject}`, and a line with neither has null supplier.
+
+The item also gives `places` and `stated_in_part` arrays, empty when there are none, in A1.4's existing place and part shapes. They carry the available form, current revision and subject provenance; the current stating read supplies no exact printed-line identifier. Places whose document types occur in the operation namespace's `source_order` come first in that order; unlisted types follow in name order. A broader field's stating line appears in `stated_in_part`, ordered first by parent depth (nearest first), then by source order within each depth. The reply names the source-order version and every current form revision consulted, including one that dropped a former place. Source order ranks alternatives; it does not require all of them.
+
+An asked requiring line with no applying, eligible document of its required type gives `document_missing` in the typed line or group shape, with `steps: []` and the required type's issuer class as supplier. An absent role-to-issuer mapping supplies no identity and does not suppress this item.
+
+A present, eligible untyped document of the required type cannot yet be checked against a role carrying its issuer class: untyped bindings do not store that mapping. The line is counted under `lines_waiting.issuer_unresolved`; it is neither met nor `document_missing`, and its type is not recursed from that line. The top-level `issuer_unresolved` array has one entry per such present document, carrying `sequence`, `issued_by`, `recorded_by`, and the required `issuer_class`, with authorized values only; `lines_waiting.issuer_unresolved` counts the affected lines or one-of groups. A one-of group with an unresolved present document waits rather than being reported missing. It is not described as `unattested` or as a wrong issuer. This behavior stands until a later amendment establishes the mapping and its plurality rules. A typed operation continues to use its declared slot `issuer_classes` and A11.3 unchanged.
+
+### A32.4 Recursion, grouping and limits
+
+Initial-form items have `depth: 0`. Each hop from an added document type to a type required by its current forms increases depth by one. The visited key is document type ID. A type added as `document_missing` is followed; a met or issuer-unresolved line adds no type to traverse. A `document_missing` item is keyed by document type, requiring line and subject, carries its shortest depth, and retains its contributing routes in `paths`. A cycle-closing edge is retained in `paths` without expanding it again. One-of alternatives remain alternatives. The traversal has no default depth bound.
+
+`group_by="supplier"` groups items by supplier, including one group per distinct supplier of a one-of group's members. `by` groups by a resolved slot where present. `via` uses the non-carrier grouping because an untyped operation declares no carrier. Unresolved subjects are not assigned to the opener. Distinct kind/key identity pairs remain distinct even where their colon-joined text is equal.
+
+The whole read accepts at most 1,000 explicit form IDs, assesses at most 1,000 distinct form revisions, and visits at most 1,000 distinct document types. Exceeding a limit refuses the whole read as `untyped_frontier_too_large`, naming the limit and observed count; no partial result is returned.
+
+### A32.5 Reply and Forms uncertainty
+
+The untyped reply gives `operation_id`, `namespace`, `type: null`, `parent`, `opened_by`, `opened_at`, `recorded_at`, `as_of`, `basis`, `records_applied`, `items`, `groups`, line counters, `source_order`, and `form_revisions`. The `as_of` cut selects operation records; `form_revisions` identifies the Forms revisions read at the time of the call. `complete` and `outcome_step` are null, `steps` is empty, and `acts` is absent: no published outcome or type steps were assessed.
+
+`assessment` gives `type: "not_assessed"` and `forms: "assessed"` only when the Forms checks have no unresolved or unchecked portions; otherwise it gives `forms: "incomplete"`. `forms_uncertainty` identifies affected forms and authorized counts and reasons for `rules_unchecked`, `constraints_unchecked`, `unresolved_answers`, and `unplaced_answers`, without exposing hidden answer values. An empty form set or item list does not establish completion. Missing required response members or malformed values are errors. Existing `lines_not_asked`, `lines_waiting` and `lines_not_owed` retain their A12 and A13 meanings, with `issuer_unresolved` added for the waiting case above.
+
+### A32.6 Untyped check
+
+`operation.check` reports `field_not_loaded` for each applying fact whose field the Forms pack does not hold, in selected history order, with `kind`, `field`, and the fact's key, sequence, observed time and recorder. It reads as the caller in the operation namespace. The field lookup reads `forms.neighbourhood`: its null result gives `field_not_loaded`, and a different node type gives the existing error naming the field. Permission denial, storage failure and malformed replies remain errors, not findings. In particular, a same-name form and field must not cause a false `field_not_loaded` finding.
+
+The untyped reply gives `operation_id`, `namespace`, `type: null`, `as_of`, `basis`, `records_applied`, `findings`, and `type_checks: "not_assessed"`. The type's `fact_before_step` check is not assessed without a type. Empty findings do not establish conformance or completion. `operation.check` takes no `forms` parameter under this amendment.
+
+### A32.7 Refusals and acceptance
+
+Missing `operation`, invalid `as_of`, `basis`, `group_by` or `forms` give `invalid_input`. An absent operation and one outside the caller's visible namespaces give the same `not_found` refusal. A required document type not returned by Forms in the operation namespace gives `unknown_document_type`. Explicit missing forms retain the Forms refusal. Denials, malformed responses and storage errors are not converted to empty results or missing-field findings. `operation.bind`, `operation.trace`, `operation.traces`, and typed checks retain their existing admission and refusals.
+
+Acceptance covers:
+
+- Empty and goal-only work; named-only, record-named and unnamed-document form roots and their union; current revisions, including nonlexical load order, ties and a removed stating line.
+- Required, optional, unstated, rule-disabled, waiting and one-of lines; distinct identities, binding rows and latest applying facts; source-order ranking and broader-field places, including a nearer unlisted parent ahead of a farther listed parent.
+- Missing document with no role mapping; a present document reported as `issuer_unresolved` with its sequence, issuer, recorder and required issuer class, never as met or missing and never traversed from that line.
+- Observed and recorded cutoff boundaries, including a future-observed record already recorded before the recorded cutoff; an in-cut sent-back document that neither satisfies nor waits, gives a missing item when no other eligible document exists, and still contributes its form root, and an out-of-cut return that has no effect.
+- A three-or-more-hop chain, diamond, cycle, multiple paths to one item, distinct subject and line provenance, a met or issuer-unresolved document, and one-of alternatives; mutation controls that remove the visited guard or require every alternative fail.
+- Unknown and loaded fields, including a same-name form and field; denied and malformed Forms replies; incomplete Forms checks; absent versus hidden operations; typed regressions; and each whole-read limit at and over its boundary.

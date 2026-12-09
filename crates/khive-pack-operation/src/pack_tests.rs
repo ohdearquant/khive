@@ -394,3 +394,27 @@ fn the_records_verbs_state_the_document_bounds_they_enforce() {
         );
     }
 }
+
+#[test]
+fn help_describes_the_untyped_frontier_and_typed_check() {
+    let help = |name| {
+        super::OPERATION_HANDLERS
+            .iter()
+            .find(|handler| handler.name == name)
+            .expect("handler")
+            .description
+    };
+    let open = help("operation.open");
+    assert!(open.contains("operation.frontier reads its recorded and named forms"));
+    assert!(open.contains("operation.check still require"));
+    let frontier = help("operation.frontier");
+    assert!(frontier.contains("additional forms named in forms"));
+    assert!(frontier.contains("operation.check still reads typed operations only"));
+    assert!(super::OPERATION_HANDLERS
+        .iter()
+        .find(|handler| handler.name == "operation.frontier")
+        .unwrap()
+        .params
+        .iter()
+        .any(|parameter| parameter.name == "forms"));
+}

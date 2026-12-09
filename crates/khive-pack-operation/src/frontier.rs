@@ -30,6 +30,8 @@ pub(crate) use forms::{
 };
 pub(crate) use placement::ActPlacement;
 
+pub(crate) mod untyped;
+
 use crate::definition::{
     parse_max_age, Action, Condition, FactField, OperationType, ProducedClass, Quantifier,
     Requirement, Rule, RuleStatus, StepRef, StepType, Term, TypeRequirement,
@@ -318,6 +320,8 @@ pub(crate) struct FormCheck {
     pub findings: Vec<Value>,
     pub requiring: Vec<Value>,
     pub not_asked: u64,
+    /// Parts of an untyped Forms assessment that could not be evaluated.
+    pub uncertainty: Vec<Value>,
 }
 
 impl FormCheck {
