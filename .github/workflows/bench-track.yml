@@ -416,7 +416,7 @@ jobs:
       - name: Build kkernel (bench-embedder feature)
         run: |
           set -euo pipefail
-          cargo build --release -p kkernel --features bench-embedder --manifest-path crates/Cargo.toml
+          cargo build --release -p kkernel --features full,bench-embedder --manifest-path crates/Cargo.toml
           cp crates/target/release/kkernel crates/target/release/kkernel-bench
 
       - name: Record pipeline suite (single informational run)

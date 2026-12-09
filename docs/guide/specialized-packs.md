@@ -1,15 +1,14 @@
 # Specialized Packs
 
-khive's default install loads fourteen production packs
-(`kg, gtd, memory, brain, comm, schedule, knowledge, session, git, code, workspace, blob`, per
-`RuntimeConfig::default()` in `crates/khive-runtime/src/config.rs`). The `code` pack contributes `code.list`, `code.search`, and `code.deps` for registered-map
+A default source build links kg. Other packs can be linked with build features; linked packs
+load by default except telemetry. The `code` pack contributes `code.list`, `code.search`, and `code.deps` for registered-map
 reads ([ADR-139](../adr/ADR-139-code-map-read-access.md)), plus `code.ingest` (L1 manifest + L1.5
 import-scan source ingestion into a dedicated map database, see
 [ADR-085](../adr/ADR-085-code-pack.md)), alongside its `finding` note kind and
 edge rules; `findings.json` ingestion remains an admin CLI path. `workspace`
 registers the `workspace` entity kind and five `contains` endpoint rules only,
 with no verbs. Beyond the
-default set, khive also ships opt-in packs for narrower domains. Some are
+kg, khive also ships packs for narrower domains. Some are
 pure ontology extensions; others expose specialized verbs. This guide covers
 the formal-math and Moodboard packs and how pack loading works in general.
 
@@ -51,7 +50,7 @@ KHIVE_PACKS="kg,gtd,formal" kkernel mcp
 `crates/khive-pack-formal/` is a pure ontology extension for formal
 mathematics, targeting Lean-style proof developments, built around six
 concept subtypes: `theorem`, `definition`, `structure`, `instance`, `axiom`,
-and `goal`. It is not part of the default pack set; opt in explicitly.
+and `goal`. Link it with the `pack-formal` feature or as part of `full`.
 
 ### What it contributes
 
@@ -139,5 +138,5 @@ measure; wrong identity or insufficient calibration fails closed. See
 - [Knowledge Graph Modeling](knowledge-graph.md): the base entity kind and
   edge relation taxonomy that specialized packs extend.
 - [Agent Sessions and Data Ingest](sessions-and-ingest.md): another optional
-  pack (`session`), included in the default set but with its own opt-in
+  pack (`session`), loaded when linked, with its own opt-in
   background service.

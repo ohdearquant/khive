@@ -1086,7 +1086,7 @@ jobs:
       - name: No-stub placeholder scan (before any cargo)
         run: scripts/ci.sh no-stubs-scan
       - name: Build debug kkernel
-        run: cargo build --manifest-path crates/Cargo.toml --locked -p kkernel --bin kkernel
+        run: cargo build --manifest-path crates/Cargo.toml --locked -p kkernel --bin kkernel --features full
       - name: Install dependencies and run Python tests
         # pytest exits nonzero when no tests are collected; no separate floor is needed.
         run: |
@@ -1981,6 +1981,14 @@ jobs:
         if: steps.model-cache.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
         run: scripts/warm-model-cache.sh all-minilm-l6-v2
+      - name: Build and boot each default pack set
+        run: |
+          cargo build -p kkernel --bin kkernel --no-default-features --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg
+          cargo build -p kkernel --bin kkernel --no-default-features --features operations --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,forms,operation
+          cargo build -p kkernel --bin kkernel --no-default-features --features full --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,gtd,memory,brain,comm,schedule,knowledge,session,tool,exec,git,code,workspace,blob,charter,forms,operation,projects,formal,moodboard,agent,web
       - name: Compile every target without the optional packs
         run: cargo check -p kkernel -p khive-mcp --no-default-features --all-targets --locked
       - name: Keep Git's normal dependency graph independent of Exec and Tool
@@ -1999,16 +2007,16 @@ jobs:
       # These integration tests assert which packs are linked and selectable. Their
       # feature-off branches are what catch a core crate linking an optional pack.
       - name: Run the pack composition tests without the optional packs
-        run: cargo test -p kkernel --no-default-features --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers
-      # The default features leave the agent, telemetry and web packs out, so the ci
-      # job runs only their feature-off branches. These three steps run the
-      # feature-on branches and the suites that need an optional pack.
-      - name: Run the library tests with every optional pack
+        run: cargo test -p kkernel --no-default-features --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test reindex_kg_only --test pending_events_feature
+      # Exercise these individually selectable packs and their feature-on suites.
+      - name: Run the library tests with agent, telemetry and web
         run: cargo test -p kkernel -p khive-mcp --features pack-agent,pack-telemetry,pack-web --lib --locked
-      - name: Run the pack composition tests with every optional pack
+      - name: Run the pack composition tests with agent, telemetry and web
         run: cargo test -p kkernel --features pack-agent,pack-telemetry,pack-web --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture --test mounts
       - name: Run the server suites that need an optional pack
         run: cargo test -p khive-mcp --features pack-agent,pack-telemetry,pack-web --locked --test mcp_mount_fixture --test mounts --test telemetry_activation --test web_backend_routing
+      - name: Run full-pack server catalog and namespace census
+        run: cargo test -p khive-mcp --features full --locked --test namespace_move_pack_census --test verb_surface_conformance
       # kg-adapters and repo-showcase are off by default, so the ci job runs only the
       # refusal side of kg import and none of the repo commands. This step runs the
       # import adapter and repository showcase suites with both features on.
@@ -2020,7 +2028,7 @@ jobs:
       # so that refusal fails the pull request instead.
       - name: Probe a kkernel built with the operator feature set
         run: |
-          cargo build -p kkernel --bin kkernel --locked --features channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
+          cargo build -p kkernel --bin kkernel --locked --features full,channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
           make -C .. fleet-check FLEET_ARTIFACT="$PWD/target/debug/kkernel"
 
       - name: Check each optional pack independently

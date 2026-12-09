@@ -41,7 +41,7 @@ Or, to make it available in every project with Claude Code:
 claude mcp add khive --scope user -- kkernel mcp
 ```
 
-A user-scope registration gives every project the full default pack set, including the `exec` verbs and the git write verbs (for example `git.commit`, `git.push` and `git.pr_merge`). For less exposure, register per project, or pick packs with `--pack` (repeatable, for example `kkernel mcp --pack kg --pack memory`) or `KHIVE_PACKS`.
+A user-scope registration gives every project the linked default pack set. A default source build links kg; an operator build can link the full set, including `exec` and the git write verbs. Select a subset with `--pack` or `KHIVE_PACKS`.
 
 Check the binary:
 
@@ -57,7 +57,7 @@ To build from a source checkout instead, see [Quick start](#quick-start).
 
 | Capability                  | How                                                                                                                                                      |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **190 verbs, 14 packs**     | KG, GTD, memory, brain, comm, schedule, knowledge, session, tool, exec, git, code, workspace, blob: all load by default                                  |
+| **Composable packs**        | A default build links kg; features add packs for tasks, memory, operations, forms and other capabilities                                                 |
 | **Typed entities**          | 9 closed kinds: concept, document, dataset, project, person, org, artifact, service, resource                                                            |
 | **Typed edges**             | 20 closed relations in 10 categories (structure, derivation, provenance, temporal, dependency, impl, lateral, annotation, epistemic, ownership)          |
 | **Typed notes**             | 5 closed kinds: observation, insight, question, decision, reference                                                                                      |
@@ -95,9 +95,8 @@ request(ops="[v1(...), v2(...), v3(...)]")             # parallel batch (max 100
 request(ops="[{\"tool\":\"v1\",\"args\":{...}}, ...]") # equivalent JSON form
 ```
 
-All 14 packs load by default, giving **190 verbs** out of the box (updated from the
-current handler declarations; verify again with `request(ops="verbs()")`
-before editing this table):
+The documented catalog exposes 190 verbs across 14 packs when those packs are selected together.
+The active set depends on the build and selection; use `request(ops="verbs()")` to inspect it:
 
 | Pack          | Prefix       | Verbs | What it does                                                                                                                                                                                                                                                                      |
 | ------------- | ------------ | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -301,7 +300,7 @@ cargo install --path crates/kkernel --locked
 { "mcpServers": { "khive": { "command": "kkernel", "args": ["mcp"] } } }
 ```
 
-For every project with Claude Code, use `claude mcp add khive --scope user -- kkernel mcp` instead. That gives every project the full default pack set, including `exec` and the git write verbs; narrow it with `--pack` or `KHIVE_PACKS`.
+For every project with Claude Code, use `claude mcp add khive --scope user -- kkernel mcp` instead. The available packs depend on how the binary was built; narrow the linked set with `--pack` or `KHIVE_PACKS`.
 
 **Verify:**
 
@@ -309,8 +308,8 @@ For every project with Claude Code, use `claude mcp add khive --scope user -- kk
 kkernel --version   # confirms the binary and version you just installed
 ```
 
-All 14 packs load by default, a background daemon auto-spawns to keep the runtime warm, and any
-MCP client discovers the `request` tool with the full 190-verb catalog.
+The linked packs load by default except telemetry, a background daemon auto-spawns to keep the
+runtime warm, and an MCP client discovers the `request` tool and its active verb catalog.
 
 ### Usage
 
@@ -419,7 +418,7 @@ Docs: [ohdearquant.github.io/khive](https://ohdearquant.github.io/khive/) (agent
 
 ## Status
 
-190 verbs across 14 packs, 9 entity kinds, 20 edge relations, daemon warm startup
+Composable packs, 9 entity kinds, 20 edge relations, daemon warm startup
 (ADR-049), knowledge search with embedding rerank, Bayesian brain profiles, threaded messaging,
 scheduled verb execution.
 Ready for use with Claude Code and any MCP-compatible agent.

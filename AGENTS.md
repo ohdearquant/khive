@@ -15,7 +15,7 @@ khive gives your agent:
 9. **Brain** — Bayesian profile tuning from feedback signals
 10. **Session** — persist and resume agent-session records
 
-Production packs load by default; discover the exact loaded surface with
+Linked packs other than telemetry load by default; discover the exact loaded surface with
 `request(ops="verbs()")`. The `git` pack contributes the `git.digest` verb plus the
 commit/issue/pull_request provenance note kinds
 and a batch ingester, and four write verbs, `git.commit` / `git.branch` / `git.update_ref` / `git.push`

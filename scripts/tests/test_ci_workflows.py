@@ -15,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -1990,23 +1991,17 @@ class HarnessEnvironmentTests(unittest.TestCase):
         self.assertEqual(child["PRESERVED"], "yes")
         self.assertEqual(child["KHIVE_NO_DAEMON"], "1")
         self.assertTrue(pathlib.Path(child["HOME"]).is_dir())
-        # The smoke default pack set is read from `RuntimeConfig::built_in_packs`,
-        # so a list typed here would be a third copy of the declaration and would
-        # go stale the day a pack lands. Re-derive it independently instead: parse
-        # the declaration with a different expression than the helper uses, and
-        # require a core floor so a parse that silently yields nothing fails here.
-        declaration = (
-            REPO_ROOT / "crates" / "khive-runtime" / "src" / "config.rs"
-        ).read_text()
-        body = declaration.split("pub fn built_in_packs() -> Vec<String> {", 1)[1]
-        body = body.split("]", 1)[0]
-        declared = {
-            token
-            for token in body.split('"')[1::2]
-            if token and all(c.isalpha() or c == "_" for c in token)
-        }
-        self.assertLessEqual({"kg", "gtd", "comm", "memory", "workspace"}, declared)
-        self.assertEqual(set(self.smoke.DEFAULT_PACKS), declared)
+        output = json.dumps([{"name": "kg"}, {"name": "workspace"}, {"name": "telemetry"}])
+        result = subprocess.CompletedProcess([], 0, stdout=output, stderr="")
+        with mock.patch.object(self.smoke.subprocess, "run", return_value=result) as run:
+            self.assertEqual(self.smoke.shipped_pack_set(), frozenset({"kg", "workspace"}))
+        self.assertEqual(run.call_args.args[0][1:], ["pack", "list"])
+        self.assertNotIn("KHIVE_PACKS", run.call_args.kwargs["env"])
+        for malformed in ([], [{"name": "kg"}, {"name": "kg"}]):
+            result.stdout = json.dumps(malformed)
+            with mock.patch.object(self.smoke.subprocess, "run", return_value=result):
+                with self.assertRaises(AssertionError):
+                    self.smoke.shipped_pack_set()
 
     def test_no_new_hand_typed_copy_of_the_shipping_pack_set(self):
         """The shipping pack set had four copies. One was replaced by a read of
@@ -2041,6 +2036,12 @@ class HarnessEnvironmentTests(unittest.TestCase):
             # handler table it publishes, and its first assertion is that the
             # names cover built_in_packs() with a declared, checked remainder.
             "crates/kkernel/tests/descriptions_are_written_for_callers.rs",
+            # Feature-to-factory controls must enumerate the expected names independently.
+            "crates/kkernel/tests/support/linked_packs.rs",
+            "crates/khive-mcp/tests/linked_pack_features.rs",
+            "crates/khive-mcp/tests/verb_surface_conformance.rs",
+            # This is the fixed population of the ADR-133 historical census.
+            "crates/khive-runtime/tests/adr133_writer_census.rs",
         }
         names = {
             "kg", "gtd", "memory", "brain", "comm", "schedule", "knowledge",

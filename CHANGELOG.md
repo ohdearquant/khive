@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Pack selection follows the build.** The default build links kg; the `operations` feature
+  adds forms and operation, and `full` links all packs. Without an explicit pack selection,
+  all linked packs except telemetry load. Telemetry loads when named by `--pack` or
+  `KHIVE_PACKS`, and requires its carrier configuration. Operator builds use `full`.
+  Reindex and `sync --embed` inspect the store before writing; if an unlinked pack's
+  data is present, they refuse with `reindex found {pack} data; rebuild kkernel with
+  the pack-{pack} or full feature`. Run these commands with other writers stopped: the
+  inspection does not exclude writers that start before the command finishes.
+
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
   read of a bound namespace by an actor outside its `read` list, or a write by an actor outside
   its `write` list, is refused as `namespace_not_bound: <actor> may not read "N"`. Configuration
@@ -515,7 +524,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `act_placement_stale` and writes nothing. On a type that declares variants, such an act rides in
   a call with no other new record but goals, since a record of the same call could select the
   variant it is placed by (`act_placement_mixed`). In a 0.25.0 binary, frontier and check refuse an
-  operation holding such an act, naming it (`record payload: missing field `step``), and read
+  operation holding such an act, naming it (`` record payload: missing field `step` ``), and read
   every other operation; its record and bind still append to it.
 - An act on an operation opened with no type names its `act_type` and `by` (a bound slot,
   `act_slot_unbound`, holding the identity it names, `act_identity_unbound`) or `role`, and may
