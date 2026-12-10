@@ -901,8 +901,8 @@ can read the mapping as the caller. It does not expose which hidden form declare
 
 `forms.load` retains the role's classes with the form revision that gives them; an export and replay
 preserve those declarations and their form-revision association. An export holding any role with
-`issuer_classes` uses `khive.forms/4`, as Amendment 8 selects `khive.forms/3` for the field types
-it adds; an export holding none keeps the format it selects today. `khive.forms/4` carries
+`issuer_classes` uses `khive.forms/4` (and so, under Amendment 11, does any export holding a form),
+as Amendment 8 selects `khive.forms/3` for the field types it adds; an export holding none keeps the format it selects today. `khive.forms/4` carries
 everything `khive.forms/3` and `khive.forms/2` carry, and an export uses the highest format that any
 feature it holds requires, as it does today between versions 2 and 3: an export holding both a
 boolean or list field and a role with `issuer_classes` is `khive.forms/4`. `forms.replay` reads
@@ -924,3 +924,143 @@ unchanged. No Operation binding, document or history payload is changed.
 - Export and replay preserve the class declarations and their revision association. Existing
   no-class documents, aliases and term validation keep their prior behavior. ADR-222 A35.5 tests
   the resulting issuer matching, fallback and history cuts through the public calls.
+
+## Amendment 11 (2026-12-10): which revision of a form is current
+
+**Status**: Accepted 2026-12-10 (#7674). It does not change the status of the base ADR. This
+amendment replaces the current-revision rule of ADR-222 A15.11 for every reader of that rule, and amends A10.2's format
+rule. Serves #7649.
+
+### A11.1 Context
+
+The current revision of a form is the one with the greatest stored creation time, ties broken by
+the greater revision string in byte order, a missing revision string ranking below a present one
+(ADR-222 A15.11). `forms.export` writes no creation time and lists its nodes in content-key order,
+and `forms.replay` writes them in that order. A form's key ends in its revision string, so after a
+replay the revision whose key sorts last is current, whether the writes are ordered in time or share
+one creation time and fall to the revision-string tie rule. That can be another revision than the
+one current in the store the export came from. Every reader of the current revision then reads another revision: `forms.subjects`
+without a revision, `places` and `stated_in_part` (ADR-222 A15.11), requiring lines read under a
+step (ADR-222 A8.3), the untyped frontier (ADR-222 A32.2), the issuer of a document on untyped work
+(ADR-222 A35) and a role's issuer classes (A10.1).
+
+### A11.2 The order
+
+Each stored form revision carries `load_order`, a positive integer, counted among the stored
+revisions of the same form ID in its namespace. `forms.load` of a revision that is not yet stored
+gives it one more than the greatest `load_order` among the stored revisions of that form ID in the
+namespace it writes, or 1 when there is none, read and written in the load's own write transaction.
+A load that finds the revision already stored writes nothing and leaves its `load_order`, and so the
+current revision, unchanged, as A15.11 has it today. `load_order` is a property of the form node. It
+is not part of the form's content key, and no verb other than `forms.load` and `forms.replay`
+writes it.
+
+### A11.3 One comparator
+
+The current revision of a form is the one with the greatest `load_order`. Where two revisions of
+the form share it, the greater revision string in byte order is current, and a revision with no
+revision string ranks below one that has one. A revision with no `load_order` ranks as 0. Stored
+creation time no longer takes part, and no time a caller supplies does. Every reader named in A11.1
+reads the current revision by this comparator, and replay restores the order it compares, so one
+rule decides the current revision in the store a document came from and in the store it is
+replayed into.
+
+`load_order` is counted per namespace, so it orders the revisions of one namespace only. A read
+whose read set holds the same form ID in more than one namespace (`forms.subjects` loads every
+namespace the call reads and selects by form ID; since #7673 a declared verb's nested read takes the
+named namespace beside the default read set) first takes, in each namespace, the revision this
+comparator makes current there. Among those, the one with the greatest stored creation time is
+current, then the greater revision string in byte order, then the namespace name in byte order. For
+a store never replayed this is today's answer: in each namespace the migration of A11.4 numbers the
+revisions in creation-time order, so each namespace's revision is its newest, and the newest of those
+is the newest overall. Comparing `load_order` across namespaces would compare two unrelated counts.
+
+### A11.4 Revisions stored before this amendment
+
+A migration, run once when a store first opens with this amendment's code, gives `load_order` to
+every stored form revision, per namespace and form ID, numbering the revisions 1, 2 and on in the
+order of A15.11's rule (creation time, then revision string, a missing revision string first). It
+replaces any `load_order` a revision already carries. Before this amendment no build reads the
+property, and the only way a revision can carry one is a replay by such a build of a document that
+holds it (A11.6), which stored it unread while that build read the current revision by creation
+time. Keeping such a value could change the current revision, and could repeat a number the
+migration gives a revision without one. The current revision of every form is the same after the
+migration as before it. The migration writes no other property and no other node.
+
+### A11.5 Export and replay
+
+`forms.export` writes each form node's `load_order` with its other properties. A document holding a
+form node with `load_order` uses `khive.forms/4`; this amends A10.2, under which a role with
+`issuer_classes` alone selects version 4. Since every stored revision carries `load_order` after
+A11.4, every export holding a form is `khive.forms/4`, and an export holding none keeps the format it
+selects today.
+
+Before any write, `forms.replay` checks, for each form ID in the document, that every form node of
+that ID carries `load_order` or none does, that each value given is a positive integer, and that no
+two revisions of the form ID give the same value. A document that fails any of these is refused as
+`invalid_input`, naming the form ID, and nothing is written. Replay stores the values as given,
+subject to the raise below. Where the form nodes of a form ID carry none, in a version 4 document or
+in any document of versions 1 to 3, replay gives that form ID's revisions `load_order` 1, 2 and on
+in ascending byte order of the revision string, a missing revision string first: the order today's
+replay leaves current.
+
+Whenever the namespace written holds a revision of the form ID that this replay did not write,
+every value of that form ID, given or assigned, is raised by the greatest `load_order` stored for
+it. The replayed revisions keep their order among themselves and follow the stored ones, as loads of
+them would (A11.2), and the latest replayed revision is current, as it is today by creation time.
+Revisions this replay wrote in an earlier unit (Amendment 3) are its own, not stored ones. A replayed
+revision whose content key is already stored is refused as already present, so replay never writes a
+second copy of a stored revision.
+`forms.replay` refuses `load_order` in versions 1 to 3, as A10.2 refuses `issuer_classes` there. A
+replay of more than one unit (Amendment 3) writes each node's `load_order` with the node, so a
+resumed replay ends with the same order.
+
+### A11.6 Compatibility
+
+No `khive.forms/4` document could be written outside a test before the code of ADR-222 A35 and
+A10 merged (#7657): the version 4 marker and its selection arrived there, and release 0.28.0 was
+cut before it. A build of `main` from that merge to this amendment's code writes version 4 for role
+issuer classes with no `load_order`; A11.5's rule for a version 4 document without it replays such a
+document. A build in that window that replays a version 4 document carrying `load_order` stores the
+property and reads the current revision by creation time, so a release cut between the two merges
+would read such documents that way. No Operation record, binding or history payload changes.
+
+A build without this amendment's code, release 0.28.0 included, refuses every export holding a
+form that a build with it writes: such an export is always `khive.forms/4` (A11.5), and an older
+replay refuses a format marker it does not implement (A2.7). Before this amendment that held only
+for exports carrying role issuer classes. It is the cost of carrying the order instead of dropping
+it on export.
+
+### A11.7 Acceptance
+
+- Load revisions `2`, `10` and `1` of one form, in that order. `forms.subjects` without a revision
+  names `1`. Export, replay into an empty namespace: `forms.subjects` names `1`, and every revision
+  has the `load_order` it had. Control: with replay ignoring `load_order`, the replayed store names
+  `2`, the revision whose key sorts last.
+- Reloading a stored revision writes nothing and changes neither its `load_order` nor the current
+  revision.
+- After the migration, a store whose revisions were loaded before it reads the same current revision
+  for every form, including revisions that share a creation time and a revision with no revision
+  string.
+- A store where a build without this code replayed revisions `1`, `2` and `3` carrying
+  `load_order` 2, 3 and 1: there `3` is current, by creation time or, where the three share one, by
+  revision string. After the migration they carry 1, 2 and 3 in that order and `3` is still current.
+  Control: a migration that keeps the stored values names `2`. With revision `4` then loaded by that
+  build, carrying none, `4` carries 4 after the migration and is current, and no two revisions of
+  the form share a value.
+- Replay refuses, writing nothing: two revisions of a form ID with the same `load_order`; a zero, a
+  negative, a fractional or a non-number value; a form ID whose nodes carry it on some revisions and
+  not others; `load_order` in a version 1, 2 or 3 document.
+- A version 3 document and a version 4 document without `load_order` replay with the order of
+  ascending revision string.
+- On the replayed store, `places`, requiring lines under a step, the untyped frontier, the issuer of
+  a document on untyped work and a role's issuer classes read the same revision as on the source.
+- A replay of three units, stopped after the first and resumed, ends with the same `load_order` on
+  every revision as a replay of one unit.
+- One form ID in two namespaces of one read set: revisions `1` then `2` loaded in the first, later
+  revision `3` loaded once in the second. A read over both names `3`, the newer of the two
+  namespaces' current revisions. Control: comparing `load_order` across namespaces names `2`.
+- A namespace holding revision `1` of a form: replaying a document with revisions `2` and `3` of
+  that form (`load_order` 1 and 2) stores them with 2 and 3, and `3` is current. The same with a
+  document carrying no `load_order`: the assigned 1 and 2 are raised to 2 and 3. Both hold as well
+  when the namespace holds a field and the document carries none.
