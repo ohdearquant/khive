@@ -364,8 +364,8 @@ named, and opens and records operations by a caller whose read set includes the 
 with no namespace named or with the operation's own namespace named. A `record` that names one
 namespace for an operation found in another namespace of the read set is refused as
 `operation_not_in_write_namespace`, and nothing is written. `frontier`, `check`, `bind`, `trace`,
-`traces`, `list` and `resolve` are declared for the type alone: the type an operation pins and its
-step types are read in the call's read set, the default read set for a caller with no host-named
+`traces`, `list` and `resolve` are declared (ADR-007): the type an operation pins, its step types
+and what these verbs read through the forms reads they dispatch are read in the call's read set, the default read set for a caller with no host-named
 set and the host-named set for a scoped one, and the gate request carries that set and says the
 verb is declared. The namespace a call names still bounds which operations these seven find or
 list: an operation held in another namespace of the read set is refused as not found, and nothing

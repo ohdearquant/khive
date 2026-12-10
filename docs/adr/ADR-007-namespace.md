@@ -282,9 +282,16 @@ The reads that load an operation together with the type it pins are declared as 
 `operation.frontier`, `operation.check`, `operation.bind`, `operation.trace`, `operation.traces`,
 `operation.list` (with `trace` named it loads each operation it lists) and `operation.resolve`
 (with `operation` named it loads that operation; with `type` named it finds the type in the read
-set as `operation.open` does). For these seven the declaration is about the type alone (ADR-222
-section 10): the type an operation pins and its step types are read in the read set of point 2,
-and the named namespace keeps its job of bounding which operations the call finds or lists. An
+set as `operation.open` does). For these seven, what is read in the read set of point 2 is the
+type an operation pins, its step types (ADR-222 section 10), and what the verb reads through the
+verbs it dispatches, as the paragraph on dispatched verbs above has it; the named namespace keeps
+its job of bounding which operations the call finds or lists. Each dispatches only reads of the
+forms pack: `operation.frontier` dispatches `forms.terms`, `forms.subjects`, `forms.neighbourhood`
+and `forms.check`, and `forms.resolve` as well for an operation opened with no type;
+`operation.check` dispatches `forms.neighbourhood` for an operation opened with no type;
+`operation.trace`, `operation.traces` and `operation.list` with `trace` dispatch `forms.subjects`
+and `forms.neighbourhood`; `operation.resolve` dispatches `forms.subjects` and `forms.terms`; and
+`operation.bind` dispatches none. An
 operation held in another namespace of the read set is not found when a namespace is named, as
 when the verb was undeclared, and nothing is written. `operation.bind` writes its binding only into
 an operation of the named namespace. A typed operation whose type namespace is outside the read set
@@ -325,8 +332,7 @@ Arms:
   ambiguous, and the refusal names both.
 
 This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`,
-and, for the type alone, the one it stated for `operation.frontier`, `operation.check` and
-`operation.bind`.
+and the one it stated for `operation.frontier`, `operation.check` and `operation.bind`.
 `operation.propose` writes the type namespace and reads operation namespaces under this declaration;
 `operation.replay`, which needs the same, takes it when it lands, in its own pull request.
 
@@ -338,9 +344,10 @@ and, for the type alone, the one it stated for `operation.frontier`, `operation.
 
 **Consequences.** No behaviour change for an undeclared verb that a caller calls. A declared verb
 called with a namespace named starts finding records it refused before, and so do the verbs it
-dispatches inside that call. For the seven reads that load an operation with its type, what changes
-is the type alone: an operation of the named namespace whose type is published in another
-namespace of the read set is read with its type, and a caller whose read set omits the type
+dispatches inside that call. For the seven reads that load an operation with its type, which
+operations a call finds does not change: an operation of the named namespace whose type is
+published in another namespace of the read set is read with its type, and the forms reads the verb
+dispatches read the read set as well, and a caller whose read set omits the type
 namespace is refused on reads of a typed operation, where before the type was read whatever the
 read set held.
 
