@@ -398,31 +398,30 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
     }
     assert_eq!(store.operation_count().await, "0");
 
-    // Verbs that read a type refuse an operation with none, naming why.
+    // Both reads accept an untyped operation without claiming type conformance.
     let operation = id(&store.open(json!({})).await.expect("no type, no goals"));
-    for (verb, params) in [
-        (
+    let frontier = store
+        .call(
+            clerk(),
             "operation.frontier",
             json!({"operation": operation, "as_of": AS_OF}),
-        ),
-        (
+        )
+        .await
+        .expect("untyped frontier");
+    assert_eq!(frontier["type"], Value::Null, "{frontier}");
+    assert_eq!(frontier["complete"], Value::Null, "{frontier}");
+    assert_eq!(frontier["items"], json!([]), "{frontier}");
+    let checked = store
+        .call(
+            clerk(),
             "operation.check",
             json!({"operation": operation, "as_of": AS_OF}),
-        ),
-    ] {
-        let refused = store
-            .call(clerk(), verb, params)
-            .await
-            .expect_err("an untyped operation");
-        assert!(
-            refused.contains(&format!("operation {operation} was opened with no type")),
-            "{verb}: {refused}"
-        );
-        assert!(
-            refused.contains("use operation.trace or operation.traces to read its records"),
-            "{verb}: {refused}"
-        );
-    }
+        )
+        .await
+        .expect("check reads an untyped operation");
+    assert_eq!(checked["type"], Value::Null, "{checked}");
+    assert_eq!(checked["type_checks"], "not_assessed", "{checked}");
+    assert_eq!(checked["findings"], json!([]), "{checked}");
     store
         .call(clerk(), "operation.trace", json!({"operation": operation}))
         .await
@@ -1040,4 +1039,874 @@ async fn namespace_lists_accept_the_limits_and_refuse_oversized_publications() {
             .expect("byte limit is inclusive and refused versions were not written");
         assert_eq!(at_size[&published]["version"], 2);
     }
+}
+
+/// Untyped frontier roots are the union of applied-document forms and explicitly named forms;
+/// the operation cut does not select an old Forms revision.
+#[tokio::test]
+async fn untyped_frontier_reads_named_forms_and_the_selected_history() {
+    let store = Store::new().await;
+    for (form, revision, sha) in [
+        ("first", "r1", "1"),
+        ("second", "r1", "2"),
+        ("first", "r2", "3"),
+    ] {
+        let document = json!({
+            "form_id": form, "revision": revision, "title": form,
+            "source": {"url": format!("https://forms.example/{form}/{revision}.pdf"), "sha256": sha.repeat(64)},
+            "document_type": {"id": "untyped-packet", "name": "Untyped packet", "origin": "applicant"},
+            "items": []
+        });
+        store
+            .call(clerk(), "forms.load", json!({"document": document}))
+            .await
+            .expect("load form");
+    }
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    let cutoff = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let observed = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339();
+    store.call(clerk(), "operation.record", json!({"operation": operation, "items": [{
+        "kind": "document", "key": "doc", "document_type": "untyped-packet", "form": "first",
+        "revision": "r1", "reference": "copy", "digest": format!("sha256:{}", "4".repeat(64)),
+        "observed_at": observed
+    }]})).await.expect("record form");
+    let read = |extra: Value| {
+        let mut args = json!({"operation": operation});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        store.call(clerk(), "operation.frontier", args)
+    };
+    let current = read(json!({"as_of": AS_OF})).await.expect("read root");
+    assert_eq!(
+        current["form_revisions"],
+        json!([{"form":"first", "revision":"r2"}]),
+        "{current}"
+    );
+    let union = read(json!({"as_of": AS_OF, "forms": ["second"]}))
+        .await
+        .expect("add explicit root");
+    assert_eq!(
+        union["form_revisions"],
+        json!([{"form":"first", "revision":"r2"}, {"form":"second", "revision":"r1"}]),
+        "{union}"
+    );
+    let before = read(json!({"as_of": cutoff}))
+        .await
+        .expect("cut before document");
+    assert_eq!(before["form_revisions"], json!([]), "{before}");
+    let recorded = read(json!({"as_of": cutoff, "basis": "recorded"}))
+        .await
+        .expect("recorded cutoff includes the already-written future observation");
+    assert_eq!(
+        recorded["form_revisions"],
+        json!([{"form":"first", "revision":"r2"}]),
+        "{recorded}"
+    );
+    let refused = read(json!({"forms": ["first@r1"]}))
+        .await
+        .expect_err("revision selector refused");
+    assert!(
+        refused.contains("forms[0] must be a non-empty form ID without a revision"),
+        "{refused}"
+    );
+}
+
+/// `forms` names the roots of a frontier read without a type; a typed operation refuses it.
+#[tokio::test]
+async fn a_typed_frontier_refuses_forms() {
+    let store = Store::new().await;
+    let opened = store
+        .open(json!({
+            "type": "joint-filing",
+            "bindings": {
+                "applicant": [person("a1"), person("a2")],
+                "office": {"kind": "office", "key": "registry"},
+                "preparer": person("preparer-1"),
+            },
+        }))
+        .await
+        .expect("a typed operation opens");
+    let refused = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation": id(&opened), "as_of": AS_OF, "forms": ["first"]}),
+        )
+        .await
+        .expect_err("forms on a typed frontier");
+    assert!(
+        refused.contains("forms is only accepted for an operation opened with no type"),
+        "{refused}"
+    );
+}
+
+/// The whole-read limits of a frontier read without a type, through the verb, at and over each
+/// boundary (A32.7): over a limit the read is refused `untyped_frontier_too_large`, naming the
+/// count and the limit, and gives no reply; at the limit the read answers.
+#[tokio::test]
+async fn untyped_frontier_limits_answer_at_the_boundary_and_refuse_over_it() {
+    let store = Store::new().await;
+    for index in 0..=1_000usize {
+        let document = json!({
+            "form_id": format!("limit-{index:04}"), "revision": "1", "title": format!("Limit {index}"),
+            "source": {"url": format!("https://forms.example/limit-{index:04}.pdf"), "sha256": format!("{index:064x}")},
+            "document_type": {"id": format!("limit-type-{index:04}"), "name": format!("Limit type {index}"), "origin": "applicant"},
+            "items": []
+        });
+        store
+            .call(clerk(), "forms.load", json!({"document": document}))
+            .await
+            .expect("load form");
+    }
+    let frontier = |args: Value| store.call(clerk(), "operation.frontier", args);
+
+    // Explicit form ids: 1,000 are read; 1,001 are refused before any form is read.
+    let named = id(&store.open(json!({})).await.expect("open untyped"));
+    let at =
+        frontier(json!({"operation": named, "as_of": AS_OF, "forms": vec!["limit-0000"; 1_000]}))
+            .await
+            .expect("1,000 form ids are within the limit");
+    assert_eq!(
+        at["form_revisions"],
+        json!([{"form": "limit-0000", "revision": "1"}]),
+        "{at}"
+    );
+    let over =
+        frontier(json!({"operation": named, "as_of": AS_OF, "forms": vec!["limit-0000"; 1_001]}))
+            .await
+            .expect_err("1,001 form ids are over the limit");
+    assert!(over.contains("untyped_frontier_too_large"), "{over}");
+    assert!(
+        over.contains("forms has 1001 entries; the limit is 1000"),
+        "{over}"
+    );
+
+    // Document types visited: 1,000 are read; the 1,001st is refused.
+    let visited = id(&store.open(json!({})).await.expect("open untyped"));
+    let documents: Vec<Value> = (0..1_000usize)
+        .map(|index| document(&format!("d{index:04}"), &format!("limit-type-{index:04}")))
+        .collect();
+    store
+        .call(
+            clerk(),
+            "operation.record",
+            json!({"operation": visited, "items": documents}),
+        )
+        .await
+        .expect("record 1,000 documents");
+    let at = frontier(json!({"operation": visited, "as_of": AS_OF}))
+        .await
+        .expect("1,000 document types are within the limit");
+    assert_eq!(
+        at["form_revisions"].as_array().map(Vec::len),
+        Some(1_000),
+        "{}",
+        at["form_revisions"]
+    );
+    store
+        .call(
+            clerk(),
+            "operation.record",
+            json!({"operation": visited, "items": [document("d1000", "limit-type-1000")]}),
+        )
+        .await
+        .expect("record the 1,001st document");
+    let over = frontier(json!({"operation": visited, "as_of": AS_OF}))
+        .await
+        .expect_err("1,001 document types are over the limit");
+    assert!(over.contains("untyped_frontier_too_large"), "{over}");
+    assert!(
+        over.contains("1001 document types visited; the limit is 1000"),
+        "{over}"
+    );
+}
+
+/// A current form checks facts for each identity in applying-binding order.
+#[tokio::test]
+async fn untyped_frontier_checks_the_selected_binding_rows_and_facts() {
+    let store = Store::new().await;
+    let document = json!({
+        "form_id":"untyped-values", "revision":"1", "title":"Values",
+        "source":{"url":"https://forms.example/values.pdf", "sha256":"8".repeat(64)},
+        "document_type":{"id":"untyped-values-type", "name":"Values", "origin":"applicant"},
+        "terms":{"kinds":["person"], "roles":["applicant"]},
+        "subjects":[{"id":"applicant", "kind":"person", "role":"applicant", "repeats":2}],
+        "fields":[{"name":"full name", "definition":"Name of an applicant", "value_type":"text"},
+                  {"name":"gate", "definition":"Whether names are needed", "value_type":"choice", "aliases":["gate alias"], "values":[{"name":"yes", "definition":"Names required"}, {"name":"no", "definition":"Names optional"}]}],
+        "items":[{"label":"Name", "page":1, "order":1, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"full name", "necessity":"optional"},
+                 {"label":"Gate", "page":1, "order":2, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"gate", "necessity":"optional"}],
+        "rules":[{"text":"When gate is answered, names are required", "page":1, "depends_on":[{"field":"gate", "value":"yes"}], "enables":[{"item":"Name"}], "necessity":"required"}]
+    });
+    store
+        .call(clerk(), "forms.load", json!({"document":document}))
+        .await
+        .expect("load form");
+    store.call(clerk(), "forms.load", json!({"document": {
+        "form_id":"gate", "revision":"1", "title":"A form sharing a field name",
+        "source":{"url":"https://forms.example/gate.pdf", "sha256":"9".repeat(64)},
+        "document_type":{"id":"gate-form", "name":"Gate form", "origin":"applicant"}, "items":[]
+    }})).await.expect("load same-name form");
+    let fields = store
+        .call(
+            clerk(),
+            "forms.resolve",
+            json!({"text":"gate", "types":["field"], "min_rung":"exact"}),
+        )
+        .await
+        .expect("resolve field ID");
+    let gate_id = fields["hits"][0]["id"]
+        .as_str()
+        .expect("field ID")
+        .to_owned();
+    let alternate_gate_id = gate_id.to_uppercase().replace('-', "");
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+        {"kind":"binding", "key":"a", "slot":"applicant", "role":"applicant", "identity":person("a")},
+        {"kind":"binding", "key":"b", "slot":"applicant", "role":"applicant", "identity":person("b")},
+        {"kind":"fact", "key":"a-name", "field":"full name", "value":"Ada", "identity":person("a")},
+        {"kind":"fact", "key":"gate-old", "field":"gate", "value":"no", "identity":person("a")},
+        {"kind":"fact", "key":"gate-alias", "field":"GATE---ALIAS", "value":"no", "identity":person("a")},
+        {"kind":"fact", "key":"gate-uuid-alt", "field":alternate_gate_id, "value":"no", "identity":person("a")},
+        {"kind":"fact", "key":"gate-uuid", "field":gate_id, "value":"yes", "identity":person("a")},
+        {"kind":"fact", "key":"unknown", "field":"11111111-1111-4111-8111-111111111111", "value":"unknown"}
+    ]})).await.expect("bindings and fact");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["untyped-values"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("frontier");
+    let missing: Vec<&Value> = reply["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["kind"] == "value_missing")
+        .collect();
+    assert_eq!(missing.len(), 1, "{reply}");
+    assert_eq!(missing[0]["field"], "full name", "{reply}");
+    assert_eq!(missing[0]["line"]["row"], 2, "{reply}");
+    assert_eq!(missing[0]["line"]["necessity"], "required", "{reply}");
+    assert_eq!(missing[0]["identity"]["key"], "b", "{reply}");
+    assert_eq!(reply["assessment"]["type"], "not_assessed", "{reply}");
+    assert_eq!(reply["assessment"]["forms"], "incomplete", "{reply}");
+    assert!(
+        reply["forms_uncertainty"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|form| form["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason["kind"] == "unresolved_answers")),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn untyped_frontier_reports_unanswered_choice_options_as_one_missing_value() {
+    let store = Store::new().await;
+    store.call(clerk(), "forms.load", json!({"document":{
+        "form_id":"untyped-choice", "revision":"1", "title":"Choice form",
+        "source":{"url":"https://forms.example/choice.pdf", "sha256":"c".repeat(64)},
+        "document_type":{"id":"untyped-choice-type", "name":"Choice form", "origin":"applicant"},
+        "terms":{"kinds":["person"], "roles":["applicant"]},
+        "subjects":[{"id":"applicant", "kind":"person", "role":"applicant"}],
+        "fields":[{"name":"response", "definition":"The response selected", "value_type":"choice", "values":[{"name":"yes", "definition":"Yes"}, {"name":"no", "definition":"No"}]}],
+        "items":[
+            {"label":"Yes", "page":1, "order":1, "item_kind":"choice", "about":"applicant", "filled_by":"applicant", "field":"response", "value":"yes", "necessity":"one_of", "group":"response"},
+            {"label":"No", "page":1, "order":2, "item_kind":"choice", "about":"applicant", "filled_by":"applicant", "field":"response", "value":"no", "necessity":"one_of", "group":"response"}
+        ]
+    }})).await.expect("load choice form");
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation, "items":[{"kind":"binding", "key":"bind", "slot":"applicant", "role":"applicant", "identity":person("a")}]})).await.expect("bind applicant");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation, "forms":["untyped-choice"], "as_of":AS_OF}),
+        )
+        .await
+        .expect("choice frontier");
+    let missing: Vec<&Value> = reply["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "value_missing")
+        .collect();
+    assert_eq!(missing.len(), 1, "{reply}");
+    assert!(missing[0]["field"].is_null(), "{reply}");
+    assert_eq!(missing[0]["subject"], "applicant", "{reply}");
+    assert_eq!(
+        missing[0]["alternatives"].as_array().unwrap().len(),
+        2,
+        "{reply}"
+    );
+    assert!(
+        missing[0]["alternatives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|option| option["field"].is_null()),
+        "{reply}"
+    );
+    assert_eq!(missing[0]["line"]["necessity"], "one_of", "{reply}");
+    assert_eq!(
+        missing[0]["line"]["items"].as_array().unwrap().len(),
+        2,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn untyped_value_group_with_two_subjects_stays_one_alternative_set() {
+    let store = Store::new().await;
+    store.call(clerk(), "forms.load", json!({"document":{
+        "form_id":"mixed-group", "revision":"1", "title":"Mixed group",
+        "source":{"url":"https://forms.example/mixed.pdf", "sha256":"d".repeat(64)},
+        "document_type":{"id":"mixed-group-type", "name":"Mixed group", "origin":"applicant"},
+        "terms":{"kinds":["person"], "roles":["first", "second"]},
+        "subjects":[{"id":"first", "kind":"person", "role":"first"},{"id":"second", "kind":"person", "role":"second"}],
+        "fields":[{"name":"first response", "definition":"First response", "value_type":"text"},{"name":"second response", "definition":"Second response", "value_type":"text"}],
+        "items":[
+            {"label":"First", "page":1, "order":1, "item_kind":"text", "about":"first", "filled_by":"first", "field":"first response", "necessity":"one_of", "group":"responses"},
+            {"label":"Second", "page":1, "order":2, "item_kind":"text", "about":"second", "filled_by":"second", "field":"second response", "necessity":"one_of", "group":"responses"}
+        ]
+    }})).await.expect("load mixed group");
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+        {"kind":"binding", "key":"a", "slot":"first", "role":"first", "identity":person("a")},
+        {"kind":"binding", "key":"b", "slot":"second", "role":"second", "identity":person("b")}
+    ]})).await.expect("bind both subjects");
+    let read = || {
+        store.call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation, "forms":["mixed-group"], "as_of":AS_OF}),
+        )
+    };
+    let absent = read().await.expect("missing group");
+    let groups: Vec<&Value> = absent["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "value_missing")
+        .collect();
+    assert_eq!(groups.len(), 1, "{absent}");
+    assert!(groups[0]["subject"].is_null(), "{absent}");
+    assert_eq!(groups[0]["alternatives"][0]["subject"], "first", "{absent}");
+    assert_eq!(
+        groups[0]["alternatives"][1]["subject"], "second",
+        "{absent}"
+    );
+    assert_eq!(
+        groups[0]["alternatives"][0]["field"], "first response",
+        "{absent}"
+    );
+    assert_eq!(
+        groups[0]["alternatives"][1]["field"], "second response",
+        "{absent}"
+    );
+    let suppliers = absent["groups"].as_array().unwrap();
+    assert_eq!(suppliers.len(), 2, "{absent}");
+    assert!(suppliers
+        .iter()
+        .any(|group| group["supplier"]["slot"] == "first"));
+    assert!(suppliers
+        .iter()
+        .any(|group| group["supplier"]["slot"] == "second"));
+    assert!(
+        suppliers
+            .iter()
+            .all(|group| group["items"][0]["alternatives"] == groups[0]["alternatives"]),
+        "{absent}"
+    );
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[{"kind":"fact", "key":"answer", "field":"first response", "value":"yes", "identity":person("a")}]})).await.expect("answer one alternative");
+    let satisfied = read().await.expect("group satisfied");
+    assert!(
+        !satisfied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "value_missing"),
+        "{satisfied}"
+    );
+}
+
+/// The untyped frontier follows missing document types across three hops.
+#[tokio::test]
+async fn untyped_frontier_recurses_through_missing_document_forms() {
+    let store = Store::new().await;
+    for (form, document_type, required, sha) in [
+        ("chain-c", "chain-c", None, "1"),
+        ("chain-b", "chain-b", Some("chain-c"), "2"),
+        ("chain-a", "chain-a", Some("chain-b"), "3"),
+        ("chain-root", "chain-root", Some("chain-a"), "4"),
+    ] {
+        let items = required
+            .map(|required| {
+                vec![json!({
+                    "label":format!("Need {required}"), "page":1, "order":1,
+                    "item_kind":"attachment", "relation":"requires", "about":"applicant",
+                    "filled_by":"applicant", "document_type":required, "necessity":"required"
+                })]
+            })
+            .unwrap_or_default();
+        let document = json!({"form_id":form, "revision":"1", "title":form,
+            "source":{"url":format!("https://forms.example/{form}.pdf"), "sha256":sha.repeat(64)},
+            "document_type":{"id":document_type, "name":document_type, "origin":"third_party"},
+            "terms":{"kinds":["person"], "roles":["applicant"]},
+            "subjects":[{"id":"applicant", "kind":"person", "role":"applicant"}], "items":items});
+        store
+            .call(clerk(), "forms.load", json!({"document":document}))
+            .await
+            .expect("load chain form");
+    }
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation, "items":[
+        {"kind":"binding", "key":"bind", "slot":"applicant", "role":"applicant", "identity":person("a")}
+    ]})).await.expect("bind applicant");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["chain-root"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("recursive frontier");
+    let items = reply["items"].as_array().unwrap();
+    for (document_type, depth, edges) in [("chain-a", 0, 1), ("chain-b", 1, 1), ("chain-c", 2, 1)] {
+        let item = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "document_missing" && item["document_type"] == document_type
+            })
+            .unwrap_or_else(|| panic!("missing {document_type}: {reply}"));
+        assert_eq!(item["depth"], depth, "{reply}");
+        assert_eq!(item["paths"].as_array().unwrap().len(), edges, "{reply}");
+    }
+    let edge_count = reply["graph"].as_array().unwrap().len();
+    assert_eq!(edge_count, 3, "{reply}");
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["paths"].as_array().unwrap().len())
+            .sum::<usize>(),
+        edge_count,
+        "{reply}"
+    );
+}
+
+async fn recursive_scope_store() -> Store {
+    let store = Store::new().await;
+    for (form, document_type, required, sha) in [
+        ("scope-leaf", "scope-leaf", None, "1"),
+        ("scope-a", "scope-target", Some("scope-leaf"), "2"),
+        ("scope-b", "scope-target", Some("scope-leaf"), "3"),
+        ("scope-root", "scope-root", Some("scope-target"), "4"),
+    ] {
+        let items = required.map(|required| vec![json!({"label":format!("Need {required}"), "page":1, "order":1,
+            "item_kind":"attachment", "relation":"requires", "about":"applicant", "filled_by":"applicant", "document_type":required, "necessity":"required"})]).unwrap_or_default();
+        let document = json!({"form_id":form, "revision":"1", "title":form,
+            "source":{"url":format!("https://forms.example/{form}.pdf"), "sha256":sha.repeat(64)},
+            "document_type":{"id":document_type,"name":document_type,"origin":"third_party"},
+            "terms":{"kinds":["person"],"roles":["applicant"]},
+            "subjects":[{"id":"applicant","kind":"person","role":"applicant"}],"items":items});
+        store
+            .call(clerk(), "forms.load", json!({"document":document}))
+            .await
+            .expect("load scope form");
+    }
+    store
+        .define(
+            clerk(),
+            json!({"word_list":{"version":1,"words":[{"word":"returned","means":"sent_back"}]}}),
+        )
+        .await
+        .expect("publish word list");
+    store
+}
+
+/// Named and unnamed sent-back records keep their form roots and select recursive forms.
+#[tokio::test]
+async fn recursive_missing_type_respects_named_and_unnamed_record_scope() {
+    for mode in [
+        "none",
+        "named-returned",
+        "named-returned-explicit-b",
+        "named-and-unnamed-returned",
+        "present",
+    ] {
+        let store = recursive_scope_store().await;
+        let operation = id(&store.open(json!({})).await.expect("open untyped"));
+        store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+            {"kind":"binding","key":"bind","slot":"applicant","role":"applicant","identity":person("a"),"observed_at":"2030-01-01T00:00:00Z"}
+        ]})).await.expect("bind applicant");
+        if mode != "none" {
+            let mut items = vec![
+                json!({"kind":"document","key":"named","document_type":"scope-target","form":"scope-a", "reference":"a","digest":format!("sha256:{}","5".repeat(64)),"observed_at":"2030-01-02T00:00:00Z"}),
+            ];
+            if mode == "named-and-unnamed-returned" {
+                items.push(json!({"kind":"document","key":"unnamed","document_type":"scope-target","reference":"b","digest":format!("sha256:{}","6".repeat(64)),"observed_at":"2030-01-02T00:00:00Z"}));
+            }
+            store
+                .call(
+                    clerk(),
+                    "operation.record",
+                    json!({"operation":operation,"items":items}),
+                )
+                .await
+                .expect("record documents");
+            if mode != "present" {
+                let keys = if mode == "named-and-unnamed-returned" {
+                    vec!["named", "unnamed"]
+                } else {
+                    vec!["named"]
+                };
+                store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+                    {"kind":"observation","key":"return","word":"returned","producer":"registry","about":keys,"observed_at":"2030-01-03T00:00:00Z"}
+                ]})).await.expect("return documents");
+            }
+        }
+        let requested = if mode == "named-returned-explicit-b" {
+            vec!["scope-root", "scope-b"]
+        } else {
+            vec!["scope-root"]
+        };
+        let reply = store
+            .call(
+                clerk(),
+                "operation.frontier",
+                json!({"operation":operation,"forms":requested,"as_of":AS_OF}),
+            )
+            .await
+            .expect("scope frontier");
+        let items = reply["items"].as_array().unwrap();
+        let root = items
+            .iter()
+            .find(|item| item["line"]["form"] == "scope-root");
+        if mode == "present" {
+            assert!(
+                root.is_none(),
+                "present uncheckable document waits: {reply}"
+            );
+            assert_eq!(reply["lines_waiting"]["issuer_unresolved"], 1, "{reply}");
+            continue;
+        }
+        let root = root.expect("root requires target");
+        let edges = reply["graph"].as_array().unwrap();
+        let targets: Vec<&str> = edges
+            .iter()
+            .filter(|edge| edge["source"] == root["id"])
+            .filter_map(|edge| edge["provenance"]["item"]["form"].as_str())
+            .collect();
+        assert!(targets.contains(&"scope-a"), "{mode}: {reply}");
+        assert_eq!(
+            targets.contains(&"scope-b"),
+            mode != "named-returned" && mode != "named-returned-explicit-b",
+            "{mode}: {reply}"
+        );
+        if mode == "named-returned-explicit-b" {
+            let b = items
+                .iter()
+                .find(|item| item["line"]["form"] == "scope-b")
+                .expect("explicit form remains a root");
+            assert_eq!(b["depth"], 0, "{reply}");
+        }
+    }
+}
+
+/// A type's historical form revision does not admit a current revision of another type.
+#[tokio::test]
+async fn recursive_frontier_ignores_form_moved_to_another_type() {
+    let store = Store::new().await;
+    for (form, revision, document_type, required, sha) in [
+        ("moved-leaf", "1", "moved-leaf", None, "1"),
+        ("moved-form", "1", "old-type", None, "2"),
+        ("moved-form", "2", "new-type", Some("moved-leaf"), "3"),
+        ("moved-root", "1", "moved-root", Some("old-type"), "4"),
+    ] {
+        let items = required.map(|required| vec![json!({"label":format!("Need {required}"), "page":1, "order":1,
+            "item_kind":"attachment", "relation":"requires", "about":"applicant", "filled_by":"applicant", "document_type":required, "necessity":"required"})]).unwrap_or_default();
+        store.call(clerk(), "forms.load", json!({"document":{
+            "form_id":form,"revision":revision,"title":form,
+            "source":{"url":format!("https://forms.example/{form}/{revision}.pdf"),"sha256":sha.repeat(64)},
+            "document_type":{"id":document_type,"name":document_type,"origin":"third_party"},
+            "terms":{"kinds":["person"],"roles":["applicant"]},
+            "subjects":[{"id":"applicant","kind":"person","role":"applicant"}],"items":items
+        }})).await.expect("load moved form");
+    }
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[{"kind":"binding","key":"bind","slot":"applicant","role":"applicant","identity":person("a")}]})).await.expect("bind");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["moved-root"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("frontier");
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{reply}");
+    assert_eq!(items[0]["line"]["form"], "moved-root", "{reply}");
+    assert_eq!(reply["graph"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(
+        reply["form_revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value["form"] == "moved-form" && value["revision"] == "2"),
+        "{reply}"
+    );
+
+    let other = id(&store.open(json!({})).await.expect("open another operation"));
+    store.call(clerk(), "operation.record", json!({"operation":other,"items":[
+        {"kind":"binding","key":"bind","slot":"applicant","role":"applicant","identity":person("a")},
+        {"kind":"document","key":"doc","document_type":"old-type","reference":"doc","digest":format!("sha256:{}","5".repeat(64))}
+    ]})).await.expect("record unnamed document");
+    let roots = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":other,"as_of":AS_OF}),
+        )
+        .await
+        .expect("unnamed root frontier");
+    assert!(roots["items"].as_array().unwrap().is_empty(), "{roots}");
+    assert!(
+        roots["form_revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value["form"] == "moved-form" && value["revision"] == "2"),
+        "{roots}"
+    );
+}
+
+/// A later, longer route to an already-expanded form remains a second incoming edge.
+#[tokio::test]
+async fn recursive_frontier_retains_a_late_diamond_without_reexpanding() {
+    let store = Store::new().await;
+    let definitions: Vec<(&str, Vec<&str>, &str)> = vec![
+        ("dia-z", vec![], "1"),
+        ("dia-x", vec!["dia-z"], "2"),
+        ("dia-y", vec!["dia-x"], "3"),
+        ("dia-b", vec!["dia-y"], "4"),
+        ("dia-a", vec!["dia-x"], "5"),
+        ("dia-root", vec!["dia-a", "dia-b"], "6"),
+    ];
+    for (form, required, sha) in definitions {
+        let items: Vec<Value> = required.iter().enumerate().map(|(index, required)| json!({
+            "label":format!("Need {required}"), "page":1, "order":index+1,
+            "item_kind":"attachment", "relation":"requires", "about":"applicant", "filled_by":"applicant", "document_type":required, "necessity":"required"
+        })).collect();
+        store.call(clerk(), "forms.load", json!({"document":{
+            "form_id":form, "revision":"1", "title":form,
+            "source":{"url":format!("https://forms.example/{form}.pdf"), "sha256":sha.repeat(64)},
+            "document_type":{"id":form,"name":form,"origin":"third_party"},
+            "terms":{"kinds":["person"],"roles":["applicant"]},
+            "subjects":[{"id":"applicant","kind":"person","role":"applicant"}], "items":items
+        }})).await.expect("load diamond form");
+    }
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+        {"kind":"binding","key":"bind","slot":"applicant","role":"applicant","identity":person("a")}
+    ]})).await.expect("bind applicant");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["dia-root"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("diamond frontier");
+    let items = reply["items"].as_array().unwrap();
+    let shared = items
+        .iter()
+        .find(|item| item["line"]["form"] == "dia-x" && item["document_type"] == "dia-z")
+        .unwrap_or_else(|| panic!("missing shared item: {reply}"));
+    assert_eq!(shared["depth"], 2, "{reply}");
+    assert_eq!(shared["paths"].as_array().unwrap().len(), 2, "{reply}");
+    let graph = reply["graph"].as_array().unwrap();
+    assert_eq!(
+        graph
+            .iter()
+            .filter(|edge| edge["target"] == shared["id"])
+            .count(),
+        2,
+        "{reply}"
+    );
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["paths"].as_array().unwrap().len())
+            .sum::<usize>(),
+        graph.len(),
+        "{reply}"
+    );
+}
+
+/// A missing one-of remains one item while both alternative types are traversed.
+#[tokio::test]
+async fn recursive_one_of_traverses_each_member_without_requiring_both() {
+    let store = Store::new().await;
+    for (form, required, sha) in [
+        ("alt-leaf-a", None, "1"),
+        ("alt-leaf-b", None, "2"),
+        ("alt-a", Some("alt-leaf-a"), "3"),
+        ("alt-b", Some("alt-leaf-b"), "4"),
+    ] {
+        let items = required.map(|required| vec![json!({"label":format!("Need {required}"),"page":1,"order":1,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":required,"necessity":"required"})]).unwrap_or_default();
+        store.call(clerk(), "forms.load", json!({"document":{
+            "form_id":form,"revision":"1","title":form,
+            "source":{"url":format!("https://forms.example/{form}.pdf"),"sha256":sha.repeat(64)},
+            "document_type":{"id":form,"name":form,"origin":"third_party"},
+            "terms":{"kinds":["person"],"roles":["applicant"]},
+            "subjects":[{"id":"applicant","kind":"person","role":"applicant"}],"items":items
+        }})).await.expect("load alternative form");
+    }
+    store.call(clerk(), "forms.load", json!({"document":{
+        "form_id":"alt-root","revision":"1","title":"Alternatives",
+        "source":{"url":"https://forms.example/alternatives.pdf","sha256":"5".repeat(64)},
+        "document_type":{"id":"alt-root","name":"Alternatives","origin":"applicant"},
+        "terms":{"kinds":["person"],"roles":["applicant"]},
+        "subjects":[{"id":"applicant","kind":"person","role":"applicant"}],
+        "items":[
+            {"label":"A","page":1,"order":1,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":"alt-a","necessity":"one_of","group":"Proof of ID"},
+            {"label":"B","page":1,"order":2,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":"alt-b","necessity":"one_of","group":"PROOF---OF id"}
+        ]
+    }})).await.expect("load alternative root");
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[{"kind":"binding","key":"bind","slot":"applicant","role":"applicant","identity":person("a")}]})).await.expect("bind");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["alt-root"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("alternative frontier");
+    let items = reply["items"].as_array().unwrap();
+    let root: Vec<&Value> = items
+        .iter()
+        .filter(|item| item["line"]["form"] == "alt-root")
+        .collect();
+    assert_eq!(root.len(), 1, "{reply}");
+    assert_eq!(root[0]["line"]["group"], "Proof of ID", "{reply}");
+    assert_eq!(
+        root[0]["line"]["members"].as_array().unwrap().len(),
+        2,
+        "{reply}"
+    );
+    for child in ["alt-a", "alt-b"] {
+        let item = items
+            .iter()
+            .find(|item| item["line"]["form"] == child)
+            .unwrap_or_else(|| panic!("missing {child}: {reply}"));
+        assert_eq!(item["depth"], 1, "{reply}");
+        assert!(
+            reply["graph"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["source"] == root[0]["id"]
+                    && edge["target"] == item["id"]
+                    && edge["provenance"]["via"]["requirement"]["alternative"] == true),
+            "{reply}"
+        );
+    }
+
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[
+        {"kind":"document","key":"present-a","document_type":"alt-a","reference":"a", "digest":format!("sha256:{}","6".repeat(64))}
+    ]})).await.expect("record a group member");
+    let present = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["alt-root"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("frontier with present alternative");
+    let items = present["items"].as_array().unwrap();
+    assert!(
+        !items.iter().any(|item| item["line"]["form"] == "alt-root"),
+        "{present}"
+    );
+    assert!(
+        !items.iter().any(|item| item["line"]["form"] == "alt-b"),
+        "{present}"
+    );
+    assert!(
+        items.iter().any(|item| item["line"]["form"] == "alt-a"),
+        "{present}"
+    );
+    assert_eq!(
+        present["lines_waiting"]["issuer_unresolved"], 1,
+        "{present}"
+    );
+    assert_eq!(
+        present["issuer_unresolved"][0]["group"], "Proof of ID",
+        "{present}"
+    );
+}
+
+/// Current revisions can form a cycle; its closing edge is retained once.
+#[tokio::test]
+async fn recursive_frontier_keeps_a_cycle_edge_without_reexpanding() {
+    let store = Store::new().await;
+    for (form, revision, required, sha) in [
+        ("cycle-a", "1", None, "1"),
+        ("cycle-b", "1", Some("cycle-a"), "2"),
+        ("cycle-a", "2", Some("cycle-b"), "3"),
+    ] {
+        let items = required.map(|required| vec![json!({"label":format!("Need {required}"),"page":1,"order":1,"item_kind":"attachment","relation":"requires","about":"applicant","filled_by":"applicant","document_type":required,"necessity":"required"})]).unwrap_or_default();
+        store.call(clerk(), "forms.load", json!({"document":{
+            "form_id":form,"revision":revision,"title":form,
+            "source":{"url":format!("https://forms.example/{form}/{revision}.pdf"),"sha256":sha.repeat(64)},
+            "document_type":{"id":form,"name":form,"origin":"third_party"},
+            "terms":{"kinds":["person"],"roles":["applicant"]},
+            "subjects":[{"id":"applicant","kind":"person","role":"applicant"}],"items":items
+        }})).await.expect("load cycle form");
+    }
+    let operation = id(&store.open(json!({})).await.expect("open untyped"));
+    store.call(clerk(), "operation.record", json!({"operation":operation,"items":[{"kind":"binding","key":"bind","slot":"applicant","role":"applicant","identity":person("a")}]})).await.expect("bind");
+    let reply = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation":operation,"forms":["cycle-a"],"as_of":AS_OF}),
+        )
+        .await
+        .expect("cycle frontier");
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{reply}");
+    let a = items
+        .iter()
+        .find(|item| item["line"]["form"] == "cycle-a")
+        .unwrap();
+    let b = items
+        .iter()
+        .find(|item| item["line"]["form"] == "cycle-b")
+        .unwrap();
+    assert_eq!(a["depth"], 0, "{reply}");
+    assert_eq!(b["depth"], 1, "{reply}");
+    assert!(
+        reply["graph"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["source"] == b["id"] && edge["target"] == a["id"]),
+        "{reply}"
+    );
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["paths"].as_array().unwrap().len())
+            .sum::<usize>(),
+        reply["graph"].as_array().unwrap().len(),
+        "{reply}"
+    );
 }

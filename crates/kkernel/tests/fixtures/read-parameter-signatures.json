@@ -546,6 +546,7 @@
   "operation.frontier": [
     ["as_of", "string", false],
     ["basis", "string", false],
+    ["forms", "array", false],
     ["group_by", "string", false],
     ["operation", "string", true]
   ],

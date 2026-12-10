@@ -21,6 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **An untyped operation frontier returns a dependency graph.** `operation.frontier` now reads
+  an operation opened without a type, using its document records and any forms named in the call.
+  It follows missing document requirements through their types' current form revisions; at every
+  depth, named document forms are selected and an unnamed document or no document selects all
+  current forms of the type. The reply includes a top-level `graph` of at most 10,000 edges and
+  each item has an `id`, `depth` and `paths` containing its incoming edge IDs. Edge IDs are stable
+  only within one reply. One-of document members are grouped by Forms' normalized group name.
+  The read refuses `untyped_frontier_too_large` when a work limit is exceeded and
+  `untyped_frontier_field_unresolved` when it cannot safely resolve a field. `operation.check` on
+  an untyped operation reports `field_not_loaded` findings for field reads that find no node and
+  returns `type_checks: "not_assessed"` (#7236). On an untyped operation, a fact field given as an
+  id that no forms node has now reads as a field the forms pack does not hold, as an absent name
+  already did: the check reports it as `field_not_loaded` where it returned an error before. Trace
+  and the typed reads still refuse such an id.
 - **Namespace moves refuse pinned pack data.** A move now refuses before writing when the
   source namespace holds operation or charter rows, naming the pack, table and row count.
   Earlier builds could leave those rows behind. Move a namespace only after resolving its

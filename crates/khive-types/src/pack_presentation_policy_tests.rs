@@ -24,6 +24,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("exec.runs", &["runs"]),
     ("exec.tree_diff", &["changed"]),
     ("exec.tree_get", &["entries"]),
+    ("forms.check", &["findings", "learned_rules", "requiring"]),
     ("forms.export", &["edges", "log", "nodes"]),
     (
         "forms.lint",
@@ -70,9 +71,15 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("knowledge.topic", &["results"]),
     ("memory.recall", &["results"]),
     ("moodboard.search", &["hits"]),
+    ("operation.check", &["findings"]),
     ("operation.conform", &["counts", "departures"]),
     ("operation.contract", &["parts"]),
-    ("operation.frontier", &["groups", "items"]),
+    ("operation.export_records", &["operations"]),
+    (
+        "operation.frontier",
+        &["form_revisions", "graph", "groups", "items", "steps"],
+    ),
+    ("operation.get", &["goals"]),
     ("operation.list", &["headers"]),
     (
         "operation.propose",
@@ -105,7 +112,7 @@ fn handler(name: &'static str) -> HandlerDef {
 
 #[test]
 fn paired_collection_census_has_exact_root_declarations() {
-    assert_eq!(COLLECTIONS.len(), 55);
+    assert_eq!(COLLECTIONS.len(), 59);
     assert!(COLLECTIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     for &(name, fields) in COLLECTIONS {
         assert_eq!(
