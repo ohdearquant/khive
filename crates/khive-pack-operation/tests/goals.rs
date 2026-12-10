@@ -344,9 +344,10 @@ async fn a_typed_operation_reads_past_its_goals() {
             )
             .await
             .expect("the frontier reads past a goal");
-        assert!(
-            frontier.get("issuer_unmapped").is_none(),
-            "typed frontier must retain its existing reply shape: {frontier}"
+        assert_eq!(
+            frontier.get("issuer_unmapped"),
+            Some(&json!([])),
+            "typed frontier exposes the empty A36 member: {frontier}"
         );
         let applied = frontier["records_applied"].take();
         frontier["operation_id"].take();

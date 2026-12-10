@@ -1184,6 +1184,7 @@ async fn a_certificate_meets_the_line_once_its_issuer_is_bound_to_the_slot() {
     let frontier = store.frontier(&operation).await;
     let listed = missing(&frontier);
     assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(frontier["issuer_unmapped"], json!([]), "{frontier}");
     assert_eq!(
         listed[0]["supplier"],
         json!({"slot": "municipality"}),
@@ -1204,6 +1205,7 @@ async fn a_certificate_meets_the_line_once_its_issuer_is_bound_to_the_slot() {
         .await;
     let frontier = store.frontier(&operation).await;
     assert!(missing(&frontier).is_empty(), "{frontier}");
+    assert_eq!(frontier["issuer_unmapped"], json!([]), "{frontier}");
 }
 
 /// A repeating issuer slot: a certificate naming any identity bound to it meets the line.
@@ -1272,11 +1274,27 @@ async fn without_an_issuer_slot_any_record_of_the_type_meets_the_line() {
         .define(json!({"operation_types": [permit_type()]}))
         .await;
     let operation = store.permit().await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+    let absent = store.frontier(&operation).await;
+    assert_eq!(missing(&absent).len(), 2, "{absent}");
+    let unmapped = absent["issuer_unmapped"]
+        .as_array()
+        .expect("issuer_unmapped");
+    assert_eq!(unmapped.len(), 1, "{absent}");
+    assert_eq!(unmapped[0]["issuer_class"], "surveyor", "{absent}");
+    assert_eq!(unmapped[0]["document_type"], SURVEY, "{absent}");
+    assert_eq!(unmapped[0]["form"], "BP-1", "{absent}");
+    assert_eq!(unmapped[0]["revision"], "2030-01", "{absent}");
+    assert!(
+        unmapped[0]["line"]
+            .as_str()
+            .is_some_and(|line| !line.is_empty()),
+        "{absent}"
+    );
     store
         .record(
             &operation,
             json!([
-                act("fill-1", FILL),
                 issued("plan-1", "site-plan", Some(applicant())),
                 issued("survey-1", SURVEY, None)
             ]),
@@ -1284,6 +1302,66 @@ async fn without_an_issuer_slot_any_record_of_the_type_meets_the_line() {
         .await;
     let frontier = store.frontier(&operation).await;
     assert!(missing(&frontier).is_empty(), "{frontier}");
+    // The site plan has no issuer class, and a met survey is still reported as unchecked.
+    assert_eq!(
+        frontier["issuer_unmapped"], absent["issuer_unmapped"],
+        "{frontier}"
+    );
+}
+
+/// A36.1: each asked, unmapped one_of member is reported even if the group is met.
+#[tokio::test]
+async fn unmapped_issuer_classes_are_reported_per_one_of_member_when_met_or_missing() {
+    let store = either_proof().await;
+    let mut without_issuers = permit_type();
+    without_issuers["id"] = json!("permit-without-issuers");
+    without_issuers["slots"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("issuer_classes");
+    store
+        .define(json!({"operation_types":[without_issuers]}))
+        .await;
+    let operation = store.open("permit-without-issuers", bound()).await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+
+    let missing_group = store.frontier(&operation).await;
+    assert_eq!(missing(&missing_group).len(), 1, "{missing_group}");
+    let entries = missing_group["issuer_unmapped"]
+        .as_array()
+        .expect("issuer_unmapped");
+    assert_eq!(entries.len(), 2, "{missing_group}");
+    // forms.check reads the survey label before the zoning label, irrespective of print order.
+    assert_eq!(entries[0]["document_type"], SURVEY, "{missing_group}");
+    assert_eq!(entries[0]["issuer_class"], "surveyor", "{missing_group}");
+    assert_eq!(entries[1]["document_type"], CERTIFICATE, "{missing_group}");
+    assert_eq!(
+        entries[1]["issuer_class"], "municipality",
+        "{missing_group}"
+    );
+    for entry in entries {
+        assert_eq!(entry["form"], "BP-1", "{missing_group}");
+        assert_eq!(entry["revision"], "2030-01", "{missing_group}");
+        assert_eq!(entry["group"], PROOF, "{missing_group}");
+        assert!(
+            entry["line"].as_str().is_some_and(|line| !line.is_empty()),
+            "{missing_group}"
+        );
+    }
+    assert_ne!(entries[0]["line"], entries[1]["line"], "{missing_group}");
+
+    store
+        .record(
+            &operation,
+            json!([issued("zc-1", CERTIFICATE, Some(applicant()))]),
+        )
+        .await;
+    let met_group = store.frontier(&operation).await;
+    assert!(missing(&met_group).is_empty(), "{met_group}");
+    assert_eq!(
+        met_group["issuer_unmapped"], missing_group["issuer_unmapped"],
+        "{met_group}"
+    );
 }
 
 /// A one_of group is met only by a member that is met: a certificate naming the applicant
@@ -1747,6 +1825,65 @@ async fn a_group_whose_every_member_waits_is_counted_once_and_holds_nothing_back
         "{frontier}"
     );
     assert_eq!(frontier["lines_waiting"]["slot_unbound"], 1, "{frontier}");
+    let unmapped = frontier["issuer_unmapped"]
+        .as_array()
+        .expect("issuer_unmapped");
+    assert!(
+        unmapped.iter().any(|entry| entry["document_type"] == DEED
+            && entry["issuer_class"] == "land-registry"
+            && entry["subject"] == "owner"),
+        "{frontier}"
+    );
+}
+
+/// A36 reports asked optional and unstated lines, but not a rule-disabled line.
+#[tokio::test]
+async fn unmapped_includes_asked_non_owed_lines_and_excludes_rule_disabled_lines() {
+    let store = Store::empty();
+    let mut deed = held_form("TD-1", "6", DEED, "Title deed", Some("land-registry"));
+    deed["terms"] =
+        json!({"kinds":["party"], "roles":["holder", "applicant", "owner", "landlord"]});
+    let mut application = lease_application(true);
+    // The existing condition controls the deed instead of the mapped lease line.
+    application["items"][2]["section"] = json!("Tenancy");
+    application["items"][3]
+        .as_object_mut()
+        .unwrap()
+        .remove("section");
+    for document in [
+        deed,
+        held_form("LE-1", "7", LEASE, "Lease agreement", Some("landlord")),
+        held_form("PH-1", "8", PHOTO, "Site photograph", Some("photographer")),
+        held_form("SP-1", "9", SITE_PLAN, "Site plan", Some("planner")),
+        application,
+        lease_annex(),
+    ] {
+        store
+            .call(author(), "forms.load", json!({"document":document}))
+            .await;
+    }
+    store
+        .define(json!({"operation_types":[lease_type()]}))
+        .await;
+    let operation = store.filled_lease(&[]).await;
+    let frontier = store.frontier(&operation).await;
+    let entries = frontier["issuer_unmapped"]
+        .as_array()
+        .expect("issuer_unmapped");
+    for (document_type, class) in [(PHOTO, "photographer"), (SITE_PLAN, "planner")] {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["document_type"] == document_type
+                    && entry["issuer_class"] == class),
+            "{frontier}"
+        );
+    }
+    assert!(
+        !entries.iter().any(|entry| entry["document_type"] == DEED),
+        "{frontier}"
+    );
+    assert_eq!(frontier["lines_not_asked"]["rule"], 1, "{frontier}");
 }
 
 /// A13.2: a member on an unbound slot is counted on its own beside the item of the member that
