@@ -865,7 +865,7 @@ mod conforming;
 
 #[path = "pack_typing.rs"]
 mod typing;
-use typing::{typed_view, EarlierBindings};
+use typing::{retried_typing, typed_view, EarlierBindings};
 
 impl OperationPack {
     async fn define(
@@ -1461,8 +1461,31 @@ impl OperationPack {
         check_write_namespace(&params, &target, token)?;
         if typing {
             let item = prepared.remove(0);
-            prepared.push(self.resolve_typing(&params, &target, item, token).await?);
+            prepared.push(match &target {
+                // A typed operation takes no typing record but a retry of its own, which is read
+                // from that record and not looked up (A15.9).
+                Target::Typed(loaded) => retried_typing(&params, loaded, item)?,
+                Target::Untyped { .. } => {
+                    self.resolve_typing(&params, &target, item, token).await?
+                }
+            });
         }
+        // An item whose key the operation holds is a retry, which the write replays or refuses
+        // as a different item by its digest. It is not checked again against what the operation
+        // has become since it was written, a type bound by a typing record included (A15.9).
+        let held = self.held_keys(&operation_id, &prepared).await?;
+        let mut retried = Vec::new();
+        let mut order = Vec::new();
+        let mut fresh = Vec::new();
+        for (index, item) in prepared.into_iter().enumerate() {
+            if held.contains(&item.key) {
+                retried.push((index, item));
+            } else {
+                order.push(index);
+                fresh.push(item);
+            }
+        }
+        let mut prepared = fresh;
         for item in &prepared {
             match &target {
                 Target::Typed(loaded) => check_item(&params, loaded, item)?,
@@ -1490,8 +1513,34 @@ impl OperationPack {
         }
         self.check_documents(&params, &target, &prepared, registry, token)
             .await?;
-        self.append(&params, &operation_id, prepared, token, placed_at)
+        let mut items: Vec<(usize, Prepared)> = order.into_iter().zip(prepared).collect();
+        items.extend(retried);
+        items.sort_unstable_by_key(|(index, _)| *index);
+        let items = items.into_iter().map(|(_, item)| item).collect();
+        self.append_to(&params, &target, items, token, placed_at)
             .await
+    }
+
+    /// The keys of `items` the operation already holds.
+    async fn held_keys(
+        &self,
+        operation_id: &str,
+        items: &[Prepared],
+    ) -> Result<HashSet<String>, RuntimeError> {
+        let mut reader = self.runtime.sql().reader().await?;
+        let mut held = HashSet::new();
+        for item in items {
+            let row = reader
+                .query_row(stmt(
+                    include_str!("../sql/record-by-key.sql"),
+                    vec![text(operation_id), text(&item.key)],
+                ))
+                .await?;
+            if row.is_some() {
+                held.insert(item.key.clone());
+            }
+        }
+        Ok(held)
     }
 
     /// Place each act given by act type on the steps of a typed operation (ADR-222 A3.6), reading
@@ -2035,6 +2084,27 @@ impl OperationPack {
     ) -> Result<Value, RuntimeError> {
         let target = self.load_target(operation_id, token).await?;
         check_write_namespace(params, &target, token)?;
+        for item in &items {
+            match &target {
+                Target::Typed(loaded) => check_item(params, loaded, item)?,
+                Target::Untyped { .. } => check_untyped_item(params, item)?,
+            }
+        }
+        self.append_to(params, &target, items, token, placed_at)
+            .await
+    }
+
+    /// Write `items`, checked against `target`, in one unit. An operation read with no type may
+    /// be typed by a typing record before the unit opens: the unit then refuses a fresh item,
+    /// since it was checked as an item of an operation with no type (A15.9).
+    async fn append_to(
+        &self,
+        params: &Params,
+        target: &Target,
+        items: Vec<Prepared>,
+        token: &NamespaceToken,
+        placed_at: Option<i64>,
+    ) -> Result<Value, RuntimeError> {
         let namespace = token.namespace().as_str().to_owned();
         let mut keys = BTreeSet::new();
         for item in &items {
@@ -2044,15 +2114,11 @@ impl OperationPack {
                     format!("key {} appears twice in one request", item.key),
                 )));
             }
-            match &target {
-                Target::Typed(loaded) => check_item(params, loaded, item)?,
-                Target::Untyped { .. } => check_untyped_item(params, item)?,
-            }
         }
         // An operation opened with no type has no declared slots, steps or facts: a slot named
         // by the caller holds any number of identities (ADR-222 A15.3).
         let typed = matches!(target, Target::Typed(_));
-        let (slots, act_slots, required, facts, type_id) = match &target {
+        let (slots, act_slots, required, facts, type_id) = match target {
             Target::Typed(loaded) => (
                 loaded
                     .definition
@@ -2090,7 +2156,7 @@ impl OperationPack {
         let now = now_us();
         // On an operation typed by a typing record, a binding written before it is read on the
         // version's slot that carries its role (A15.9).
-        let retyped = EarlierBindings::of(&target);
+        let retyped = EarlierBindings::of(target);
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 let rows = writer
@@ -2151,6 +2217,7 @@ impl OperationPack {
                     ));
                 }
                 let mut recorded = Vec::with_capacity(items.len());
+                let mut typed_since: Option<bool> = None;
                 for item in &items {
                     let held = writer
                         .query_row(stmt(
@@ -2195,6 +2262,32 @@ impl OperationPack {
                         }
                         recorded.push(replay);
                         continue;
+                    }
+                    // A typing record written since the call read the operation with no type
+                    // types it from that record on; an item checked without the type is not
+                    // written after it. A typing item is refused by its own arm below.
+                    if !typed && !matches!(item.payload, Payload::Typing { .. }) {
+                        let since = match typed_since {
+                            Some(since) => since,
+                            None => {
+                                let held = writer
+                                    .query_all(stmt(
+                                        include_str!("../sql/typing-for-operation.sql"),
+                                        vec![text(&unit_id)],
+                                    ))
+                                    .await?;
+                                *typed_since.insert(!held.is_empty())
+                            }
+                        };
+                        if since {
+                            return Err(refuse(
+                                &unit_verb,
+                                Refusal::new(
+                                    "operation_typed",
+                                    format!("operation {unit_id} was typed by a typing record after this call read it with no type, so nothing was written; make the call again to record against the type"),
+                                ),
+                            ));
+                        }
                     }
                     match &item.payload {
                         Payload::Binding { slot, identity, .. } => {

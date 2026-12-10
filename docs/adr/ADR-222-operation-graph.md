@@ -5058,8 +5058,12 @@ counting as A21.3 and A25 count it there (`type_not_approved`). A version publis
 namespace is refused `instance_in_type_namespace`, as `open` refuses one.
 
 An operation holds at most one typing record. A second, under another key, is refused
-`operation_typed`, as is one on an operation opened with a type; the same key with the same item is
-a replay, as for any item. The write checks, inside its unit, that the operation holds no typing
+`operation_typed`, as is one on an operation opened with a type, before the version it names is
+looked up, so an unpublished or unapproved version is refused the same way. The same key with the
+same item is a replay, as for any item: on an operation already typed it is read from the typing
+record the operation holds and not looked up again, so it replays when a lookup would now find
+another version or two; the same key naming another type, version or namespace is
+`caller_key_conflict`. The write checks, inside its unit, that the operation holds no typing
 record, so of two calls racing to type one operation one writes and the other is refused.
 
 The kind check of the records table has admitted `typing` since 0.25.0, so no table is rebuilt.
@@ -5082,16 +5086,19 @@ against a version:
   `check`.
 - An observation is kept when its word is a status word of the version, without its `about`.
   Any other observation is left out of `frontier` and `check`.
-- An act is placed by A3.6's fit rule on the records read before it. One that fits no step, or
-  whose every fitting step has an activating condition, is left out of `frontier` and `check`, and
-  `conform` lists it as `unplaced_act` (A26.3).
+- An act is placed by A3.6's fit rule on the records written before it, read as this list reads
+  them, in the order they were written, as a write places an act on the records already held. A
+  record written after the typing record is none of them, however early it was observed. One that
+  fits no step, or whose every fitting step has an activating condition, is left out of `frontier`
+  and `check`, and `conform` lists it as `unplaced_act` (A26.3).
 - Facts, documents and goals are read as recorded.
 
 `trace` reads an act before the typing record as an act of an operation opened with no type (its
 `act_type` and role) and an act after it from its steps' step types.
 
 `conform` with no version named reads the bound version, and that version is pinned: the records
-after the typing record keep the steps they were recorded on.
+after the typing record keep the steps they were recorded on. The typing record is not counted
+against the 4096 records `conform` reads at most.
 
 ### A27.3 Writes after it
 
@@ -5100,11 +5107,18 @@ placed by act type, a binding names a slot of the version and gives no role. A b
 before the typing record counts as bound to the slot it is read in, so an act of a step asked of
 that slot is not refused `act_slot_unbound`.
 
+An item whose key the operation already holds is a retry, typing record and earlier records
+included: the write replays it, or refuses it `caller_key_conflict` when it is another item, and
+it is not checked again against the type the operation took since it was written. A call that read
+the operation with no type is refused `operation_typed` in its unit, with nothing written, when a
+typing record was written after its read: its items were checked as an untyped operation's.
+
 ### A27.4 `conform` with a proposal
 
 `type` and `version` given beside `proposal` are invalid input, as `type_namespace` is (A26.1): a
 proposal names its version, and a call that names two versions is refused rather than read against
-one of them.
+one of them. `conform` refused them before this amendment; it records that rule and adds no
+refusal.
 
 ### A27.5 Not covered
 
@@ -5128,6 +5142,16 @@ Tests:
   an act is `typing_not_alone`; a second typing record under another key, and one on an operation
   opened with a type, are `operation_typed`.
 - `conform` with `proposal` and `type`, or `proposal` and `version`, is invalid input.
+- Earlier items retried after the typing record, a role-giving binding and an act by act type,
+  are replayed; another item under one of their keys is `caller_key_conflict`.
+- A write that read the operation with no type, when a typing record lands before its unit opens,
+  is `operation_typed` with nothing written, and `frontier` reads as before it.
+- On a type with a variant selected by `prepare` done, an earlier act of the variant's step is not
+  placed on an act of `prepare` written after the typing record and observed before it.
+- A second typing key naming an unpublished version, or a type nobody publishes, is
+  `operation_typed`; the typing record retried after the office publishes a version of the same
+  name replays, and its key naming another version is `caller_key_conflict`.
+- `conform` reads 4096 records and the typing record; one record more is refused.
 
 ## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
 

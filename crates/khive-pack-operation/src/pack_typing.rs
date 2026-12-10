@@ -3,7 +3,11 @@
 //! them on the bound version, computed and not written, as a variant is (A5.2).
 
 use super::proposing::read_names;
-use super::{place_act, Applied, Loaded, OperationType, Payload, Placement, Target};
+use super::record_items::{prepare, Prepared};
+use super::{
+    place_act, Applied, Loaded, OperationType, Params, Payload, Placement, Refusal, RuntimeError,
+    Target,
+};
 
 /// The records a frontier or a check reads on an operation typed by a typing record: the typing
 /// record left out, and each record before it read against the bound version. A binding takes the
@@ -11,57 +15,130 @@ use super::{place_act, Applied, Loaded, OperationType, Payload, Placement, Targe
 /// An observation is kept when its word is a status word of the version, without the records it
 /// sent back. An act is placed by A3.6's fit rule on the records read before it, and is left out
 /// when it fits no step or only steps an activate rule conditions: it is history, and `conform`
-/// lists it. Facts, documents and goals are kept as recorded. An operation opened with a type
-/// reads its records as they are.
+/// lists it. The records read before an act are those written before it, in the order they were
+/// written, as a write places an act on the records already held: a record written after the
+/// typing record is none of them, however early it was observed. Facts, documents and goals are
+/// kept as recorded. An operation opened with a type reads its records as they are.
 pub(super) fn typed_view(loaded: &Loaded, records: Vec<Applied>) -> Result<Vec<Applied>, String> {
     let Some(typed_by) = &loaded.typed_by else {
         return Ok(records);
     };
     let from = typed_by.sequence;
     let records = earlier_named(loaded, &loaded.definition, from, without_typing(records));
-    let mut view: Vec<Applied> = Vec::with_capacity(records.len());
-    for mut record in records {
-        if record.sequence > from {
-            view.push(record);
+    let mut slots: Vec<Option<Applied>> = records.into_iter().map(Some).collect();
+    let mut earlier: Vec<(i64, usize)> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            let sequence = record.as_ref()?.sequence;
+            (sequence <= from).then_some((sequence, index))
+        })
+        .collect();
+    earlier.sort_unstable();
+    // Each earlier record read is kept with its place in the read; the records after the typing
+    // record keep theirs.
+    let mut written: Vec<Applied> = Vec::with_capacity(earlier.len());
+    let mut places = Vec::with_capacity(earlier.len());
+    for (_, index) in earlier {
+        let Some(mut record) = slots[index].take() else {
             continue;
+        };
+        if read_earlier(loaded, &written, &mut record)? {
+            places.push(index);
+            written.push(record);
         }
-        match &mut record.payload {
-            Payload::Binding { role: Some(_), .. } => continue,
-            Payload::Observation { word, about, .. } => {
-                if !loaded
-                    .definition
-                    .status_words
-                    .iter()
-                    .any(|held| held == word)
-                {
-                    continue;
-                }
-                *about = None;
-            }
-            Payload::Act {
-                placed,
-                steps,
-                document,
-                document_type,
-                ..
-            } => {
-                let Some(placed) = placed.as_ref() else {
-                    continue;
-                };
-                match place_act(&loaded.definition, &loaded.step_types, &view, placed)? {
-                    Placement::On(on) => {
-                        *steps = on;
-                        *document = None;
-                        *document_type = None;
-                    }
-                    Placement::Ambiguous(_) | Placement::Unplaced => continue,
-                }
-            }
-            _ => {}
-        }
-        view.push(record);
     }
-    Ok(view)
+    for (index, record) in places.into_iter().zip(written) {
+        slots[index] = Some(record);
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+/// One record written before the typing record, read against the bound version on `written`, the
+/// earlier records already read in the order they were written. False when it is left out.
+fn read_earlier(
+    loaded: &Loaded,
+    written: &[Applied],
+    record: &mut Applied,
+) -> Result<bool, String> {
+    match &mut record.payload {
+        Payload::Binding { role: Some(_), .. } => return Ok(false),
+        Payload::Observation { word, about, .. } => {
+            if !loaded
+                .definition
+                .status_words
+                .iter()
+                .any(|held| held == word)
+            {
+                return Ok(false);
+            }
+            *about = None;
+        }
+        Payload::Act {
+            placed,
+            steps,
+            document,
+            document_type,
+            ..
+        } => {
+            let Some(placed) = placed.as_ref() else {
+                return Ok(false);
+            };
+            match place_act(&loaded.definition, &loaded.step_types, written, placed)? {
+                Placement::On(on) => {
+                    *steps = on;
+                    *document = None;
+                    *document_type = None;
+                }
+                Placement::Ambiguous(_) | Placement::Unplaced => return Ok(false),
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// A typing item given to an operation that is typed already (A15.9). The retry of the typing
+/// record the operation holds is read from that record and not looked up again, so the write
+/// replays it whatever a lookup of the version would answer now; a retry naming another type,
+/// version or namespace is another item under that key. Any other typing item is returned as
+/// given, and `check_item` refuses it as operation_typed before anything is looked up.
+pub(super) fn retried_typing(
+    params: &Params,
+    loaded: &Loaded,
+    item: Prepared,
+) -> Result<Prepared, RuntimeError> {
+    let Some(typed_by) = &loaded.typed_by else {
+        return Ok(item);
+    };
+    let Payload::Typing {
+        namespace,
+        type_id,
+        version,
+        ..
+    } = &item.payload
+    else {
+        return Ok(item);
+    };
+    if typed_by.key != item.key {
+        return Ok(item);
+    }
+    if *type_id != loaded.definition.id
+        || *version != loaded.definition.version
+        || (!namespace.is_empty() && *namespace != loaded.type_namespace)
+    {
+        return Err(params.refused(Refusal::new(
+            "caller_key_conflict",
+            format!("key {} already records a different item", item.key),
+        )));
+    }
+    let payload = Payload::Typing {
+        namespace: loaded.type_namespace.clone(),
+        type_id: type_id.clone(),
+        version: *version,
+        digest: loaded.type_digest.clone(),
+    };
+    prepare(params, payload, item.key, item.observed_at_us, item.change)
 }
 
 /// The records `conform` reads against `version`. On an operation typed by a typing record, the

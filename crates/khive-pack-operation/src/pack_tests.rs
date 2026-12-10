@@ -13,7 +13,7 @@ use khive_pack_forms as _;
 use khive_pack_kg as _;
 
 use super::forms_reads::field_lines;
-use super::{document_type_node, parse_item, OperationPack, Params};
+use super::{document_type_node, parse_item, OperationPack, Params, Target};
 
 const TYPES: &str = "permit-types";
 const CERTIFICATE: &str = "zoning-certificate";
@@ -352,6 +352,119 @@ async fn an_act_placed_before_a_record_landed_is_refused_and_written_once_placed
     );
     let read = frontier().await.expect("frontier");
     assert_eq!(read["records_applied"], 3, "{read}");
+}
+
+/// A write that read the operation with no type, when a typing record lands before its unit
+/// opens (ADR-222 A15.9): the unit refuses the write by name with nothing written, and the
+/// frontier reads the typed operation as it was.
+#[tokio::test]
+async fn a_write_that_read_no_type_is_refused_once_a_typing_record_lands() {
+    let store = Store::new().await;
+    let who = |namespace: &str, actor: &str| RequestIdentity {
+        namespace: namespace.to_owned(),
+        actor_id: Some(actor.to_owned()),
+        visible_namespaces: vec![TYPES.to_owned()],
+        ..Default::default()
+    };
+    let call = |identity: RequestIdentity, verb: &'static str, params: Value| {
+        let registry = &store.registry;
+        async move {
+            registry
+                .dispatch_with_identity(verb, params, Some(identity))
+                .await
+                .unwrap_or_else(|error| panic!("{verb}: {error}"))
+        }
+    };
+    let (author, clerk, auditor) = (
+        who(TYPES, "type-author"),
+        who("local", "clerk"),
+        who("local", "auditor-1"),
+    );
+    call(
+        clerk.clone(),
+        "forms.load",
+        json!({"document": {
+            "form_id": "TERMS", "revision": "r1", "title": "Terms",
+            "source": {"url": "https://forms.example/terms.pdf", "sha256": "2".repeat(64)},
+            "terms": {"kinds": ["party"], "roles": ["holder"]}, "fields": [], "items": []}}),
+    )
+    .await;
+    call(
+        author,
+        "operation.define",
+        json!({"namespace": TYPES, "document": {"operation_types": [{
+            "id": "permit", "version": 1,
+            "slots": [{"name": "office", "kind": "party", "role": "holder"}],
+            "steps": [{"name": "issue", "by": "office", "outcome": true}],
+            "approvers": {"slot:office": ["auditor"], "outcome": ["auditor"]}
+        }]}}),
+    )
+    .await;
+    call(
+        clerk.clone(),
+        "operation.define",
+        json!({"document": {"approver_list": {"version": 1,
+            "approvers": [{"actor": "auditor-1", "roles": ["auditor"]}]}}}),
+    )
+    .await;
+    let contract = call(
+        auditor.clone(),
+        "operation.contract",
+        json!({"type": "permit", "version": 1, "type_namespace": TYPES}),
+    )
+    .await;
+    for part in contract["parts"].as_array().expect("parts") {
+        call(
+            auditor.clone(),
+            "operation.approve",
+            json!({"type": "permit", "version": 1, "type_namespace": TYPES,
+                "part": part["part"], "part_digest": part["digest"], "role": "auditor"}),
+        )
+        .await;
+    }
+    let opened = call(clerk.clone(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"]
+        .as_str()
+        .expect("operation id")
+        .to_owned();
+
+    let pack = OperationPack::new(store.runtime.clone());
+    let token = store
+        .runtime
+        .authorize(Namespace::parse("local").expect("namespace"))
+        .expect("token for the operation's namespace");
+    // A reads the operation with no type and checks its binding against that read.
+    let read = pack
+        .load_target(&operation, &token)
+        .await
+        .expect("the operation");
+    assert!(matches!(read, Target::Untyped { .. }));
+    let params = Params::new("operation.record", json!({"operation": operation})).expect("params");
+    let binding = json!({"kind": "binding", "key": "bind-a", "slot": "me",
+        "identity": {"kind": "party", "key": "c1"}, "role": "holder"});
+    let item = parse_item(&params, 0, &binding).expect("the binding parses");
+    // The typing record lands before A's unit opens.
+    call(
+        clerk.clone(),
+        "operation.record",
+        json!({"operation": operation, "items": [{"kind": "typing", "key": "type-it",
+            "type": "permit", "version": 1, "type_namespace": TYPES}]}),
+    )
+    .await;
+    let frontier = || {
+        call(
+            clerk.clone(),
+            "operation.frontier",
+            json!({"operation": operation, "as_of": "2100-01-01T00:00:00.000000Z"}),
+        )
+    };
+    let before = frontier().await;
+    let refused = pack
+        .append_to(&params, &read, vec![item], &token, None)
+        .await
+        .expect_err("the binding was checked on the operation with no type");
+    assert!(refused.to_string().contains("operation_typed"), "{refused}");
+    assert_eq!(frontier().await, before);
 }
 
 #[tokio::test]

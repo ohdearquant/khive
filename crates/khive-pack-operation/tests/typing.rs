@@ -149,21 +149,26 @@ impl Store {
                 "approvers": [{"actor": AUDITOR, "roles": ["auditor"]}]}}}),
         )
         .await;
-        if !approved {
-            return;
+        if approved {
+            self.approve("review").await;
         }
+    }
+
+    /// Each part of version 1 of `type_id`, published in the types namespace, approved in the
+    /// office.
+    async fn approve(&self, type_id: &str) {
         let contract = self
             .call(
                 auditor(),
                 "operation.contract",
-                json!({"type": "review", "version": 1, "type_namespace": TYPES}),
+                json!({"type": type_id, "version": 1, "type_namespace": TYPES}),
             )
             .await;
         for part in contract["parts"].as_array().expect("parts") {
             self.call(
                 auditor(),
                 "operation.approve",
-                json!({"type": "review", "version": 1, "type_namespace": TYPES,
+                json!({"type": type_id, "version": 1, "type_namespace": TYPES,
                     "part": part["part"], "part_digest": part["digest"], "role": "auditor"}),
             )
             .await;
@@ -206,6 +211,17 @@ fn review() -> Value {
         "slots": [{"name": "office", "kind": "person", "role": "clerk"}],
         "steps": [{"name": "prepare", "by": "office"},
             {"name": "issue", "by": "office", "after": ["prepare"], "outcome": true}],
+        "approvers": {"slot:office": ["auditor"], "outcome": ["auditor"]}})
+}
+
+/// review with a variant: `local` is asked once `prepare` is done.
+fn routed() -> Value {
+    json!({"id": "routed", "version": 1,
+        "slots": [{"name": "office", "kind": "person", "role": "clerk"}],
+        "steps": [{"name": "prepare", "by": "office"}, {"name": "local", "by": "office"},
+            {"name": "issue", "by": "office", "after": ["prepare"], "outcome": true}],
+        "variants": [{"name": "town", "when": [{"step": {"name": "prepare", "done": true}}],
+            "steps": ["local"]}],
         "approvers": {"slot:office": ["auditor"], "outcome": ["auditor"]}})
 }
 
@@ -388,4 +404,174 @@ async fn a_typing_record_is_refused_unless_it_binds_once_alone_to_an_approved_ve
         )
         .await;
     assert!(typed.contains("operation_typed"), "{typed}");
+}
+
+// A retry of items written before the typing record replays them: a held key is read by its
+// digest, not checked again against the type the operation took since. Another item under a held
+// key is still refused.
+#[tokio::test]
+async fn an_earlier_item_retried_after_the_typing_record_is_replayed() {
+    let store = Store::new().await;
+    store.published(true).await;
+    let operation = store.untyped(&[act("act-prepare", "prepare", D1)]).await;
+    store
+        .record(&operation, json!([typing("type-it")]))
+        .await
+        .expect("typing recorded");
+    let binding = json!({"kind": "binding", "key": "bind-me", "slot": "me",
+        "identity": {"kind": "person", "key": "c1"}, "role": "clerk", "observed_at": D0});
+    let again = store
+        .record(
+            &operation,
+            json!([binding, act("act-prepare", "prepare", D1)]),
+        )
+        .await
+        .expect("the earlier items replayed");
+    assert_eq!(again["recorded"][0]["replayed"], true, "{again}");
+    assert_eq!(again["recorded"][1]["replayed"], true, "{again}");
+    let other = store
+        .record(&operation, json!([act("act-prepare", "prepare", D3)]))
+        .await
+        .expect_err("another item under a held key");
+    assert!(other.contains("caller_key_conflict"), "{other}");
+}
+
+// An act written before the typing record is placed on the records written before it, in the
+// order they were written. A record written after the typing record is no part of that fit,
+// however early it was observed.
+#[tokio::test]
+async fn an_earlier_act_is_placed_on_the_records_written_before_it() {
+    let store = Store::new().await;
+    store.published(true).await;
+    store
+        .call(
+            author(),
+            "operation.define",
+            json!({"document": {"operation_types": [routed()]}}),
+        )
+        .await;
+    store.approve("routed").await;
+    let operation = store.untyped(&[act("act-local", "local", D2)]).await;
+    store
+        .record(
+            &operation,
+            json!([{"kind": "typing", "key": "type-it", "type": "routed", "version": 1,
+                "type_namespace": TYPES, "observed_at": D2}]),
+        )
+        .await
+        .expect("typing recorded");
+    store
+        .record(
+            &operation,
+            json!([{"kind": "act", "key": "act-prepare", "step": "prepare", "observed_at": D0}]),
+        )
+        .await
+        .expect("an act observed before the earlier act");
+    let frontier = store.read("operation.frontier", &operation).await;
+    assert_eq!(step_status(&frontier, "prepare"), "done", "{frontier}");
+    assert_ne!(step_status(&frontier, "local"), "done", "{frontier}");
+}
+
+// On a typed operation a typing item under another key is refused as operation_typed before the
+// version it names is looked up, whether that version is unpublished or no type of the name is.
+#[tokio::test]
+async fn a_second_typing_key_is_refused_as_typed_before_any_lookup() {
+    let store = Store::new().await;
+    store.published(true).await;
+    let operation = store.untyped(&[]).await;
+    store
+        .record(&operation, json!([typing("type-it")]))
+        .await
+        .expect("typing recorded");
+    for (type_id, version) in [("review", 2), ("absent", 1)] {
+        let refused = store
+            .record(
+                &operation,
+                json!([{"kind": "typing", "key": "type-again", "type": type_id,
+                    "version": version, "type_namespace": TYPES, "observed_at": D2}]),
+            )
+            .await
+            .expect_err("a second typing key");
+        assert!(refused.contains("operation_typed"), "{type_id}: {refused}");
+    }
+}
+
+// A retry of the typing record is read from the record the operation holds, so it replays after
+// a lookup of the version it names would answer otherwise: here the office publishes a type of
+// the same name and version, and a lookup with no type namespace then finds two.
+#[tokio::test]
+async fn a_typing_record_retried_after_the_lookup_changes_is_replayed() {
+    let store = Store::new().await;
+    store.published(true).await;
+    let operation = store.untyped(&[]).await;
+    let unnamed = json!({"kind": "typing", "key": "type-it", "type": "review", "version": 1,
+        "observed_at": D2});
+    store
+        .record(&operation, json!([unnamed.clone()]))
+        .await
+        .expect("typing found by lookup");
+    store
+        .call(
+            clerk(),
+            "operation.define",
+            json!({"document": {"operation_types": [review()]}}),
+        )
+        .await;
+    let again = store
+        .record(&operation, json!([unnamed]))
+        .await
+        .expect("the typing record replayed");
+    assert_eq!(again["recorded"][0]["replayed"], true, "{again}");
+    let header = store
+        .call(clerk(), "operation.get", json!({"id": operation}))
+        .await;
+    assert_eq!(header["type"]["namespace"], TYPES, "{header}");
+    let other = store
+        .record(
+            &operation,
+            json!([{"kind": "typing", "key": "type-it", "type": "review", "version": 2,
+                "observed_at": D2}]),
+        )
+        .await
+        .expect_err("another version under the typing key");
+    assert!(other.contains("caller_key_conflict"), "{other}");
+}
+
+// conform reads at most 4096 records of an operation; the typing record is no record of its
+// history and is not counted.
+#[tokio::test]
+async fn the_typing_record_is_not_counted_in_the_conform_limit() {
+    let store = Store::new().await;
+    store.published(true).await;
+    // The binding untyped writes and 4095 facts: 4096 records.
+    let operation = store.untyped(&[]).await;
+    let facts: Vec<Value> = (0..4095)
+        .map(|index| {
+            json!({"kind": "fact", "key": format!("fact-{index}"), "field": "note",
+                "value": index.to_string(), "observed_at": D1})
+        })
+        .collect();
+    for batch in facts.chunks(1000) {
+        store
+            .record(&operation, json!(batch))
+            .await
+            .expect("facts recorded");
+    }
+    store
+        .record(&operation, json!([typing("type-it")]))
+        .await
+        .expect("typing recorded");
+    let conform = store.read("operation.conform", &operation).await;
+    assert_eq!(conform["pinned"], true, "{conform}");
+    store
+        .record(
+            &operation,
+            json!([{"kind": "act", "key": "over", "step": "issue", "observed_at": D3}]),
+        )
+        .await
+        .expect("one more act");
+    let over = store
+        .refused("operation.conform", json!({"operation": operation}))
+        .await;
+    assert!(over.contains("record limit"), "{over}");
 }

@@ -6,8 +6,8 @@ use super::{
     check_document_types, check_places, check_terms, check_value_types, col_bytes, col_i64,
     col_opt_text, col_text, compile_document, digest, named_fields, read_fields, step_type_refs,
     stmt, text, write_canonical_field_names, Applied, Available, BTreeMap, Document, HashMap,
-    NamespaceToken, OperationPack, OperationType, Params, Payload, RuntimeError, SqlValue,
-    StepType, Value, VerbRegistry,
+    NamespaceToken, OperationPack, OperationType, Params, RuntimeError, SqlValue, StepType, Value,
+    VerbRegistry,
 };
 
 /// The one operation type of a compiled candidate, with the step type of each of its steps read
@@ -106,6 +106,8 @@ impl OperationPack {
 
     /// Bounded observed-cut reader for this staged measure only. Ordinary frontier/check reads
     /// keep their existing loader and limits. The extra row detects overflow without truncation.
+    /// A typing record binds the history to a type and is no record of the history (A15.9): the
+    /// read leaves it out, so it is not counted against the limit.
     pub(super) async fn measure_records(
         &self,
         operation_id: &str,
@@ -129,8 +131,7 @@ impl OperationPack {
                 params.invalid("conformance record limit exceeded: at most 4096 applying records")
             );
         }
-        let records = rows
-            .iter()
+        rows.iter()
             .map(|row| {
                 let payload =
                     serde_json::from_slice(&col_bytes(row, "payload_bytes")?).map_err(|error| {
@@ -146,12 +147,7 @@ impl OperationPack {
                     payload,
                 })
             })
-            .collect::<Result<Vec<Applied>, RuntimeError>>()?;
-        // A typing record binds the history to a type and is no record of the history (A15.9).
-        Ok(records
-            .into_iter()
-            .filter(|record| !matches!(record.payload, Payload::Typing { .. }))
-            .collect())
+            .collect::<Result<Vec<Applied>, RuntimeError>>()
     }
 
     /// The exact pre-publication checks shared with `define`. All external operations here are
