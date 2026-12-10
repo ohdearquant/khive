@@ -720,7 +720,7 @@ shared store must support the new types before they are loaded.
 
 ## Amendment 9 (2026-12-10): complete exact lookup of fields by name
 
-**Status**: Accepted 2026-12-10. Refs #7632. It does not change the status of the base ADR or
+**Status**: Accepted 2026-12-10 (#7646). Refs #7632. It does not change the status of the base ADR or
 earlier amendments.
 
 `forms.resolve` mixes field hits with labels and other kinds, returns at most 100 hits with no way
