@@ -208,7 +208,8 @@ list.
 changes nothing for any other verb. Points 2 and 3 and arm (iv) amended, accepted 2026-12-10 (#7653): a
 read set chosen for a request is named by a verified host and seen by the gate, as the
 qualification on a read set chosen per request by a verified host has it (points 7 and 8); no gate
-chooses a read set.
+chooses a read set. The declared list extended to the reads that load an operation with the type
+it pins, proposed 2026-12-10.
 
 **Context.** Under Rule 3, a call that names `namespace=X` reads and writes exactly `[X]`. A verb
 that writes one namespace and must read records published in another cannot be called that way.
@@ -275,7 +276,23 @@ A15.7), which writes an approval row in the named namespace and reads a type pub
 namespace of the default read set, and `operation.contract` (ADR-222 A25.5), which writes nothing
 and lists the named namespace's approvals of a type it reads in the default read set, and `operation.conform` (ADR-222 A26.1), which writes
 nothing and reads an operation of the named namespace against a type or proposal of the default
-read set. Declaring any other verb is a change that names that verb in its own pull request, with the
+read set.
+
+The reads that load an operation together with the type it pins are declared as well:
+`operation.frontier`, `operation.check`, `operation.bind`, `operation.trace`, `operation.traces`,
+`operation.list` (with `trace` named it loads each operation it lists) and `operation.resolve`
+(with `operation` named it loads that operation; with `type` named it finds the type in the read
+set as `operation.open` does). For these seven the declaration is about the type alone (ADR-222
+section 10): the type an operation pins and its step types are read in the read set of point 2,
+and the named namespace keeps its job of bounding which operations the call finds or lists. An
+operation held in another namespace of the read set is not found when a namespace is named, as
+when the verb was undeclared, and nothing is written. `operation.bind` writes its binding only into
+an operation of the named namespace. A typed operation whose type namespace is outside the read set
+is refused, and the refusal names no record of that namespace. The bound on operations is for these
+seven: `operation.propose` keeps reading the operations of a goal across the default read set
+(ADR-222 A15.6).
+
+Declaring any other verb is a change that names that verb in its own pull request, with the
 arms below run for it.
 
 Arms:
@@ -307,7 +324,9 @@ Arms:
 - (x) A type published under the same id in two namespaces of the read set is refused as
   ambiguous, and the refusal names both.
 
-This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`.
+This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`,
+and, for the type alone, the one it stated for `operation.frontier`, `operation.check` and
+`operation.bind`.
 `operation.propose` writes the type namespace and reads operation namespaces under this declaration;
 `operation.replay`, which needs the same, takes it when it lands, in its own pull request.
 
@@ -319,7 +338,11 @@ This also lifts the limit ADR-222 section 10 states for `operation.open` and `op
 
 **Consequences.** No behaviour change for an undeclared verb that a caller calls. A declared verb
 called with a namespace named starts finding records it refused before, and so do the verbs it
-dispatches inside that call.
+dispatches inside that call. For the seven reads that load an operation with its type, what changes
+is the type alone: an operation of the named namespace whose type is published in another
+namespace of the read set is read with its type, and a caller whose read set omits the type
+namespace is refused on reads of a typed operation, where before the type was read whatever the
+read set held.
 
 **Refs.** #7238, #7239.
 

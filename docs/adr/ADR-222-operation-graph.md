@@ -333,7 +333,9 @@ Decided as the lean.
 Operation records go only to the caller's write namespace, and `open` and `record` refuse when that
 namespace is the one holding the pinned definition. Instance rows live in pack tables, which no kg
 verb reads, so a token that sees only the type namespace receives no instance row from any kg verb;
-every `operation.*` read filters by the token's visible namespaces. Nothing from an instance flows
+every `operation.*` read filters by the token's visible namespaces. The filter covers the type an
+operation pins and its step types as it covers instance rows: a type is read only when its
+namespace is in the call's read set. Nothing from an instance flows
 into the type graph except the scoreboard row below.
 
 `operation.replay` runs with a token whose write namespace is the type namespace and whose visible
@@ -361,9 +363,14 @@ reads the caller's default read set beside it. So the pack publishes types with 
 named, and opens and records operations by a caller whose read set includes the type namespace,
 with no namespace named or with the operation's own namespace named. A `record` that names one
 namespace for an operation found in another namespace of the read set is refused as
-`operation_not_in_write_namespace`, and nothing is written. `frontier`, `check` and `bind` are not
-declared: a caller that names the type namespace reads no operation through them, and they refuse
-the operation as not found, which is how #6892 section 4.9 row 13 is tested. The replaying token
+`operation_not_in_write_namespace`, and nothing is written. `frontier`, `check`, `bind`, `trace`,
+`traces`, `list` and `resolve` are declared for the type alone: the type an operation pins and its
+step types are read in the call's read set, the default read set for a caller with no host-named
+set and the host-named set for a scoped one, and the gate request carries that set and says the
+verb is declared. The namespace a call names still bounds which operations these seven find or
+list: an operation held in another namespace of the read set is refused as not found, and nothing
+is written. So a caller that names the type namespace reads no operation through them, which is
+how #6892 section 4.9 row 13 is tested. The replaying token
 above, which writes the type namespace and reads operation namespaces, is the same shape, so
 `operation.replay` is declared under ADR-007 in its own pull request.
 
