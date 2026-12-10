@@ -5,6 +5,52 @@ use std::os::unix::fs::symlink;
 use super::*;
 
 #[tokio::test]
+async fn copied_database_is_owner_only_under_a_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if crate::test_process::run_in_child(|command| {
+        let executable = std::env::current_exe().unwrap();
+        assert!(executable.is_absolute());
+        *command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("umask 000 && exec \"$@\"")
+            .arg("copy-private-mode")
+            .arg(executable);
+    }) {
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let control = fixture.output("permissive-control");
+    std::fs::File::create(&control).unwrap();
+    assert_eq!(
+        std::fs::metadata(control).unwrap().permissions().mode() & 0o777,
+        0o666,
+        "the isolated child must actually inherit a permissive umask"
+    );
+    let output = fixture.output("private-copy.db");
+    let hooks = Hooks {
+        after_create: Some(Arc::new(|path| {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "the held destination must be private before SQLite writes"
+            );
+        })),
+        ..Default::default()
+    };
+    let result = fixture.copy(output.clone(), hooks).await.unwrap();
+    assert_eq!(result.destination, output.canonicalize().unwrap());
+    assert_eq!(
+        std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_valid_copy(&output);
+    fixture.no_holder();
+}
+
+#[tokio::test]
 async fn symlinked_parent_cannot_name_any_source_sidecar() {
     let fixture = Fixture::new();
     let alias = fixture.output("parent-alias");
