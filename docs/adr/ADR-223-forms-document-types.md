@@ -977,9 +977,14 @@ is the newest overall. Comparing `load_order` across namespaces would compare tw
 
 ### A11.4 Revisions stored before this amendment
 
-A migration gives `load_order` to every stored form revision that has none, per namespace and form
-ID, numbering the revisions 1, 2 and on in the order of A15.11's rule (creation time, then revision
-string, a missing revision string first). The current revision of every form is the same after the
+A migration, run once when a store first opens with this amendment's code, gives `load_order` to
+every stored form revision, per namespace and form ID, numbering the revisions 1, 2 and on in the
+order of A15.11's rule (creation time, then revision string, a missing revision string first). It
+replaces any `load_order` a revision already carries. Before this amendment no build reads the
+property, and the only way a revision can carry one is a replay by such a build of a document that
+holds it (A11.6), which stored it unread while that build read the current revision by creation
+time. Keeping such a value could change the current revision, and could repeat a number the
+migration gives a revision without one. The current revision of every form is the same after the
 migration as before it. The migration writes no other property and no other node.
 
 ### A11.5 Export and replay
@@ -1037,6 +1042,12 @@ it on export.
 - After the migration, a store whose revisions were loaded before it reads the same current revision
   for every form, including revisions that share a creation time and a revision with no revision
   string.
+- A store where a build without this code replayed revisions `1`, `2` and `3` carrying
+  `load_order` 2, 3 and 1: there `3` is current, by creation time or, where the three share one, by
+  revision string. After the migration they carry 1, 2 and 3 in that order and `3` is still current.
+  Control: a migration that keeps the stored values names `2`. With revision `4` then loaded by that
+  build, carrying none, `4` carries 4 after the migration and is current, and no two revisions of
+  the form share a value.
 - Replay refuses, writing nothing: two revisions of a form ID with the same `load_order`; a zero, a
   negative, a fractional or a non-number value; a form ID whose nodes carry it on some revisions and
   not others; `load_order` in a version 1, 2 or 3 document.
