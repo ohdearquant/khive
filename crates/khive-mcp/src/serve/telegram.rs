@@ -250,6 +250,7 @@ async fn record_telegram_heartbeat(
                 ChannelError::Auth(_) | ChannelError::RetryableAuth(_) => "auth",
                 ChannelError::Transport(_)
                 | ChannelError::RateLimited { .. }
+                | ChannelError::DeliveryUnknown(_)
                 | ChannelError::PermanentTransport(_) => "transport",
                 ChannelError::Config(_)
                 | ChannelError::UnauthorizedSender(_)

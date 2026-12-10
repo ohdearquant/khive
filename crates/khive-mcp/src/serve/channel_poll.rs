@@ -623,6 +623,7 @@ pub(super) fn channel_error_class(err: &khive_channel::ChannelError) -> &'static
         }
         khive_channel::ChannelError::Transport(_)
         | khive_channel::ChannelError::RateLimited { .. }
+        | khive_channel::ChannelError::DeliveryUnknown(_)
         | khive_channel::ChannelError::PermanentTransport(_) => "transport",
         khive_channel::ChannelError::Config(_)
         | khive_channel::ChannelError::UnauthorizedSender(_)
@@ -824,6 +825,11 @@ pub(super) async fn record_outbound_send_failure(
     use khive_channel::DeliveryFailureClass;
 
     match error.delivery_failure_class() {
+        DeliveryFailureClass::Unknown => {
+            runtime
+                .hold_outbound_message_delivery_unknown(token, note_id)
+                .await
+        }
         DeliveryFailureClass::Transient => {
             let (base_delay, max_delay) = match error {
                 khive_channel::ChannelError::RateLimited { retry_after, .. } => (
