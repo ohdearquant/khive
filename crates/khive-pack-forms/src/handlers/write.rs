@@ -1138,6 +1138,29 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // form; both are checked below, before anything is written.
     let purposes = params::string_list(doc, "purposes")?;
     let constraints = constraint_specs(doc)?;
+    let (terms, carrying) = term_specs(doc)?;
+    let known_roles = graph.terms("role");
+    let mut role_issuer_classes = Vec::new();
+    for term in terms.iter().filter(|term| term.issuer_classes_declared) {
+        let mut owners: Vec<&str> = term
+            .wordings()
+            .iter()
+            .filter_map(|wording| known_roles.get(wording).map(|role| role.name.as_str()))
+            .collect();
+        owners.sort_unstable();
+        owners.dedup();
+        if owners.len() > 1 {
+            return Err(invalid(format!(
+                "terms: \"{}\" and its aliases name more than one loaded role: {}",
+                term.name,
+                owners.join(", ")
+            )));
+        }
+        role_issuer_classes.push(json!({
+            "role": owners.first().copied().unwrap_or(term.name.as_str()),
+            "issuer_classes": &term.issuer_classes,
+        }));
+    }
     let mut form_properties = map([
         ("form_id", json!(form_id)),
         ("revision", json!(revision)),
@@ -1145,6 +1168,9 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         ("source_url", json!(source_url)),
         ("source_sha256", json!(source_sha256)),
     ]);
+    if !role_issuer_classes.is_empty() {
+        form_properties.insert("role_issuer_classes".to_owned(), json!(role_issuer_classes));
+    }
     for key in ["printed_number", "printed_edition"] {
         if let Some(value) = doc.get(key).filter(|value| value.is_string()) {
             form_properties.insert(key.to_owned(), value.clone());
@@ -1299,7 +1325,6 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     }
 
     // The term lists first, so the subjects below can name what they load.
-    let (terms, carrying) = term_specs(doc)?;
     let mut known: KnownTerms = HashMap::new();
     for (_, list) in TERM_LISTS {
         for (wording, term) in graph.terms(list) {

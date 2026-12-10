@@ -344,6 +344,10 @@ async fn a_typed_operation_reads_past_its_goals() {
             )
             .await
             .expect("the frontier reads past a goal");
+        assert!(
+            frontier.get("issuer_unmapped").is_none(),
+            "typed frontier must retain its existing reply shape: {frontier}"
+        );
         let applied = frontier["records_applied"].take();
         frontier["operation_id"].take();
         // Each open is written at its own time.
@@ -1041,6 +1045,128 @@ async fn namespace_lists_accept_the_limits_and_refuse_oversized_publications() {
     }
 }
 
+/// Imported bindings keep the source role spelling and match destination Forms wording.
+#[tokio::test]
+async fn imported_untyped_binding_matches_destination_role_punctuation() {
+    let source = Store::new().await;
+    let destination = Store::new().await;
+    // Separate runtimes have separate local namespaces.
+    let destination_identity = clerk();
+
+    for (store, identity, role) in [
+        (&source, clerk(), "court clerk"),
+        (&destination, destination_identity.clone(), "court-clerk"),
+    ] {
+        let certificate = json!({"form_id":"CERT", "revision":"1", "title":"Certificate",
+            "source":{"url":"https://forms.example/cert.pdf", "sha256":"1".repeat(64)},
+            "document_type":{"id":"certificate", "name":"Certificate", "origin":"third_party", "issuer_class":"court"},
+            "terms":{"kinds":["person"], "roles":[{"name":role, "issuer_classes":["court"]}]}});
+        let application = json!({"form_id":"APP", "revision":"1", "title":"Application",
+            "source":{"url":"https://forms.example/app.pdf", "sha256":"2".repeat(64)},
+            "document_type":{"id":"application", "name":"Application", "origin":"applicant"},
+            "items":[{"label":"Certificate", "page":1, "order":1, "item_kind":"attachment",
+                "relation":"requires", "filled_by":"applicant", "document_type":"certificate", "necessity":"required"}]});
+        for document in [certificate, application] {
+            store
+                .call(
+                    identity.clone(),
+                    "forms.load",
+                    json!({"document": document}),
+                )
+                .await
+                .expect("load namespace forms");
+        }
+    }
+
+    let mut operations = Vec::new();
+    for issuer in ["court-1", "unrelated"] {
+        let operation = id(&source.open(json!({})).await.expect("open untyped"));
+        source.call(clerk(), "operation.record", json!({"operation":operation, "items":[
+            {"kind":"binding", "key":"clerk", "slot":"clerk", "role":"court clerk", "identity":person("court-1")},
+            {"kind":"document", "key":"certificate", "document_type":"certificate", "reference":"copy",
+                "digest":format!("sha256:{}", "3".repeat(64)), "issued_by":person(issuer)}
+        ]})).await.expect("record source binding and document");
+        let records = source.records(&operation).await;
+        assert!(
+            records[0].contains("\"role\":\"court clerk\""),
+            "{records:?}"
+        );
+        operations.push(operation);
+    }
+    let exported = source
+        .call(
+            clerk(),
+            "operation.export_records",
+            json!({"ids":operations}),
+        )
+        .await
+        .expect("export source records");
+    destination
+        .call(
+            destination_identity.clone(),
+            "operation.import_records",
+            json!({"document":exported}),
+        )
+        .await
+        .expect("import without validating source role spelling against destination Forms");
+
+    let terms = destination
+        .call(destination_identity.clone(), "forms.terms", json!({}))
+        .await
+        .expect("destination terms");
+    let roles = terms["terms"]["roles"].as_array().unwrap();
+    assert!(roles.iter().any(|role| role["name"] == "court-clerk" && role["issuer_classes"] == json!(["court"])), "{terms}");
+    assert!(
+        !roles.iter().any(|role| role["name"] == "court clerk"),
+        "{terms}"
+    );
+    for (index, operation) in operations.iter().enumerate() {
+        let frontier = destination
+            .call(
+                destination_identity.clone(),
+                "operation.frontier",
+                json!({"operation":operation, "forms":["APP"], "as_of":AS_OF}),
+            )
+            .await
+            .expect("destination frontier");
+        assert_eq!(frontier["issuer_unmapped"], json!([]), "{frontier}");
+        let missing: Vec<_> = frontier["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                item["kind"] == "document_missing" && item["document_type"] == "certificate"
+            })
+            .collect();
+        if index == 0 {
+            assert!(
+                missing.is_empty(),
+                "matching issuer must satisfy the line: {frontier}"
+            );
+        } else {
+            assert_eq!(
+                missing.len(),
+                1,
+                "unrelated issuer must not satisfy the line: {frontier}"
+            );
+            assert_eq!(
+                missing[0]["supplier"]["roles"][0]["role"], "court-clerk",
+                "{frontier}"
+            );
+            assert_eq!(
+                missing[0]["supplier"]["roles"][0]["identities"],
+                json!([person("court-1")]),
+                "{frontier}"
+            );
+            assert_eq!(
+                missing[0]["unattested"][0]["issued_by"],
+                person("unrelated"),
+                "{frontier}"
+            );
+        }
+    }
+}
+
 /// Untyped frontier roots are the union of applied-document forms and explicitly named forms;
 /// the operation cut does not select an old Forms revision.
 #[tokio::test]
@@ -1654,9 +1780,9 @@ async fn recursive_missing_type_respects_named_and_unnamed_record_scope() {
         if mode == "present" {
             assert!(
                 root.is_none(),
-                "present uncheckable document waits: {reply}"
+                "present document satisfies the unclassified requirement: {reply}"
             );
-            assert_eq!(reply["lines_waiting"]["issuer_unresolved"], 1, "{reply}");
+            assert_eq!(reply["lines_waiting"]["issuer_unresolved"], 0, "{reply}");
             continue;
         }
         let root = root.expect("root requires target");
@@ -1907,13 +2033,10 @@ async fn recursive_one_of_traverses_each_member_without_requiring_both() {
         "{present}"
     );
     assert_eq!(
-        present["lines_waiting"]["issuer_unresolved"], 1,
+        present["lines_waiting"]["issuer_unresolved"], 0,
         "{present}"
     );
-    assert_eq!(
-        present["issuer_unresolved"][0]["group"], "Proof of ID",
-        "{present}"
-    );
+    assert_eq!(present["issuer_unresolved"], json!([]), "{present}");
 }
 
 /// Current revisions can form a cycle; its closing edge is retained once.
