@@ -106,6 +106,8 @@ impl OperationPack {
 
     /// Bounded observed-cut reader for this staged measure only. Ordinary frontier/check reads
     /// keep their existing loader and limits. The extra row detects overflow without truncation.
+    /// A typing record binds the history to a type and is no record of the history (A15.9): the
+    /// read leaves it out, so it is not counted against the limit.
     pub(super) async fn measure_records(
         &self,
         operation_id: &str,
@@ -145,7 +147,7 @@ impl OperationPack {
                     payload,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<Applied>, RuntimeError>>()
     }
 
     /// The exact pre-publication checks shared with `define`. All external operations here are

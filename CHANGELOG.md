@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Forms and operations
+
+- **An operation opened with no type can be typed later.** `operation.record` takes a `typing`
+  item `{type, version, type_namespace?}`, alone in its call, naming a published version approved
+  in the operation's namespace. From it on the operation is read as an operation of that version,
+  and its earlier records are placed on the version at each read without being rewritten: an
+  earlier act that fits no step is left out of the frontier and listed by `conform`. Later items
+  are a typed operation's, and an earlier binding counts as bound to the slot it is read in. A
+  version not approved there, a typing item beside other items, and a second typing record are
+  refused. The header `operation.get` and `operation.list` give names the bound version as `type`,
+  with `typed_by`, the sequence of the typing record (#7237).
+
 ## [0.28.0] - 2026-12-09
 
 ### Packaging

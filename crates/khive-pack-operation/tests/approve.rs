@@ -1310,6 +1310,20 @@ async fn conform_reads_a_proposal_as_its_measure_read_it() {
     .await
     .expect_err("type_namespace is not given with proposal");
     assert!(refused.contains("type_namespace"), "{refused}");
+    // A type or a version beside the proposal is refused, not passed over.
+    for named in [
+        json!({"operation": operation, "proposal": id, "type": "permit-filing"}),
+        json!({"operation": operation, "proposal": id, "version": 1}),
+    ] {
+        let shown = named.to_string();
+        let refused = conform(&store, named)
+            .await
+            .expect_err(&format!("refused: {shown}"));
+        assert!(
+            refused.contains("proposal is not given with type or version"),
+            "{refused}"
+        );
+    }
 
     store
         .list(

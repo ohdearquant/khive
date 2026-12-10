@@ -5042,6 +5042,152 @@ Tests:
   Gate refusing declared requests refuses the call; a type that two namespaces of the read set
   publish is `ambiguous_type`.
 
+## Amendment 27 (2026-12-09): the typing record
+
+**Status**: Accepted 2026-12-09 (#7637). It does not change the status of the base ADR.
+
+Serves A15.12's order after step 6: the typing record of A15.9. A15.9 says what the record does.
+This amendment says what the item carries, what `record` checks, and how each read and each later
+write takes the records written before it.
+
+### A27.1 The item
+
+`{kind: typing, key, observed_at?, type, version, type_namespace?}`, alone in its call: a typing
+item beside any other item is refused `typing_not_alone`, so no other record shares its change
+group. `record` resolves the version as `contract` does, `type_namespace` narrowing the lookup to
+one namespace the call reads, and stores `{namespace, type, version, digest}` of the version it
+found. The version must be approved in the namespace the operation is written in, every part
+counting as A21.3 and A25 count it there (`type_not_approved`). A version published in that
+namespace is refused `instance_in_type_namespace`, as `open` refuses one.
+
+An operation holds at most one typing record. A second, under another key, is refused
+`operation_typed`, as is one on an operation opened with a type, before the version it names is
+looked up, so an unpublished or unapproved version is refused the same way. The same key with the
+same item is a replay, as for any item: on an operation already typed it is read from the typing
+record the operation holds and not looked up again, so it replays when a lookup would now find
+another version or two; the same key naming another type, version or namespace is
+`caller_key_conflict`. The write checks, inside its unit, that the operation holds no typing
+record, so of two calls racing to type one operation one writes and the other is refused.
+
+The kind check of the records table has admitted `typing` since 0.25.0, so no table is rebuilt.
+
+### A27.2 Reads
+
+An operation with a typing record is typed for every read: `frontier`, `check`, `trace`,
+`conform`, the `typed` filter of `list` and `traces`, and `resolve`, which refuses it
+`operation_typed`. The typing record itself is in none of them. The header `get` and `list` give
+names the bound version as `type`, with `typed_by`, the sequence of the typing record: the
+operation row keeps the operation as opened, and the header says where its type came from. The operation is typed whatever
+`as_of` and `basis` a read takes: a read as of a time before the typing record reads it on the bound
+version too, so the record's `observed_at` changes no read's type. Before and after are the order
+records were written in. The records after it are read as a typed operation's are.
+The records before it are read on the bound version as A26.2 reads an operation opened with no type
+against a version:
+
+- A binding is read in the slot of the version that carries its role and qualifier, the bound
+  identity's kind choosing between two. A binding no slot carries is left out of `frontier` and
+  `check`.
+- An observation is kept when its word is a status word of the version, without its `about`.
+  Any other observation is left out of `frontier` and `check`.
+- An act is placed by A3.6's fit rule on the records written before it, read as this list reads
+  them, in the order they were written, as a write places an act on the records already held. A
+  record written after the typing record is none of them, however early it was observed. One that
+  fits no step, or whose every fitting step has an activating condition, is left out of `frontier`
+  and `check`, and `conform` lists it as `unplaced_act` (A26.3).
+- Facts, documents and goals are read as recorded.
+
+`trace` reads an act before the typing record as an act of an operation opened with no type (its
+`act_type` and role) and an act after it from its steps' step types.
+
+`conform` with no version named reads the bound version, and that version is pinned: the records
+after the typing record keep the steps they were recorded on. The typing record is not counted
+against the 4096 records `conform` reads at most.
+
+### A27.3 Writes after it
+
+From the typing record on, `record` takes a typed operation's items: an act names its step or is
+placed by act type, a binding names a slot of the version and gives no role. A binding written
+before the typing record counts as bound to the slot it is read in, so an act of a step asked of
+that slot is not refused `act_slot_unbound`.
+
+An item whose key the operation already holds is a retry, typing record and earlier records
+included: the write replays it, or refuses it `caller_key_conflict` when it is another item, and
+it is not checked again against the type the operation took since it was written. A call that read
+the operation with no type is refused `operation_typed` in its unit, with nothing written, when a
+typing record was written after its read: its items were checked as an untyped operation's.
+
+### A27.4 `conform` with a proposal
+
+`type` and `version` given beside `proposal` are invalid input, as `type_namespace` is (A26.1): a
+proposal names its version, and a call that names two versions is refused rather than read against
+one of them. `conform` refused them before this amendment; it records that rule and adds no
+refusal.
+
+### A27.5 Not covered
+
+- `export_records` with `type` selects the operations that pin the type when opened. An operation
+  typed by a typing record is exported by `ids`, its typing record among its records.
+
+### A27.6 Import
+
+`import_records` checks a typing record as `record` checks the item, against the namespace the
+call writes, and writes nothing when it refuses. The version it names is checked as an operation's
+opened type is (A10.5): published in a namespace the call reads (`definition_missing`), at the
+digest the record holds (`definition_mismatch`), and not in the namespace the call writes
+(`instance_in_type_namespace`). It must be approved in the namespace the call writes
+(`type_not_approved`), since an approval counts only where it is written: a version approved
+where the operation was exported from is not approved where it is imported. An operation opened
+with a type that holds a typing record, and an operation holding two, are `operation_typed`. The
+other records of the document are checked as A10.5 says, against no type.
+
+A document with more than one fault is answered by the first of these that applies, so it gives
+one code every time: `operation_typed`, for any operation of the document, before anything else
+of it; then `instance_in_type_namespace` for any operation while the namespace the call writes
+publishes types (A10.5); then the pin of each operation in document order, its opened type or
+its typing record (an operation has at most one once `operation_typed` has passed), checked for
+`instance_in_type_namespace`, then `definition_missing`, then `definition_mismatch`; then
+`type_not_approved`, in document order. For one version this is the order A10.5 already checks an
+opened type in, so the two pins answer alike; it differs from `record` in one place, which looks
+the version up before it compares namespaces, and a version both missing and named in the
+namespace written is `instance_in_type_namespace` here. One refusal writes nothing of any
+operation of the document.
+
+Tests:
+
+- An operation opened with no type, holding a clerk's binding and an act, takes a typing record of
+  an approved version; the same item again is a replay. `frontier` gives the earlier act's step
+  done; `list` gives the operation as typed and no longer as opened with no type, and the header
+  `get` and `list` give names the bound version with `typed_by`.
+- After it, an act naming its step is recorded with no new binding, and a binding giving a role is
+  refused; `conform` with no version named reads the bound version, pinned, with no
+  `unplaced_act`; `trace` gives both acts.
+- An earlier act of an act type no step of the version has is `unplaced_act` in `conform`, and the
+  other earlier act's step is done.
+- A version not approved in the operation's namespace is `type_not_approved`; a typing item beside
+  an act is `typing_not_alone`; a second typing record under another key, and one on an operation
+  opened with a type, are `operation_typed`.
+- `conform` with `proposal` and `type`, or `proposal` and `version`, is invalid input.
+- Earlier items retried after the typing record, a role-giving binding and an act by act type,
+  are replayed; another item under one of their keys is `caller_key_conflict`.
+- A write that read the operation with no type, when a typing record lands before its unit opens,
+  is `operation_typed` with nothing written, and `frontier` reads as before it.
+- On a type with a variant selected by `prepare` done, an earlier act of the variant's step is not
+  placed on an act of `prepare` written after the typing record and observed before it.
+- A second typing key naming an unpublished version, or a type nobody publishes, is
+  `operation_typed`; the typing record retried after the office publishes a version of the same
+  name replays, and its key naming another version is `caller_key_conflict`.
+- `conform` reads 4096 records and the typing record; one record more is refused.
+- An operation typed by a typing record, exported and imported into a store whose office has not
+  approved the version, is `type_not_approved`; the record with another digest is
+  `definition_mismatch`; with a second typing record, or on an operation opened with a type, it is
+  `operation_typed`. Imported into the namespace that publishes the type, it is
+  `instance_in_type_namespace`, and with a second typing record `operation_typed`. Its typing
+  record naming a type nobody publishes, ahead of an operation opened with a type at another
+  digest, is `definition_missing`, and behind it `definition_mismatch`. Once the office approves
+  the version, a document holding that operation and a second whose typing record has another
+  digest is `definition_mismatch` and writes neither; the two as exported are then written, and
+  `frontier` reads the first against the bound version.
+
 ## Amendment 28 (2026-12-09): the identity that produced a rule's observation
 
 **Status**: Proposed. It does not change the status of the base ADR.
@@ -5388,3 +5534,104 @@ verb and the counts. `enter` writes nothing, and the gate classifies it as a rea
 - A tie group that crosses the limit is cut at the limit, the reply names the group's rank and size
   and how many of it were returned, and the total counts every candidate.
 - After the call, a search of the event plane for the text finds nothing.
+
+## Amendment 35 (2026-12-10): the issuer of a document on untyped work
+
+**Status**: Accepted 2026-12-10 (#7648). It does not change the status of the base ADR. This amendment
+replaces A32.3's issuer-unresolved rule for an operation opened without a type. ADR-223 Amendment 10
+declares which issuer classes a Forms role carries. No operation record or payload changes.
+
+### A35.1 The roles that carry a class
+
+ADR-223 A10.1 owns the declaration rule: which roles carry a class, how a class is compared, and
+which forms contribute to the classes a caller sees. This amendment reads that mapping as the caller,
+through `forms.terms` in the operation's namespace, and does not restate it. For a frontier read,
+current means A32.2's current revision, not the revision at the operation's history cutoff. A form
+the caller cannot read is neither named nor counted in the reply, and a failed or malformed Forms
+read is an error, not an empty mapping.
+
+The eligible issuers for a class are the identities of applying bindings under any role carrying
+that class. Identity equality is the kind and key of section 9; a label or optional entity id does
+not change it. A binding's role is resolved as a Forms role under the existing term-name and alias
+rules.
+
+### A35.2 A requiring line and its supplier
+
+For an asked requiring line whose document type has an issuer class that at least one readable role
+carries, A11.3 applies using the eligible identities of all such roles. Any applying eligible document
+of that type whose `issued_by` equals one of those identities meets the line. If none matches, the
+line gives `document_missing`; its `unattested` lists each applying document of that type that does
+not match, with `sequence`, `issued_by` and `recorded_by`, including a null `issued_by`; when there
+is no such document, `unattested` is absent. A matched line gives no missing item or unattested
+list. A later binding can make an earlier document meet the line without changing either record.
+A11.3's limits apply unchanged: `issued_by` is the caller's statement of who issued the document,
+and `recorded_by` names the actor who stated it, so a match is not proof that the issuer made it.
+
+For a missing document whose class has readable carrying roles, the item's `supplier` is
+`{issuer_class, roles}`, where `roles` lists each carrying role as `{role, identities}` in role name
+order, one entry per role however many carry the class. `identities` holds the distinct applying
+bound identities under that role, compared by kind and key and in binding order under the selected
+history basis. A carrying role with no applying binding is listed with `identities: []`. An
+identity bound under more than one carrying role is listed under each. `group_by="supplier"` puts
+the item in one group per listed role; this does not choose one role or assert that all roles must
+supply a document.
+
+If no readable role carries the issuer class, any applying eligible document of that type meets the
+line, as in A11.3's unmapped fallback. If none exists, the line gives `document_missing`, with the
+issuer class as supplier. A document type with no issuer class likewise is met by any applying
+eligible document of that type; without one it gives `document_missing`. Neither fallback asserts
+that an issuer was checked against a binding.
+
+### A35.3 Reporting an unmapped class
+
+The untyped frontier gives a top-level `issuer_unmapped` array beside `issuer_unresolved`, including
+when empty. For each asked requiring line whose document type has an issuer class that no readable
+role carries, it gives one entry naming `issuer_class`, `document_type`, `form`, current `revision`,
+`line`, and `subject` and `group` where present. It gives the entry whether an applying document
+meets the line or the line is missing, so an answer met through the fallback can be distinguished
+from one whose issuer was checked. A line with no issuer class gives no entry. The entry names only
+readable provenance and does not disclose a hidden form or role. Agent presentation keeps the
+top-level array when empty.
+
+For the cases in A35.2 there is no remaining `issuer_unresolved` wait: a document is met or the
+line gives `document_missing`. The canonical reply retains `issuer_unresolved: []` and
+`lines_waiting.issuer_unresolved: 0` for those cases; Agent presentation may compact the empty
+`issuer_unresolved` array under A32.5. A denied, failed or malformed Forms read is an error rather
+than an unresolved entry. `issuer_unmapped` is added only to the untyped frontier. Untyped
+`operation.check` assesses no document line: under A32 its findings are `field_not_loaded` alone,
+with `type_checks: "not_assessed"`, so it has no issuer to report and its reply is unchanged. Typed
+A11.3 is unchanged.
+
+### A35.4 Groups, traversal and time
+
+A `one_of` group is met by a member met under A9.8 and A11.3 as amended above. An unmet group
+gives the A32.3 item with its alternatives; each missing member is followed under A32.4. A met
+member adds no document type to traverse. A32's ordering, graph provenance, cycle guard and
+whole-read limits remain unchanged.
+
+The selected `as_of` and `basis` cut selects bindings, documents and observations as A32.2 states.
+The role-to-class declarations are read from current Forms at the time of the call. Once a typing
+record governs the read under A27, the typed version's slot `issuer_classes` and A11.3 govern it;
+the untyped role mapping is not read. Existing operation records, caller keys, payloads and their
+digests are unchanged.
+
+### A35.5 Acceptance
+
+- Through the public Forms and Operation calls, one role carries two classes, two roles carry one
+  class, and a role name without classes carries none. A missing document names every carrying role
+  with its bound identities; an unbound carrying role is named with an empty identity list. Repeated
+  identities are compared by kind and key, not label or entity id.
+- A matching issuer meets the line; wrong and null issuers give `document_missing` with their
+  authorized `unattested` evidence. A matching document beside a wrong one meets the line. A later
+  binding makes an earlier matching document meet it without rewriting the document.
+- A class no readable role carries takes the fallback and appears once per asked line in
+  `issuer_unmapped`, including when met. A type with no issuer class takes the fallback without an
+  unmapped entry. A role declared only on an unreadable form does not affect the answer and is not
+  disclosed; an explicit failed or malformed Forms response is an error.
+- Observed and recorded cutoff boundaries select bindings and documents; a current Forms revision
+  can change the mapping on a later read. A typed operation continues to use its type's slot classes.
+  A one-of mixture, a recursive chain and a cycle retain A32's item, edge, depth and limit rules.
+- Canonical and default Agent replies expose `issuer_unmapped`, including an empty array; the
+  canonical `issuer_unresolved` list and count are empty and zero for these cases. Typed replies
+  are unchanged. Removing the issuer identity comparison, including an unreadable role, or dropping
+  the new member must each make its corresponding assertion fail.

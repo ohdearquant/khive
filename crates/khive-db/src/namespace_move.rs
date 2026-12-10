@@ -255,6 +255,7 @@ pub enum MoveError {
     },
     /// Pack state pinned to its original namespace cannot be moved by this DML-only operation.
     PinnedPackTable {
+        pack: &'static str,
         table: String,
         rows: u64,
         reason: &'static str,
@@ -317,8 +318,7 @@ impl std::fmt::Display for MoveError {
                  for it; a table added by a later migration refuses a move rather than being \
                  left behind by one"
             ),
-            Self::PinnedPackTable { table, rows, reason } => {
-                let pack = if table.starts_with("charter_") { "charter" } else { "operation" };
+            Self::PinnedPackTable { pack, table, rows, reason } => {
                 write!(
                     f,
                     "{pack} pack table {table} holds {rows} row(s) in the source namespace and cannot move: {reason}"
@@ -460,7 +460,10 @@ pub enum TableDisposition {
     /// triggers that abort any namespace change to a member note or its ledger.
     RefusedBySchema,
     /// Pack records whose namespace is pinned, or which must stay with a pinned parent.
-    PinnedPack { reason: &'static str },
+    PinnedPack {
+        pack: &'static str,
+        reason: &'static str,
+    },
     /// Keyed by `(profile_id, namespace)` with no subject, so a partitioning
     /// move has no target to carry it to. Moves only when the request is total
     /// and single-target; otherwise reported as left behind.
@@ -515,61 +518,80 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
 
         // Operation records and their namespace-owned vocabulary are immutable.
         "operation_approvals" => PinnedPack {
+            pack: "operation",
             reason: "operation approvals are immutable and reference operation contract parts",
         },
         "operation_approver_lists" => PinnedPack {
+            pack: "operation",
             reason: "operation approver lists are immutable namespace policy",
         },
         "operation_definitions" => PinnedPack {
+            pack: "operation",
             reason: "operation definitions are immutable and referenced across namespaces",
         },
         "operations" => PinnedPack {
+            pack: "operation",
             reason: "operation headers are append-only and pin their definition namespace",
         },
         "operation_records" => PinnedPack {
+            pack: "operation",
             reason: "operation records are immutable and belong to their operation",
         },
         "operation_record_actors" => PinnedPack {
+            pack: "operation",
             reason: "record actors are immutable and belong to their operation record",
         },
         "operation_slot_decisions" => PinnedPack {
+            pack: "operation",
             reason: "operation slot decisions are immutable",
         },
         "operation_source_orders" => PinnedPack {
+            pack: "operation",
             reason: "operation source orders are immutable",
         },
         "operation_namespace_lists" => PinnedPack {
+            pack: "operation",
             reason: "operation namespace lists are immutable",
         },
         "operation_proposals" => PinnedPack {
+            pack: "operation",
             reason: "operation proposals are immutable",
         },
         // Charter policy-domain state is pinned together with its run history.
         "charter_definitions" => PinnedPack {
+            pack: "charter",
             reason: "charter definitions are immutable",
         },
         "charter_subjects" => PinnedPack {
+            pack: "charter",
             reason: "charter subject namespace is immutable",
         },
         "charter_runs" => PinnedPack {
+            pack: "charter",
             reason: "charter run namespace and pins are immutable",
         },
         "charter_phases" => PinnedPack {
+            pack: "charter",
             reason: "charter phases belong to pinned runs",
         },
         "charter_evidence" => PinnedPack {
+            pack: "charter",
             reason: "charter evidence is immutable and belongs to its run",
         },
         "charter_attempts" => PinnedPack {
+            pack: "charter",
             reason: "charter attempt namespace and pins are immutable",
         },
         "charter_commands" => PinnedPack {
+            pack: "charter",
             reason: "charter command receipts are immutable",
         },
         "charter_vocabularies" => PinnedPack {
+            pack: "charter",
             reason: "charter vocabularies are immutable",
         },
         "charter_waiting_changes" => PinnedPack {
+            pack: "charter",
             reason: "charter waiting changes belong to pinned runs",
         },
 
@@ -812,10 +834,11 @@ pub fn validate(
     }
 
     for table in &census.tables {
-        if let Some(TableDisposition::PinnedPack { reason }) = disposition(table) {
+        if let Some(TableDisposition::PinnedPack { pack, reason }) = disposition(table) {
             let rows = count_in_namespace(conn, &table.name, &request.source)?;
             if rows > 0 {
                 return Err(MoveError::PinnedPackTable {
+                    pack,
                     table: table.name.clone(),
                     rows,
                     reason,
@@ -2553,6 +2576,10 @@ mod edge_tests;
 #[cfg(test)]
 #[path = "namespace_move_pack_tables_tests.rs"]
 mod pack_table_tests;
+
+#[cfg(test)]
+#[path = "namespace_move_pinned_pack_tests.rs"]
+mod pinned_pack_tests;
 
 #[cfg(all(test, feature = "vectors"))]
 #[path = "namespace_move_orphan_section_tests.rs"]

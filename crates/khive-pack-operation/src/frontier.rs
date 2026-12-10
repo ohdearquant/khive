@@ -142,6 +142,16 @@ pub(crate) enum Payload {
     Goal {
         goal: String,
     },
+    /// The published version an operation opened with no type is typed by from this record on
+    /// (ADR-222 A15.9): the namespace that publishes it, its id, its version and its digest,
+    /// resolved and approved when the record was written. An operation holds at most one.
+    Typing {
+        namespace: String,
+        #[serde(rename = "type")]
+        type_id: String,
+        version: i64,
+        digest: String,
+    },
 }
 
 /// An act item as submitted in A3.6's form: its act type and either the slot or the role it was
@@ -203,6 +213,7 @@ impl Payload {
             Self::Observation { .. } => "observation",
             Self::Document { .. } => "document",
             Self::Goal { .. } => "goal",
+            Self::Typing { .. } => "typing",
         }
     }
 }
@@ -503,7 +514,7 @@ impl State {
                             });
                     }
                 }
-                Payload::Variant { .. } | Payload::Goal { .. } => {}
+                Payload::Variant { .. } | Payload::Goal { .. } | Payload::Typing { .. } => {}
                 Payload::Observation {
                     word,
                     identity,

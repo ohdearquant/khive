@@ -875,3 +875,52 @@ spellings. Published verb totals that count forms verbs grow by one.
 9. JSON under default and agent presentation keeps each `full_id` and each `matched` spelling
    byte-exact, including timestamp-shaped text and colliding eight-character UUID prefixes. Table
    presentation carries `full_id` and `matched`; its cells may be escaped or shortened.
+
+## Amendment 10 (2026-12-10): issuer classes carried by a role
+
+**Status**: Accepted 2026-12-10 (#7648). It does not change the status of the base ADR. This amendment
+adds issuer classes to Forms role declarations for ADR-222 Amendment 35.
+
+### A10.1 The declaration
+
+An entry of `terms.roles` may be a name, as today, or an object with `name` and optional
+`issuer_classes`, alongside the existing optional `definition` and `aliases`. `issuer_classes` is
+an array of issuer-class strings. The strings are compared exactly as ADR-223 stores a document
+type's `issuer_class`; they are not role names or aliases. A role may carry several classes, and a
+class may be carried by several roles. A plain role name contributes no class. Existing term-name,
+alias and duplicate-wording validation remains in force.
+
+The declaration belongs to the Forms role term and the form revision that declares it. For a
+caller, a role's classes are the union of the declarations on current revisions of the forms that
+caller can read in the namespace. A plain declaration does not remove a class another current,
+readable form declares. An unreadable form contributes no class; a failed or malformed read is an
+error. `forms.terms` returns each role's visible `issuer_classes` so the untyped Operation frontier
+can read the mapping as the caller. It does not expose which hidden form declared a role or class.
+
+### A10.2 Persistence and compatibility
+
+`forms.load` retains the role's classes with the form revision that gives them; an export and replay
+preserve those declarations and their form-revision association. An export holding any role with
+`issuer_classes` uses `khive.forms/4`, as Amendment 8 selects `khive.forms/3` for the field types
+it adds; an export holding none keeps the format it selects today. `khive.forms/4` carries
+everything `khive.forms/3` and `khive.forms/2` carry, and an export uses the highest format that any
+feature it holds requires, as it does today between versions 2 and 3: an export holding both a
+boolean or list field and a role with `issuer_classes` is `khive.forms/4`. `forms.replay` reads
+`khive.forms/4` and refuses `issuer_classes` in versions 1 to 3, so no reader of an older format
+loads a document carrying the declarations and drops them. A later current revision that no
+longer declares a class no longer contributes it, without rewriting the earlier revision. A role
+loaded as a plain name, or an existing role with no class declaration, carries no class from that
+declaration. Existing role aliases and the treatment of terms without `issuer_classes` are
+unchanged. No Operation binding, document or history payload is changed.
+
+### A10.3 Acceptance
+
+- Load one role with several classes, and two roles carrying one class; `forms.terms` returns the
+  visible union. A plain role, and a role object without `issuer_classes`, contribute none.
+- Two current readable forms may contribute classes to one role. A later current revision that
+  drops a class removes that form's contribution; another readable current form can keep it. A form
+  the caller cannot read contributes nothing and is not disclosed. Failed and malformed reads are
+  errors, not empty declarations.
+- Export and replay preserve the class declarations and their revision association. Existing
+  no-class documents, aliases and term validation keep their prior behavior. ADR-222 A35.5 tests
+  the resulting issuer matching, fallback and history cuts through the public calls.

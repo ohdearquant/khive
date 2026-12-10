@@ -700,6 +700,7 @@ fn read_typed(steps: &[StepSpec<'_>], records: &[TraceRecord]) -> Result<Read, R
     let typed = TypedSteps {
         definition: &definition,
         step_types: &step_types,
+        from: None,
     };
     read("op", records, Some(&typed), Voided::Keep)
 }
@@ -866,6 +867,7 @@ fn a_typed_act_meets_the_filter_by_its_step_types_alone() {
     let typed = TypedSteps {
         definition: &definition,
         step_types: &step_types,
+        from: None,
     };
     // An imported act placed on the sign step whose own fields give another act type, another
     // document type and a document of a third.
