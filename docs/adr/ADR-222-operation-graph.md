@@ -5397,19 +5397,17 @@ declares which issuer classes a Forms role carries. No operation record or paylo
 
 ### A35.1 The roles that carry a class
 
-A role may carry several issuer classes, and several roles may carry the same class. A class is
-compared as the exact string stored as `issuer_class` by ADR-223. For a frontier read, the classes a
-role carries are the union of its declarations in the current revisions of the forms the caller can
-read in the operation's namespace. Current means A32.2's current revision, not the revision at the
-operation's history cutoff. A role declared only on a form the caller cannot read contributes no
-class; neither its declaration nor the form is named or counted in the reply. A failed or malformed
-Forms read is an error, not an empty mapping.
+ADR-223 A10.1 owns the declaration rule: which roles carry a class, how a class is compared, and
+which forms contribute to the classes a caller sees. This amendment reads that mapping as the caller,
+through `forms.terms` in the operation's namespace, and does not restate it. For a frontier read,
+current means A32.2's current revision, not the revision at the operation's history cutoff. A form
+the caller cannot read is neither named nor counted in the reply, and a failed or malformed Forms
+read is an error, not an empty mapping.
 
 The eligible issuers for a class are the identities of applying bindings under any role carrying
 that class. Identity equality is the kind and key of section 9; a label or optional entity id does
 not change it. A binding's role is resolved as a Forms role under the existing term-name and alias
-rules. The identity and issuer are caller assertions, not proof that the issuer made the document;
-`recorded_by` is the actor that recorded it.
+rules.
 
 ### A35.2 A requiring line and its supplier
 
@@ -5420,6 +5418,8 @@ line gives `document_missing`; its `unattested` lists each applying document of 
 not match, with `sequence`, `issued_by` and `recorded_by`, including a null `issued_by`; when there
 is no such document, `unattested` is absent. A matched line gives no missing item or unattested
 list. A later binding can make an earlier document meet the line without changing either record.
+A11.3's limits apply unchanged: `issued_by` is the caller's statement of who issued the document,
+and `recorded_by` names the actor who stated it, so a match is not proof that the issuer made it.
 
 For a missing document whose class has readable carrying roles, the item's `supplier` is
 `{issuer_class, roles}`, where `roles` lists each carrying role as `{role, identities}` in role name
