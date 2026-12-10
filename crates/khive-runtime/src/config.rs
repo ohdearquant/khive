@@ -302,7 +302,7 @@ impl NamespaceToken {
     }
 
     /// Whether this token reads a declared verb's scope (ADR-007).
-    pub(crate) fn declared_default_read(&self) -> bool {
+    pub fn declared_default_read(&self) -> bool {
         self.declared_default_read
     }
 
