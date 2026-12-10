@@ -417,6 +417,7 @@ Amendments whose own status reads accepted, independently of the record's header
 
 Amendments whose own status reads Proposed. Each needs the sign-off described under [ADR lifecycle](#adr-lifecycle) before it binds. Where this list and an amendment's own status line disagree, the status line is authoritative.
 
+- [ADR-222 Amendment 36](ADR-222-operation-graph.md#amendment-36-2026-12-10-an-unmapped-issuer-class-on-typed-work) (2026-12-10): Proposed; the typed frontier gives A35.3's `issuer_unmapped` member, one entry per asked requiring line whose document type has an issuer class no slot of the operation's type version carries, whether the line is met or missing; an unbound carrying slot stays as A11.3 has it, and `operation.check` is unchanged.
 - [ADR-223 A2.9](ADR-223-forms-document-types.md#a29-rule-only-answer-placement) (2026-12-04): Proposed; the narrow rule-only answer-placement exception and its acceptance cases return with the real form that needs them. Accepted A2.4 subject scope does not authorize this exception.
 
 Amendments to accepted records:

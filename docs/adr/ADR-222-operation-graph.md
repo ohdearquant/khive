@@ -5635,3 +5635,46 @@ digests are unchanged.
   canonical `issuer_unresolved` list and count are empty and zero for these cases. Typed replies
   are unchanged. Removing the issuer identity comparison, including an unreadable role, or dropping
   the new member must each make its corresponding assertion fail.
+
+## Amendment 36 (2026-12-10): an unmapped issuer class on typed work
+
+**Status**: Proposed 2026-12-10. It does not change the status of the base ADR. This amendment
+gives the typed frontier A35.3's `issuer_unmapped` member, with the slots of the type version the
+operation is typed with in place of Forms roles. No operation record, definition, payload or digest
+changes.
+
+### A36.1 The member on a typed read
+
+The typed frontier gives a top-level `issuer_unmapped` array, including when empty. For each asked
+requiring line whose document type has an issuer class that no slot of the operation's type version
+carries, it gives one entry with A35.3's fields: `issuer_class`, `document_type`, `form`,
+`revision`, `line`, and `subject` and `group` where present, where `revision` is the revision the
+read took the line from. As on the untyped read, there is one entry per asked line, in the order the
+lines are read. The entry is given whether an applying document meets the line through A11.3's
+rule for a class no slot holds or the line is missing, so a line met without an issuer check can be
+told from one whose issuer was checked.
+
+A document type with no issuer class gives no entry, as in A35.3: such a type declares nothing to
+check. A slot that carries the class but is unbound is not unmapped. A11.3 already gives the line
+as `document_missing` naming that slot, with records that do not meet it listed as `unattested`.
+A `one_of` group gives entries per member line, as A35.3 counts asked lines, and no entry for the
+group as a whole.
+
+### A36.2 What does not change
+
+A11.3's rule for meeting a line, the lines held back under A9.2 and the `document_missing` items are
+unchanged; the member reports, and decides nothing. `operation.check` is unchanged: it reads no
+Forms, so it has no line to report. Agent presentation keeps the array when empty, as A35.3 has it
+for the untyped read.
+
+### A36.3 Acceptance
+
+- A typed frontier whose line's document type has an issuer class no slot carries gives one
+  `issuer_unmapped` entry for that line when a record meets it and when it is missing.
+- A type with a slot carrying the class gives no entry, bound or unbound; while the slot is unbound
+  the line stays `document_missing` naming the slot.
+- A document type with no issuer class gives no entry. A `one_of` group gives one entry per member
+  line that qualifies.
+- Canonical and default Agent replies carry the array, empty when no line qualifies, and
+  `operation.check` replies are unchanged.
+- Removing the member from the typed read must make the acceptance assertions fail.
