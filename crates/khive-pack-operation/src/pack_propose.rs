@@ -614,7 +614,9 @@ impl OperationPack {
         let mut measured = Vec::with_capacity(of);
         let mut departed = 0usize;
         for operation in &read.matched {
-            let target = self.load_target_with_scope(operation, token, false).await?;
+            let target = self
+                .load_target_with_scope(operation, token, super::OperationSelection::ReadSet)
+                .await?;
             let records = self.trace_records(operation).await?;
             // The records the trace read counted: every applying record, whatever its observed
             // time, so an operation is measured on what it was grouped by.

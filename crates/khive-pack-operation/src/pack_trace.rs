@@ -571,12 +571,12 @@ impl OperationPack {
         // on a typed operation, after the operations are read (A20.6).
         let mut operations: Vec<(i64, String)> = Vec::new();
         let mut reader = self.runtime.sql().reader().await?;
-        let restrict_named = params.verb != "operation.propose";
-        let namespaces = if restrict_named {
-            super::operation_namespaces(token)
+        let selection = if params.verb == "operation.propose" {
+            super::OperationSelection::ReadSet
         } else {
-            token.visible_namespace_strs()
+            super::OperationSelection::Named
         };
+        let namespaces = selection.namespaces(token);
         for namespace in namespaces {
             let rows = reader
                 .query_all(stmt(
@@ -614,7 +614,7 @@ impl OperationPack {
             let mut record_rows = self.trace_record_rows(chunk).await?;
             for (_, operation) in chunk {
                 let target = self
-                    .load_target_with_scope(operation, token, restrict_named)
+                    .load_target_with_scope(operation, token, selection)
                     .await?;
                 let rows = record_rows.remove(operation).unwrap_or_default();
                 let records = Self::decode_trace_records(operation, &rows)?;
