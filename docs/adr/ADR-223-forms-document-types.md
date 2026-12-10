@@ -993,18 +993,19 @@ selects today.
 Before any write, `forms.replay` checks, for each form ID in the document, that every form node of
 that ID carries `load_order` or none does, that each value given is a positive integer, and that no
 two revisions of the form ID give the same value. A document that fails any of these is refused as
-`invalid_input`, naming the form ID, and nothing is written. Replay stores the values as given
-when the namespace it writes holds no revision of that form ID. A replay into a namespace that
-holds a field is refused before this matters (`replay_namespace_holds_fields`), and a replayed
-revision whose content key is already stored is refused as already present. One case remains: a
-namespace that holds a revision of the form ID and no field, such as one loaded with terms only.
-There replay raises each value of that form ID by the greatest `load_order` stored for it, so the
-replayed revisions keep their order among themselves and follow the stored ones, as loads of them
-would (A11.2), and the latest replayed revision is current, as it is today by creation time.
-Revisions this replay wrote in an earlier unit (Amendment 3) are not counted as stored.
-Where the form nodes of a form ID carry none, in a version 4 document or in any document of versions
-1 to 3, replay gives that form ID's revisions `load_order` 1, 2 and on in ascending byte order of
-the revision string, a missing revision string first: the order today's replay leaves current.
+`invalid_input`, naming the form ID, and nothing is written. Replay stores the values as given,
+subject to the raise below. Where the form nodes of a form ID carry none, in a version 4 document or
+in any document of versions 1 to 3, replay gives that form ID's revisions `load_order` 1, 2 and on
+in ascending byte order of the revision string, a missing revision string first: the order today's
+replay leaves current.
+
+Whenever the namespace written holds a revision of the form ID that this replay did not write,
+every value of that form ID, given or assigned, is raised by the greatest `load_order` stored for
+it. The replayed revisions keep their order among themselves and follow the stored ones, as loads of
+them would (A11.2), and the latest replayed revision is current, as it is today by creation time.
+Revisions this replay wrote in an earlier unit (Amendment 3) are its own, not stored ones. A replayed
+revision whose content key is already stored is refused as already present, so replay never writes a
+second copy of a stored revision.
 `forms.replay` refuses `load_order` in versions 1 to 3, as A10.2 refuses `issuer_classes` there. A
 replay of more than one unit (Amendment 3) writes each node's `load_order` with the node, so a
 resumed replay ends with the same order.
@@ -1048,5 +1049,7 @@ it on export.
 - One form ID in two namespaces of one read set: revisions `1` then `2` loaded in the first, later
   revision `3` loaded once in the second. A read over both names `3`, the newer of the two
   namespaces' current revisions. Control: comparing `load_order` across namespaces names `2`.
-- A namespace holding revision `1` of a form and no field: replaying a document with revisions `2`
-  and `3` of that form (`load_order` 1 and 2) stores them with 2 and 3, and `3` is current.
+- A namespace holding revision `1` of a form: replaying a document with revisions `2` and `3` of
+  that form (`load_order` 1 and 2) stores them with 2 and 3, and `3` is current. The same with a
+  document carrying no `load_order`: the assigned 1 and 2 are raised to 2 and 3. Both hold as well
+  when the namespace holds a field and the document carries none.
