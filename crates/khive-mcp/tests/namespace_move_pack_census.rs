@@ -171,8 +171,8 @@ async fn empty_pack_tables_allow_a_move_but_an_operation_refuses_before_writes()
         .expect("transaction")
         .expect_err("the immutable operation must refuse");
     assert!(
-        matches!(&error, MoveError::PinnedPackTable { table, rows, reason }
-            if (table == "operations" || table == "operation_records" || table == "operation_record_actors")
+        matches!(&error, MoveError::PinnedPackTable { pack, table, rows, reason }
+            if *pack == "operation" && (table == "operations" || table == "operation_records" || table == "operation_record_actors")
                 && *rows == 1 && !reason.is_empty()),
         "{error}"
     );
@@ -206,6 +206,7 @@ fn note_namespace_count(runtime: &KhiveRuntime, namespace: &str, content: &str) 
 async fn assert_pinned(
     runtime: &KhiveRuntime,
     server: &KhiveMcpServer,
+    pack: &str,
     table: &str,
     expected_rows: u64,
 ) {
@@ -230,15 +231,10 @@ async fn assert_pinned(
         .expect("transaction")
         .expect_err("pinned pack state refuses");
     assert!(
-        matches!(&error, MoveError::PinnedPackTable { table: actual, rows, reason }
-        if actual == table && *rows == expected_rows && !reason.is_empty()),
+        matches!(&error, MoveError::PinnedPackTable { pack: owner, table: actual, rows, reason }
+        if *owner == pack && actual == table && *rows == expected_rows && !reason.is_empty()),
         "{error}"
     );
-    let pack = if table.starts_with("charter_") {
-        "charter"
-    } else {
-        "operation"
-    };
     assert!(
         error.to_string().contains(&format!("{pack} pack")),
         "{error}"
@@ -265,7 +261,7 @@ async fn an_operation_definition_without_instances_refuses_the_move() {
         "steps": [{"name": "issue", "by": "office", "outcome": true}]}]});
     result(&server, &format!("operation.define(document={document})")).await;
     // The operation type and its inline step type each have a definition row.
-    assert_pinned(&runtime, &server, "operation_definitions", 2).await;
+    assert_pinned(&runtime, &server, "operation", "operation_definitions", 2).await;
 }
 
 #[tokio::test]
@@ -274,7 +270,14 @@ async fn an_approver_list_without_operations_refuses_the_move() {
     let (runtime, server) = full_server();
     let document = serde_json::json!({"approver_list": {"version": 1, "approvers": []}});
     result(&server, &format!("operation.define(document={document})")).await;
-    assert_pinned(&runtime, &server, "operation_approver_lists", 1).await;
+    assert_pinned(
+        &runtime,
+        &server,
+        "operation",
+        "operation_approver_lists",
+        1,
+    )
+    .await;
     let rows: i64 = runtime.backend().pool().writer().unwrap().autocommit(|conn| {
         conn.query_row("SELECT COUNT(*) FROM operation_approver_lists WHERE namespace = ?1 AND version = 1", ["local"], |row| row.get(0)).map_err(Into::into)
     }).unwrap();
@@ -297,7 +300,7 @@ async fn an_approval_without_other_operation_rows_refuses_the_move() {
         ).map_err(khive_db::error::SqliteError::from)?;
         Ok(())
     }).unwrap();
-    assert_pinned(&runtime, &server, "operation_approvals", 1).await;
+    assert_pinned(&runtime, &server, "operation", "operation_approvals", 1).await;
     let rows: i64 = runtime.backend().pool().writer().unwrap().autocommit(|conn| {
         conn.query_row("SELECT COUNT(*) FROM operation_approvals WHERE namespace = ?1 AND definition_id = ?2", ["local", "permit"], |row| row.get(0)).map_err(Into::into)
     }).unwrap();
@@ -314,5 +317,5 @@ async fn a_charter_vocabulary_refuses_the_move() {
     let source = "vocabulary acme v1\nphrase acme.deploy_gate \"the deployment gate passed\":\n    producer instrument\n    ceiling advisory\n";
     let encoded = serde_json::to_string(source).expect("JSON string");
     result(&server, &format!("charter.vocabulary(source={encoded})")).await;
-    assert_pinned(&runtime, &server, "charter_vocabularies", 1).await;
+    assert_pinned(&runtime, &server, "charter", "charter_vocabularies", 1).await;
 }
