@@ -242,8 +242,10 @@ async fn host_scope_bounds_conform_and_gate_can_refuse_it() {
             &[OFFICE, SECOND_OFFICE],
         )
         .await
-        .expect_err("hidden type is not a candidate");
-    assert!(refused.contains("type_not_found"), "{refused}");
+        .expect_err("hidden pinned definition is not readable");
+    // The operation's pinned definition is kept in TYPES, outside the host
+    // scope, so conform refuses before it looks for candidate types.
+    assert!(refused.contains("definition_missing"), "{refused}");
     assert!(!refused.contains(TYPES), "{refused}");
     assert_outer_scope(
         &store,
