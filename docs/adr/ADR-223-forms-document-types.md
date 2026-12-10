@@ -965,6 +965,16 @@ reads the current revision by this comparator, and replay restores the order it 
 rule decides the current revision in the store a document came from and in the store it is
 replayed into.
 
+`load_order` is counted per namespace, so it orders the revisions of one namespace only. A read
+whose read set holds the same form ID in more than one namespace (`forms.subjects` loads every
+namespace the call reads and selects by form ID; since #7673 a declared verb's nested read takes the
+named namespace beside the default read set) first takes, in each namespace, the revision this
+comparator makes current there. Among those, the one with the greatest stored creation time is
+current, then the greater revision string in byte order, then the namespace name in byte order. For
+a store never replayed this is today's answer: in each namespace the migration of A11.4 numbers the
+revisions in creation-time order, so each namespace's revision is its newest, and the newest of those
+is the newest overall. Comparing `load_order` across namespaces would compare two unrelated counts.
+
 ### A11.4 Revisions stored before this amendment
 
 A migration gives `load_order` to every stored form revision that has none, per namespace and form
@@ -983,7 +993,15 @@ selects today.
 Before any write, `forms.replay` checks, for each form ID in the document, that every form node of
 that ID carries `load_order` or none does, that each value given is a positive integer, and that no
 two revisions of the form ID give the same value. A document that fails any of these is refused as
-`invalid_input`, naming the form ID, and nothing is written. Replay stores the values as given.
+`invalid_input`, naming the form ID, and nothing is written. Replay stores the values as given
+when the namespace it writes holds no revision of that form ID. A replay into a namespace that
+holds a field is refused before this matters (`replay_namespace_holds_fields`), and a replayed
+revision whose content key is already stored is refused as already present. One case remains: a
+namespace that holds a revision of the form ID and no field, such as one loaded with terms only.
+There replay raises each value of that form ID by the greatest `load_order` stored for it, so the
+replayed revisions keep their order among themselves and follow the stored ones, as loads of them
+would (A11.2), and the latest replayed revision is current, as it is today by creation time.
+Revisions this replay wrote in an earlier unit (Amendment 3) are not counted as stored.
 Where the form nodes of a form ID carry none, in a version 4 document or in any document of versions
 1 to 3, replay gives that form ID's revisions `load_order` 1, 2 and on in ascending byte order of
 the revision string, a missing revision string first: the order today's replay leaves current.
@@ -1000,6 +1018,12 @@ issuer classes with no `load_order`; A11.5's rule for a version 4 document witho
 document. A build in that window that replays a version 4 document carrying `load_order` stores the
 property and reads the current revision by creation time, so a release cut between the two merges
 would read such documents that way. No Operation record, binding or history payload changes.
+
+A build without this amendment's code, release 0.28.0 included, refuses every export holding a
+form that a build with it writes: such an export is always `khive.forms/4` (A11.5), and an older
+replay refuses a format marker it does not implement (A2.7). Before this amendment that held only
+for exports carrying role issuer classes. It is the cost of carrying the order instead of dropping
+it on export.
 
 ### A11.7 Acceptance
 
@@ -1021,3 +1045,8 @@ would read such documents that way. No Operation record, binding or history payl
   a document on untyped work and a role's issuer classes read the same revision as on the source.
 - A replay of three units, stopped after the first and resumed, ends with the same `load_order` on
   every revision as a replay of one unit.
+- One form ID in two namespaces of one read set: revisions `1` then `2` loaded in the first, later
+  revision `3` loaded once in the second. A read over both names `3`, the newer of the two
+  namespaces' current revisions. Control: comparing `load_order` across namespaces names `2`.
+- A namespace holding revision `1` of a form and no field: replaying a document with revisions `2`
+  and `3` of that form (`load_order` 1 and 2) stores them with 2 and 3, and `3` is current.
