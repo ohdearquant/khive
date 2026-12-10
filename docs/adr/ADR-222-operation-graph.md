@@ -5388,3 +5388,102 @@ verb and the counts. `enter` writes nothing, and the gate classifies it as a rea
 - A tie group that crosses the limit is cut at the limit, the reply names the group's rank and size
   and how many of it were returned, and the total counts every candidate.
 - After the call, a search of the event plane for the text finds nothing.
+
+## Amendment 35 (2026-12-10): the issuer of a document on untyped work
+
+**Status**: Accepted 2026-12-10 (#7641). It does not change the status of the base ADR. This amendment
+replaces A32.3's issuer-unresolved rule for an operation opened without a type. ADR-223 Amendment 10
+declares which issuer classes a Forms role carries. No operation record or payload changes.
+
+### A35.1 The roles that carry a class
+
+A role may carry several issuer classes, and several roles may carry the same class. A class is
+compared as the exact string stored as `issuer_class` by ADR-223. For a frontier read, the classes a
+role carries are the union of its declarations in the current revisions of the forms the caller can
+read in the operation's namespace. Current means A32.2's current revision, not the revision at the
+operation's history cutoff. A role declared only on a form the caller cannot read contributes no
+class; neither its declaration nor the form is named or counted in the reply. A failed or malformed
+Forms read is an error, not an empty mapping.
+
+The eligible issuers for a class are the identities of applying bindings under any role carrying
+that class. Identity equality is the kind and key of section 9; a label or optional entity id does
+not change it. A binding's role is resolved as a Forms role under the existing term-name and alias
+rules. The identity and issuer are caller assertions, not proof that the issuer made the document;
+`recorded_by` is the actor that recorded it.
+
+### A35.2 A requiring line and its supplier
+
+For an asked requiring line whose document type has an issuer class that at least one readable role
+carries, A11.3 applies using the eligible identities of all such roles. Any applying eligible document
+of that type whose `issued_by` equals one of those identities meets the line. If none matches, the
+line gives `document_missing`; its `unattested` lists each applying document of that type that does
+not match, with `sequence`, `issued_by` and `recorded_by`, including a null `issued_by`; when there
+is no such document, `unattested` is absent. A matched line gives no missing item or unattested
+list. A later binding can make an earlier document meet the line without changing either record.
+
+For a missing document whose class has readable carrying roles, the item's `supplier` is
+`{issuer_class, roles}`, where `roles` lists each carrying role as `{role, identities}` in role name
+order, one entry per role however many carry the class. `identities` holds the distinct applying
+bound identities under that role, compared by kind and key and in binding order under the selected
+history basis. A carrying role with no applying binding is listed with `identities: []`. An
+identity bound under more than one carrying role is listed under each. `group_by="supplier"` puts
+the item in one group per listed role; this does not choose one role or assert that all roles must
+supply a document.
+
+If no readable role carries the issuer class, any applying eligible document of that type meets the
+line, as in A11.3's unmapped fallback. If none exists, the line gives `document_missing`, with the
+issuer class as supplier. A document type with no issuer class likewise is met by any applying
+eligible document of that type; without one it gives `document_missing`. Neither fallback asserts
+that an issuer was checked against a binding.
+
+### A35.3 Reporting an unmapped class
+
+The untyped frontier gives a top-level `issuer_unmapped` array beside `issuer_unresolved`, including
+when empty. For each asked requiring line whose document type has an issuer class that no readable
+role carries, it gives one entry naming `issuer_class`, `document_type`, `form`, current `revision`,
+`line`, and `subject` and `group` where present. It gives the entry whether an applying document
+meets the line or the line is missing, so an answer met through the fallback can be distinguished
+from one whose issuer was checked. A line with no issuer class gives no entry. The entry names only
+readable provenance and does not disclose a hidden form or role. Agent presentation keeps the
+top-level array when empty.
+
+For the cases in A35.2 there is no remaining `issuer_unresolved` wait: a document is met or the
+line gives `document_missing`. The canonical reply retains `issuer_unresolved: []` and
+`lines_waiting.issuer_unresolved: 0` for those cases; Agent presentation may compact the empty
+`issuer_unresolved` array under A32.5. A denied, failed or malformed Forms read is an error rather
+than an unresolved entry. `issuer_unmapped` is added only to the untyped frontier; typed A11.3 is
+unchanged.
+
+### A35.4 Groups, traversal and time
+
+A `one_of` group is met by a member met under A9.8 and A11.3 as amended above. An unmet group
+gives the A32.3 item with its alternatives; each missing member is followed under A32.4. A met
+member adds no document type to traverse. A32's ordering, graph provenance, cycle guard and
+whole-read limits remain unchanged.
+
+The selected `as_of` and `basis` cut selects bindings, documents and observations as A32.2 states.
+The role-to-class declarations are read from current Forms at the time of the call. Once a typing
+record governs the read under A27, the typed version's slot `issuer_classes` and A11.3 govern it;
+the untyped role mapping is not read. Existing operation records, caller keys, payloads and their
+digests are unchanged.
+
+### A35.5 Acceptance
+
+- Through the public Forms and Operation calls, one role carries two classes, two roles carry one
+  class, and a role name without classes carries none. A missing document names every carrying role
+  with its bound identities; an unbound carrying role is named with an empty identity list. Repeated
+  identities are compared by kind and key, not label or entity id.
+- A matching issuer meets the line; wrong and null issuers give `document_missing` with their
+  authorized `unattested` evidence. A matching document beside a wrong one meets the line. A later
+  binding makes an earlier matching document meet it without rewriting the document.
+- A class no readable role carries takes the fallback and appears once per asked line in
+  `issuer_unmapped`, including when met. A type with no issuer class takes the fallback without an
+  unmapped entry. A role declared only on an unreadable form does not affect the answer and is not
+  disclosed; an explicit failed or malformed Forms response is an error.
+- Observed and recorded cutoff boundaries select bindings and documents; a current Forms revision
+  can change the mapping on a later read. A typed operation continues to use its type's slot classes.
+  A one-of mixture, a recursive chain and a cycle retain A32's item, edge, depth and limit rules.
+- Canonical and default Agent replies expose `issuer_unmapped`, including an empty array; the
+  canonical `issuer_unresolved` list and count are empty and zero for these cases. Typed replies
+  are unchanged. Removing the issuer identity comparison, including an unreadable role, or dropping
+  the new member must each make its corresponding assertion fail.
