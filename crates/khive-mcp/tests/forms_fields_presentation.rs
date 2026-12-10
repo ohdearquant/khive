@@ -73,7 +73,7 @@ fn ids(reply: &Value) -> HashSet<String> {
 #[test]
 fn fields_budget_stays_below_the_mcp_batch_reply_budget() {
     assert_eq!(khive_pack_forms::FIELDS_BUDGET_BYTES, 1_048_576);
-    assert!(khive_pack_forms::FIELDS_BUDGET_BYTES < khive_runtime::daemon::MAX_FRAME_BYTES / 2);
+    const { assert!(khive_pack_forms::FIELDS_BUDGET_BYTES < khive_runtime::daemon::MAX_FRAME_BYTES / 2) };
 }
 
 #[tokio::test]
