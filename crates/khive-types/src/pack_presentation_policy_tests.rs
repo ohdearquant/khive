@@ -163,6 +163,7 @@ fn specialized_policies_keep_their_modes_and_root_declarations() {
         "forms.terms",
         "git.digest",
         "git.ingest_cursor",
+        "forms.fields",
         "schema",
     ] {
         assert_eq!(handler(name).presentation_policy(), AlwaysVerbose, "{name}");

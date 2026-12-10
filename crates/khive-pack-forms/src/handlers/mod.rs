@@ -2,6 +2,7 @@
 
 mod check;
 mod document_format;
+mod fields;
 mod lines;
 mod params;
 mod premises;
@@ -15,6 +16,7 @@ mod write;
 use khive_runtime::{KhiveRuntime, NamespaceToken, VerbRegistry};
 
 pub(crate) use check::check;
+pub(crate) use fields::fields;
 pub(crate) use read::{export, lint, neighbourhood, subjects, terms};
 pub(crate) use resolve::resolve;
 pub(crate) use write::{add_item, load, refuse_while_replaying, replay, same, split};

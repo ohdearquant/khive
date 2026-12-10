@@ -34,6 +34,7 @@ fn forms_is_linked_for_explicit_selection_and_exposes_its_verbs() {
             "forms.add_item",
             "forms.same",
             "forms.split",
+            "forms.fields",
             "forms.resolve",
             "forms.neighbourhood",
             "forms.terms",
