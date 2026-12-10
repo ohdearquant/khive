@@ -5126,9 +5126,29 @@ refusal.
 ### A27.5 Not covered
 
 - `export_records` with `type` selects the operations that pin the type when opened. An operation
-  typed by a typing record is exported by `ids`, its typing record among its records, and
-  `import_records` does not check that record against the namespace that publishes the version, as
-  it checks no record against a type.
+  typed by a typing record is exported by `ids`, its typing record among its records.
+
+### A27.6 Import
+
+`import_records` checks a typing record as `record` checks the item, against the namespace the
+call writes, and writes nothing when it refuses. The version it names is checked as an operation's
+opened type is (A10.5): published in a namespace the call reads (`definition_missing`), at the
+digest the record holds (`definition_mismatch`), and not in the namespace the call writes
+(`instance_in_type_namespace`). It must be approved in the namespace the call writes
+(`type_not_approved`), since an approval counts only where it is written: a version approved
+where the operation was exported from is not approved where it is imported. An operation opened
+with a type that holds a typing record, and an operation holding two, are `operation_typed`. The
+other records of the document are checked as A10.5 says, against no type.
+
+A document with more than one fault is answered by the first of these that applies, so it gives
+one code every time: `operation_typed`, for any operation of the document; then each pinned
+version in document order, an operation's opened type before the typing records, checked for
+`instance_in_type_namespace`, then `definition_missing`, then `definition_mismatch`; then
+`type_not_approved`, in document order. For one version this is the order A10.5 already checks an
+opened type in, so the two pins answer alike; it differs from `record` in one place, which looks
+the version up before it compares namespaces, and a version both missing and named in the
+namespace written is `instance_in_type_namespace` here. One refusal writes nothing of any
+operation of the document.
 
 Tests:
 
@@ -5155,6 +5175,12 @@ Tests:
   `operation_typed`; the typing record retried after the office publishes a version of the same
   name replays, and its key naming another version is `caller_key_conflict`.
 - `conform` reads 4096 records and the typing record; one record more is refused.
+- An operation typed by a typing record, exported and imported into a store whose office has not
+  approved the version, is `type_not_approved`; the record with another digest is
+  `definition_mismatch`; with a second typing record, or on an operation opened with a type, it is
+  `operation_typed`. Once the office approves the version, a document holding that operation and
+  a second whose typing record has another digest is `definition_mismatch` and writes neither;
+  the two as exported are then written, and `frontier` reads the first against the bound version.
 
 ## Amendment 28 (2026-12-09): the identity that produced a rule's observation
 

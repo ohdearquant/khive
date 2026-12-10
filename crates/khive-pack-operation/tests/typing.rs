@@ -695,3 +695,162 @@ async fn the_typing_record_is_not_counted_in_the_conform_limit() {
         .await;
     assert!(over.contains("record limit"), "{over}");
 }
+
+/// The digest `operation.record` gives a record whose item stated its observed time: blake3 over
+/// the canonical form of the payload and that time.
+fn payload_digest(payload: &Value, observed_at_us: &Value) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|key| (key.clone(), sorted(&map[key])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    let envelope = json!({"payload": payload, "observed_at_us": observed_at_us});
+    let bytes = serde_json::to_string(&sorted(&envelope)).expect("envelope");
+    format!("blake3:{}", blake3::hash(bytes.as_bytes()).to_hex())
+}
+
+/// The typing record of `operation` in a records document.
+fn typing_record<'a>(document: &'a mut Value, operation: &str) -> &'a mut Value {
+    document["operations"]
+        .as_array_mut()
+        .expect("operations")
+        .iter_mut()
+        .find(|entry| entry["operation_id"] == operation)
+        .expect("the operation")["records"]
+        .as_array_mut()
+        .expect("records")
+        .iter_mut()
+        .find(|record| record["kind"] == "typing")
+        .expect("the typing record")
+}
+
+/// Gives the typing record of `operation` another version digest, its record digest restated so
+/// the document is otherwise sound.
+fn alter_digest(document: &mut Value, operation: &str) {
+    let record = typing_record(document, operation);
+    record["payload"]["digest"] = json!(format!("blake3:{}", "0".repeat(64)));
+    let restated = payload_digest(&record["payload"], &record["observed_at_us"]);
+    record["payload_digest"] = json!(restated);
+}
+
+// An operation typed by a typing record is exported with that record. import_records checks it as
+// record checks the item, against the namespace the import writes: the version must be approved
+// there, its digest must be the published version's, and it must be the only typing of an
+// operation opened with no type. A refused import writes nothing.
+#[tokio::test]
+async fn an_imported_typing_record_is_checked_against_the_namespace_it_is_written_in() {
+    let source = Store::new().await;
+    source.published(true).await;
+    let operation = source.untyped(&[act("act-prepare", "prepare", D1)]).await;
+    source
+        .record(&operation, json!([typing("type-it")]))
+        .await
+        .expect("typing recorded");
+    let second = source.untyped(&[]).await;
+    source
+        .record(&second, json!([typing("type-it")]))
+        .await
+        .expect("typing recorded");
+    let pair = source
+        .call(
+            clerk(),
+            "operation.export_records",
+            json!({"ids": [operation, second]}),
+        )
+        .await;
+    let mut exported = pair.clone();
+    exported["operations"]
+        .as_array_mut()
+        .expect("operations")
+        .retain(|entry| entry["operation_id"] == operation.as_str());
+    assert_eq!(exported["operations"].as_array().map(Vec::len), Some(1));
+    let opened_typed = source
+        .call(
+            clerk(),
+            "operation.open",
+            json!({"type": "review", "type_namespace": TYPES, "observed_at": D0,
+                "bindings": {"office": {"kind": "person", "key": "c1"}}}),
+        )
+        .await;
+    let pinned = source
+        .call(
+            clerk(),
+            "operation.export_records",
+            json!({"ids": [opened_typed["operation_id"]]}),
+        )
+        .await["operations"][0]["definition"]
+        .clone();
+    assert!(pinned.is_object(), "{pinned}");
+
+    // The same version published in another store, not yet approved in its office.
+    let target = Store::new().await;
+    target.published(false).await;
+    let held = &target;
+    let import = move |document: Value| async move {
+        held.refused("operation.import_records", json!({"document": document}))
+            .await
+    };
+    let unapproved = import(exported.clone()).await;
+    assert!(unapproved.contains("type_not_approved"), "{unapproved}");
+
+    let mut altered = exported.clone();
+    alter_digest(&mut altered, &operation);
+    let mismatch = import(altered).await;
+    assert!(mismatch.contains("definition_mismatch"), "{mismatch}");
+
+    let mut twice = exported.clone();
+    let mut again = typing_record(&mut twice, &operation).clone();
+    let records = twice["operations"][0]["records"]
+        .as_array_mut()
+        .expect("records");
+    again["sequence"] = json!(records.len() + 1);
+    again["caller_key"] = json!("type-again");
+    records.push(again);
+    let two = import(twice).await;
+    assert!(two.contains("operation_typed"), "{two}");
+
+    let mut both = exported.clone();
+    both["operations"][0]["definition"] = pinned;
+    let opened = import(both).await;
+    assert!(opened.contains("operation_typed"), "{opened}");
+
+    // Approved in the office the import writes: a document holding a sound operation and one
+    // refused writes neither.
+    target.approve("review").await;
+    let mut mixed = pair.clone();
+    alter_digest(&mut mixed, &second);
+    let one_refused = import(mixed).await;
+    assert!(one_refused.contains("definition_mismatch"), "{one_refused}");
+
+    // The pair as exported is written, so no refused import above wrote either operation, and the
+    // first reads against the bound version.
+    let imported = target
+        .call(
+            clerk(),
+            "operation.import_records",
+            json!({"document": pair}),
+        )
+        .await;
+    let mut written: Vec<&str> = imported["operations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("operations in {imported}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    written.sort_unstable();
+    let mut expected = vec![operation.as_str(), second.as_str()];
+    expected.sort_unstable();
+    assert_eq!(written, expected, "{imported}");
+    let frontier = target.read("operation.frontier", &operation).await;
+    assert_eq!(step_status(&frontier, "prepare"), "done", "{frontier}");
+}

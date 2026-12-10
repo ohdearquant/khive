@@ -368,7 +368,7 @@ impl OperationPack {
 
     /// A published version's contract with the approvals of `approvals_namespace`: the namespace
     /// the call writes for a type, the one a proposal is kept in for a proposal (A25.5).
-    async fn published_contract(
+    pub(super) async fn published_contract(
         &self,
         params: &Params,
         token: &NamespaceToken,

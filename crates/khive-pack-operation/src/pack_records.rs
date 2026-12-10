@@ -750,21 +750,88 @@ impl OperationPack {
                 ));
             }
         }
+        // A typing record pins the version it names as an operation opened with a type pins its
+        // type, and is checked as operation.record checks the item, against the namespace this
+        // call writes (ADR-222 A27.5): it is the only typing of an operation opened with no type.
+        let mut typed: Vec<(&str, PinnedDefinition)> = Vec::new();
         for operation in &operations {
-            let Some(pinned) = &operation.definition else {
+            let mut typings = operation
+                .records
+                .iter()
+                .filter(|record| record.kind == "typing");
+            let Some(record) = typings.next() else {
                 continue;
             };
+            let other = if operation.definition.is_some() {
+                Some("was opened with a type")
+            } else if typings.next().is_some() {
+                Some("holds another typing record")
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                return Err(params.refused(Refusal::new(
+                    "operation_typed",
+                    format!(
+                        "operation {} holds a typing record and {other}; an operation is typed once",
+                        operation.operation_id
+                    ),
+                )));
+            }
+            let payload: Payload = serde_json::from_slice(&record.bytes).map_err(|e| {
+                RuntimeError::Internal(format!(
+                    "operation {}: typing record: {e}",
+                    operation.operation_id
+                ))
+            })?;
+            let Payload::Typing {
+                namespace: type_namespace,
+                type_id,
+                version,
+                digest,
+            } = payload
+            else {
+                return Err(RuntimeError::Internal(format!(
+                    "operation {}: a typing record holds a {} payload",
+                    operation.operation_id,
+                    payload.kind()
+                )));
+            };
+            typed.push((
+                operation.operation_id.as_str(),
+                PinnedDefinition {
+                    namespace: type_namespace,
+                    id: type_id,
+                    version,
+                    digest,
+                },
+            ));
+        }
+        let pins = operations
+            .iter()
+            .filter_map(|operation| {
+                operation
+                    .definition
+                    .as_ref()
+                    .map(|pinned| (operation.operation_id.as_str(), pinned))
+            })
+            .chain(
+                typed
+                    .iter()
+                    .map(|(operation_id, pinned)| (*operation_id, pinned)),
+            );
+        for (operation_id, pinned) in pins {
             let name = format!("{} v{}", pinned.id, pinned.version);
             if pinned.namespace == namespace {
                 return Err(instance_in_type_namespace(
                     &params,
-                    format!("operation {} pins {name}, published in {namespace}, the namespace this call writes; import it into a namespace that publishes no types", operation.operation_id),
+                    format!("operation {operation_id} pins {name}, published in {namespace}, the namespace this call writes; import it into a namespace that publishes no types"),
                 ));
             }
             if publishes {
                 return Err(instance_in_type_namespace(
                     &params,
-                    format!("operation {} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", operation.operation_id, pinned.namespace),
+                    format!("operation {operation_id} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", pinned.namespace),
                 ));
             }
             let held = if visible.contains(pinned.namespace.as_str()) {
@@ -786,7 +853,7 @@ impl OperationPack {
                 _ => {
                     return Err(params.refused(Refusal::new(
                         "definition_missing",
-                        format!("operation {} pins the operation type {name} of {}, which no namespace this call reads publishes; define it first", operation.operation_id, pinned.namespace),
+                        format!("operation {operation_id} pins the operation type {name} of {}, which no namespace this call reads publishes; define it first", pinned.namespace),
                     )))
                 }
             };
@@ -794,11 +861,34 @@ impl OperationPack {
             if held_digest != pinned.digest {
                 return Err(params.refused(Refusal::new(
                     "definition_mismatch",
-                    format!("operation {} pins {name} of {} at {}, and the store publishes it at {held_digest}", operation.operation_id, pinned.namespace, pinned.digest),
+                    format!("operation {operation_id} pins {name} of {} at {}, and the store publishes it at {held_digest}", pinned.namespace, pinned.digest),
                 )));
             }
         }
         drop(reader);
+        // The version a typing record names must be approved in the namespace this call writes,
+        // as operation.record requires of the item (ADR-222 A27.1).
+        for (operation_id, pinned) in &typed {
+            let contract = self
+                .published_contract(
+                    &params,
+                    token,
+                    &pinned.id,
+                    pinned.version,
+                    Some(&pinned.namespace),
+                    &namespace,
+                )
+                .await?;
+            if contract["approved"] != json!(true) {
+                return Err(params.refused(Refusal::new(
+                    "type_not_approved",
+                    format!(
+                        "operation {operation_id} is typed by {} v{} of {}, which is not approved in {namespace}: each of its parts needs an approval that counts there (operation.contract)",
+                        pinned.id, pinned.version, pinned.namespace
+                    ),
+                )));
+            }
+        }
 
         let verb = params.verb.clone();
         let ids: Vec<String> = operations
