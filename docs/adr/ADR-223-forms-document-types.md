@@ -794,22 +794,32 @@ A complete reply (`complete: true`) holds `count`, the number of matching fields
 `count` is the signal for an empty reply, so an empty `fields` left out by a presentation loses
 nothing.
 
-- A call with `form` or `without_form` always returns a complete reply. A form's reply is bounded
-  by the fields that form's items bind; a `without_form` reply is bounded only by the matching
-  fields themselves.
-- A call with neither returns a complete reply when it holds at most 1000 fields. Past 1000 it
-  returns no fields. That reply holds `complete: false`, `total`, an integer, the number of
-  matching fields the call would have returned, and `scopes`, an array of objects:
+The encoded `fields` array is bounded to 1 MiB (1,048,576 bytes): the length in bytes of its
+compact JSON encoding, including array brackets and commas. A reply at the budget is accepted;
+one byte over is past it.
+
+- A call with `form` or `without_form` returns a complete reply when its encoded fields fit the
+  budget. Past it, the call is refused as `forms_fields_budget_exceeded`, naming the number of
+  matching fields (`total`) and the byte budget, rather than failing at the transport frame.
+- A call with neither returns a complete reply when it holds at most 1000 fields and its encoded
+  fields fit the budget. Past either bound it returns no fields. That reply holds `complete: false`,
+  `total`, an integer, the number of matching fields the call would have returned, and `scopes`, an
+  array of objects:
   - one for each readable form with at least one matching field in scope under A9.4:
     `{"form": <full form UUID, string>, "form_key": <"form_id@revision", string>, "count":
     <integer, at least 1>}`, ordered by `form_key` and then by `form`;
-  - last, exactly one `{"without_form": true, "count": <integer>}`, present when its count is 0.
+  - last, exactly one `{"without_form": true, "count": <integer>}`, present even when its count is 0.
 
-  It holds no `fields` and no `count`. A field on several forms is counted in each of their rows,
-  so the counts can sum past `total`. The caller reads the rest by the scoped calls the rows name;
-  there is no cursor.
+  The form rows are the longest ordered prefix that fits both 1000 rows and 1 MiB (1,048,576 bytes)
+  for the compact JSON encoding of the entire `scopes` array, including its brackets and commas.
+  The `without_form` row is always kept and does not count toward the 1000 form-row cap, but does
+  count toward the byte budget. When any form rows are omitted, `scopes_truncated` gives their
+  number. If the first form row alone cannot fit with the `without_form` row, no form rows are
+  returned. The reply holds no `fields` and no `count`. A field on several forms is counted in each
+  of their rows, so the counts can sum past `total`. The caller can read the fields in each listed
+  scope by a scoped call; a truncated scope list does not name the omitted forms. There is no cursor.
 
-The reply past 1000 is an answered read, not an error. A runtime error carries at most eight
+The unscoped reply past either bound is an answered read, not an error. A runtime error carries at most eight
 string pairs of detail (`Details` in `crates/khive-types/src/khive_error.rs`), which cannot hold
 the rows; an answered reply carries them through the MCP request surface like any read result,
 the way a search answered by some of its backends returns `status: "partial"` rather than
@@ -821,8 +831,9 @@ edge or field outside the read set is never named or counted.
 
 ### A9.6 Registration
 
-The verb is registered as a read of the forms pack, with help that states the bound and the
-reply past it. Published verb totals that count forms verbs grow by one.
+The verb is registered as a read of the forms pack, with help that states the bounds and the
+reply past them. Table presentation escapes and may shorten a cell; use `format=json` to read exact
+spellings. Published verb totals that count forms verbs grow by one.
 
 ### A9.7 Acceptance
 
@@ -852,6 +863,18 @@ reply past it. Published verb totals that count forms verbs grow by one.
    reads as `count: 0` under it.
 6. `forms.resolve`, `forms.check`, `forms.neighbourhood` and the ADR-222 frontier keep their
    current behavior, their existing tests passing unchanged.
+7. An unscoped fields array at the byte budget is complete; one byte over is incomplete with
+   `total` and `scopes`. Scoped calls at the budget are complete, and one byte over are refused
+   as `forms_fields_budget_exceeded`, naming the total and budget. Removing the fields byte check
+   makes the over-budget unscoped control fail.
+8. An incomplete reply with 1000 matching form rows keeps them all and the `without_form` row;
+   one with 1001 keeps the first 1000 and reports `scopes_truncated: 1`. An overlong first form
+   key that cannot fit in the encoded scopes budget leaves no form rows and reports all omitted,
+   still keeping `without_form`. Removing the scopes row cap makes the 1001-form control fail;
+   removing the scopes byte check makes the overlong-key control fail.
+9. JSON under default and agent presentation keeps each `full_id` and each `matched` spelling
+   byte-exact, including timestamp-shaped text and colliding eight-character UUID prefixes. Table
+   presentation carries `full_id` and `matched`; its cells may be escaped or shortened.
 
 ## Amendment 10 (2026-12-10): issuer classes carried by a role
 

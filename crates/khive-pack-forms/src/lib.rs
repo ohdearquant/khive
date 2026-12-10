@@ -10,6 +10,9 @@ pub(crate) mod vocab;
 
 pub use pack::FormsPack;
 
+/// Maximum compact JSON byte length of the fields array in one complete reply.
+pub const FIELDS_BUDGET_BYTES: usize = 1_048_576;
+
 /// The number of forms graphs this process has loaded, for tests that count the loads a call
 /// makes. Not part of the pack's interface.
 #[doc(hidden)]

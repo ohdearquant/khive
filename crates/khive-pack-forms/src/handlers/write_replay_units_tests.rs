@@ -201,6 +201,7 @@ async fn a_stopped_replay_refuses_every_other_verb_and_is_finished_by_a_second_r
         ("forms.subjects", json!({"form": "UNITS-1"})),
         ("forms.check", json!({"forms": ["UNITS-1"]})),
         ("forms.resolve", json!({"text": "gate"})),
+        ("forms.fields", json!({"text": "gate"})),
         (
             "forms.load",
             json!({"document": other_form("UNITS-2", &json!({}))}),
