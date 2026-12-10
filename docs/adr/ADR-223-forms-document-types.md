@@ -731,7 +731,7 @@ caller that needs every field a wording names has no read that gives the whole s
 ### A9.1 The verb
 
 `forms.fields` is a read verb of the forms pack. It takes `text`, and at most one of `form` and
-`without_form`, and returns fields only. `forms.resolve`, `forms.check`, `forms.neighbourhood` and
+`without_form`, and returns fields only. `without_form: false` is the same as leaving it out. `forms.resolve`, `forms.check`, `forms.neighbourhood` and
 the field lookup of ADR-222 Amendment 32 are unchanged; moving any of them onto this verb is a
 separate decision.
 
@@ -775,8 +775,8 @@ nothing.
 
 With `without_form: true`, a field is in scope when no item of any form the caller reads binds it
 or one of its choice values. Such a field can exist for a caller: what ties a field to a form is
-an item's `variant_of` edge, and the field and that item can sit in namespaces the caller does not
-read alike. This record does not depend on whether the forms verbs alone ever write a field with
+an item's `variant_of` edge, and the field can sit in a namespace the caller reads while the item
+that binds it sits in one the caller does not read. This record does not depend on whether the forms verbs alone ever write a field with
 no item at all.
 
 ### A9.5 Completeness
