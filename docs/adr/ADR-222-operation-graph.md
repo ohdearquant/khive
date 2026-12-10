@@ -5748,6 +5748,18 @@ already carries, in a slot part, the variants that decide whether its steps are 
 changing a variant asks again for every slot part whose steps it reaches and for no other. This
 amendment adds no part and changes what no digest covers.
 
+A part the base version has and the proposed version does not is removed, and its removal is
+approved by the roles the base version allows for it, as a part the base version keeps is.
+`contract` on the proposal lists the removed parts in a member of their own, `removed`, each with
+its base part digest, outside the digest of the whole and every part digest of the proposed
+version. `approve` takes a removed part's name, and its approval is matched by that base part
+digest, so an approval of one proposal's removal does not count for a later proposal against a
+different base digest. The proposal publishes only on the call after which every part of the
+proposed version and every removed part counts an approval. The proposal's `approvers` member
+names only the parts of the proposed version, so `approver_part_unknown` still refuses a member
+that names a removed part. So no later version drops a requirement, a slot's steps or the outcome
+without a role allowed to approve that part.
+
 ### A37.3 What a later proposal stores
 
 The proposal is A23.1's: one kg proposal whose change set is one `add_note` step, read from the
@@ -5939,6 +5951,9 @@ the proposed version; `define` refuses a slot term naming no slot with `unknown_
   and its part digests equal those `define` gives the same type.
 - Approving only the changed parts publishes the proposed version: unchanged parts count the base
   version's approvals.
+- A proposal that removes a requirement does not publish until a role the base version allows for
+  that requirement approves its removal; approvals of every part of the proposed version alone
+  leave it unpublished.
 - A variant added under one slot's steps moves that slot's part digest and no other.
 - A second proposal from the same base is refused `base_version_stale` inside `approve` once the
   first publishes, and writes no row; a stale `base_version` at `propose` is refused the same way.
@@ -6161,8 +6176,9 @@ gives one, is `required`, `optional` or `never`.
 
 The confidence list is loaded as section 8 decides: `define` takes `confidence_list`,
 `{version, terms}`, the terms ordered from strongest to weakest, at least one, none twice after
-folding. It is kept in the namespace list table under the kind `confidence_list` and versioned as
-the goal list and the word list are (A15.2); the newest version is in force.
+folding. It is kept in a table of its own, `operation_confidence_lists`, as the approver list is
+(A25.1), because the namespace list table checks its list name against the goal and word lists, and
+versioned as the goal list and the word list are (A15.2); the newest version is in force.
 
 ### A39.4 How sources are written
 
