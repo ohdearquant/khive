@@ -234,13 +234,14 @@ For a declared verb called with `namespace=X`:
    carries it as `read_set`, and the gate may refuse it (that qualification, points 7 and 8). The
    named namespace `X` is read as well, as Rule 3 already reads it for any call naming it, under a
    host-named set as under any other: when the Gate admits the write to `X`, `X` is read, and when
-   it refuses `X` the call is refused and nothing is read. The read set of a declared verb is therefore that default set together with `X`,
-   and it grants no read that the caller does not already have through either path.
+   it refuses `X` the call is refused and nothing is read. The read set of a declared verb is
+   therefore that default set, or the host-named set, together with `X`, and it grants no read
+   that the caller does not already have through either path.
 3. The Gate is consulted for the write to `X` exactly as for any explicit-namespace write (Rule 4),
    and the request the Gate sees says that the verb is declared. A gate that refuses the request
    refuses the whole call: nothing is read and nothing is written, and the call never continues with
-   a narrower read set or without the declaration. The request carries the read set of point 2 as
-   its `read_set`, the same set a call with no namespace named would read, and a gate that refuses
+   a narrower read set or without the declaration. The request carries the read set of point 2
+   (the default or host-named set, together with `X`) as its `read_set`, and a gate that refuses
    that set refuses the whole call. With no gate configured, the runtime's default applies, as for
    every call. The bound in point 2 does not rest on the Gate: the read set is minted by the path
    that mints the same caller's read set with no namespace named, so a gate that ignores the
