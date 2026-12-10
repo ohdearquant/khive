@@ -62,11 +62,9 @@ behavior isn't written there, it is an unspecified design decision → escalate,
 └──────────────────────────────────────────────────────────────┘
                             ↕ VerbRegistry dispatch
 ┌──────────────────────────────────────────────────────────────┐
-│  14 default packs (`RuntimeConfig::built_in_packs()`):        │
-│  kg, gtd, memory, brain, comm, schedule, knowledge, session, │
-│  tool, exec, git, code, workspace, blob — together exposing   │
-│  190 public verbs (see the verb-catalog paragraph below       │
-│  for the per-pack breakdown)                                   │
+│  Linked packs (`RuntimeConfig::built_in_packs()`):            │
+│  kg in a default build; optional features add further packs.   │
+│  Telemetry requires explicit selection and configuration.     │
 │  khive-vcs         — KG versioning: snapshots/branches (ADR-010)    │
 │  khive-merge       — KG merge algorithm (ADR-010, forward-deployed,  │
 │                       excluded from workspace members)               │
@@ -125,7 +123,7 @@ not shipped.
 | `crates/khive-pack-exec`                | Exec pack: `exec.tree`/`tree_get`/`tree_put`/`tree_diff`, `exec.run` of one registered tool in a seatbelt sandbox over a materialized tree, `exec.receipt`/`runs`/`events`/`identity` ([ADR-181](docs/adr/ADR-181-exec-verb-sandboxed-run.md))                                                                                                                                    |
 | `crates/khive-pack-blob`                | Blob pack: `blob.put`/`blob.get`/`blob.stat` over the `BlobStore` CAS trait ([ADR-111](docs/adr/ADR-111-blob-store.md))                                                                                                                                                                                                                                                           |
 | `crates/khive-pack-moodboard`           | Opt-in experimental visual-asset ingest, exact descriptor-space retrieval, and actor-scoped calibrated pairwise preference learning using BlobStore, Lattice embeddings, named Khive vectors, and a FANN serving head ([ADR-148](docs/adr/ADR-148-moodboard-visual-retrieval-pack.md), [ADR-149](docs/adr/ADR-149-moodboard-preference-learning.md)); not in the default pack set |
-| `crates/khive-pack-agent`               | Agent pack: spawn/resume/suspend/observe/kill wire surface; not self-registered — an embedder constructs it and registers it manually via `VerbRegistryBuilder::register`, and it is outside the default pack set ([ADR-142](docs/adr/ADR-142-agentic-process-runtime.md))                                                                                                        |
+| `crates/khive-pack-agent`               | Agent pack: spawn/resume/suspend/observe/kill wire surface; registered when linked ([ADR-142](docs/adr/ADR-142-agentic-process-runtime.md))                                                                                                                                                                                                                                       |
 | `crates/khive-pack-template`            | Reference scaffold for dynamically registered packs; developer-only, not in the default pack set                                                                                                                                                                                                                                                                                  |
 | `crates/khive-pack-formal`              | Formal-methods pack: typed edge endpoint rules for six formal-math concept subtypes (theorem, definition, structure, instance, axiom, goal); pure ontology, no verbs ([ADR-069](docs/adr/ADR-069-subject-model.md)); not in the default pack set                                                                                                                                  |
 | `crates/khive-subject`                  | Subject model library ([ADR-069](docs/adr/ADR-069-subject-model.md)): `OntologySpec` contract, Lean JSONL scanner and formal-math extractor producing typed graph operation plans; starts no server and writes no database                                                                                                                                                        |
@@ -219,9 +217,9 @@ request(ops="[v1(...), v2(...), v3(...)]")
 request(ops="[{\"tool\":\"v1\",\"args\":{...}}, ...]")
 ```
 
-Verbs come from whichever packs are loaded via `KHIVE_PACKS` (env) or `--pack` (CLI). Default
-loads all 14 production packs: kg, gtd, memory, brain, comm, schedule, knowledge, session, tool, exec, git,
-code, workspace, blob (the aggregate is registry-discovered with `verbs()`; the `code` pack contributes `code.list`, `code.search`,
+Verbs come from whichever packs are loaded via `KHIVE_PACKS` (env) or `--pack` (CLI). By default,
+linked packs load except telemetry. A default build links kg; `operations` adds forms and operation,
+and `full` links all packs. The aggregate is registry-discovered with `verbs()`; the `code` pack contributes `code.list`, `code.search`,
 and `code.deps` for registered-map reads (ADR-139), plus `code.ingest`
 (ADR-085 Amendment 2, PR #1039 — L1 manifest + L1.5 import-scan source ingest into a
 dedicated map database); its `finding` note kind and `findings.json` batch ingest are
@@ -286,7 +284,7 @@ Mixing a granular `kind` with a contradicting `entity_kind`/`note_kind` sub-filt
 
 ### GTD pack verbs (9 — ADR-019)
 
-In the default pack set; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
+When linked, the pack loads by default; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
 must name `gtd`. Adds the `task` note kind.
 
 | Verb             | Args                                                                                        | What it does                                                           |
@@ -303,7 +301,7 @@ must name `gtd`. Adds the `task` note kind.
 
 ### Memory pack verbs (7 — ADR-021)
 
-In the default pack set; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
+When linked, the pack loads by default; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
 must name `memory`. Adds the `memory` note kind.
 
 | Verb                      | Args                                                                                   | What it does                                                                                                                    |

@@ -250,6 +250,7 @@ impl KhiveMcpServer {
     }
 
     /// Dispatch a stored operation using the identity resolved by the schedule drain.
+    #[cfg(any(test, feature = "pack-schedule"))]
     pub(crate) async fn dispatch_scheduled_request(
         &self,
         p: RequestParams,

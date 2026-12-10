@@ -85,7 +85,7 @@ kkernel mcp --db ~/.khive/khive.db
 # restrict this stdio client to reviewed reads, including when it shares a warm daemon
 kkernel mcp --read-only
 
-# pick packs explicitly (default loads all 14 production packs)
+# pick linked packs explicitly (the default build links kg)
 kkernel mcp --pack kg --pack gtd --pack knowledge
 
 # warm Unix-socket daemon (owns ANN indexes; stdio clients auto-spawn + forward to it)
@@ -567,6 +567,8 @@ kkernel db move-namespace --source local --route note:observation=team --route e
 backends `db check` addresses, one transaction per backend. It stops at the first backend that
 refuses or fails and exits nonzero; running the same command again resumes. The operator guide
 (`docs/operations.md`) describes the route classes, the refusals and the report.
+Sources holding operation or charter rows are refused before writing, with the pack and row
+count; earlier builds could leave those rows behind.
 
 The consolidated baseline is a single migration (V1, from `khive-db/sql/schema.sql`).
 Both commands load an explicit `--config`/`KHIVE_CONFIG` or use normal khive

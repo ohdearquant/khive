@@ -243,6 +243,7 @@ fn config_id_matches_for_tilde_and_equivalent_absolute_db_override() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(all(feature = "pack-gtd", feature = "pack-brain"))]
 async fn gtd_and_brain_separate_files_report_uncovered_gtd_events() {
     use khive_runtime::PackConfig;
     use khive_storage::{EventFilter, PageRequest};

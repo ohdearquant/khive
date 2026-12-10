@@ -36,6 +36,7 @@ use super::{plan, ExecArgs};
 // The scheduled-event drain now lives in `khive-mcp` (ADR-106: the
 // daemon-resident tick needs to call it from `khive-mcp::serve`, which
 // cannot depend back on `kkernel`).
+#[cfg(feature = "pack-schedule")]
 use khive_mcp::pending_events;
 
 // Keep both the size and the construction of each continuation out of the
@@ -79,6 +80,10 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
             );
         }
     }
+    #[cfg(not(feature = "pack-schedule"))]
+    if args.pending_events {
+        anyhow::bail!("--pending-events requires a build with the schedule pack");
+    }
     if args.plan {
         let result = box_exec_continuation(|| plan::run(&args)).await?;
         writeln!(std::io::stdout().lock(), "{result}")?;
@@ -94,6 +99,7 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
     }
 
     // ── pending-events drain ─────────────────────────────────────────────────
+    #[cfg(feature = "pack-schedule")]
     if args.pending_events {
         let summary = box_exec_continuation(|| {
             pending_events::run_pending_events_with_config(
@@ -751,6 +757,7 @@ mod read_only_policy_tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "pack-session")]
     async fn missing_registered_pack_column_refuses_read_only_boot_without_ddl() {
         if let Some(fixture) =
             child_fixture("missing_registered_pack_column_refuses_read_only_boot_without_ddl")

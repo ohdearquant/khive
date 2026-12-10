@@ -2,9 +2,9 @@
 
 mod sql;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-memory"))]
 mod daemon_recall_stack_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-memory"))]
 #[path = "../../khive-runtime/tests/support/receipt_credentials.rs"]
 mod receipt_credentials;
 #[cfg(test)]
@@ -23,8 +23,11 @@ pub mod engine;
 pub mod entity_type_backfill;
 pub mod events_prune;
 pub mod exec;
+#[cfg(feature = "pack-git")]
 pub mod git_annotation_repair;
+#[cfg(feature = "pack-git")]
 pub mod git_dedup;
+#[cfg(feature = "pack-git")]
 pub mod git_ingest;
 pub mod import_notes;
 pub mod kg;
@@ -61,30 +64,47 @@ pub mod vector;
 mod _pack_links {
     #[cfg(feature = "pack-agent")]
     use khive_pack_agent::AgentPack as _;
+    #[cfg(feature = "pack-blob")]
     use khive_pack_blob::BlobPack as _;
+    #[cfg(feature = "pack-brain")]
     use khive_pack_brain::BrainPack as _;
+    #[cfg(feature = "pack-charter")]
     use khive_pack_charter::CharterPack as _;
+    #[cfg(feature = "pack-code")]
     use khive_pack_code::CodePack as _;
+    #[cfg(feature = "pack-comm")]
     use khive_pack_comm::CommPack as _;
+    #[cfg(feature = "pack-exec")]
     use khive_pack_exec::ExecPack as _;
     #[cfg(feature = "pack-formal")]
     use khive_pack_formal::FormalPack as _;
+    #[cfg(feature = "pack-forms")]
     use khive_pack_forms::FormsPack as _;
+    #[cfg(feature = "pack-git")]
     use khive_pack_git::GitPack as _;
+    #[cfg(feature = "pack-gtd")]
     use khive_pack_gtd::GtdPack as _;
     use khive_pack_kg::KgPack as _;
+    #[cfg(feature = "pack-knowledge")]
     use khive_pack_knowledge::KnowledgePack as _;
+    #[cfg(feature = "pack-memory")]
     use khive_pack_memory::MemoryPack as _;
     #[cfg(feature = "pack-moodboard")]
     use khive_pack_moodboard::MoodboardPack as _;
+    #[cfg(feature = "pack-operation")]
     use khive_pack_operation::OperationPack as _;
+    #[cfg(feature = "pack-projects")]
     use khive_pack_projects::ProjectsPack as _;
+    #[cfg(feature = "pack-schedule")]
     use khive_pack_schedule::SchedulePack as _;
+    #[cfg(feature = "pack-session")]
     use khive_pack_session::SessionPack as _;
     #[cfg(feature = "pack-telemetry")]
     use khive_pack_telemetry::TelemetryPack as _;
+    #[cfg(feature = "pack-tool")]
     use khive_pack_tool::ToolPack as _;
     #[cfg(feature = "pack-web")]
     use khive_pack_web::WebPack as _;
+    #[cfg(feature = "pack-workspace")]
     use khive_pack_workspace::WorkspacePack as _;
 }

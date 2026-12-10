@@ -8,7 +8,7 @@ fn server() -> KhiveMcpServer {
         default_namespace: Namespace::parse("test").unwrap(),
         embedding_model: None,
         additional_embedding_models: vec![],
-        packs: vec!["kg".into(), "gtd".into()],
+        packs: vec!["kg".into()],
         ..RuntimeConfig::default()
     })
     .unwrap();

@@ -151,7 +151,7 @@ jobs:
       - name: Build kkernel (bench-embedder feature)
         run: |
           set -euo pipefail
-          cargo build --release -p kkernel --features bench-embedder
+          cargo build --release -p kkernel --features full,bench-embedder
           cp target/release/kkernel target/release/kkernel-bench
 
       - uses: astral-sh/setup-uv@v5

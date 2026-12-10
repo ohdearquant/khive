@@ -18,14 +18,18 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+#[cfg(feature = "pack-code")]
+use crate::code_ingest;
+use crate::reindex;
 #[cfg(feature = "repo-showcase")]
 use crate::repo;
 use crate::{
-    blob, code_audit, code_ingest,
+    blob, code_audit,
     coordinator::{BackendRegistry, SubstrateCoordinator, SubstrateCoordinatorService},
-    engine, exec, git_annotation_repair, git_dedup, git_ingest, kg, pack_introspect, reindex, sync,
-    vector,
+    engine, exec, kg, pack_introspect, sync, vector,
 };
+#[cfg(feature = "pack-git")]
+use crate::{git_annotation_repair, git_dedup, git_ingest};
 use khive_runtime::{BackendId, KhiveConfig, KhiveRuntime, RuntimeConfig};
 
 #[derive(Parser, Debug)]
@@ -134,16 +138,20 @@ enum Command {
 
     /// One-shot batch ingest of commit/issue/pull_request provenance notes
     /// from a local git repository (ADR-088).
+    #[cfg(feature = "pack-git")]
     GitIngest(git_ingest::GitIngestArgs),
 
     /// Preview or apply one project's historical commit annotations (ADR-088).
+    #[cfg(feature = "pack-git")]
     GitAnnotationRepair(git_annotation_repair::GitAnnotationRepairArgs),
 
     /// Preview or apply duplicate issue/PR note merges for one canonical project.
+    #[cfg(feature = "pack-git")]
     GitDedup(git_dedup::GitDedupArgs),
 
     /// Validate and ingest a `findings.json` audit sweep into the graph as
     /// `finding` notes (ADR-085 Amendment 3).
+    #[cfg(feature = "pack-code")]
     CodeIngest(code_ingest::CodeIngestArgs),
 }
 
@@ -667,9 +675,13 @@ pub async fn cli_main_with_registrations(
         }
         Command::Backend(b) => cmd_backend(b),
         Command::CodeAudit(a) => code_audit::run_code_audit(a).await,
+        #[cfg(feature = "pack-git")]
         Command::GitIngest(a) => git_ingest::run_git_ingest(a).await,
+        #[cfg(feature = "pack-git")]
         Command::GitAnnotationRepair(a) => git_annotation_repair::run(a).await,
+        #[cfg(feature = "pack-git")]
         Command::GitDedup(a) => git_dedup::run(a).await,
+        #[cfg(feature = "pack-code")]
         Command::CodeIngest(a) => code_ingest::run_code_ingest(a).await,
     }
 }
@@ -2405,8 +2417,10 @@ no_embed = true
         }
     }
 
+    #[cfg(feature = "pack-comm")]
     struct RegistryTestEmbedder;
 
+    #[cfg(feature = "pack-comm")]
     #[async_trait::async_trait]
     impl lattice_embed::EmbeddingService for RegistryTestEmbedder {
         async fn embed(
@@ -2429,6 +2443,7 @@ no_embed = true
         }
     }
 
+    #[cfg(feature = "pack-comm")]
     #[async_trait::async_trait]
     impl khive_runtime::EmbedderProvider for RegistryTestEmbedder {
         fn name(&self) -> &str {
@@ -2448,6 +2463,7 @@ no_embed = true
 
     #[tokio::test]
     #[serial(config_ledger)]
+    #[cfg(feature = "pack-comm")]
     async fn coordinator_registry_preserves_vector_search_on_a_shared_no_embed_backend() {
         let mut khive_cfg = single_main_backend_config(khive_runtime::BackendKind::Memory, None);
         khive_cfg.packs.insert(
@@ -2823,6 +2839,7 @@ no_embed = true
     /// `crates/kkernel/docs/coordinator.md#kkernel-mainrs--coordinator-attached-boot-path`.
     #[tokio::test]
     #[serial]
+    #[cfg(feature = "pack-session")]
     async fn coordinator_link_annotates_resolves_edge_target_like_get() {
         use khive_mcp::tools::request::RequestParams;
         use khive_runtime::PackConfig;

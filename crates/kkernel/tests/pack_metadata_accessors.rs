@@ -15,31 +15,48 @@
 use async_trait::async_trait;
 #[cfg(feature = "pack-agent")]
 use khive_pack_agent::AgentPack;
+#[cfg(feature = "pack-blob")]
 use khive_pack_blob::BlobPack;
+#[cfg(feature = "pack-brain")]
 use khive_pack_brain::BrainPack;
+#[cfg(feature = "pack-charter")]
 use khive_pack_charter::CharterPack;
+#[cfg(feature = "pack-code")]
 use khive_pack_code::CodePack;
+#[cfg(feature = "pack-comm")]
 use khive_pack_comm::CommPack;
+#[cfg(feature = "pack-exec")]
 use khive_pack_exec::ExecPack;
 #[cfg(feature = "pack-formal")]
 use khive_pack_formal::FormalPack;
+#[cfg(feature = "pack-forms")]
 use khive_pack_forms::FormsPack;
+#[cfg(feature = "pack-git")]
 use khive_pack_git::GitPack;
+#[cfg(feature = "pack-gtd")]
 use khive_pack_gtd::GtdPack;
 use khive_pack_kg::KgPack;
+#[cfg(feature = "pack-knowledge")]
 use khive_pack_knowledge::KnowledgePack;
+#[cfg(feature = "pack-memory")]
 use khive_pack_memory::MemoryPack;
 #[cfg(feature = "pack-moodboard")]
 use khive_pack_moodboard::MoodboardPack;
+#[cfg(feature = "pack-operation")]
 use khive_pack_operation::OperationPack;
+#[cfg(feature = "pack-projects")]
 use khive_pack_projects::ProjectsPack;
+#[cfg(feature = "pack-schedule")]
 use khive_pack_schedule::SchedulePack;
+#[cfg(feature = "pack-session")]
 use khive_pack_session::SessionPack;
 #[cfg(feature = "pack-telemetry")]
 use khive_pack_telemetry::TelemetryPack;
+#[cfg(feature = "pack-tool")]
 use khive_pack_tool::ToolPack;
 #[cfg(feature = "pack-web")]
 use khive_pack_web::WebPack;
+#[cfg(feature = "pack-workspace")]
 use khive_pack_workspace::WorkspacePack;
 use khive_runtime::pack::{PackRegistry, PackRuntime};
 use khive_runtime::{
@@ -48,8 +65,8 @@ use khive_runtime::{
 };
 use khive_types::{
     EdgeEndpointRule, EntityKind, EntityTypeDef, HandlerDef, NoteEmbeddingPolicy,
-    NoteEmbeddingPolicySpec, NoteKindSpec, Pack, PackColumnAddition, PackColumnAffinity,
-    PackSchemaPlan,
+    NoteEmbeddingPolicySpec, NoteKindSpec, NoteLifecycleSpec, Pack, PackColumnAddition,
+    PackColumnAffinity, PackSchemaPlan,
 };
 use std::collections::HashMap;
 // Keep kkernel's production force-link anchors, including feature-gated packs.
@@ -177,6 +194,7 @@ fn installed_drift<P: Pack>(registry: &VerbRegistry) -> Vec<&'static str> {
     disagree
 }
 
+#[cfg(feature = "pack-brain")]
 fn checked_brain_install(runtime: &KhiveRuntime) -> Checked {
     let mut builder = VerbRegistryBuilder::new();
     PackRegistry::register_packs(
@@ -201,25 +219,42 @@ fn linked_packs() -> Vec<Checked> {
     let rt = KhiveRuntime::memory().expect("in-memory runtime");
     #[allow(unused_mut)] // only the optional-pack pushes below need `mut`
     let mut packs = vec![
+        #[cfg(feature = "pack-blob")]
         checked(&BlobPack::new(rt.clone())),
+        #[cfg(feature = "pack-brain")]
         checked_brain_install(&rt),
+        #[cfg(feature = "pack-charter")]
         checked(&CharterPack::new(rt.clone())),
+        #[cfg(feature = "pack-code")]
         checked(&CodePack::new(rt.clone())),
+        #[cfg(feature = "pack-comm")]
         checked(&CommPack::new(rt.clone())),
+        #[cfg(feature = "pack-exec")]
         checked(&ExecPack::new(rt.clone())),
+        #[cfg(feature = "pack-forms")]
         checked(&FormsPack::new(rt.clone())),
+        #[cfg(feature = "pack-git")]
         checked(&GitPack::new(rt.clone())),
+        #[cfg(feature = "pack-gtd")]
         checked(&GtdPack::new(rt.clone())),
         checked(&KgPack::new(rt.clone())),
         // `false` is the role the serving factory gives a short-lived client: it
         // serves the persisted index and builds nothing from the corpus.
+        #[cfg(feature = "pack-knowledge")]
         checked(&KnowledgePack::new_with_index_role(rt.clone(), false)),
+        #[cfg(feature = "pack-memory")]
         checked(&MemoryPack::new_with_index_role(rt.clone(), false)),
+        #[cfg(feature = "pack-operation")]
         checked(&OperationPack::new(rt.clone())),
+        #[cfg(feature = "pack-projects")]
         checked(&ProjectsPack::new(rt.clone())),
+        #[cfg(feature = "pack-schedule")]
         checked(&SchedulePack::new(rt.clone())),
+        #[cfg(feature = "pack-session")]
         checked(&SessionPack::new(rt.clone())),
+        #[cfg(feature = "pack-tool")]
         checked(&ToolPack::new(rt.clone())),
+        #[cfg(feature = "pack-workspace")]
         checked(&WorkspacePack::new(rt.clone())),
     ];
     #[cfg(feature = "pack-agent")]
@@ -258,16 +293,25 @@ impl PackRuntime for DriftedPack {
         &["restated_entity"]
     }
     fn handlers(&self) -> &'static [HandlerDef] {
-        <GtdPack as Pack>::HANDLERS
+        <KgPack as Pack>::HANDLERS
     }
     fn edge_rules(&self) -> &'static [EdgeEndpointRule] {
-        <GtdPack as Pack>::EDGE_RULES
+        <KgPack as Pack>::EDGE_RULES
     }
     fn requires(&self) -> &'static [&'static str] {
         &["restated_dep"]
     }
     fn note_kind_specs(&self) -> &'static [NoteKindSpec] {
-        <GtdPack as Pack>::NOTE_KIND_SPECS
+        &[NoteKindSpec {
+            kind: "restated_note",
+            aliases: &[],
+            lifecycle: NoteLifecycleSpec {
+                field: "kind_status",
+                initial: "open",
+                terminal: &[],
+                transitions: &[],
+            },
+        }]
     }
     async fn dispatch(
         &self,

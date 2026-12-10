@@ -246,6 +246,7 @@ The same head-binding governs review: a verdict authorizes only the exact commit
 | [ADR-224](ADR-224-model-judgment-verb.md)                               | Model Judgment Verb                                                                                        |
 | [ADR-225](ADR-225-verified-reviewer-for-proposal-decisions.md)          | Verified Reviewer for Proposal Decisions                                                                   |
 | [ADR-226](ADR-226-project-stores-and-the-projects-pack.md)              | Project Stores and the Projects Pack                                                                       |
+| [ADR-227](ADR-227-python-distribution.md)                               | Python Distribution                                                                                        |
 
 <!-- END GENERATED ADR CATALOG -->
 

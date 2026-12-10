@@ -187,6 +187,7 @@ fn actor_inputs_are_namespace_validated() {
 
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-comm")]
 async fn authorized_explicit_actor_is_used_for_write_attribution() {
     if crate::test_process::run_in_child() {
         return;

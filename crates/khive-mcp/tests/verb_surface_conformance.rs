@@ -4,10 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "full")]
 use khive_mcp::pack::{KhiveRuntime, PackRegistry, VerbRegistryBuilder};
+#[cfg(feature = "full")]
 use khive_runtime::RuntimeConfig;
 use khive_types::{IdResolutionMode, ParamDef};
 
+#[cfg(feature = "full")]
 #[path = "support/structural_collection_census.rs"]
 mod structural_collection_census;
 
@@ -210,6 +213,7 @@ fn naming_diagnostics(
 }
 
 #[test]
+#[cfg(feature = "full")]
 fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
     // MCP is the composition boundary: runtime has no upper-pack dev dependencies.
     // Discover the linked population, including Charter and optional pack features.
@@ -227,16 +231,31 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
         names.len(),
         "duplicate pack factories"
     );
-    for required in RuntimeConfig::built_in_packs() {
+    for required in [
+        "kg",
+        "gtd",
+        "memory",
+        "brain",
+        "comm",
+        "schedule",
+        "knowledge",
+        "session",
+        "tool",
+        "exec",
+        "git",
+        "code",
+        "workspace",
+        "blob",
+        "charter",
+        "forms",
+        "operation",
+        "projects",
+    ] {
         assert!(
-            names.contains(&required),
-            "missing default-linked pack {required}"
+            names.iter().any(|name| name == required),
+            "missing full-build pack {required}"
         );
     }
-    assert!(
-        names.iter().any(|name| name == "charter"),
-        "missing linked charter pack"
-    );
     for (name, enabled) in [
         ("agent", cfg!(feature = "pack-agent")),
         ("telemetry", cfg!(feature = "pack-telemetry")),
@@ -344,13 +363,56 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
 }
 
 #[tokio::test]
-async fn default_registry_exposes_nine_gtd_and_190_public_verbs() {
-    let names = RuntimeConfig::built_in_packs();
-    assert_eq!(names.len(), 14);
+#[cfg(feature = "full")]
+async fn full_registry_exposes_nine_gtd_and_the_shipped_public_verbs() {
+    let baseline_names: Vec<String> = [
+        "kg",
+        "gtd",
+        "memory",
+        "brain",
+        "comm",
+        "schedule",
+        "knowledge",
+        "session",
+        "tool",
+        "exec",
+        "git",
+        "code",
+        "workspace",
+        "blob",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let baseline_runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        brain_profile: None,
+        packs: baseline_names.clone(),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let mut baseline_builder = VerbRegistryBuilder::new();
+    PackRegistry::register_packs(&baseline_names, baseline_runtime, &mut baseline_builder).unwrap();
+    let baseline = baseline_builder.build().unwrap();
+    let baseline_verbs = baseline
+        .dispatch("verbs", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(baseline_verbs["total"], 190);
+
+    let names: Vec<String> = PackRegistry::discovered_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(names.len() >= 18);
     let runtime = KhiveRuntime::new(RuntimeConfig {
         db_path: None,
         brain_profile: None,
         packs: names.clone(),
+        telemetry: khive_runtime::TelemetryConfig {
+            default_carrier: Some(khive_runtime::TelemetryCarrier::Ephemeral),
+            ..Default::default()
+        },
         ..RuntimeConfig::no_embeddings()
     })
     .unwrap();
@@ -361,7 +423,7 @@ async fn default_registry_exposes_nine_gtd_and_190_public_verbs() {
         .dispatch("verbs", serde_json::json!({}))
         .await
         .unwrap();
-    assert_eq!(all["total"], 190);
+    assert!(all["total"].as_u64().is_some_and(|total| total >= 190));
     let gtd = registry
         .dispatch("verbs", serde_json::json!({"pack":"gtd"}))
         .await

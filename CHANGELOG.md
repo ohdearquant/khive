@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-09
+
+### Packaging
+
+- **Python wheels include `kkernel` on Linux and macOS.** The `khive` distribution
+  provides x86-64 and ARM64 platform wheels with the knowledge graph, forms and operation
+  packs. Linux wheels target glibc 2.31. Windows and other platforms use the pure wheel
+  with remote HTTP transport. PyPI publication uses the repository's PyPI token and requires the
+  `PYPI_PUBLISH` repository variable to be true for a published release.
+- **Local daemon startup reports failures promptly.** An early exit reports its status and
+  the daemon's stderr; a timeout includes the stderr tail.
+
 ### Upgrade notes
 
 - **An untyped operation frontier returns a dependency graph.** `operation.frontier` now reads
@@ -23,6 +35,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   id that no forms node has now reads as a field the forms pack does not hold, as an absent name
   already did: the check reports it as `field_not_loaded` where it returned an error before. Trace
   and the typed reads still refuse such an id.
+- **Namespace moves refuse pinned pack data.** A move now refuses before writing when the
+  source namespace holds operation or charter rows, naming the pack, table and row count.
+  Earlier builds could leave those rows behind. Move a namespace only after resolving its
+  operation and charter data; namespaces without such rows continue to move.
+
+- **Pack selection follows the build.** The default build links kg; the `operations` feature
+  adds forms and operation, and `full` links every production pack. The opt-in agent,
+  telemetry, web, formal and moodboard packs are not in `full`; each keeps its own feature.
+  Without an explicit pack selection, all linked packs except telemetry load, so a `full`
+  build now also loads charter, forms, operation and projects, and a build that links an
+  opt-in pack loads it. Name the set with `--pack`, `KHIVE_PACKS` or `[runtime].packs` to
+  keep an earlier selection. Telemetry loads when named by `--pack` or `KHIVE_PACKS`, and
+  requires its carrier configuration. Operator builds use `full` plus the opt-in packs.
+  Reindex and `sync --embed` inspect the store before writing; if an unlinked pack's
+  data is present, they refuse with `reindex found {pack} data; rebuild kkernel with
+  the pack-{pack} or full feature`. Stop every process that writes the store before
+  running a scoped reindex.
 
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
   read of a bound namespace by an actor outside its `read` list, or a write by an actor outside
@@ -48,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordinary dispatch, intercepted reads and registry search, and a daemon frame carrying one is
   refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
   struct literal that names every field must set it (`scope: None`).
+- **An identity kind may not contain a colon.** `operation.define` refuses a slot whose
+  identity kind holds one, and a write that names an identity refuses it before writing. A
+  kind and a key are joined with a colon when they are compared, so a colon inside the kind
+  could read as another identity. Stored records are unchanged (#7619).
 
 ### Storage
 
@@ -234,6 +267,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path, such as `operation_types[0].steps: invalid type: map, expected a sequence` or
   `word_list.words[0].means: unknown variant`, and a term that does not parse names its path
   inside the term. The `document` help ends with one small complete example document (#7568).
+- **The unknown-choice refusal says how to repair it:** name one of the field's values, or
+  list the field under `document.fields` with the value among its values (#7621).
+- **`operation.trace` reads an operation's records in batches** (#7599).
 
 ### Fixed
 
@@ -610,7 +646,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `act_placement_stale` and writes nothing. On a type that declares variants, such an act rides in
   a call with no other new record but goals, since a record of the same call could select the
   variant it is placed by (`act_placement_mixed`). In a 0.25.0 binary, frontier and check refuse an
-  operation holding such an act, naming it (`record payload: missing field `step``), and read
+  operation holding such an act, naming it (`` record payload: missing field `step` ``), and read
   every other operation; its record and bind still append to it.
 - An act on an operation opened with no type names its `act_type` and `by` (a bound slot,
   `act_slot_unbound`, holding the identity it names, `act_identity_unbound`) or `role`, and may

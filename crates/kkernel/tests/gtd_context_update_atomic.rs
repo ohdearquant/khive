@@ -1,3 +1,5 @@
+#![cfg(feature = "pack-gtd")]
+
 //! Public CLI atomic context updates must keep the task property and its
 //! annotation consistent without exposing internal companions as extra ops.
 

@@ -1290,6 +1290,7 @@ async fn metadata_rows_disappearing_after_lookup_remain_true_misses() {
     .await;
 }
 
+#[cfg(feature = "pack-comm")]
 fn mailbox_registry(runtime: &Arc<KhiveRuntime>, actor: &str) -> VerbRegistry {
     let mut builder = VerbRegistryBuilder::new();
     builder.with_gate(runtime.config().gate.clone());
@@ -1309,6 +1310,7 @@ fn mailbox_registry(runtime: &Arc<KhiveRuntime>, actor: &str) -> VerbRegistry {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-comm")]
 async fn mailbox_filtered_hit_never_reads_its_faulted_owner() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     bounded(async {

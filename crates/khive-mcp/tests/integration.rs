@@ -10,15 +10,22 @@
 // section exercises the same server construction path and that helper changes
 // propagate to all coverage areas simultaneously.
 
-// Force the knowledge pack to be linked (inventory::submit! requires the crate
-// to be linked into the test binary for its PackRegistration to self-register).
+// These fixtures select these packs directly, so their factories must be linked
+// into this test binary independently of the library's selected features.
 #[path = "support/integration_full_server.rs"]
 mod full_server;
 #[path = "../../khive-runtime/tests/support/receipt_credentials.rs"]
 mod receipt_credentials;
 use full_server::make_full_server;
 
+use khive_pack_brain as _;
+use khive_pack_comm as _;
+use khive_pack_forms as _;
+use khive_pack_gtd as _;
 use khive_pack_knowledge as _;
+use khive_pack_memory as _;
+use khive_pack_schedule as _;
+use khive_pack_session as _;
 
 use async_trait::async_trait;
 use khive_mcp::server::KhiveMcpServer;

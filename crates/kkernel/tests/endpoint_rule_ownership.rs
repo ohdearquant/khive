@@ -29,14 +29,17 @@ fn default_pack_rules_retain_gtd_ownership_and_flattened_rule_order() {
         attributed.iter().map(|(_, rule)| *rule).collect::<Vec<_>>(),
         flat
     );
-    assert!(attributed.contains(&(
-        "gtd",
-        EdgeEndpointRule {
-            relation: EdgeRelation::DependsOn,
-            source: EndpointKind::NoteOfKind("task"),
-            target: EndpointKind::NoteOfKind("task"),
-        }
-    )));
+    assert_eq!(
+        attributed.contains(&(
+            "gtd",
+            EdgeEndpointRule {
+                relation: EdgeRelation::DependsOn,
+                source: EndpointKind::NoteOfKind("task"),
+                target: EndpointKind::NoteOfKind("task"),
+            }
+        )),
+        cfg!(feature = "pack-gtd")
+    );
     assert!(attributed
         .iter()
         .all(|(owner, _)| names.iter().any(|name| name.as_str() == *owner)));

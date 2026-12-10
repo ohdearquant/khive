@@ -31,23 +31,30 @@
 
 use khive_runtime::pack::{PackRegistry, VerbRegistryBuilder};
 use khive_runtime::{KhiveRuntime, RuntimeConfig};
+use kkernel as _;
 
 // Force all pack crates into the binary so their `inventory::submit!` blocks run.
 // This mirrors the force-link block in kkernel::lib — the test binary is a separate
 // linking unit and needs its own anchors.
 #[allow(unused_imports)]
+#[cfg(feature = "pack-brain")]
 use khive_pack_brain::BrainPack as _;
 #[allow(unused_imports)]
+#[cfg(feature = "pack-comm")]
 use khive_pack_comm::CommPack as _;
 #[allow(unused_imports)]
+#[cfg(feature = "pack-gtd")]
 use khive_pack_gtd::GtdPack as _;
 #[allow(unused_imports)]
 use khive_pack_kg::KgPack as _;
 #[allow(unused_imports)]
+#[cfg(feature = "pack-knowledge")]
 use khive_pack_knowledge::KnowledgePack as _;
 #[allow(unused_imports)]
+#[cfg(feature = "pack-memory")]
 use khive_pack_memory::MemoryPack as _;
 #[allow(unused_imports)]
+#[cfg(feature = "pack-schedule")]
 use khive_pack_schedule::SchedulePack as _;
 
 /// Bare verb names owned by the kg substrate pack. These are the only names
@@ -282,7 +289,11 @@ fn foreign_pack_cannot_borrow_kg_bare_or_another_pack_prefix() {
         violations(&live).is_empty(),
         "control: the live registry must pass before decoys are judged"
     );
-    for (owner, verb) in [("kg", "create"), ("memory", "memory.recall")] {
+    let mut examples = vec![("kg", "create")];
+    if cfg!(feature = "pack-memory") {
+        examples.push(("memory", "memory.recall"));
+    }
+    for &(owner, verb) in &examples {
         assert!(
             live.iter()
                 .any(|(pack, name)| pack == owner && name == verb),
@@ -290,7 +301,8 @@ fn foreign_pack_cannot_borrow_kg_bare_or_another_pack_prefix() {
         );
     }
 
-    for decoy in [("probe", "create"), ("probe", "memory.recall")] {
+    for (_, verb) in examples {
+        let decoy = ("probe", verb);
         let mut handlers = live.clone();
         handlers.push((decoy.0.to_string(), decoy.1.to_string()));
         let found = violations(&handlers);

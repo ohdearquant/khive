@@ -31,7 +31,9 @@ use khive_runtime::{
     render_format, DomainDisposition, KhiveRuntime, Namespace, OutputFormat, PresentationMode,
     RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
 };
-use rmcp::{handler::server::wrapper::Parameters, ErrorData as McpError};
+use rmcp::handler::server::wrapper::Parameters;
+#[cfg(all(unix, feature = "pack-comm"))]
+use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 include!("server/plan_tests.rs");
@@ -206,6 +208,7 @@ include!("server_forward_boundary_tests.rs");
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-gtd")]
 async fn restricted_registry_pack_list_reaches_forward_seam() {
     thread_local! {
         static SPY_CAPTURED_PACKS: std::cell::RefCell<Option<Option<Vec<String>>>> =
@@ -264,11 +267,15 @@ async fn restricted_registry_pack_list_reaches_forward_seam() {
 #[cfg(unix)]
 mod read_replay_tests {
     use super::super::{ForwardFuture, KhiveMcpServer};
-    use super::{clear_daemon_env, forward_test_runtime, stats_without_request_local_usage};
+    use super::forward_test_runtime;
+    #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
+    use super::{clear_daemon_env, stats_without_request_local_usage};
     use crate::tools::request::RequestParams;
     use khive_runtime::{RuntimeError, VerbRegistry, VerbRegistryBuilder};
+    #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
     use rmcp::handler::server::wrapper::Parameters;
     use serde_json::Value;
+    #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -292,6 +299,7 @@ mod read_replay_tests {
         Box::pin(async { Some(Ok("forwarded-policy-fixture".to_string())) })
     }
 
+    #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
     fn live_server() -> (tempfile::TempDir, KhiveMcpServer) {
         let dir = tempfile::tempdir().expect("replay fixture directory");
         let runtime =
@@ -302,6 +310,7 @@ mod read_replay_tests {
 
     #[tokio::test]
     #[serial_test::serial(config_ledger)]
+    #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
     async fn request_forward_policy_requires_every_operation_to_be_an_opted_in_read() {
         let (_dir, server) = live_server();
         let cases = [
@@ -379,7 +388,15 @@ mod read_replay_tests {
     #[tokio::test]
     #[serial_test::serial(config_ledger)]
     async fn malformed_and_atomic_wrapper_requests_never_reach_forwarding() {
+        #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
         let (_dir, server) = live_server();
+        #[cfg(not(all(feature = "pack-comm", feature = "pack-memory")))]
+        let (_dir, server) = {
+            let dir = tempfile::tempdir().expect("replay fixture directory");
+            let runtime = forward_test_runtime(Some(dir.path().join("main.db")), &["kg"]);
+            let server = KhiveMcpServer::new(runtime).expect("live kg handlers");
+            (dir, server)
+        };
         for ops in [
             "",
             "stats(",
@@ -482,6 +499,7 @@ mod read_replay_tests {
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(config_ledger)]
+    #[cfg(all(feature = "pack-comm", feature = "pack-memory"))]
     async fn mixed_comm_batch_commits_once_when_its_daemon_response_is_lost() {
         if crate::test_isolation::rerun_with_private_home() {
             return;
@@ -1171,6 +1189,7 @@ async fn admitted_forward_without_installed_deadline_falls_back_to_request_read_
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-gtd")]
 async fn restricted_registry_pack_list_reaches_real_adapter_boundary() {
     let dir = tempfile::tempdir().expect("forwarding fixture directory");
     let runtime = forward_test_runtime(Some(dir.path().join("main.db")), &["kg", "gtd"]);
@@ -4880,6 +4899,7 @@ async fn telemetry_inventory_dispatch_preserves_configured_carriers() {
 /// instead of the cold-namespace queue.
 #[tokio::test]
 #[serial(config_ledger)]
+#[cfg(feature = "pack-brain")]
 async fn brain_dispatch_hook_updates_state_visible_through_same_instance() {
     let config = RuntimeConfig {
         db_path: None,
@@ -4954,6 +4974,7 @@ async fn brain_dispatch_hook_updates_state_visible_through_same_instance() {
 /// with it restored.
 #[tokio::test]
 #[serial(config_ledger)]
+#[cfg(feature = "pack-comm")]
 async fn single_runtime_boot_installs_note_write_validator() {
     let config = RuntimeConfig {
         db_path: None,
@@ -6550,6 +6571,7 @@ async fn request_parse_error_stays_typed_with_warm_daemon_available() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-comm")]
 async fn request_returns_ambiguous_forward_error_without_local_double_dispatch() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -6674,6 +6696,7 @@ async fn request_returns_ambiguous_forward_error_without_local_double_dispatch()
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-comm")]
 async fn request_strict_fallback_lands_as_failed_op_envelope_not_rpc_error() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -7044,6 +7067,7 @@ async fn scheduled_replay_reads_its_own_actor_namespace_and_never_the_daemons_vi
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn scheduled_replay_does_not_inherit_owned_namespaces() {
     let archive = Namespace::parse("scheduled-owner:archive").unwrap();
     let runtime = KhiveRuntime::new(RuntimeConfig {

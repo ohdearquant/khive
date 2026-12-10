@@ -125,6 +125,7 @@ fn valid_note_kinds_all_pass() {
 }
 
 #[test]
+#[cfg(feature = "pack-gtd")]
 fn note_kind_task_is_accepted_as_pack_registered() {
     // `task` is registered by the GTD pack — must be accepted by the registry check.
     let tmp = TempDir::new().unwrap();
@@ -144,6 +145,7 @@ fn note_kind_task_is_accepted_as_pack_registered() {
 }
 
 #[test]
+#[cfg(feature = "pack-memory")]
 fn note_kind_memory_is_accepted_as_pack_registered() {
     // `memory` is registered by the memory pack — must be accepted by the registry check.
     let tmp = TempDir::new().unwrap();
