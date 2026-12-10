@@ -21,6 +21,24 @@ pub(super) fn operation_namespaces(token: &NamespaceToken) -> Vec<&str> {
     }
 }
 
+/// Where a call selects the operation it reads by id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OperationSelection {
+    /// The namespace the call names, or its whole read set when it names none.
+    Named,
+    /// The call's whole read set, whatever namespace it names.
+    ReadSet,
+}
+
+impl OperationSelection {
+    pub(super) fn namespaces(self, token: &NamespaceToken) -> Vec<&str> {
+        match self {
+            Self::Named => operation_namespaces(token),
+            Self::ReadSet => token.visible_namespace_strs(),
+        }
+    }
+}
+
 /// What a call that names a namespace reads, and the way across two namespaces (ADR-222 section
 /// 10, ADR-007 declared verbs). Both refusals of an operation type lookup end with it.
 const ACROSS_NAMESPACES: &str = "operation.open and operation.resolve read types from the caller's read set, including a named namespace. When a verb accepts type_namespace, use it to select a publisher if the type appears in more than one readable namespace.";

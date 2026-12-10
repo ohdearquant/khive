@@ -1349,7 +1349,8 @@ fn note_version_one_real_writer_per_file_advances_exactly_once() {
                     ID,
                     100_i64,
                     rusqlite::types::Null,
-                    "inbox"
+                    "inbox",
+                    1_i64
                 ],
             ),
             GTD_REPAIR => conn.execute(
