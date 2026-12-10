@@ -5638,10 +5638,10 @@ digests are unchanged.
 
 ## Amendment 36 (2026-12-10): an unmapped issuer class on typed work
 
-**Status**: Proposed 2026-12-10. It does not change the status of the base ADR. This amendment
-gives the typed frontier A35.3's `issuer_unmapped` member, with the slots of the type version the
-operation is typed with in place of Forms roles. No operation record, definition, payload or digest
-changes.
+**Status**: Accepted 2026-12-10 (#7656). It does not change the status of the base ADR. This
+amendment gives the typed frontier A35.3's `issuer_unmapped` member, with the slots of the type
+version the operation is typed with in place of Forms roles. No operation record, definition,
+payload or digest changes.
 
 ### A36.1 The member on a typed read
 
