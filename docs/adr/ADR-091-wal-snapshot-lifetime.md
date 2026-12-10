@@ -2099,9 +2099,9 @@ Amendment 11's review guard. The caller is `tool.correct_source` admitted by a c
 ADR-180 Amendment 13 (Who is authorized) and Amendment 9 item 7 require to spend its use inside the
 verb's own write transaction.
 
-| Transaction owner                       | Production scopes/callers                                                                                                                                                     | Work inside the transaction                                                                                                                                                  | Verdict  |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| Guarded entity update with a unit check | `khive-runtime::KhiveRuntime::update_entity_if_unchanged_with_unit_check` (`tool.correct_source` under a counted grant, through `khive-pack-tool::policy::grant_spend_check`) | The unit's existing replacement, companion and event statements; then one clock read, one read statement and at most one update statement, which must affect exactly one row | SQL-only |
+| Transaction owner                       | Production scopes/callers                                                                                                                                                                                                                                                                                                             | Work inside the transaction                                                                                                                                                  | Verdict  |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| Guarded entity update with a unit check | `khive-runtime::KhiveRuntime::update_entity_if_unchanged_with_unit_check` (`tool.correct_source` under a counted grant, through `khive-pack-tool::policy::grant_spend_check`); `khive-runtime::KhiveRuntime::restore_tool_registry_entity_with_unit_check` (`tool.restore`, through `khive-pack-tool::policy::restore_cutoff::check`) | The unit's existing replacement, companion and event statements; then one clock read, one read statement and at most one update statement, which must affect exactly one row | SQL-only |
 
 **Unit check boundary.** What a check may do is closed by its type, `UnitCheck`: a label, a
 synchronous `read` closure that turns the unit's `now` into one statement, and a synchronous `decide`
@@ -2114,13 +2114,24 @@ unit: the replacement, every companion and every event. Neither closure is async
 await another store, a service or a channel while it holds the writer, and the unit's first-poll
 driver still refuses any suspension. The read and the update each name one row by its id; keeping
 them to that row is the caller's part of the contract, held at review like every other statement in
-this table. A patch that changes nothing refuses a check before the unit opens, so no check runs.
+this table. The one exception is the `tool.restore` cutoff read: it names the registry row by id and
+carries a correlated `MAX(decided_at)` over that id's `tool_grants` rows across namespaces, which is
+one seek on the tool pack's partial `(registry_id, decided_at)` index
+(`009-grants-registry-decided-index.sql`) and returns one scalar. A patch that changes nothing
+refuses a check before the unit opens, so no check runs.
 
 `grant_spend_check` reads the grant by id with the statement `grant_is_active_on` runs, so the
 activity term keeps its one home. A grant that is not live refuses the unit with `grant_spent`,
 naming the grant. A live counted grant is decremented guarded on the count the read returned, so of
 two units racing for the last use exactly one commits. A live uncounted grant writes nothing. The
 policy decision and the registration pin are computed before the unit.
+
+`tool.restore` runs a different check of the same type,
+`khive-pack-tool::policy::restore_cutoff::check`, labelled `tool-restore-grant-cutoff`. It reads the
+restored registry row by id and derives the latest pinned-grant decision time for that id across
+namespaces. The check issues
+no update and returns no grant data. If the prepared cutoff no longer covers those decisions, it
+refuses the restore and the registry row, companion writes and events roll back together.
 
 ### 2026-12-03 amendment (Amendment 27): stored-call consume write scope
 
