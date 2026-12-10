@@ -1006,7 +1006,7 @@ mod delivery_unknown_tests {
         let runtime = KhiveRuntime::memory().unwrap();
         let token = NamespaceToken::local();
         let store = runtime.raw_notes(&token).unwrap();
-        for (kind, properties, expected) in [
+        for (case, (kind, properties, expected)) in [
             (
                 "message",
                 json!({"delivery_hold": "external_id_unverifiable"}),
@@ -1038,9 +1038,13 @@ mod delivery_unknown_tests {
                 "not an outbound message",
             ),
             ("observation", json!({}), "not a live message note"),
-        ] {
-            let mut body =
-                json!({"direction": "outbound", "external_id": "<message@example.test>"});
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Each case is its own message, so each needs its own external id.
+            let external_id = format!("<message-{case}@example.test>");
+            let mut body = json!({"direction": "outbound", "external_id": external_id});
             body.as_object_mut()
                 .unwrap()
                 .extend(properties.as_object().unwrap().clone());

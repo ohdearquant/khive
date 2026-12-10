@@ -2,6 +2,7 @@
 
 use khive_channel::ChannelError;
 use lettre::{
+    address::Envelope,
     transport::smtp::{
         client::AsyncSmtpConnection,
         commands::{Data, Mail, Rcpt},
@@ -9,7 +10,6 @@ use lettre::{
         response::{Response, Severity},
         Error,
     },
-    Envelope,
 };
 
 #[derive(Default)]

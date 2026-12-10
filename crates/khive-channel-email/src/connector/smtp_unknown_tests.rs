@@ -180,7 +180,7 @@ async fn smtp_unknown_cleanup_deadline_preserves_known_pre_body_refusal() {
 }
 
 fn capability_message(utf8_envelope: bool, eight_bit: bool) -> Message {
-    use lettre::{message::header::ContentTransferEncoding, Envelope};
+    use lettre::{address::Envelope, message::header::ContentTransferEncoding};
     let envelope = Envelope::new(
         Some(
             if utf8_envelope {
