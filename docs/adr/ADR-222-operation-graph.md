@@ -5640,8 +5640,10 @@ digests are unchanged.
 
 **Status**: Accepted 2026-12-10 (#7656). It does not change the status of the base ADR. This
 amendment gives the typed frontier A35.3's `issuer_unmapped` member, with the slots of the type
-version the operation is typed with in place of Forms roles. No operation record, definition,
-payload or digest changes.
+version the operation is typed with in place of Forms roles. For this one member it replaces
+A35.3's "`issuer_unmapped` is added only to the untyped frontier" and A35.5's "Typed replies are
+unchanged": the typed frontier reply gains `issuer_unmapped`, and nothing else in a typed reply
+changes. No operation record, definition, payload or digest changes.
 
 ### A36.1 The member on a typed read
 
@@ -5663,9 +5665,9 @@ group as a whole.
 ### A36.2 What does not change
 
 A11.3's rule for meeting a line, the lines held back under A9.2 and the `document_missing` items are
-unchanged; the member reports, and decides nothing. `operation.check` is unchanged: it reads no
-Forms, so it has no line to report. Agent presentation keeps the array when empty, as A35.3 has it
-for the untyped read.
+unchanged; the member reports, and decides nothing. `operation.check` is unchanged and gains no
+`issuer_unmapped`. Agent presentation keeps the array when empty, as A35.3 has it for the untyped
+read.
 
 ### A36.3 Acceptance
 
