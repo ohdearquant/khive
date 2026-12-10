@@ -76,10 +76,10 @@ pub fn select_declarations<'a>(
         };
         if policy.excluded_disciplines.contains(discipline)
             || (in_degrees[index] < policy.minimum_in_degree
-                && !declaration
+                && declaration
                     .doc
                     .as_deref()
-                    .is_some_and(|doc| !doc.trim().is_empty()))
+                    .is_none_or(|doc| doc.trim().is_empty()))
         {
             continue;
         }
