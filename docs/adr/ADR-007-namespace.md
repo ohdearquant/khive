@@ -205,7 +205,10 @@ list.
 ### Qualification: a verb that writes the named namespace and reads the caller's default read set
 
 **Status**: accepted 2026-12-04 (#7567), proposed 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
-changes nothing for any other verb.
+changes nothing for any other verb. Points 2 and 3 and arm (iv) amended 2026-12-10 (proposed): a
+read set chosen for a request is named by a verified host and seen by the gate, as the
+qualification on a read set chosen per request by a verified host has it (points 7 and 8); no gate
+chooses a read set.
 
 **Context.** Under Rule 3, a call that names `namespace=X` reads and writes exactly `[X]`. A verb
 that writes one namespace and must read records published in another cannot be called that way.
@@ -224,17 +227,21 @@ For a declared verb called with `namespace=X`:
 
 1. The write namespace is `X` alone. The verb writes no row into any other namespace.
 2. The read set is the set the same caller would read with no namespace named: `['local'] ∪
-   visible_namespaces` as Rule 3b assembles it, or, under a TenantGate, the set that gate mints from
-   the authenticated identity, never the configured list. The named namespace `X` is read as well,
-   as Rule 3 already reads it for any call naming it, under a TenantGate as under any other: when
-   the Gate admits the write to `X`, `X` is read, and when it refuses `X` the call is refused and
-   nothing is read. The read set of a declared verb is therefore that default set together with `X`,
+   visible_namespaces` as Rule 3b assembles it, or, when a verified host names the read set for the
+   request (the qualification on a read set chosen per request by a verified host), the set the host
+   names, never the configured list. Under a host-named set, `X` must be a member of it (that
+   qualification, point 4). A gate, a TenantGate included, does not choose the set: the request
+   carries it as `read_set`, and the gate may refuse it (that qualification, points 7 and 8). The
+   named namespace `X` is read as well, as Rule 3 already reads it for any call naming it, under a
+   host-named set as under any other: when the Gate admits the write to `X`, `X` is read, and when
+   it refuses `X` the call is refused and nothing is read. The read set of a declared verb is therefore that default set together with `X`,
    and it grants no read that the caller does not already have through either path.
 3. The Gate is consulted for the write to `X` exactly as for any explicit-namespace write (Rule 4),
    and the request the Gate sees says that the verb is declared. A gate that refuses the request
    refuses the whole call: nothing is read and nothing is written, and the call never continues with
-   a narrower read set or without the declaration. A gate that mints the read set mints it as for a
-   call with no namespace named. With no gate configured, the runtime's default applies, as for
+   a narrower read set or without the declaration. The request carries the read set of point 2 as
+   its `read_set`, the same set a call with no namespace named would read, and a gate that refuses
+   that set refuses the whole call. With no gate configured, the runtime's default applies, as for
    every call. The bound in point 2 does not rest on the Gate: the read set is minted by the path
    that mints the same caller's read set with no namespace named, so a gate that ignores the
    declaration still grants no read the caller lacks.
@@ -279,8 +286,13 @@ Arms:
   returns only `X`, as before.
 - (iii) A declared verb called with `namespace=X` writes rows only into `X`, counted per namespace
   before and after the call.
-- (iv) Arm (i) under a TenantGate: the declared verb's read set is the gate-minted set, and a
-  namespace in the configured list but outside the gate-minted set gives nothing.
+- (iv) Arm (i) under a verified host that names the read set: the declared verb's read set is the
+  set the host names for the request, never the configured list, and a namespace in the configured
+  list but outside the host-named set gives nothing. For each declared verb: the gate request
+  carries exactly that set as `read_set` and says the verb is declared; a namespace in the
+  configured list but outside the set returns nothing; a gate that refuses that set refuses the
+  call, with nothing read and nothing written. Control: the same call with no host-named set reads
+  the configured list, and the second check fails.
 - (v) Control: the same declared verb with no namespace named reads and writes as it does today.
 - (vi) A declared verb reads the operation it appends to in `X` when `X` is outside the caller's
   default read set.
