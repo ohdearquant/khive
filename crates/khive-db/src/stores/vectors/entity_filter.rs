@@ -150,6 +150,15 @@ impl EntityFilter {
     /// one bind parameter per ID and stays inside SQLite's cancellation scope.
     /// Physical presence deliberately has no vector namespace/model/field
     /// predicate: those independent predicates belong to the returned query.
+    /// Presence is read from sqlite-vec's `{table}_rowids` map, the table its
+    /// text-ID-to-rowid mapping consults, through that map's unique `id`
+    /// index. Reading the same set by scanning the virtual table and joining
+    /// it costs several milliseconds more per search at 12,000 rows. The map is
+    /// sqlite-vec's own shadow table, not a contract: its shape was read from
+    /// sqlite-vec 0.1.9 as `{table}_rowids(rowid INTEGER PRIMARY KEY
+    /// AUTOINCREMENT, id TEXT UNIQUE NOT NULL, chunk_id INTEGER, chunk_offset
+    /// INTEGER)`, and a test compares this stage with a scan of the virtual
+    /// table on the same store, so a changed shadow schema fails there.
     pub fn population(
         &self,
         conn: &rusqlite::Connection,
@@ -162,12 +171,12 @@ impl EntityFilter {
                 AND (?2 IS NULL OR kind IN (SELECT value FROM json_each(?2))) \
                 AND (?3 IS NULL OR entity_type IN (SELECT value FROM json_each(?3))) \
                 AND ?4\
-             ), present AS MATERIALIZED (SELECT subject_id FROM {table}), \
+             ), \
              matched AS MATERIALIZED (\
-                SELECT eligible.id FROM eligible JOIN present ON present.subject_id = eligible.id \
-                ORDER BY eligible.id\
+                SELECT id FROM eligible WHERE id IN (SELECT id FROM {table}_rowids) \
+                ORDER BY id\
              ) \
-             SELECT (SELECT COUNT(*) FROM present), \
+             SELECT (SELECT COUNT(*) FROM {table}_rowids), \
                     (SELECT COUNT(*) FROM eligible), \
                     (SELECT COUNT(*) FROM matched), \
                     (SELECT json_group_array(id) FROM matched)"

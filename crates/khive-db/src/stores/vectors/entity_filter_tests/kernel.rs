@@ -185,6 +185,91 @@ fn eligible_ids_above_host_parameter_limit_do_not_require_one_placeholder_each()
 }
 
 #[test]
+fn shadow_map_presence_equals_a_scan_of_the_virtual_table() {
+    let f = Fixture::new();
+    let mut rows: Vec<_> = (100..140)
+        .map(|id| Row::new(id, "concept", None, [0.0, 1.0, 0.0]))
+        .collect();
+    let mut absent = Row::new(150, "concept", None, [1.0, 0.0, 0.0]);
+    absent.embedding = None;
+    rows.push(absent);
+    rows.push(Row::new(151, "concept", None, [1.0, 0.0, 0.0]));
+    let mut orphan = Row::new(152, "concept", None, [1.0, 0.0, 0.0]);
+    orphan.orphan = true;
+    rows.push(orphan);
+    let mut foreign = Row::new(153, "concept", None, [1.0, 0.0, 0.0]);
+    foreign.vector_namespace = "other";
+    rows.push(foreign);
+    let mut deleted = Row::new(154, "concept", None, [1.0, 0.0, 0.0]);
+    deleted.deleted = true;
+    rows.push(deleted);
+    rows.push(Row::new(1, "project", None, [1.0, 0.0, 0.0]));
+    f.seed(&rows);
+    // A vector removed through the store's delete must leave both readings.
+    let removed = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f.store.delete(uuid::Uuid::from_u128(151)))
+        .unwrap();
+    assert!(removed);
+
+    let store = f.unbound().bind_entity_source();
+    let filter = super::super::entity_filter::EntityFilter::prepare(
+        &store,
+        &request(1, Some(kind(&["concept"]))),
+        &khive_storage::VectorMetadataFilter::default(),
+    )
+    .unwrap()
+    .expect("a kind selector makes the filter active");
+    let (population, scanned) = f
+        .backend
+        .pool()
+        .writer()
+        .unwrap()
+        .autocommit_sqlite(|conn| {
+            let population = filter.population(conn, "vec_entity_filter")?;
+            // The presence stage as it read before the shadow map: a scan of the
+            // virtual table joined to the same eligible rows.
+            let scanned: (i64, i64, i64, String) = conn.query_row(
+                "WITH eligible AS MATERIALIZED (SELECT id FROM entities WHERE namespace = 'local' \
+                   AND deleted_at IS NULL AND kind = 'concept'), \
+                 present AS MATERIALIZED (SELECT subject_id FROM vec_entity_filter), \
+                 matched AS MATERIALIZED (SELECT eligible.id FROM eligible \
+                   JOIN present ON present.subject_id = eligible.id ORDER BY eligible.id) \
+                 SELECT (SELECT COUNT(*) FROM present), (SELECT COUNT(*) FROM eligible), \
+                   (SELECT COUNT(*) FROM matched), (SELECT json_group_array(id) FROM matched)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            Ok((population, scanned))
+        })
+        .unwrap();
+
+    // Present and eligible: 100..140 and the vector filed under another
+    // namespace. Not listed: 150 (no vector), 151 (vector deleted), 152 (no
+    // entity), 154 (entity deleted), 1 (other kind).
+    let expected: Vec<String> = (100..140)
+        .chain([153])
+        .map(|id| uuid::Uuid::from_u128(id).to_string())
+        .collect();
+    let listed: Vec<String> = serde_json::from_str(&population.ids_json).unwrap();
+    assert_eq!(listed, expected);
+    assert_eq!(population.ids_json, scanned.3);
+    assert_eq!(population.physical_vectors, 44);
+    assert_eq!(population.physical_vectors as i64, scanned.0);
+    assert_eq!(population.eligible_entities, 43);
+    assert_eq!(population.eligible_entities as i64, scanned.1);
+    assert_eq!(population.eligible_vectors, 41);
+    assert_eq!(population.eligible_vectors as i64, scanned.2);
+
+    // The listed IDs are accepted by the native IN restriction.
+    let (hits, _) = run(&f, request(1, Some(kind(&["concept"]))), Some(16));
+    assert_eq!(hits.len(), 1);
+    assert!((100..140).contains(&hits[0].subject_id.as_u128()));
+}
+
+#[test]
 #[ignore = "owner-run A7 population/cost measurement; no elapsed threshold"]
 fn measure_one_hundred_thousand_eligible_native_ids() {
     let f = Fixture::new();
