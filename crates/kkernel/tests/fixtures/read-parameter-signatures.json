@@ -223,6 +223,11 @@
     ["forms", "array of string", true]
   ],
   "forms.export": [],
+  "forms.fields": [
+    ["form", "string", false],
+    ["text", "string", true],
+    ["without_form", "boolean", false]
+  ],
   "forms.lint": [],
   "forms.neighbourhood": [
     ["depth", "integer", false],

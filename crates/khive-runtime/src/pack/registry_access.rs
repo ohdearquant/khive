@@ -668,6 +668,7 @@ impl VerbRegistry {
         ("charter", "charter.runs"),
         ("charter", "charter.waiting"),
         // forms (graph reads only; the five writers commit one changeset each)
+        ("forms", "forms.fields"),
         ("forms", "forms.resolve"),
         ("forms", "forms.neighbourhood"),
         ("forms", "forms.check"),

@@ -320,6 +320,7 @@ impl HandlerDef {
             | "comm.transport_status"
             | "git.digest"
             | "git.ingest_cursor"
+            | "forms.fields"
             | "schema" => VerbPresentationPolicy::AlwaysVerbose,
             "stream.append" => VerbPresentationPolicy::StreamAppendReceipt,
             "stream.batch" => VerbPresentationPolicy::StreamBatchReceipts,
