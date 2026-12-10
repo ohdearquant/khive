@@ -10,7 +10,7 @@
 # losing all of them still cleared a floor set below their count. `agent`,
 # `telemetry` and `web` are here for the same reason: build-local enables
 # pack-agent, pack-telemetry and pack-web now that they are off by default.
-FULL_PACKS := kg,gtd,memory,comm,schedule,session,workspace,blob,git,knowledge,brain,code,formal,moodboard,tool,exec,agent,telemetry,web
+FULL_PACKS := kg,gtd,memory,comm,schedule,session,workspace,blob,git,knowledge,brain,code,formal,moodboard,tool,exec,agent,telemetry,web,charter,forms,operation,projects
 LOCAL_VERB_FLOOR := 98
 CARGO ?= cargo
 LOCAL_BUILD_RECEIPT := crates/target/khive-local-build.json
@@ -87,7 +87,7 @@ tz-audit:
 	cd crates && cargo test -p khive-runtime --lib tz_database_audit -- --ignored
 
 contract-test:
-	cd crates && cargo build --release -p kkernel
+	cd crates && cargo build --release -p kkernel --features full
 	python3 tests/contract_test.py
 
 fmt:
@@ -98,7 +98,7 @@ fmt-check:
 	cd crates && cargo fmt --all -- --check
 
 build:
-	cd crates && cargo build --workspace --release
+	cd crates && cargo build --workspace --release --features kkernel/full
 
 # pack-formal and pack-moodboard are listed here because this recipe builds the
 # binary an operator actually serves, and both packs are now optional crate
@@ -120,7 +120,7 @@ build-local:
 		--cargo "$$CARGO_VALUE" \
 		--manifest-path crates/Cargo.toml \
 		--package kkernel \
-		--features channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase \
+		--features full,channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase \
 		--receipt "$$LOCAL_BUILD_RECEIPT_VALUE"
 
 # Reject a FULL_PACKS/LOCAL_VERB_FLOOR value (from the Makefile default or a

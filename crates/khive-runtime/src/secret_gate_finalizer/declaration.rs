@@ -909,7 +909,7 @@ pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
         transaction: TransactionOwner::WriterTask,
         stamp: StampCapability::ReservationOnly,
         family: Some("entity.create"),
-        acceptance: Acceptance::Test { path: "kkernel/src/code_ingest.rs::tests::direct_ingest_writers_reject_reserved_properties_before_storage" },
+        acceptance: Acceptance::Test { path: "kkernel/src/code_ingest/tests.rs::direct_ingest_writers_reject_reserved_properties_before_storage" },
     },
     RouteInventoryEntry {
         id: "kkernel.code_ingest.note",
@@ -922,7 +922,7 @@ pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
         transaction: TransactionOwner::WriterTask,
         stamp: StampCapability::ReservationOnly,
         family: Some("note.create"),
-        acceptance: Acceptance::Test { path: "kkernel/src/code_ingest.rs::tests::direct_ingest_writers_reject_reserved_properties_before_storage" },
+        acceptance: Acceptance::Test { path: "kkernel/src/code_ingest/tests.rs::direct_ingest_writers_reject_reserved_properties_before_storage" },
     },
     RouteInventoryEntry {
         id: "kkernel.import_notes.note",

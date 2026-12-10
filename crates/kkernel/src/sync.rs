@@ -46,6 +46,14 @@ pub(crate) struct SyncArgs {
 }
 
 pub(crate) async fn cmd_sync(args: SyncArgs) -> Result<()> {
+    #[cfg(any(
+        not(feature = "pack-memory"),
+        not(feature = "pack-knowledge"),
+        not(feature = "pack-comm")
+    ))]
+    if args.embed {
+        reindex::pack_data_guard::preflight(Some(&args.db)).await?;
+    }
     let config = khive_runtime::engine_config::KhiveConfig::load_with_home_fallback(
         args.config.as_deref(),
         Some(&args.db),

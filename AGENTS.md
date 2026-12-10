@@ -15,7 +15,7 @@ khive gives your agent:
 9. **Brain** — Bayesian profile tuning from feedback signals
 10. **Session** — persist and resume agent-session records
 
-Production packs load by default; discover the exact loaded surface with
+Linked packs other than telemetry load by default; discover the exact loaded surface with
 `request(ops="verbs()")`. The `git` pack contributes the `git.digest` verb plus the
 commit/issue/pull_request provenance note kinds
 and a batch ingester, and four write verbs, `git.commit` / `git.branch` / `git.update_ref` / `git.push`
@@ -645,9 +645,9 @@ can change the vocabulary and endpoint rules; inspect `schema()` on that server.
 
 Regenerate with `python3 scripts/generate-taxonomy.py --kkernel <path> --write`.
 
-Contract version: `ca6ed167079e6c59bea475fb910a209974cc2f058dcd3a3575ab0aa97b8efce4`.
+Contract version: `b0d5d3113a33e1eaed52febc8b7052501afc7a431760f6103e9f0ac62734535a`.
 
-Loaded packs: `blob`, `brain`, `code`, `comm`, `exec`, `git`, `gtd`, `kg`, `knowledge`, `memory`, `schedule`, `session`, `tool`, `workspace`.
+Loaded packs: `blob`, `brain`, `charter`, `code`, `comm`, `exec`, `formal`, `forms`, `git`, `gtd`, `kg`, `knowledge`, `memory`, `operation`, `projects`, `schedule`, `session`, `tool`, `workspace`.
 
 ### Entity kinds (10)
 
@@ -704,7 +704,7 @@ Loaded packs: `blob`, `brain`, `code`, `comm`, `exec`, `git`, `gtd`, `kg`, `know
 - `supports`
 - `variant_of`
 
-### Endpoint rules (108)
+### Endpoint rules (161)
 
 `base` names a base rule; `pack:NAME` names the pack that declares an additional rule.
 `*` is a literal wildcard. An absent entity type (—) imposes no subtype restriction.
@@ -803,6 +803,50 @@ Duplicate declarations are retained.
 | `pack:code`      | `entity`         | `project`   | —                  | `contains`      | `entity`         | `concept`      | `function`         |
 | `pack:code`      | `entity`         | `project`   | —                  | `contains`      | `entity`         | `concept`      | `interface`        |
 | `pack:code`      | `entity`         | `project`   | —                  | `contains`      | `entity`         | `concept`      | `module`           |
+| `pack:formal`    | `entity`         | `concept`   | `definition`       | `depends_on`    | `entity`         | `concept`      | `axiom`            |
+| `pack:formal`    | `entity`         | `concept`   | `definition`       | `depends_on`    | `entity`         | `concept`      | `definition`       |
+| `pack:formal`    | `entity`         | `concept`   | `definition`       | `depends_on`    | `entity`         | `concept`      | `structure`        |
+| `pack:formal`    | `entity`         | `concept`   | `definition`       | `depends_on`    | `entity`         | `concept`      | `theorem`          |
+| `pack:formal`    | `entity`         | `concept`   | `definition`       | `extends`       | `entity`         | `concept`      | `definition`       |
+| `pack:formal`    | `entity`         | `concept`   | `definition`       | `variant_of`    | `entity`         | `concept`      | `definition`       |
+| `pack:formal`    | `entity`         | `concept`   | `goal`             | `depends_on`    | `entity`         | `concept`      | `axiom`            |
+| `pack:formal`    | `entity`         | `concept`   | `goal`             | `depends_on`    | `entity`         | `concept`      | `definition`       |
+| `pack:formal`    | `entity`         | `concept`   | `goal`             | `depends_on`    | `entity`         | `concept`      | `structure`        |
+| `pack:formal`    | `entity`         | `concept`   | `goal`             | `depends_on`    | `entity`         | `concept`      | `theorem`          |
+| `pack:formal`    | `entity`         | `concept`   | `goal`             | `variant_of`    | `entity`         | `concept`      | `definition`       |
+| `pack:formal`    | `entity`         | `concept`   | `goal`             | `variant_of`    | `entity`         | `concept`      | `theorem`          |
+| `pack:formal`    | `entity`         | `concept`   | `instance`         | `depends_on`    | `entity`         | `concept`      | `definition`       |
+| `pack:formal`    | `entity`         | `concept`   | `instance`         | `depends_on`    | `entity`         | `concept`      | `structure`        |
+| `pack:formal`    | `entity`         | `concept`   | `instance`         | `instance_of`   | `entity`         | `concept`      | `structure`        |
+| `pack:formal`    | `entity`         | `concept`   | `structure`        | `extends`       | `entity`         | `concept`      | `structure`        |
+| `pack:formal`    | `entity`         | `concept`   | `theorem`          | `depends_on`    | `entity`         | `concept`      | `axiom`            |
+| `pack:formal`    | `entity`         | `concept`   | `theorem`          | `depends_on`    | `entity`         | `concept`      | `definition`       |
+| `pack:formal`    | `entity`         | `concept`   | `theorem`          | `depends_on`    | `entity`         | `concept`      | `structure`        |
+| `pack:formal`    | `entity`         | `concept`   | `theorem`          | `depends_on`    | `entity`         | `concept`      | `theorem`          |
+| `pack:formal`    | `entity`         | `concept`   | `theorem`          | `variant_of`    | `entity`         | `concept`      | `theorem`          |
+| `pack:forms`     | `entity`         | `concept`   | `document_type`    | `contains`      | `entity`         | `concept`      | `form`             |
+| `pack:forms`     | `entity`         | `concept`   | `field`            | `contains`      | `entity`         | `concept`      | `field`            |
+| `pack:forms`     | `entity`         | `concept`   | `field`            | `contains`      | `entity`         | `concept`      | `field_value`      |
+| `pack:forms`     | `entity`         | `concept`   | `field_value`      | `competes_with` | `entity`         | `concept`      | `field_value`      |
+| `pack:forms`     | `entity`         | `concept`   | `form`             | `competes_with` | `entity`         | `concept`      | `form`             |
+| `pack:forms`     | `entity`         | `concept`   | `form`             | `composed_with` | `entity`         | `concept`      | `form`             |
+| `pack:forms`     | `entity`         | `concept`   | `form`             | `contains`      | `entity`         | `concept`      | `form_item`        |
+| `pack:forms`     | `entity`         | `concept`   | `form`             | `contains`      | `entity`         | `concept`      | `form_section`     |
+| `pack:forms`     | `entity`         | `concept`   | `form`             | `contains`      | `entity`         | `concept`      | `form_subject`     |
+| `pack:forms`     | `entity`         | `concept`   | `form`             | `depends_on`    | `entity`         | `concept`      | `form`             |
+| `pack:forms`     | `entity`         | `concept`   | `form`             | `precedes`      | `entity`         | `concept`      | `form`             |
+| `pack:forms`     | `entity`         | `concept`   | `form_issuer`      | `contains`      | `entity`         | `concept`      | `form`             |
+| `pack:forms`     | `entity`         | `concept`   | `form_item`        | `links_to`      | `entity`         | `concept`      | `form_item`        |
+| `pack:forms`     | `entity`         | `concept`   | `form_item`        | `variant_of`    | `entity`         | `concept`      | `field`            |
+| `pack:forms`     | `entity`         | `concept`   | `form_item`        | `variant_of`    | `entity`         | `concept`      | `field_value`      |
+| `pack:forms`     | `entity`         | `concept`   | `form_rule`        | `depends_on`    | `entity`         | `concept`      | `field`            |
+| `pack:forms`     | `entity`         | `concept`   | `form_rule`        | `depends_on`    | `entity`         | `concept`      | `field_value`      |
+| `pack:forms`     | `entity`         | `concept`   | `form_rule`        | `enables`       | `entity`         | `concept`      | `form`             |
+| `pack:forms`     | `entity`         | `concept`   | `form_rule`        | `enables`       | `entity`         | `concept`      | `form_item`        |
+| `pack:forms`     | `entity`         | `concept`   | `form_rule`        | `enables`       | `entity`         | `concept`      | `form_section`     |
+| `pack:forms`     | `entity`         | `concept`   | `form_rule`        | `enables`       | `entity`         | `concept`      | `form_subject`     |
+| `pack:forms`     | `entity`         | `concept`   | `form_section`     | `contains`      | `entity`         | `concept`      | `form_item`        |
+| `pack:forms`     | `entity`         | `concept`   | `form_section`     | `contains`      | `entity`         | `concept`      | `form_section`     |
 | `pack:git`       | `note`           | `commit`    | —                  | `precedes`      | `note`           | `commit`       | —                  |
 | `pack:gtd`       | `note`           | `task`      | —                  | `depends_on`    | `note`           | `task`         | —                  |
 | `pack:kg`        | `entity`         | `org`       | —                  | `contains`      | `entity`         | `org`          | —                  |
@@ -815,6 +859,15 @@ Duplicate declarations are retained.
 | `pack:kg`        | `entity`         | `person`    | —                  | `part_of`       | `entity`         | `org`          | —                  |
 | `pack:kg`        | `entity`         | `person`    | —                  | `part_of`       | `entity`         | `project`      | —                  |
 | `pack:kg`        | `note`           | `decision`  | —                  | `precedes`      | `note`           | `decision`     | —                  |
+| `pack:operation` | `entity`         | `concept`   | `operation_type`   | `contains`      | `entity`         | `concept`      | `requirement`      |
+| `pack:operation` | `entity`         | `concept`   | `operation_type`   | `contains`      | `entity`         | `concept`      | `slot`             |
+| `pack:operation` | `entity`         | `concept`   | `operation_type`   | `contains`      | `entity`         | `concept`      | `status_word`      |
+| `pack:operation` | `entity`         | `concept`   | `operation_type`   | `contains`      | `entity`         | `concept`      | `step_type`        |
+| `pack:operation` | `entity`         | `concept`   | `requirement`      | `links_to`      | `entity`         | `concept`      | `field`            |
+| `pack:operation` | `entity`         | `concept`   | `requirement`      | `links_to`      | `entity`         | `concept`      | `status_word`      |
+| `pack:operation` | `entity`         | `concept`   | `status_word`      | `links_to`      | `entity`         | `concept`      | `step_type`        |
+| `pack:operation` | `entity`         | `concept`   | `step_type`        | `contains`      | `entity`         | `concept`      | `requirement`      |
+| `pack:operation` | `entity`         | `concept`   | `step_type`        | `links_to`      | `entity`         | `concept`      | `field`            |
 | `pack:workspace` | `entity`         | `workspace` | —                  | `contains`      | `note`           | `commit`       | —                  |
 | `pack:workspace` | `entity`         | `workspace` | —                  | `contains`      | `note`           | `issue`        | —                  |
 | `pack:workspace` | `entity`         | `workspace` | —                  | `contains`      | `note`           | `pull_request` | —                  |

@@ -15,6 +15,7 @@
 /// take effect end to end.
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-comm")]
 async fn build_local_fallback_server_routes_through_multi_backend_when_backends_declared() {
     if crate::test_process::run_in_child() {
         return;

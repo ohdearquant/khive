@@ -46,7 +46,12 @@ fn inbox_wait_ms(op: &ParsedOp) -> u64 {
     if op.tool != "comm.inbox" {
         return 0;
     }
+    #[cfg(feature = "pack-comm")]
     let max_wait = khive_pack_comm::handlers::MAX_INBOX_WAIT_MS;
+    // A client may forward a comm request to another server even when its own
+    // binary does not link comm. Reserve the transport allowance in that case too.
+    #[cfg(not(feature = "pack-comm"))]
+    let max_wait = 30_000;
     match op.args.get("wait_ms") {
         Some(ArgValue::Value(value)) => value.as_u64().filter(|ms| *ms <= max_wait).unwrap_or(0),
         // A chain reference is not resolved until dispatch. Reserve the

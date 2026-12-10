@@ -25,7 +25,7 @@ use super::locator::LocatorCache;
 use super::registry::BackendRegistry;
 use super::search_profile;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-comm"))]
 #[path = "message_search_scope_tests.rs"]
 mod message_search_scope_tests;
 

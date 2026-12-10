@@ -1008,28 +1008,23 @@ impl RuntimeConfig {
         self
     }
 
-    /// Return the shipped pack set used when no CLI, environment, or
-    /// configuration-file selection is present.
+    /// Return the implicit linked pack set, excluding telemetry, when no CLI,
+    /// environment, or configuration-file selection is present.
     pub fn built_in_packs() -> Vec<String> {
-        [
-            "kg",
-            "gtd",
-            "memory",
-            "brain",
-            "comm",
-            "schedule",
-            "knowledge",
-            "session",
-            "tool",
-            "exec",
-            "git",
-            "code",
-            "workspace",
-            "blob",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect()
+        Self::linked_packs()
+            .into_iter()
+            .filter(|name| name != "telemetry")
+            .collect()
+    }
+
+    /// Return every pack registered by the linked pack factories.
+    pub fn linked_packs() -> Vec<String> {
+        let mut names: Vec<String> = crate::PackRegistry::discovered_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        names.sort();
+        names
     }
 
     /// Build a `RuntimeConfig` with embedding disabled entirely.

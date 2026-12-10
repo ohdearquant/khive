@@ -36,16 +36,21 @@ async fn lifecycle_probe_uses_own_deadline_when_request_deadline_has_expired() {
     .await;
 }
 
+#[cfg(feature = "pack-memory")]
 const PRIMARY_MODEL: lattice_embed::EmbeddingModel = lattice_embed::EmbeddingModel::AllMiniLmL6V2;
+#[cfg(feature = "pack-memory")]
 const EXTRA_MODEL: lattice_embed::EmbeddingModel = lattice_embed::EmbeddingModel::BgeSmallEnV15;
+#[cfg(feature = "pack-memory")]
 const SECOND_EXTRA_MODEL: lattice_embed::EmbeddingModel =
     lattice_embed::EmbeddingModel::BgeBaseEnV15;
 
+#[cfg(feature = "pack-memory")]
 struct FixedModelService {
     dimensions: usize,
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "pack-memory")]
 impl lattice_embed::EmbeddingService for FixedModelService {
     async fn embed(
         &self,
@@ -64,12 +69,14 @@ impl lattice_embed::EmbeddingService for FixedModelService {
     }
 }
 
+#[cfg(feature = "pack-memory")]
 struct FixedModelProvider {
     name: String,
     dimensions: usize,
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "pack-memory")]
 impl khive_runtime::EmbedderProvider for FixedModelProvider {
     fn name(&self) -> &str {
         &self.name
@@ -88,6 +95,7 @@ impl khive_runtime::EmbedderProvider for FixedModelProvider {
     }
 }
 
+#[cfg(feature = "pack-memory")]
 fn embedding_runtime_config(extras: &[lattice_embed::EmbeddingModel]) -> RuntimeConfig {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("test").unwrap();
@@ -98,6 +106,7 @@ fn embedding_runtime_config(extras: &[lattice_embed::EmbeddingModel]) -> Runtime
     config
 }
 
+#[cfg(feature = "pack-memory")]
 fn install_test_embedders(runtime: &KhiveRuntime, config: &RuntimeConfig) {
     let models = config
         .embedding_model
@@ -111,6 +120,7 @@ fn install_test_embedders(runtime: &KhiveRuntime, config: &RuntimeConfig) {
     }
 }
 
+#[cfg(feature = "pack-memory")]
 async fn start_embedding_daemon(
     extras: &[lattice_embed::EmbeddingModel],
 ) -> (
@@ -145,6 +155,7 @@ async fn start_embedding_daemon(
     (dir, daemon, inspect_runtime, server, socket)
 }
 
+#[cfg(feature = "pack-memory")]
 fn embedding_request_frame(ops: &str, config_id: String) -> DaemonRequestFrame {
     DaemonRequestFrame {
         ops: ops.to_owned(),
@@ -159,6 +170,7 @@ fn embedding_request_frame(ops: &str, config_id: String) -> DaemonRequestFrame {
 
 /// The namespace a successful daemon `create` wrote into, read from its
 /// response, so vector counts look where the write landed.
+#[cfg(feature = "pack-memory")]
 fn created_namespace(response: &DaemonResponseFrame) -> String {
     assert!(response.ok, "create failed: {:?}", response.error);
     let result: serde_json::Value =
@@ -171,6 +183,7 @@ fn created_namespace(response: &DaemonResponseFrame) -> String {
         .to_owned()
 }
 
+#[cfg(feature = "pack-memory")]
 async fn vector_count(runtime: &KhiveRuntime, namespace: &str, model: &str) -> u64 {
     let token = runtime
         .authorize(Namespace::parse(namespace).unwrap())
@@ -183,6 +196,7 @@ async fn vector_count(runtime: &KhiveRuntime, namespace: &str, model: &str) -> u
         .expect("vector count")
 }
 
+#[cfg(feature = "pack-memory")]
 async fn stop_embedding_daemon(daemon: tokio::task::JoinHandle<()>) {
     daemon.abort();
     let _ = daemon.await;
@@ -192,6 +206,7 @@ async fn stop_embedding_daemon(daemon: tokio::task::JoinHandle<()>) {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn daemon_refuses_an_unconfigured_extra_peer_before_dispatch() {
     let (_dir, daemon, _runtime, server, socket) = start_embedding_daemon(&[EXTRA_MODEL]).await;
     let client_config = embedding_runtime_config(&[]);
@@ -220,6 +235,7 @@ async fn daemon_refuses_an_unconfigured_extra_peer_before_dispatch() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn daemon_refuses_a_different_peer_subset_before_dispatch() {
     let (_dir, daemon, _runtime, _server, socket) =
         start_embedding_daemon(&[EXTRA_MODEL, SECOND_EXTRA_MODEL]).await;
@@ -246,6 +262,7 @@ async fn daemon_refuses_a_different_peer_subset_before_dispatch() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn equal_configuration_keeps_the_daemons_full_embedder_set() {
     let (_dir, daemon, runtime, server, socket) =
         start_embedding_daemon(&[EXTRA_MODEL, SECOND_EXTRA_MODEL]).await;
@@ -277,6 +294,7 @@ async fn equal_configuration_keeps_the_daemons_full_embedder_set() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn explicit_model_request_cannot_override_peer_config_mismatch() {
     let (_dir, daemon, _runtime, _server, socket) = start_embedding_daemon(&[EXTRA_MODEL]).await;
     let client_id = crate::server::compute_config_id(&embedding_runtime_config(&[]), None);
@@ -319,14 +337,19 @@ fn missing_pid_parent_is_treated_as_no_incumbent() {
 fn make_test_server() -> crate::server::KhiveMcpServer {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("test").unwrap();
-    config.packs = vec!["kg".to_string(), "gtd".to_string()];
+    config.packs = if cfg!(feature = "pack-gtd") {
+        vec!["kg".to_string(), "gtd".to_string()]
+    } else {
+        vec!["kg".to_string()]
+    };
     let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
-    crate::server::KhiveMcpServer::new(runtime).expect("server builds with kg+gtd")
+    crate::server::KhiveMcpServer::new(runtime).expect("server builds with linked packs")
 }
 
 /// Server whose pack set includes `brain`, which registers
 /// `Visibility::Subhandler` verbs (`brain.state`, …). Used to exercise the
 /// wire visibility gate through the daemon round-trip.
+#[cfg(feature = "pack-brain")]
 fn make_subhandler_test_server() -> crate::server::KhiveMcpServer {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("braintest").unwrap();
@@ -339,6 +362,7 @@ fn make_subhandler_test_server() -> crate::server::KhiveMcpServer {
 /// dispatching actor directly in its JSON response (`"from": from_actor`,
 /// where `from_actor = token.actor().id`). Used to verify per-request
 /// actor stamping (ADR-096 Fork 1) without a readback/inbox round-trip.
+#[cfg(feature = "pack-comm")]
 fn make_comm_test_server(actor_id: Option<&str>) -> crate::server::KhiveMcpServer {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("test").unwrap();
@@ -368,6 +392,7 @@ const NS: &str = "test";
 
 mod handover {
     use super::*;
+    #[cfg(feature = "pack-comm")]
     include!("daemon/long_poll_tests.rs");
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -3005,14 +3030,24 @@ async fn daemon_round_trip_dispatches_and_enforces_config_id() {
         Some(config_id.as_str())
     );
 
-    // (c) same namespace but different config (e.g. a `--pack kg` client
-    // hitting the broader daemon) → config_mismatch, no dispatch. The
-    // config_id reject stays hard under ADR-096 Fork 1 — only the
-    // namespace reject was softened.
+    // (c) Keep every identity component identical except the pack list. The
+    // alternate need not be linked: the daemon refuses the frame before dispatch.
+    let (current_packs, other_components) = config_id
+        .split_once(';')
+        .expect("config ID carries its pack list");
+    let other_packs = if cfg!(feature = "pack-gtd") {
+        assert_eq!(current_packs, "packs=[gtd,kg]");
+        "packs=[kg]"
+    } else {
+        assert_eq!(current_packs, "packs=[kg]");
+        "packs=[gtd,kg]"
+    };
+    let other_config_id = format!("{other_packs};{other_components}");
+    assert_ne!(other_config_id, config_id);
     let mismatched_config = DaemonRequestFrame {
         ops: "stats()".to_string(),
         namespace: "test".to_string(),
-        config_id: "packs=[kg];db=:memory:;embed=none;extra=[];backend=main".to_string(),
+        config_id: other_config_id,
         protocol_version: PROTOCOL_VERSION,
         from_wire: false,
         ..Default::default()
@@ -3186,6 +3221,7 @@ async fn daemon_rejects_client_after_git_write_policy_is_revoked() {
 // vehicle; a chained `comm.thread` reads its persisted properties back.
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-comm")]
 async fn daemon_serves_per_request_identity_over_one_warm_registry() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -3474,6 +3510,7 @@ async fn daemon_config_id_ignores_actor_folded_visibility_but_frame_visibility_i
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-comm")]
 async fn local_dispatch_without_identity_context_uses_baked_actor() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -3516,6 +3553,7 @@ async fn local_dispatch_without_identity_context_uses_baked_actor() {
 // on every daemon-backed deployment. This pins the round-trip seam.
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-brain")]
 async fn daemon_round_trip_honors_from_wire_for_subhandlers() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -3596,7 +3634,10 @@ async fn daemon_round_trip_honors_from_wire_for_subhandlers() {
 // with proof that the tool SETS it.
 #[test]
 fn wire_request_frame_sets_from_wire_true() {
+    #[cfg(feature = "pack-brain")]
     let server = make_subhandler_test_server();
+    #[cfg(not(feature = "pack-brain"))]
+    let server = make_test_server();
     let params = RequestParams {
         ops: "brain.state()".to_string(),
         ..Default::default()
@@ -3607,7 +3648,14 @@ fn wire_request_frame_sets_from_wire_true() {
         "request tool must set from_wire=true on the daemon forward-frame"
     );
     assert_eq!(frame.ops, "brain.state()");
-    assert_eq!(frame.namespace, "braintest");
+    assert_eq!(
+        frame.namespace,
+        if cfg!(feature = "pack-brain") {
+            "braintest"
+        } else {
+            "test"
+        }
+    );
 }
 
 // ── new-client + old-daemon regression (fix for #98 BLOCKER) ─────────────

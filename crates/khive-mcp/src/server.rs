@@ -26,12 +26,11 @@ use rmcp::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "pack-schedule")]
+use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicI64, Ordering},
-        Arc,
-    },
+    sync::{atomic::AtomicI64, Arc},
 };
 
 const _: () = assert!(
@@ -47,6 +46,7 @@ pub(crate) fn bridge_instance_id() -> uuid::Uuid {
 mod disk_policy;
 mod pack_setup;
 mod search_diagnostics;
+#[cfg(feature = "pack-workspace")]
 mod workspace_mirror;
 
 use disk_policy::disk_guard_policy_fingerprint;
@@ -449,6 +449,7 @@ impl KhiveMcpServer {
         self
     }
 
+    #[cfg(feature = "pack-blob")]
     pub(crate) fn blob_upload_manager(
         &self,
     ) -> Option<Arc<khive_pack_blob::uploads::UploadManager>> {
@@ -665,6 +666,7 @@ impl KhiveMcpServer {
     /// The loop calls this before starting its drain pass, including passes
     /// that find no due rows or return an error. A pass that wedges after this
     /// point leaves a frozen timestamp for callers to classify as stale.
+    #[cfg(feature = "pack-schedule")]
     pub(crate) fn record_schedule_ticker_tick(&self) {
         self.schedule_ticker_last_tick_micros
             .store(chrono::Utc::now().timestamp_micros(), Ordering::Release);

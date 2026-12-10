@@ -21,11 +21,11 @@ TRIGGERS = (
 # the census without an edit here; a part dropped from the parent lowers the count below its floor.
 EXEC_TEST_PARTS = tuple(re.findall(r'(?m)^include!\("(exec_tests/[^"]+)"\);$',
                                    (SOURCE / "exec_tests.rs").read_text()))
-MODULES = ("exec.rs", "exec_tests.rs", "exec_atomic_result_shape_tests.rs", "cli.rs", "code_ingest.rs",
+MODULES = ("exec.rs", "exec_tests.rs", "exec_atomic_result_shape_tests.rs", "cli.rs", "code_ingest/tests.rs",
            "reindex/tests/mod.rs", "pack_introspect.rs", "atomic_apply.rs", "atomic_apply_tests.rs",
            "atomic_apply_validate_atomic_args_tests.rs", "atomic_project_origin_tests.rs") + EXEC_TEST_PARTS
 # Test files included at column zero rather than as an inline module.
-COLUMN_ZERO = ("exec_tests.rs", "exec_atomic_result_shape_tests.rs", "reindex/tests/mod.rs",
+COLUMN_ZERO = ("exec_tests.rs", "exec_atomic_result_shape_tests.rs", "reindex/tests/mod.rs", "code_ingest/tests.rs",
                "atomic_apply_tests.rs", "atomic_apply_validate_atomic_args_tests.rs") + EXEC_TEST_PARTS
 
 
@@ -124,8 +124,8 @@ class KkernelTestIsolationTests(unittest.TestCase):
         self.assertLess(setup, authorize, "offline setup must precede reindex work")
 
     def test_default_ingest_installs_offline_providers_before_custom_setup(self):
-        default = function("code_ingest.rs", "code_ingest_batch")
-        setup = function("code_ingest.rs", "code_ingest_batch_with_runtime_setup")
+        default = function("code_ingest/tests.rs", "code_ingest_batch")
+        setup = function("code_ingest/tests.rs", "code_ingest_batch_with_runtime_setup")
         self.assertIn("code_ingest_batch_with_runtime_setup(args, |_| Ok(()))", default)
         install = "install_test_embedders,"
         self.assertIn(install, setup, "default ingest must install offline providers")
@@ -138,12 +138,12 @@ class KkernelTestIsolationTests(unittest.TestCase):
                         "offline providers must be installed before the registry is built")
         self.assertLess(providers, source.index("runtime_setup(&runtime)?;", opened),
                         "custom setup must retain its final override")
-        provider = function("code_ingest.rs", "install_test_embedders")
+        provider = function("code_ingest/tests.rs", "install_test_embedders")
         self.assertIn("runtime.try_register_embedder(FixedEmbeddingProvider { name, dimensions })?;", provider,
                       "offline fixture must replace each configured native provider")
 
     def test_gate_allow_ingest_installs_offline_providers(self):
-        body = function("code_ingest.rs", "code_ingest_batch_gate_allow_persists_success_audit_event")
+        body = function("code_ingest/tests.rs", "code_ingest_batch_gate_allow_persists_success_audit_event")
         self.assertIn("install_test_embedders,", body,
                       "allowed gate fixture must install offline providers before writes")
 

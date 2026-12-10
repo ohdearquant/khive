@@ -488,7 +488,7 @@ pub struct RuntimeConfigInputs<'a> {
     /// Disable embedding entirely (still resolves actor namespace from config).
     pub no_embed: bool,
     /// Explicit CLI packs to register. `None` falls through to `KHIVE_PACKS`,
-    /// `[runtime].packs`, then the built-in production set.
+    /// `[runtime].packs`, then the linked packs.
     pub packs: Option<Vec<String>>,
     /// Explicit brain profile ID (highest-priority tier).
     ///

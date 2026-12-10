@@ -1,10 +1,15 @@
 use super::*;
-use khive_runtime::{Namespace, RuntimeConfig};
+#[cfg(feature = "pack-git")]
+use khive_runtime::Namespace;
+use khive_runtime::RuntimeConfig;
+#[cfg(feature = "pack-git")]
 use serde_json::json;
 
+#[cfg(feature = "pack-git")]
 struct CapturingBackfillEmbedder(Arc<std::sync::Mutex<Vec<String>>>);
 
 #[async_trait::async_trait]
+#[cfg(feature = "pack-git")]
 impl lattice_embed::EmbeddingService for CapturingBackfillEmbedder {
     async fn embed(
         &self,
@@ -25,6 +30,7 @@ impl lattice_embed::EmbeddingService for CapturingBackfillEmbedder {
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "pack-git")]
 impl khive_runtime::EmbedderProvider for CapturingBackfillEmbedder {
     fn name(&self) -> &str {
         "backfill-capture"
@@ -45,6 +51,7 @@ impl khive_runtime::EmbedderProvider for CapturingBackfillEmbedder {
 // The first row commits then returns embedding_input_truncated, so scanned
 // and promoted stay below two and the report disclosure assertions fail.
 #[tokio::test]
+#[cfg(feature = "pack-git")]
 async fn apply_scan_retains_truncation_report_and_continues_to_the_second_entity() {
     let args = EntityTypeBackfillArgs::parse_from(["entity-type-backfill", "--apply"]);
     let runtime = KhiveRuntime::new(RuntimeConfig {
@@ -162,6 +169,7 @@ async fn apply_scan_retains_truncation_report_and_continues_to_the_second_entity
 }
 
 #[test]
+#[cfg(feature = "pack-git")]
 fn classifier_uses_composed_types_and_preserves_raw_promotion_for_validation() {
     let runtime = KhiveRuntime::new(RuntimeConfig {
         db_path: None,
@@ -250,6 +258,7 @@ fn classifier_uses_composed_types_and_preserves_raw_promotion_for_validation() {
 /// workspace entity's missing `schema_version` update succeeds instead
 /// of being refused, and `expect_err` panics.
 #[tokio::test]
+#[cfg(feature = "pack-workspace")]
 async fn compose_registry_installs_entity_kind_hooks_for_backfill_writes() {
     let runtime = KhiveRuntime::new(RuntimeConfig {
         db_path: None,

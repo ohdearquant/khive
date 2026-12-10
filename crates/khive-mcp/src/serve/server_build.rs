@@ -1214,7 +1214,7 @@ pub(super) fn resolve_blob_hydrator_for_boot(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-gtd"))]
 mod catalog_tests {
     use super::*;
     use crate::coordinator::tests::MockCoordinator;
@@ -1610,6 +1610,6 @@ mod catalog_tests {
 #[path = "bridge_read_only_startup_tests.rs"]
 mod bridge_read_only_startup_tests;
 
-#[cfg(all(test, any(unix, windows)))]
+#[cfg(all(test, any(unix, windows), feature = "pack-projects"))]
 #[path = "project_boot_tests.rs"]
 mod project_boot_tests;

@@ -15,45 +15,45 @@ description = "khive kernel — stdio MCP server binary and admin CLI (sync, pac
 bench = false
 
 [dependencies]
-khive-fs = { version = "0.27.0", path = "../khive-fs" }
-khive-rule-evaluator = { version = "0.27.0", path = "../khive-rule-evaluator" }
-khive-mounts = { version = "0.27.0", path = "../khive-mounts" }
-khive-pack-agent = { version = "0.27.0", path = "../khive-pack-agent", optional = true }
-khive-runtime = { version = "0.27.0", path = "../khive-runtime" }
-khive-retrieval = { version = "0.27.0", path = "../khive-retrieval", default-features = false }
-khive-mcp = { version = "0.27.0", path = "../khive-mcp", default-features = false }
-khive-score = { version = "0.27.0", path = "../khive-score" }
-khive-db = { version = "0.27.0", path = "../khive-db" }
-khive-storage = { version = "0.27.0", path = "../khive-storage" }
-khive-types = { version = "0.27.0", path = "../khive-types" }
-khive-vcs = { version = "0.27.0", path = "../khive-vcs" }
-khive-vcs-adapters = { version = "0.27.0", path = "../khive-vcs-adapters", optional = true }
-khive-pack-kg = { version = "0.27.0", path = "../khive-pack-kg" }
-khive-pack-gtd = { version = "0.27.0", path = "../khive-pack-gtd" }
-khive-pack-memory = { version = "0.27.0", path = "../khive-pack-memory" }
-khive-pack-brain = { version = "0.27.0", path = "../khive-pack-brain" }
-khive-pack-comm = { version = "0.27.0", path = "../khive-pack-comm" }
-khive-pack-schedule = { version = "0.27.0", path = "../khive-pack-schedule" }
-khive-pack-formal = { version = "0.27.0", path = "../khive-pack-formal", optional = true }
-khive-pack-code = { version = "0.27.0", path = "../khive-pack-code" }
-khive-pack-web = { version = "0.27.0", path = "../khive-pack-web", optional = true }
-khive-pack-telemetry = { version = "0.27.0", path = "../khive-pack-telemetry", optional = true }
-khive-pack-knowledge = { version = "0.27.0", path = "../khive-pack-knowledge" }
-khive-pack-session = { version = "0.27.0", path = "../khive-pack-session" }
-khive-pack-tool = { version = "0.27.0", path = "../khive-pack-tool" }
-khive-pack-exec = { version = "0.27.0", path = "../khive-pack-exec" }
-khive-pack-git = { version = "0.27.0", path = "../khive-pack-git" }
-khive-pack-blob = { version = "0.27.0", path = "../khive-pack-blob" }
-khive-pack-moodboard = { version = "0.27.0", path = "../khive-pack-moodboard", optional = true }
-khive-pack-workspace = { version = "0.27.0", path = "../khive-pack-workspace" }
-khive-pack-charter = { version = "0.27.0", path = "../khive-pack-charter" }
-khive-pack-forms = { version = "0.27.0", path = "../khive-pack-forms" }
-khive-pack-operation = { version = "0.27.0", path = "../khive-pack-operation" }
-khive-pack-projects = { version = "0.27.0", path = "../khive-pack-projects" }
-khive-request = { version = "0.27.0", path = "../khive-request" }
-khive-changeset = { version = "0.27.0", path = "../khive-changeset" }
+khive-fs = { version = "0.28.0", path = "../khive-fs" }
+khive-rule-evaluator = { version = "0.28.0", path = "../khive-rule-evaluator" }
+khive-mounts = { version = "0.28.0", path = "../khive-mounts" }
+khive-pack-agent = { version = "0.28.0", path = "../khive-pack-agent", optional = true }
+khive-runtime = { version = "0.28.0", path = "../khive-runtime" }
+khive-retrieval = { version = "0.28.0", path = "../khive-retrieval", default-features = false }
+khive-mcp = { version = "0.28.0", path = "../khive-mcp", default-features = false }
+khive-score = { version = "0.28.0", path = "../khive-score" }
+khive-db = { version = "0.28.0", path = "../khive-db" }
+khive-storage = { version = "0.28.0", path = "../khive-storage" }
+khive-types = { version = "0.28.0", path = "../khive-types" }
+khive-vcs = { version = "0.28.0", path = "../khive-vcs" }
+khive-vcs-adapters = { version = "0.28.0", path = "../khive-vcs-adapters", optional = true }
+khive-pack-kg = { version = "0.28.0", path = "../khive-pack-kg" }
+khive-pack-gtd = { version = "0.28.0", path = "../khive-pack-gtd", optional = true }
+khive-pack-memory = { version = "0.28.0", path = "../khive-pack-memory", optional = true }
+khive-pack-brain = { version = "0.28.0", path = "../khive-pack-brain", optional = true }
+khive-pack-comm = { version = "0.28.0", path = "../khive-pack-comm", optional = true }
+khive-pack-schedule = { version = "0.28.0", path = "../khive-pack-schedule", optional = true }
+khive-pack-formal = { version = "0.28.0", path = "../khive-pack-formal", optional = true }
+khive-pack-code = { version = "0.28.0", path = "../khive-pack-code", optional = true }
+khive-pack-web = { version = "0.28.0", path = "../khive-pack-web", optional = true }
+khive-pack-telemetry = { version = "0.28.0", path = "../khive-pack-telemetry", optional = true }
+khive-pack-knowledge = { version = "0.28.0", path = "../khive-pack-knowledge", optional = true }
+khive-pack-session = { version = "0.28.0", path = "../khive-pack-session", optional = true }
+khive-pack-tool = { version = "0.28.0", path = "../khive-pack-tool", optional = true }
+khive-pack-exec = { version = "0.28.0", path = "../khive-pack-exec", optional = true }
+khive-pack-git = { version = "0.28.0", path = "../khive-pack-git", optional = true }
+khive-pack-blob = { version = "0.28.0", path = "../khive-pack-blob", optional = true }
+khive-pack-moodboard = { version = "0.28.0", path = "../khive-pack-moodboard", optional = true }
+khive-pack-workspace = { version = "0.28.0", path = "../khive-pack-workspace", optional = true }
+khive-pack-charter = { version = "0.28.0", path = "../khive-pack-charter", optional = true }
+khive-pack-forms = { version = "0.28.0", path = "../khive-pack-forms", optional = true }
+khive-pack-operation = { version = "0.28.0", path = "../khive-pack-operation", optional = true }
+khive-pack-projects = { version = "0.28.0", path = "../khive-pack-projects", optional = true }
+khive-request = { version = "0.28.0", path = "../khive-request" }
+khive-changeset = { version = "0.28.0", path = "../khive-changeset" }
 # Without `repo-showcase` only the hardened Git helpers are linked (`kg diff` uses them).
-khive-repo-showcase = { version = "0.27.0", path = "../khive-repo-showcase", default-features = false }
+khive-repo-showcase = { version = "0.28.0", path = "../khive-repo-showcase", default-features = false }
 lru = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
@@ -76,8 +76,8 @@ lattice-embed = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 inventory = { workspace = true }
-khive-db = { version = "0.27.0", path = "../khive-db", features = ["test-support"] }
-khive-pack-template = { version = "0.27.0", path = "../khive-pack-template" }
+khive-db = { version = "0.28.0", path = "../khive-db", features = ["test-support"] }
+khive-pack-template = { version = "0.28.0", path = "../khive-pack-template" }
 libc = { workspace = true }
 yaml_serde = { workspace = true }
 rusqlite = { workspace = true }
@@ -89,18 +89,38 @@ rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 # armed-capture hook while the release dependency above stays untouched.
 # Default features stay off here too: a test build that left them on would link
 # the optional packs into a kkernel built without them.
-khive-mcp = { version = "0.27.0", path = "../khive-mcp", default-features = false, features = ["test-forward-seam"] }
-khive-gate-rego = { version = "0.27.0", path = "../khive-gate-rego" }
-khive-storage = { version = "0.27.0", path = "../khive-storage", features = ["test-support"] }
-khive-runtime = { version = "0.27.0", path = "../khive-runtime", features = ["test-internals"] }
+khive-mcp = { version = "0.28.0", path = "../khive-mcp", default-features = false, features = ["test-forward-seam"] }
+khive-gate-rego = { version = "0.28.0", path = "../khive-gate-rego" }
+khive-storage = { version = "0.28.0", path = "../khive-storage", features = ["test-support"] }
+khive-runtime = { version = "0.28.0", path = "../khive-runtime", features = ["test-internals"] }
 blake3 = { workspace = true, features = ["std"] }
 
 [features]
 blob-s3 = ["khive-runtime/blob-s3", "khive-mcp/blob-s3"]
-# The default set links only the core packs. The agent, telemetry and web packs
-# are optional and off by default, like formal and moodboard; the operator build
-# (`make build-local`) enables all three.
+# The default set links only the core KG pack; other packs are selected as features.
 default = []
+
+pack-gtd = ["dep:khive-pack-gtd", "khive-mcp/pack-gtd"]
+pack-memory = ["dep:khive-pack-memory", "khive-mcp/pack-memory"]
+pack-brain = ["dep:khive-pack-brain", "khive-mcp/pack-brain"]
+pack-comm = ["dep:khive-pack-comm", "khive-mcp/pack-comm"]
+pack-schedule = ["dep:khive-pack-schedule", "khive-mcp/pack-schedule"]
+pack-code = ["dep:khive-pack-code", "khive-mcp/pack-code"]
+pack-knowledge = ["dep:khive-pack-knowledge", "khive-mcp/pack-knowledge"]
+pack-session = ["dep:khive-pack-session", "khive-mcp/pack-session"]
+pack-tool = ["dep:khive-pack-tool", "khive-mcp/pack-tool"]
+pack-exec = ["dep:khive-pack-exec", "khive-mcp/pack-exec", "pack-tool", "pack-blob"]
+pack-git = ["dep:khive-pack-git", "khive-mcp/pack-git"]
+pack-blob = ["dep:khive-pack-blob", "khive-mcp/pack-blob"]
+pack-workspace = ["dep:khive-pack-workspace", "khive-mcp/pack-workspace", "pack-git", "pack-gtd", "pack-session"]
+pack-charter = ["dep:khive-pack-charter", "khive-mcp/pack-charter"]
+pack-forms = ["dep:khive-pack-forms", "khive-mcp/pack-forms"]
+pack-operation = ["dep:khive-pack-operation", "khive-mcp/pack-operation", "pack-forms"]
+pack-projects = ["dep:khive-pack-projects", "khive-mcp/pack-projects"]
+operations = ["pack-forms", "pack-operation"]
+# `full` links every production pack. The opt-in agent, telemetry, web, formal and
+# moodboard packs are not part of it; each is linked by its own feature below.
+full = ["pack-gtd", "pack-memory", "pack-brain", "pack-comm", "pack-schedule", "pack-code", "pack-knowledge", "pack-session", "pack-tool", "pack-exec", "pack-git", "pack-blob", "pack-workspace", "pack-charter", "pack-forms", "pack-operation", "pack-projects"]
 # Pass-through, plus links kkernel's own force-link reference: enables the agent
 # pack. A build without it does not link or register the pack, so it is absent
 # from the pack list the server reports and `--pack agent` is an unknown pack.
@@ -117,13 +137,13 @@ pack-web = ["khive-mcp/pack-web", "khive-pack-web"]
 kg-adapters = ["dep:khive-vcs-adapters"]
 # Adds the `repo export` and `repo build` commands, which link the repository
 # showcase bundle exporter. Off by default; the operator build enables it.
-repo-showcase = ["khive-repo-showcase/export"]
+repo-showcase = ["khive-repo-showcase/export", "pack-git", "pack-code"]
 # Pass-through: enables the deterministic hash embedder in the serve path (bench use only).
 bench-embedder = ["khive-mcp/bench-embedder"]
 # Pass-through: enables the SMTP/IMAP email polling loop. Inert without KHIVE_EMAIL_* env vars.
-channel-email = ["khive-mcp/channel-email"]
+channel-email = ["khive-mcp/channel-email", "pack-comm"]
 # Pass-through: enables the Telegram Bot API polling + outbox loop. Inert without KHIVE_TELEGRAM_* env vars.
-channel-telegram = ["khive-mcp/channel-telegram"]
+channel-telegram = ["khive-mcp/channel-telegram", "pack-comm"]
 # Links the opt-in khive-pack-formal crate (typed edge endpoint rules for six
 # formal-math concept subtypes; pure ontology, no verbs). Not in the default
 # pack set — off by default.
@@ -171,3 +191,67 @@ required-features = ["kg-adapters"]
 
 [[test]]
 name = "kg_import_schema"
+
+[[test]]
+name = "code_ingest_cli"
+required-features = ["pack-code"]
+
+[[test]]
+name = "db_override_refusal"
+required-features = ["pack-schedule"]
+
+[[test]]
+name = "entity_type_backfill_cli"
+required-features = ["pack-git"]
+
+[[test]]
+name = "escaped_json_secret_gate"
+required-features = ["pack-memory", "pack-gtd", "pack-comm"]
+
+[[test]]
+name = "exec_plan"
+required-features = ["pack-comm"]
+
+[[test]]
+name = "exec_recall_ledger_drain"
+required-features = ["pack-memory", "pack-brain"]
+
+[[test]]
+name = "exec_refusal_reasons"
+required-features = ["pack-comm", "pack-gtd"]
+
+[[test]]
+name = "finding_null_clear_atomic"
+required-features = ["pack-code"]
+
+[[test]]
+name = "gtd_context_update_atomic"
+required-features = ["pack-gtd"]
+
+[[test]]
+name = "gtd_duplicate_atomic"
+required-features = ["pack-gtd"]
+
+[[test]]
+name = "kg_import_registry_rules"
+required-features = ["pack-tool", "pack-code"]
+
+[[test]]
+name = "kg_update"
+required-features = ["pack-knowledge"]
+
+[[test]]
+name = "mcp_boot_legacy_repair_role"
+required-features = ["pack-session"]
+
+[[test]]
+name = "memory_remember_keys"
+required-features = ["pack-memory"]
+
+[[test]]
+name = "message_feedback_routing"
+required-features = ["pack-comm", "pack-brain"]
+
+[[test]]
+name = "pending_events_actor_disclosure"
+required-features = ["pack-schedule"]

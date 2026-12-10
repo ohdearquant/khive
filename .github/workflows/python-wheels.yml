@@ -1,0 +1,249 @@
+name: Python wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source ref (empty uses the selected tag or ref)"
+        required: false
+        type: string
+        default: ""
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-wheels-${{ github.event.release.tag_name || inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-revision:
+    name: Resolve source revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+          # A release needs main's history for the check below; a manual run does not.
+          fetch-depth: ${{ github.event_name == 'release' && '0' || '1' }}
+      # Every later job needs this one, so a release whose commit is not on main builds
+      # nothing and uploads nothing.
+      - name: Require the release commit to be on main
+        if: ${{ github.event_name == 'release' }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "release commit $GITHUB_SHA is not on main; refusing to build wheels from it" >&2
+            exit 1
+          fi
+
+  build-binary:
+    name: Build kkernel (${{ matrix.target }})
+    needs: resolve-revision
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64-gnu
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64-gnu
+            runner: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+          - platform: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: darwin-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-revision.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        with:
+          python-version: '3.12'
+      - name: Install Linux build tools
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        run: python -m pip install ziglang==0.13.0 cargo-zigbuild==0.20.1
+      - name: Build Linux binary
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        working-directory: crates
+        env:
+          CFLAGS_x86_64_unknown_linux_gnu: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int32_t=uint32_t -Du_int64_t=uint64_t"
+          CFLAGS_aarch64_unknown_linux_gnu: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int32_t=uint32_t -Du_int64_t=uint64_t"
+        run: cargo zigbuild --locked --release --target ${{ matrix.target }}.2.31 -p kkernel --features operations
+      - name: Check the glibc floor
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        run: python3 scripts/python-wheels.py check-glibc "crates/target/${{ matrix.target }}/release/kkernel"
+      - name: Build macOS binary
+        if: ${{ !endsWith(matrix.target, '-linux-gnu') }}
+        working-directory: crates
+        run: cargo build --locked --release --target ${{ matrix.target }} -p kkernel --features operations
+      - name: Stage binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir -p "stage/kernel-$PLATFORM/bin"
+          cp "crates/target/$TARGET/release/kkernel" "stage/kernel-$PLATFORM/bin/kkernel"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kernel-${{ matrix.platform }}
+          path: stage/kernel-${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-wheels:
+    name: Build Python wheels
+    needs: [resolve-revision, build-binary]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-revision.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: kernel-*
+          path: artifacts
+      - name: Check distribution version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open('crates/Cargo.toml', 'rb') as source:
+              version = tomllib.load(source)['workspace']['package']['version']
+          with open('python/pyproject.toml', 'rb') as source:
+              project = tomllib.load(source)['project']
+          if project['name'] != 'khive' or project['version'] != version:
+              raise SystemExit('Python distribution name or version does not match the workspace')
+          if os.environ['EVENT_NAME'] == 'release' and os.environ['RELEASE_TAG'] != f'v{version}':
+              raise SystemExit('Release tag does not match the workspace version')
+          PY
+      - name: Build pure wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir "$RUNNER_TEMP/pure" python/
+      - name: Build platform wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheels=("$RUNNER_TEMP"/pure/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python3 scripts/python-wheels.py build --pure-wheel "${wheels[0]}" --artifacts artifacts --out dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-wheels
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  check-wheels:
+    name: Check installed wheel (${{ matrix.runner }})
+    needs: build-wheels
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-wheels
+          path: dist
+      - name: Install and check selected wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/smoke"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            bin="$RUNNER_TEMP/smoke/Scripts"
+            python="$bin/python.exe"
+          else
+            bin="$RUNNER_TEMP/smoke/bin"
+            python="$bin/python"
+            kernel="$bin/kkernel"
+          fi
+          "$python" -m pip download --no-index --no-deps --find-links dist --dest "$RUNNER_TEMP/selected" khive
+          wheels=("$RUNNER_TEMP"/selected/*.whl)
+          test "${#wheels[@]}" -eq 1
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            [[ "${wheels[0]}" == *-py3-none-any.whl ]]
+          fi
+          "$python" -m pip install "${wheels[0]}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "$python" -c "import khive"
+            "$python" - <<'PY'
+          import os
+          import khive
+
+          os.environ.pop('KKERNEL', None)
+          os.environ['PATH'] = ''
+          try:
+              khive.find_kkernel()
+          except khive.BinaryNotFoundError:
+              pass
+          else:
+              raise AssertionError('pure wheel unexpectedly provides kkernel')
+          PY
+          else
+            "$kernel" --version
+            "$python" -c "import khive; print(khive.find_kkernel())"
+          fi
+
+  # A published release always builds and checks the wheels. It uploads them only when the
+  # repository variable PYPI_PUBLISH is 'true', and authenticates with the repository secret PYPI_API_KEY.
+  # A manual run builds and checks the ref it is given and never uploads.
+  # A release whose commit is not on main fails in resolve-revision, before any build.
+  # The upload job runs in the `pypi` environment, so it waits for that environment's
+  # required reviewer before it starts.
+  publish:
+    name: Publish Python wheels
+    needs: [build-wheels, check-wheels]
+    if: ${{ github.event_name == 'release' && vars.PYPI_PUBLISH == 'true' }}
+    environment:
+      name: pypi
+      url: https://pypi.org/p/khive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-wheels
+          path: dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_API_KEY }}

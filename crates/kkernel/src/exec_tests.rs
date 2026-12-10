@@ -1066,6 +1066,7 @@ async fn replace_fts_entities_with_incompatible_table(db_path: &str) {
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-gtd")]
 async fn atomic_kg_only_config_keeps_gtd_hook_and_lifecycle_execution() {
     if crate::test_process::run_in_child() {
         return;
@@ -1656,6 +1657,7 @@ async fn atomic_preflighted_save_keeps_prior_file_on_execution_error() {
 /// guards must reject the later statement and roll the earlier one back
 /// for both authoritative dependency stores.
 #[tokio::test]
+#[cfg(feature = "pack-gtd")]
 async fn atomic_ops_file_rejects_same_unit_gtd_dependency_cycles() {
     if crate::test_process::run_in_child() {
         return;
@@ -2362,6 +2364,7 @@ async fn atomic_update_note_unknown_field_rejected_well_formed_succeeds() {
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-gtd")]
 async fn atomic_task_note_update_projects_status_like_canonical_handlers() {
     if crate::test_process::run_in_child() {
         return;
@@ -2567,6 +2570,7 @@ async fn atomic_link_unknown_field_rejected_well_formed_succeeds() {
 /// before any write (task status unchanged); a well-formed transition
 /// still succeeds.
 #[tokio::test]
+#[cfg(feature = "pack-gtd")]
 async fn atomic_gtd_transition_unknown_field_rejected_well_formed_succeeds() {
     if crate::test_process::run_in_child() {
         return;
@@ -2634,6 +2638,7 @@ async fn atomic_gtd_transition_unknown_field_rejected_well_formed_succeeds() {
 /// rejected before any write (task status unchanged); a well-formed
 /// complete still succeeds.
 #[tokio::test]
+#[cfg(feature = "pack-gtd")]
 async fn atomic_gtd_complete_unknown_field_rejected_well_formed_succeeds() {
     if crate::test_process::run_in_child() {
         return;
@@ -3054,6 +3059,7 @@ async fn atomic_update_null_and_type_semantics_match_canonical_behavior() {
 /// (e.g. against `gtd.assign`'s own short `id` output) would fail before
 /// prepare under `--atomic`.
 #[tokio::test]
+#[cfg(feature = "pack-gtd")]
 async fn atomic_update_and_gtd_transition_accept_8_hex_prefix_ids() {
     if crate::test_process::run_in_child() {
         return;
@@ -3214,11 +3220,14 @@ async fn disabled_atomic_admissible_verbs_never_open_the_target_database() {
         ("kg", "update"),
         ("kg", "delete"),
         ("kg", "link"),
+        #[cfg(feature = "pack-gtd")]
         ("gtd", "gtd.transition"),
     ] {
         let path = root.path().join(format!("{verb}.db"));
         let mut cfg = atomic_cfg(path.to_str().unwrap());
-        cfg.packs.push("gtd".into());
+        if cfg!(feature = "pack-gtd") {
+            cfg.packs.push("gtd".into());
+        }
         let policy: KhiveConfig =
             toml::from_str(&format!("[packs.{pack}]\nverbs_disabled = ['{verb}']\n")).unwrap();
         let error = crate::atomic_apply::execute_atomic_ops_file(
