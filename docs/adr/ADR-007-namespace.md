@@ -205,7 +205,7 @@ list.
 ### Qualification: a verb that writes the named namespace and reads the caller's default read set
 
 **Status**: accepted 2026-12-04 (#7567), proposed 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
-changes nothing for any other verb. Points 2 and 3 and arm (iv) amended 2026-12-10 (proposed): a
+changes nothing for any other verb. Points 2 and 3 and arm (iv) amended, accepted 2026-12-10 (#7653): a
 read set chosen for a request is named by a verified host and seen by the gate, as the
 qualification on a read set chosen per request by a verified host has it (points 7 and 8); no gate
 chooses a read set.
