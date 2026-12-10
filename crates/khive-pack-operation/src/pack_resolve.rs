@@ -450,7 +450,7 @@ impl OperationPack {
                 return Err(params.refused(Refusal::new(
                     "operation_typed",
                     format!(
-                        "operation {operation} was opened with type {} v{}, published in {}; resolve by that type, giving type, version and type_namespace",
+                        "operation {operation} is typed by {} v{}, published in {}; resolve by that type, giving type, version and type_namespace",
                         loaded.definition.id, loaded.definition.version, loaded.type_namespace
                     ),
                 )));

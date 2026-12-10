@@ -67,6 +67,26 @@ pub(crate) struct TraceRecord {
 pub(crate) struct TypedSteps<'a> {
     pub definition: &'a OperationType,
     pub step_types: &'a HashMap<String, StepType>,
+    /// The sequence of the typing record that typed an operation opened with no type (A15.9):
+    /// the records before it are read as an operation with no type reads them. None for an
+    /// operation opened with a type.
+    pub from: Option<i64>,
+}
+
+impl TypedSteps<'_> {
+    /// Whether the record at `sequence` is read against the version.
+    fn reads(&self, sequence: i64) -> bool {
+        self.from.is_none_or(|from| sequence > from)
+    }
+}
+
+/// The version a record is read against: none for a record written before the typing record of
+/// an operation typed afterwards.
+fn typed_at<'a>(
+    typed: Option<&'a TypedSteps<'a>>,
+    record: &TraceRecord,
+) -> Option<&'a TypedSteps<'a>> {
+    typed.filter(|typed| typed.reads(record.sequence))
 }
 
 /// One element of a trace, with the record it is read from and the names of the fields that
@@ -369,7 +389,7 @@ pub(crate) fn read(
                 place[index],
                 slot.as_str(),
                 identity,
-                match typed {
+                match typed_at(typed, record) {
                     Some(typed) => slot_role(typed.definition, slot),
                     None => role.clone(),
                 },
@@ -392,7 +412,7 @@ pub(crate) fn read(
                 document,
                 document_type,
                 ..
-            } => match typed {
+            } => match typed_at(typed, record) {
                 Some(typed) => typed_act(operation, record, typed)?,
                 None => {
                     let role = match placed {
@@ -690,8 +710,8 @@ pub(crate) fn matches(
                 document,
                 document_type,
                 ..
-            } => match typed {
-                Some(_) => step_types_of(record, typed)
+            } => match typed_at(typed, record) {
+                Some(typed) => step_types_of(record, Some(typed))
                     .any(|step| step.document_type.as_deref() == Some(wanted)),
                 None => match document {
                     Some(key) => documents
@@ -705,8 +725,8 @@ pub(crate) fn matches(
     });
     let act_type = filter.act_type.as_deref().is_none_or(|wanted| {
         kept.iter().any(|record| match &record.payload {
-            Payload::Act { placed, .. } => match typed {
-                Some(_) => step_types_of(record, typed).any(|step| step.act == wanted),
+            Payload::Act { placed, .. } => match typed_at(typed, record) {
+                Some(typed) => step_types_of(record, Some(typed)).any(|step| step.act == wanted),
                 None => placed
                     .as_ref()
                     .is_some_and(|placed| placed.act_type == wanted),

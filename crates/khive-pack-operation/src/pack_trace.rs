@@ -40,6 +40,7 @@ fn typed_steps(target: &Target) -> Option<TypedSteps<'_>> {
         Target::Typed(loaded) => Some(TypedSteps {
             definition: &loaded.definition,
             step_types: &loaded.step_types,
+            from: loaded.typed_by.as_ref().map(|typed_by| typed_by.sequence),
         }),
         Target::Untyped { .. } => None,
     }
@@ -385,6 +386,10 @@ impl OperationPack {
                 serde_json::from_slice(&col_bytes(row, "payload_bytes")?).map_err(malformed)?;
             let change = raw.get("change").and_then(Value::as_str).map(str::to_owned);
             let payload: Payload = serde_json::from_value(raw).map_err(malformed)?;
+            // A typing record types the history and is no element of it (A15.9).
+            if matches!(payload, Payload::Typing { .. }) {
+                continue;
+            }
             records.push(TraceRecord {
                 sequence: col_i64(row, "sequence")?,
                 observed_us: col_i64(row, "observed_at_us")?,
