@@ -491,6 +491,7 @@ fn split() -> Value {
 #[tokio::test]
 async fn a_binding_written_after_an_earlier_act_does_not_move_it() {
     let mut prepared = Vec::new();
+    let mut unplaced = Vec::new();
     for after in [true, false] {
         let store = Store::new().await;
         for who in [author(), clerk()] {
@@ -542,8 +543,13 @@ async fn a_binding_written_after_an_earlier_act_does_not_move_it() {
             .expect("typing recorded");
         let frontier = store.read("operation.frontier", &operation).await;
         prepared.push(step_status(&frontier, "prepare") == "done");
+        // conform on the bound version places the act as the frontier does.
+        let conform = store.read("operation.conform", &operation).await;
+        assert_eq!(conform["pinned"], true, "{conform}");
+        unplaced.push(departures(&conform, "unplaced_act").len());
     }
     assert_eq!(prepared, [true, false]);
+    assert_eq!(unplaced, [0, 1]);
 }
 
 // On a typed operation a typing item under another key is refused as operation_typed before the

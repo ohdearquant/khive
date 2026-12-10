@@ -169,10 +169,13 @@ pub(super) fn conform_names(
             read_names(target, version, records)
         };
     };
-    let records = earlier_named(loaded, version, from, records);
+    // On the bound version an earlier act is placed on the records written before it, as the
+    // frontier places it (A27.2); against another version the earlier records are named together
+    // (A26.2).
     if pinned {
-        return records;
+        return earlier_named_in_order(loaded, from, records);
     }
+    let records = earlier_named(loaded, version, from, records);
     rename_where(
         records,
         |record| record.sequence > from,
