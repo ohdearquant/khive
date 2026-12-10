@@ -268,3 +268,63 @@ async fn host_scope_bounds_conform_and_gate_can_refuse_it() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn conform_hides_candidate_version_and_proposal_outside_host_read_set() {
+    let store = sign_off_store().await;
+    let trace = office_trace(&store).await;
+    let proposed = store
+        .call(&proposer(), "operation.propose", proposing(&trace))
+        .await;
+    let proposal = proposed["proposal"].as_str().expect("proposal id");
+    // This operation has no pin, so candidate lookup is reached even when TYPES is hidden.
+    let opened = store.call(&office(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let before = store.rows().await;
+
+    for (candidate, refusal, expected_type) in [
+        (
+            json!({"type":SIGN_OFF,"version":1}),
+            "type_not_found",
+            SIGN_OFF,
+        ),
+        (
+            json!({"proposal":proposal}),
+            "proposal_unknown",
+            "permit-filing",
+        ),
+    ] {
+        let mut params = candidate;
+        params["namespace"] = json!(OFFICE);
+        params["operation"] = json!(operation);
+        store.scoped_requests();
+        let hidden = store
+            .host_dispatch(
+                "operation.conform",
+                params.clone(),
+                OFFICE,
+                &[OFFICE, SECOND_OFFICE],
+            )
+            .await
+            .expect_err("candidate in TYPES is outside the host read set");
+        assert!(hidden.contains(refusal), "{hidden}");
+        assert!(!hidden.contains(TYPES), "{hidden}");
+        assert_outer_scope(
+            &store,
+            "operation.conform",
+            OFFICE,
+            &[OFFICE, SECOND_OFFICE],
+        );
+        assert_eq!(store.rows().await, before);
+
+        let visible = store
+            .host_dispatch("operation.conform", params, OFFICE, &[OFFICE, TYPES])
+            .await
+            .expect("the same candidate is visible when TYPES is in the host read set");
+        assert_eq!(visible["type"]["namespace"], TYPES, "{visible}");
+        assert_eq!(visible["type"]["id"], expected_type, "{visible}");
+        assert_eq!(visible["pinned"], false, "{visible}");
+        assert_outer_scope(&store, "operation.conform", OFFICE, &[OFFICE, TYPES]);
+        assert_eq!(store.rows().await, before);
+    }
+}
