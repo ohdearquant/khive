@@ -85,7 +85,7 @@ kkernel mcp --db ~/.khive/khive.db
 # restrict this stdio client to reviewed reads, including when it shares a warm daemon
 kkernel mcp --read-only
 
-# pick packs explicitly (default loads all 14 production packs)
+# pick linked packs explicitly (the default build links kg)
 kkernel mcp --pack kg --pack gtd --pack knowledge
 
 # warm Unix-socket daemon (owns ANN indexes; stdio clients auto-spawn + forward to it)
@@ -411,6 +411,13 @@ the JSON result on stdout unchanged.
 pass (namespace-scoped — run once per namespace your data spans). Progress prints
 to stderr; the JSON/`--human` report goes to stdout.
 
+After an entity and note pass, a running process can detect memory index changes
+during a subsequent vector recall. The check is best effort and runs at most once
+every five seconds per model. A process able to build indexes can rebuild in the
+background while the existing index serves; there is no guaranteed completion
+time. The command reports this on stderr after it records the completion signal.
+A failed completion signal is reported as a reindex failure.
+
 ```bash
 kkernel reindex --db ~/.khive/khive.db --namespace local   # entities + notes + knowledge
 kkernel reindex --db ~/.khive/khive.db --namespace khive
@@ -560,6 +567,8 @@ kkernel db move-namespace --source local --route note:observation=team --route e
 backends `db check` addresses, one transaction per backend. It stops at the first backend that
 refuses or fails and exits nonzero; running the same command again resumes. The operator guide
 (`docs/operations.md`) describes the route classes, the refusals and the report.
+Sources holding operation or charter rows are refused before writing, with the pack and row
+count; earlier builds could leave those rows behind.
 
 The consolidated baseline is a single migration (V1, from `khive-db/sql/schema.sql`).
 Both commands load an explicit `--config`/`KHIVE_CONFIG` or use normal khive

@@ -443,7 +443,7 @@ pub(crate) async fn handle_ingest(
     })?;
 
     let ns = token.namespace().as_str();
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
 
     // Parse quarantine replay ownership before either dedup path can acknowledge it.
     // Adapter metadata is merged below without replacing these keys.

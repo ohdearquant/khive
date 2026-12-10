@@ -647,3 +647,22 @@ async fn resume_refuses_non_finite_weights_before_reading_a_none_weight_scope() 
         vec![Uuid::from_u128(3)]
     );
 }
+
+#[test]
+fn pre_split_fixed_neighbor_envelope_remains_decodable() {
+    // Pre-split version 1: key [7;32], nonce [11;24], fingerprint [3;32],
+    // big-endian weight 0.75 and UUIDs 101/202; AAD is purpose + version + scope.
+    const BEFORE: &str = "AQsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC38u7ygLLKfSl07fNkAIQnzbK33G_0JdtlATBu6EoDBClg1HWHne66X5NV7Q-G9LaT3Z4LzsMsij";
+    let codec = CursorCodec(Zeroizing::new([7; 32]));
+    assert_eq!(codec.open(BEFORE, &[3; 32]).unwrap(), cursor());
+    assert!(codec.open(BEFORE, &[4; 32]).is_err());
+    assert!(codec
+        .open_bytes(
+            1,
+            b"khive.memory.supersede-census.v1",
+            &[3; 32],
+            BEFORE,
+            40..=40
+        )
+        .is_err());
+}

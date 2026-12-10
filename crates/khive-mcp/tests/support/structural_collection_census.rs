@@ -23,6 +23,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("exec.runs", &["runs"]),
     ("exec.tree_diff", &["changed"]),
     ("exec.tree_get", &["entries"]),
+    ("forms.check", &["findings", "learned_rules", "requiring"]),
     ("forms.export", &["edges", "log", "nodes"]),
     (
         "forms.lint",
@@ -70,8 +71,30 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("memory.recall", &["results"]),
     #[cfg(feature = "pack-moodboard")]
     ("moodboard.search", &["hits"]),
-    ("operation.frontier", &["groups", "items"]),
+    ("operation.check", &["findings"]),
+    ("operation.conform", &["counts", "departures"]),
+    ("operation.contract", &["parts"]),
+    ("operation.export_records", &["operations"]),
+    (
+        "operation.frontier",
+        &[
+            "form_revisions",
+            "graph",
+            "groups",
+            "issuer_unmapped",
+            "items",
+            "steps",
+        ],
+    ),
+    ("operation.get", &["goals"]),
+    ("operation.list", &["headers"]),
+    (
+        "operation.propose",
+        &["order_not_observed", "partial", "sources", "unbound"],
+    ),
     ("operation.resolve", &["lapsed", "subjects"]),
+    ("operation.trace", &["elements", "left_out", "sent_back"]),
+    ("operation.traces", &["groups", "refused"]),
     ("session.list", &["sessions"]),
     #[cfg(feature = "pack-telemetry")]
     ("telemetry.channels", &["channels"]),
@@ -89,7 +112,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
 pub(super) fn assert_registered_collections(handlers: &[(&str, &'static HandlerDef)]) {
     assert_eq!(
         COLLECTIONS.len(),
-        45 + usize::from(cfg!(feature = "pack-moodboard"))
+        55 + usize::from(cfg!(feature = "pack-moodboard"))
             + 2 * usize::from(cfg!(feature = "pack-telemetry"))
             + usize::from(cfg!(feature = "pack-web"))
     );

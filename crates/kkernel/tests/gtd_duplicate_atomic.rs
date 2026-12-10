@@ -1,3 +1,5 @@
+#![cfg(feature = "pack-gtd")]
+
 use std::process::{Command, Output};
 
 use khive_pack_gtd::GtdPack;

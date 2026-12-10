@@ -2170,7 +2170,7 @@ async fn link_cycle_walk_ignores_paths_through_soft_deleted_tasks() {
         .expect("a path through a soft-deleted task is not a live dependency cycle");
 }
 
-// ---- depends_on and context_entity_id must be primary-only -------------------
+// ---- depends_on retains primary-only resolution -----------------------------
 
 /// A task in a visible (non-primary) namespace must be treated as NotFound
 /// when referenced as a `depends_on` target.
@@ -2223,8 +2223,8 @@ async fn resolve_primary_rejects_visible_only_task() {
     );
 }
 
-/// A KG entity in a visible (non-primary) namespace must be treated as NotFound
-/// by `resolve_primary`, which is what `context_entity_id` validation now uses.
+/// The explicit primary-only resolver remains narrow; task context references
+/// use the separate read-set contract of ADR-019 Amendment 12.
 #[tokio::test]
 async fn resolve_primary_rejects_visible_only_entity() {
     use khive_runtime::{KhiveRuntime, Namespace};
@@ -2260,35 +2260,19 @@ async fn resolve_primary_rejects_visible_only_entity() {
         "visible-aware resolve must find the foreign entity"
     );
 
-    // resolve_primary must NOT find it — context_entity_id validation uses this.
+    // resolve_primary remains a distinct, primary-only API.
     let resolved_primary = rt
         .resolve_primary(&tok_vis, foreign_entity.id)
         .await
         .unwrap();
     assert!(
         resolved_primary.is_none(),
-        "resolve_primary must return None for a visible-only entity; \
-         context_entity_id validation uses resolve_primary and must reject it as NotFound"
+        "resolve_primary must return None for a visible-only entity"
     );
 }
 
-/// Documents current KG-create-path behavior for a visible-only `depends_on`
-/// target — NOT a discriminating regression test for the F2 `resolve` vs
-/// `resolve_primary` fix. The KG create dispatch only forwards the token's
-/// primary namespace string to `TaskHook` (`khive-pack-kg/src/handlers/create.rs`
-/// builds `args["namespace"]` from `token.namespace()` alone, discarding any
-/// wider visible set), and `TaskHook::prepare_create` always re-derives its
-/// own token via `runtime.authorize(ns)`, which mints a primary-namespace-only
-/// token (`KhiveRuntime::authorize` -> `mint_with_visibility(ns, vec![], ..)`).
-/// So `TaskHook` can never hold a token that sees a foreign namespace on this
-/// path today, and `resolve`/`resolve_primary` are indistinguishable here —
-/// this test would pass identically with the F2 fix reverted. It is kept to
-/// pin the current (safe) end-to-end behavior — reject + persist nothing —
-/// as defensive parity with `gtd.assign`. The test that actually proves the
-/// `resolve_primary` fix matters is `resolve_primary_rejects_visible_only_task`
-/// above, which hand-builds a widened (`authorize_with_visibility`) token and
-/// shows `resolve` finds the foreign task while `resolve_primary` does not —
-/// the exact distinction `TaskHook`'s dependency validator now relies on.
+/// Shared create passes its caller token to the task hook, while depends_on
+/// still resolves only within the primary namespace (ADR-019 Amendment 12).
 #[tokio::test]
 async fn create_task_with_visible_only_dependency_is_rejected_and_persists_no_local_task() {
     use khive_pack_gtd::GtdPack;

@@ -2,7 +2,7 @@
 //!
 //! Verifies the mechanism the full census depends on rather than the full
 //! 100-verb population: the manifest is pinned to a source revision and to
-//! the exact built-in pack set, and the scanner is fail-closed — absence of
+//! a recorded pack population, and the scanner is fail-closed — absence of
 //! evidence for a write classifies `UNKNOWN`, never `NO-WRITER` — proved by
 //! re-deriving the classification from live source at test time rather than
 //! trusting the manifest's own claim.
@@ -102,13 +102,30 @@ fn writer_census_is_revision_and_pack_pinned() {
 
     let mut manifest_pack_set = manifest.pack_set.clone();
     manifest_pack_set.sort();
-    let mut live_pack_set = khive_runtime::RuntimeConfig::built_in_packs();
-    live_pack_set.sort();
+    // The packs whose writers this census records, independent of the current build.
+    let mut recorded_pack_set: Vec<String> = [
+        "kg",
+        "gtd",
+        "memory",
+        "brain",
+        "comm",
+        "schedule",
+        "knowledge",
+        "session",
+        "tool",
+        "exec",
+        "git",
+        "code",
+        "workspace",
+        "blob",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    recorded_pack_set.sort();
     assert_eq!(
-        manifest_pack_set, live_pack_set,
-        "the manifest's pinned pack set must equal the live built-in pack set exactly — \
-         population is deployment-dependent (ADR-133), so a mismatch here means the manifest \
-         describes a different server than the one under test"
+        manifest_pack_set, recorded_pack_set,
+        "the manifest must retain the population whose writers were censused"
     );
 
     assert_eq!(

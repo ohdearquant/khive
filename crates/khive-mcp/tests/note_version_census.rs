@@ -37,8 +37,8 @@ const APPLICATION_SQL_WRITERS: &[(&str, &str, &str)] = &[
 const DB: &str = "khive-db/src/stores/note.rs";
 const PROPERTY_CAS: &str = "khive-db/src/statement_lists.rs";
 const MIGRATIONS: &str = "khive-db/src/migrations.rs";
-const RECLAIM: &str = "khive-mcp/src/pending_events/reclaim.rs";
-const RECEIPTS: &str = "khive-mcp/src/pending_events/receipt.rs";
+const RECLAIM: &str = "khive-pack-schedule/src/pending_events/reclaim.rs";
+const RECEIPTS: &str = "khive-pack-schedule/src/pending_events/receipt.rs";
 const GTD: &str = "khive-pack-gtd/src/handlers.rs";
 const GTD_REPAIR: &str = "khive-pack-gtd/src/repair.rs";
 const CURATION: &str = "khive-runtime/src/curation/merge_sql.rs";
@@ -405,14 +405,35 @@ fn assignments_rule_out_version(sql: &str) -> bool {
 }
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
+    // Only skip a cfg expression when every way it can be enabled requires
+    // test mode. In particular, any(test, feature = ...) may be production.
+    fn requires_test(meta: &syn::Meta) -> bool {
+        match meta {
+            syn::Meta::Path(path) => path.is_ident("test"),
+            syn::Meta::List(list) if list.path.is_ident("all") => list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .expect("valid cfg(all) syntax")
+                .iter()
+                .any(requires_test),
+            syn::Meta::List(list) if list.path.is_ident("any") => list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .expect("valid cfg(any) syntax")
+                .iter()
+                .all(requires_test),
+            _ => false,
+        }
+    }
     attrs.iter().any(|a| {
         a.path().is_ident("test")
             || (a.path().segments.len() == 2
                 && a.path().segments[0].ident == "tokio"
                 && a.path().segments[1].ident == "test")
             || (a.path().is_ident("cfg")
-                && a.parse_args::<syn::Path>()
-                    .is_ok_and(|p| p.is_ident("test")))
+                && requires_test(&a.parse_args::<syn::Meta>().expect("valid cfg syntax")))
     })
 }
 
@@ -793,6 +814,14 @@ const MARKERLESS_CALLERS: &[(&str, &str, &str, MarkerDisposition)] = &[
         OPERATIONS,
         "try_create_note_impl",
         "try_insert_note_with_attachments",
+        MarkerDisposition::UnkeyedNote,
+    ),
+    // A legacy create of a memory that names a supersede target writes the
+    // same unkeyed row as create_note_inner, inside one checked transaction.
+    (
+        "khive-runtime/src/operations/note_creation.rs",
+        "insert_created_memory",
+        "note_upsert_statement",
         MarkerDisposition::UnkeyedNote,
     ),
     (
@@ -1403,6 +1432,8 @@ fn note_version_scanner_controls() {
         &syn::parse_file(
             r#"
         #[cfg(test)] mod tests { fn hidden() { call("UPDATE notes SET version=9"); } }
+        #[cfg(all(test, feature="pack-code"))]
+        mod feature_tests { fn hidden() { format!("UPDATE {table} SET deleted_at = ?1{version} WHERE id = ?2"); } }
         fn live() { format!(r"UPDATE OR IGNORE notes SET content=?1 WHERE version=?2"); }
         fn more() { vec!["UPDATE notes SET properties='{}'"]; }
         fn joined() { concat!("UPDATE ", "main.notes SET content=content"); }
@@ -1423,6 +1454,7 @@ fn note_version_scanner_controls() {
     );
     for source in [
         r#"fn bad() { format!("UPDATE {} SET version=7", "notes"); }"#,
+        r#"#[cfg(any(test, feature="fault-injection"))] mod production_capable { fn bad() { format!("UPDATE {} SET version=7", "notes"); } }"#,
         r#"fn bad() { call("INSERT OR IGNORE INTO notes (id,version) VALUES (1,7)"); }"#,
     ] {
         assert!(

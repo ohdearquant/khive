@@ -585,10 +585,36 @@ pub(crate) async fn resolve_context_entity_id(
         ))
     })?;
 
-    // Mutation rule: the annotated entity must live in the PRIMARY namespace.
-    // A visible-only (foreign) entity returns NotFound here per ADR-007:215-219.
-    match runtime.resolve_primary(token, uuid).await? {
-        Some(Resolved::Entity(_)) => Ok(uuid),
+    // ADR-019 Amendment 12: check the caller's full context read set before
+    // exposing the substrate; an explicit write namespace does not narrow it.
+    let unreadable =
+        || RuntimeError::NotFound(format!("context_entity_id {uuid} is not a readable entity"));
+    let resolved = runtime.resolve_edge_endpoint(token, uuid).await?;
+    let namespace = match &resolved {
+        Some(Resolved::Entity(entity)) => Some(entity.namespace.as_str()),
+        Some(Resolved::Note(note)) => Some(note.namespace.as_str()),
+        Some(Resolved::Event(event)) => Some(event.namespace.as_str()),
+        Some(Resolved::PackRecord { data, .. }) => data.get("namespace").and_then(Value::as_str),
+        None => None,
+    };
+    let readable = namespace.is_some_and(|namespace| {
+        namespace == token.namespace().as_str()
+            || token
+                .visible_namespaces()
+                .iter()
+                .chain(token.default_visible_namespaces())
+                .any(|visible| visible.as_str() == namespace)
+    });
+    if !readable {
+        return Err(unreadable());
+    }
+    match resolved {
+        Some(Resolved::Entity(entity))
+            if entity.deleted_at.is_none() && entity.merged_into.is_none() =>
+        {
+            Ok(uuid)
+        }
+        Some(Resolved::Entity(_)) => Err(unreadable()),
         Some(Resolved::Note(n)) => Err(RuntimeError::InvalidInput(format!(
             "context_entity_id {uuid} must reference a KG entity; got note kind {:?}",
             n.kind
@@ -600,9 +626,7 @@ pub(crate) async fn resolve_context_entity_id(
             "context_entity_id {uuid} must reference a KG entity; got pack-private record \
              (pack={pack:?}, kind={kind:?})"
         ))),
-        None => Err(RuntimeError::NotFound(format!(
-            "context_entity_id {uuid} not found in namespace"
-        ))),
+        None => Err(unreadable()),
     }
 }
 
@@ -854,7 +878,7 @@ async fn fetch_all_matching_tasks(
         ..Default::default()
     }
     .with_default_note_status(khive_storage::note::NoteStatusSelector::Active);
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
 
     let notes = store
         .query_notes_filtered_bounded(token.namespace().as_str(), &filter, TASK_SCAN_MAX_ROWS)
@@ -882,7 +906,7 @@ pub(crate) async fn load_task(
     raw_id: &str,
 ) -> Result<(khive_storage::note::Note, String), RuntimeError> {
     let uuid = resolve_lifecycle_uuid(raw_id, runtime).await?;
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let note = store
         .get_note(uuid)
         .await
@@ -1384,7 +1408,8 @@ impl GtdPack {
             khive_runtime::keyed_memory::validate_memory_key(key)?;
             let existing = self
                 .runtime()
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_live_notes_by_key(token.namespace().as_str(), key, Some("task"))
                 .await?
                 .into_iter()
@@ -1424,7 +1449,8 @@ impl GtdPack {
                     Err(error) => {
                         let raced = self
                             .runtime()
-                            .notes(token)?
+                            .notes_async(token)
+                            .await?
                             .get_live_notes_by_key(token.namespace().as_str(), key, Some("task"))
                             .await?
                             .into_iter()
@@ -1895,7 +1921,7 @@ impl GtdPack {
             ..Default::default()
         }
         .with_default_note_status(khive_storage::note::NoteStatusSelector::Active);
-        let store = self.runtime().notes(token)?;
+        let store = self.runtime().notes_async(token).await?;
         let namespace = token.namespace().as_str();
         let request = PageRequest {
             limit: limit + 1,
@@ -1961,7 +1987,8 @@ impl GtdPack {
             });
             let terminal_page = self
                 .runtime()
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .query_notes_filtered_count_free(
                     token.namespace().as_str(),
                     &terminal_filter,

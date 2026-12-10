@@ -55,6 +55,12 @@ impl CheckpointFile {
     }
 
     #[cfg(test)]
+    pub(crate) fn journal_size_limit_bytes_for_test(&self) -> rusqlite::Result<i64> {
+        self.conn
+            .pragma_query_value(None, "journal_size_limit", |row| row.get(0))
+    }
+
+    #[cfg(test)]
     pub(crate) fn truncate_requests_attribution_for_test(
         &self,
         pool: &ConnectionPool,

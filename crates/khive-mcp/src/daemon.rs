@@ -12,6 +12,7 @@
 //!
 //! Also provides the [`khive_runtime::daemon::DaemonDispatch`] impl for [`crate::server::KhiveMcpServer`].
 
+use crate::tools::request::RequestParams;
 use async_trait::async_trait;
 use khive_runtime::daemon::{
     self, acquire_recovery_lock, env_truthy, pid_path, DaemonRequestFrame,
@@ -24,11 +25,6 @@ use khive_runtime::daemon::{
 use khive_runtime::process_retry::{spawn_retrying_executable_busy, EXECUTABLE_BUSY_BACKOFF_MS};
 use rmcp::ErrorData as McpError;
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use tokio::net::UnixStream;
-
-use crate::tools::request::RequestParams;
-
 mod dispatch;
 pub(crate) mod executable;
 mod fallback;
@@ -87,6 +83,7 @@ use forward_or_spawn::SupervisorDiscoveryHook;
 use forward_or_spawn::BOOT_FENCE_PROBE_TIMEOUT_MS;
 pub use forward_or_spawn::{
     forward_or_spawn, forward_or_spawn_with_config, forward_or_spawn_with_config_and_packs,
+    forward_or_spawn_with_config_selection_and_packs,
 };
 #[cfg(test)]
 use forward_or_spawn::{
@@ -94,7 +91,8 @@ use forward_or_spawn::{
     supervisor_discovery_hook, SupervisorDiscoveryPoint, SUPERVISOR_DISCOVERY_HOOK,
 };
 
-pub use launch::select_daemon_spawn_overrides;
+pub use crate::args::DaemonConfigSelection;
+pub use launch::{select_daemon_spawn_config, select_daemon_spawn_overrides};
 use launch::{spawn_daemon, spawn_daemon_with_exe_and_config};
 
 #[cfg(test)]
@@ -144,7 +142,7 @@ pub fn capture_bridge_executable() {
 #[cfg(test)]
 mod bridge_diagnostics_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-memory"))]
 mod memory_namespace_tests;
 
 #[cfg(test)]

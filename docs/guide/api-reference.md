@@ -21,13 +21,13 @@ An always-machine-readable copy of this page is at
 | ----------- | ----- | ------------------------------------------ | ------------------- |
 | `kg`        | 31    | `KHIVE_PACKS=kg`                           | No — base substrate |
 | `gtd`       | 9     | `KHIVE_PACKS=kg,gtd`                       | Yes                 |
-| `memory`    | 6     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
+| `memory`    | 7     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
 | `brain`     | 17    | `KHIVE_PACKS=kg,brain`                     | Yes                 |
 | `comm`      | 20    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
 | `schedule`  | 4     | `KHIVE_PACKS=kg,schedule`                  | Yes                 |
 | `knowledge` | 21    | `KHIVE_PACKS=kg,knowledge`                 | Yes                 |
 | `session`   | 7     | `KHIVE_PACKS=kg,session`                   | Yes                 |
-| `git`       | 29    | `KHIVE_PACKS=kg,git`                       | Yes                 |
+| `git`       | 34    | `KHIVE_PACKS=kg,git`                       | Yes                 |
 | `code`      | 4     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
@@ -36,14 +36,14 @@ An always-machine-readable copy of this page is at
 
 `git` also registers the `commit` / `issue` / `pull_request` note kinds and the shared
 `run_ingest` core (`crates/khive-pack-git/src/ingest.rs`) that both `git.digest` and the
-`kkernel git-ingest` CLI drive. Its 29 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
+`kkernel git-ingest` CLI drive. Its 34 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
 stored ingest cursor and checkpoint for one project and source kind), the four
 write verbs `git.commit` / `git.branch` / `git.update_ref` / `git.push` (ADR-108) that shell to system git
-with hardened, allowlisted argv construction, the three read verbs `git.status` /
-`git.log` / `git.init`, and the dev-loop verbs `git.checkout` /
+with hardened, allowlisted argv construction, the four read verbs `git.status` /
+`git.log` / `git.is_ancestor` / `git.init`, and the dev-loop verbs `git.checkout` /
 `git.diff` / `git.gates` / `git.receipts` / `git.reconcile` / `git.pr_open` / `git.pr_review` /
-`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.fetch` / `git.pr_edit` / `git.pr_close` /
-`git.pr_ready` / `git.merge` / `git.check_log` / `git.branch_delete` (ADR-182). Initial remote cache setup failures and terminal refetch/reclone
+`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.issue_comment` / `git.issue_close` / `git.fetch` / `git.pr_edit` / `git.pr_close` /
+`git.pr_ready` / `git.pr_update_branch` / `git.merge` / `git.check_log` / `git.check_runs` / `git.branch_delete` (ADR-182). Initial remote cache setup failures and terminal refetch/reclone
 cache failures in `git.digest` return `RemoteFetchError` in-process. On the MCP `request`
 wire, the failed `tool: "git.digest"` result carries
 `error: {kind: "remote_fetch_error", remote, message, domain_disposition}`. `remote`
@@ -88,8 +88,8 @@ keeps a namespace-scoped registry of tools, skills, plugins and verbs as kg enti
 capability concepts with `implements` edges, and answers what a caller may call (ADR-180).
 
 Pack selection resolves as `--pack` > `KHIVE_PACKS` > discovered `[runtime].packs` > the
-built-in production set. With no non-empty selection at any of the first three layers, the
-default binary loads all 14 packs. Use `verbs()` for the current aggregate rather than carrying
+built-in selection. With no non-empty selection at any of the first three layers, the
+binary loads linked packs except telemetry. Use `verbs()` for the current aggregate rather than carrying
 a second hand-maintained total here.
 
 Verb names in the `kg` pack are bare (`create`, `search`, `link`, …). Every other pack
@@ -1780,7 +1780,7 @@ for the request shape, refusal reasons, and preserved evidence.
 
 ---
 
-## `memory` pack — 6 verbs
+## `memory` pack — 7 verbs
 
 Salience- and decay-weighted memory notes. Optional; load with
 `KHIVE_PACKS=kg,memory`.
@@ -1788,6 +1788,13 @@ Salience- and decay-weighted memory notes. Optional; load with
 ### `memory.remember` — Commissive
 
 Create a memory note with salience and decay.
+
+When an embedding is written, recall can include the new vector immediately
+through its fresh-tail exact scan; a process able to build indexes can update the
+index in the background. Immediate vector visibility is not guaranteed:
+the scan may be disabled or unavailable, and without a serving index it covers
+only a bounded recent tail. Ranking and result limits still determine whether a
+visible candidate is returned.
 
 | Param             | Type   | Required | Notes                                                                                                                                 |
 | ----------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1950,6 +1957,23 @@ Soft-delete memories below a salience threshold and/or past `expires_at`
 
 ```
 request(ops="memory.prune(min_salience=0.2, dry_run=true)")
+```
+
+### `memory.supersede_census` — Assertive
+
+Inspect stored supersedes in the caller's readable namespaces. Rows targeting a
+different non-local namespace are reported, including writes to declared owned
+namespaces. Locally dangling edges and remote edges have separate findings.
+The census checks the selected local store and reports remote targets without a
+lookup.
+
+Each page examines at most 1,000 rows or probes. The reply carries `findings`,
+`examined`, `next_cursor` and `notice`. Repeat the same request with the returned
+cursor while it is non-null, even after a page with empty findings. A changed
+read scope or stale continuation requires a fresh census.
+
+```
+request(ops="memory.supersede_census()")
 ```
 
 ### `memory.vacuum` — Commissive
@@ -3578,11 +3602,11 @@ This does not change the separate `git.checkout` symlink-refusal contract.
 
 ---
 
-## `git` pack — 29 verbs
+## `git` pack — 34 verbs
 
 The entries below cover the ingest and write surface; the dev-loop verbs
 (`git.checkout`, `git.diff`, `git.gates`, `git.receipts`, `git.reconcile`, `git.status`,
-`git.log`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_ready`, `git.merge`, `git.check_log`, `git.branch_delete`) are specified in
+`git.log`, `git.is_ancestor`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.issue_comment`, `git.issue_close`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_ready`, `git.pr_update_branch`, `git.merge`, `git.check_log`, `git.check_runs`, `git.branch_delete`) are specified in
 ADR-182 and its amendments.
 
 Git-history ingester plus a hardened write surface (ADR-088,
@@ -3738,7 +3762,7 @@ access = "read"
 A row with `access = "read"` names a repository and no branches (ADR-108 Amendment 2). It
 admits the verbs that change neither the repository nor its remote: `git.checkout`,
 `git.diff`, `git.status`, `git.log`, `git.gates`, `git.pr_state`, `git.pr_list`, `git.issue`,
-`git.issue_list`, `git.check_log` and `git.reconcile`. Every
+`git.issue_list`, `git.check_log`, `git.check_runs` and `git.reconcile`. Every
 other verb refuses on it with `repo_read_only`. A row without `access` is a write row, which
 also admits every read.
 
@@ -3926,18 +3950,32 @@ Store bytes (base64) in the content-addressed blob store; returns the BLAKE3
 
 ### `blob.get` — Assertive
 
-Read an object back by `content_ref`, base64-encoded in the response, with an optional
-byte range. Metadata preflight rejects an object reported above the 64 MiB ceiling before
-hydration; the backend's streaming actual-byte bound remains authoritative when metadata is
-stale or false-small. A requested slice that would base64-encode past the daemon's IPC frame
-cap is also rejected. Concurrent `blob.get` hydration is bounded by the runtime's shared
-weighted raw-byte admission; range responses still hydrate and verify the complete object
-before slicing.
+Read an object by `content_ref`. By default the response contains base64 `bytes`, with
+an optional byte `range`. Set `as="text"` to return `text` after decoding the entire object
+as UTF-8; invalid UTF-8 is refused. The store does not retain an object media type. A text
+read can select lines, characters, or both: line selection comes first, then character
+selection. Lines retain their newline terminators; empty text has no lines, and a final
+newline does not add an empty line. Characters are Unicode scalar values. A byte range
+cannot be combined with text mode, and text ranges require text mode. A supplied range is
+returned with its actual selected length; `size` is always the whole object's byte size.
 
-| Param         | Type   | Required | Notes                                                                                                                             |
-| ------------- | ------ | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `content_ref` | string | yes      | 64-char lowercase-hex BLAKE3 content reference returned by `blob.put` or `blob.commit`.                                           |
-| `range`       | object | no       | `{offset, length}`, both non-negative integers when present. Applied to the fetched object as a slice, not a streamed range read. |
+Metadata preflight rejects an object reported above the 64 MiB ceiling before hydration;
+the backend's streaming actual-byte bound remains authoritative when metadata is stale or
+false-small. Responses must fit the daemon's IPC frame cap. Concurrent `blob.get` hydration
+is bounded by the runtime's shared weighted raw-byte admission; range responses still
+hydrate and verify the complete object before slicing.
+
+| Param         | Type   | Required | Notes                                                                                   |
+| ------------- | ------ | -------- | --------------------------------------------------------------------------------------- |
+| `content_ref` | string | yes      | 64-char lowercase-hex BLAKE3 content reference returned by `blob.put` or `blob.commit`. |
+| `range`       | object | no       | Base64 reads only: `{offset, length}` in bytes.                                         |
+| `as`          | string | no       | Set to `text` for UTF-8 text.                                                           |
+| `line_range`  | object | no       | Text reads only: `{offset, length}` in lines, before character selection.               |
+| `char_range`  | object | no       | Text reads only: `{offset, length}` in Unicode scalar values, after line selection.     |
+
+Range offsets and lengths are non-negative integers. An omitted offset defaults to zero;
+a null offset is invalid. An omitted or null length selects through the end. A range whose
+offset exceeds the available selection is refused; a length past its end is clipped.
 
 ### `blob.stat` — Assertive
 

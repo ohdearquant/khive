@@ -107,11 +107,24 @@ impl Pack for MemoryPack {
 // Illocutionary classification (Searle 1976):
 //   Commissive — commits caller to a persistent change
 //   Assertive  — retrieves/presents state of affairs
-static MEMORY_HANDLERS: [HandlerDef; 11] = [
+static MEMORY_HANDLERS: [HandlerDef; 12] = [
+    HandlerDef {
+        name: "memory.supersede_census",
+        description: "Read one page of stored supersedes whose local target namespace differs from the edge or carrier namespace and local, including declared owned namespaces. Examines at most 1000 rows across all work; an empty findings page may still have a cursor. Reads only the caller's visible edge/carrier namespaces and changes no domain records. Remote targets and dangling local edges are reported without endpoint details.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[ParamDef {
+            name: "cursor",
+            param_type: "string",
+            required: false,
+            description: "Opaque continuation from the preceding page, valid for the same process, backend and effective read scope. Omit to start; restart without it when unavailable or when its source changed.",
+            resolution_mode: IdResolutionMode::NotApplicable,
+        }],
+    },
     // Commissive: commits a memory to the namespace
     HandlerDef {
         name: "memory.remember",
-        description: "Create a memory note with salience and decay",
+        description: "Create a memory note with salience and decay. When an embedding is written, recall can include the new vector immediately through its fresh-tail scan; a process able to build indexes can update the index in the background. The scan can be disabled or unavailable, and without a serving index it covers only a bounded recent tail, so immediate vector visibility is not guaranteed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -422,7 +435,7 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 name: "include_source_id",
                 param_type: "boolean",
                 required: false,
-                description: "When true every hit carries source_id: the UUID the memory annotates (its source_id at remember time), or null when it has none. Default false.",
+                description: "When true every hit carries source_id: the UUID of the record the memory annotates (its source_id at remember time). source_id is null when the memory annotates nothing, or when that record is deleted or stored outside every namespace the caller can read (an explicit namespace argument does not narrow that set). Default false.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -592,6 +605,35 @@ impl PackRuntime for MemoryPack {
         Ok(())
     }
 
+    /// `memory.remember` and `memory.apply_batch` write the caller's own namespace
+    /// rather than the dispatch token's; each handler finds its target through the
+    /// function answered with here.
+    fn write_namespace(
+        &self,
+        verb: &str,
+        params: &Value,
+        token: &NamespaceToken,
+    ) -> Option<khive_runtime::Namespace> {
+        match verb {
+            "memory.remember" => crate::handlers::remember_write_namespace(
+                token,
+                params.get("namespace").and_then(Value::as_str),
+            )
+            .ok()
+            .flatten(),
+            "memory.apply_batch" => crate::handlers::actor_namespace(token).ok(),
+            _ => None,
+        }
+    }
+
+    /// `memory.recall` with `include_source_id` names a hit's source when the
+    /// source is stored anywhere in the caller's whole read set, the default
+    /// read set beside a named namespace included, so that is the set it reads.
+    fn reads_default_read_set(&self, verb: &str, params: &Value) -> bool {
+        verb == "memory.recall"
+            && params.get("include_source_id").and_then(Value::as_bool) == Some(true)
+    }
+
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn KindHook>> {
         match kind {
             "memory" => Some(Arc::new(crate::hook::MemoryHook)),
@@ -667,6 +709,7 @@ impl PackRuntime for MemoryPack {
     ) -> Result<Value, RuntimeError> {
         match verb {
             "memory.remember" => self.handle_remember(token, params).await,
+            "memory.supersede_census" => self.handle_supersede_census(token, params).await,
             "memory.feedback" => self.handle_feedback(token, params, registry).await,
             "memory.recall" => {
                 self.handle_recall_with_deadline(token, params, registry)

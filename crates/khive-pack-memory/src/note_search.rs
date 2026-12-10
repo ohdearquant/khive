@@ -35,7 +35,8 @@ impl MemoryNoteSearchAnnProvider {
         let ids: Vec<Uuid> = candidates.iter().map(|(id, _)| *id).collect();
         let live: HashSet<Uuid> = self
             .runtime
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_note_visibility_batch(&ids)
             .await?
             .into_iter()

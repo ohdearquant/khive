@@ -1,27 +1,40 @@
-# khive-py
+# khive
 
 Python client for the khive knowledge-graph database.
 
-khive here is a database, used the way you use Postgres: the daemon
-(`kkernel mcp --daemon`) is the database process and single writer; this
-package is the client library. It speaks the daemon's native Unix-socket
-wire (length-prefixed JSON frames, version-checked) and never opens the
-database file itself.
+Install the package with `pip install khive` or `uv add khive`.
+On Linux and macOS, `Khive.local()` connects to a running local daemon or
+starts one if needed. It searches for `kkernel` in `KKERNEL`, the Python
+environment's scripts directories, and `PATH`, in that order.
+Linux and macOS platform wheels include `kkernel` with the knowledge graph,
+forms, and operation packs. The daemon chooses which available packs to load
+when it starts.
 
 ```python
 from khive import Khive
 
-db = Khive()  # connects to ~/.khive/khived.sock
-
-a = db.entities.create(kind="concept", name="LoRA")
-b = db.entities.create(kind="concept", name="PEFT")
-db.graph.link(a.id, b.id, "extends", weight=0.9)
-
-db.graph.neighbors(a.id)
-db.query("MATCH (c:concept)-[:extends]->(t) RETURN c, t")
-db.search("low rank adaptation")
-db.diagnostics()          # writer/WAL/checkpoint counters
+db = Khive.local()
+try:
+    record = db.entities.create(kind="concept", name="LoRA")
+    saved = db.entities.get(record.id)
+    print(saved.name)
+finally:
+    db.daemon.stop()
 ```
+
+`stop()` only stops a daemon started by that call. `Khive()` still connects
+to an existing daemon without starting one.
+
+| Platform | Local daemon | Remote HTTP transport |
+| --- | --- | --- |
+| Linux | Supported | Supported with the `cloud` extra |
+| macOS | Supported | Supported with the `cloud` extra |
+| Windows (pure wheel) | Not supported | Remote HTTP transport only, with the `cloud` extra |
+
+The local client uses the daemon's Unix socket and never opens the database
+file itself. On Windows, use `HttpTransport` or `khive.cloud` to connect to a
+remote service; local daemon startup and the local Unix-socket transport are
+not supported.
 
 - Interface types are pydantic models (`Entity`, `Note`, `Edge`, `Page`).
   Every record shares one core — `id · kind · namespace · properties ·
@@ -70,7 +83,7 @@ the `khive-cloud` command, transport interfaces, and error handling.
 
 The same `Khive` facade works against a remote khive-cloud deployment over
 `HttpTransport` — install the `cloud` extra first (`pip install
-'khive-py[cloud]'`, or `uv pip install -e '.[cloud]'` from a checkout):
+'khive[cloud]'`, or `uv pip install -e '.[cloud]'` from a checkout):
 
 ```python
 import khive

@@ -428,6 +428,11 @@ falling back locally. The first three carry `reason` `daemon_slow` (with
 `phase: "after_write"`), `daemon_connection_lost` and `parse_failure`, all with
 `domain_disposition: "unknown"`; a boot-fence identity probe that times out
 returns `daemon_slow` with `phase: "before_dispatch"` and `not_committed`.
+The boot fence's wait for the boot/recovery lock ends at the request's
+deadline and never runs past `BOOT_FENCE_LOCK_WAIT` (30 s); a lock still held
+then returns the same `daemon_slow` refusal with `phase: "before_dispatch"`
+and `not_committed`, so a stalled holder cannot block the client indefinitely
+(#7546).
 
 Connection classification is intentionally narrow (#1242): `ENOENT` and
 `ECONNREFUSED` are `NoSocket`, preserving first-spawn and stale-socket

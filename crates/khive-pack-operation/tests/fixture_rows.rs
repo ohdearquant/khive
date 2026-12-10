@@ -12,6 +12,11 @@ use khive_types::Pack;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+#[path = "fixture_rows/records_roundtrip.rs"]
+mod records_roundtrip;
+#[path = "fixture_rows/type_only.rs"]
+mod type_only;
+
 const TYPES: &str = "fixture-types";
 const WRITER: &str = "preparer-1";
 const DOMAIN_ROWS: &[&str] = &[
@@ -50,6 +55,8 @@ struct Fixture {
 #[derive(Deserialize)]
 struct Case {
     row: String,
+    roundtrip_from: Option<String>,
+    type_only_from: Option<String>,
     #[serde(default)]
     setup: Vec<Setup>,
     given: Option<Given>,
@@ -365,7 +372,13 @@ async fn run_source(files: &[(&str, &str)], rows: &[&str], runnable: &[&str]) {
     check_rows(&fixtures, rows, runnable);
     let store = Store::new();
     for ((name, _), fixture) in files.iter().zip(&fixtures) {
-        if !fixture.cases.is_empty() && fixture.cases.iter().all(|case| !case.setup.is_empty()) {
+        if !fixture.cases.is_empty()
+            && fixture.cases.iter().all(|case| {
+                !case.setup.is_empty()
+                    || case.roundtrip_from.is_some()
+                    || case.type_only_from.is_some()
+            })
+        {
             continue;
         }
         store
@@ -379,7 +392,11 @@ async fn run_source(files: &[(&str, &str)], rows: &[&str], runnable: &[&str]) {
     }
     for fixture in &fixtures {
         for case in &fixture.cases {
-            if case.setup.is_empty() {
+            if case.type_only_from.is_some() {
+                type_only::exercise(fixture, case).await;
+            } else if case.roundtrip_from.is_some() {
+                records_roundtrip::exercise(fixture, case).await;
+            } else if case.setup.is_empty() {
                 exercise(&store, fixture, case).await;
             } else {
                 let fresh = Store::new();
@@ -426,7 +443,9 @@ async fn domain_rows() {
             "6892-4.9-9",
             "6892-4.9-10",
             "6892-4.9-12",
+            "6892-4.9-13",
             "6892-4.9-14",
+            "6892-4.9-15",
         ],
     )
     .await;
@@ -437,7 +456,9 @@ async fn joint_filing_rows() {
     run_source(
         &[("joint filing", include_str!("fixtures/table-6893.json"))],
         TABLE_ROWS,
-        &["6893-1", "6893-2", "6893-3", "6893-4", "6893-9"],
+        &[
+            "6893-1", "6893-2", "6893-3", "6893-4", "6893-5", "6893-6", "6893-9",
+        ],
     )
     .await;
 }
@@ -559,5 +580,51 @@ async fn invalid_validity_rejects_a_different_observation_sequence() {
         .position(|record| record["key"] == "invalid-item")
         .unwrap();
     records.swap(valid, invalid);
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-6: operation.frontier.groups length")]
+async fn joint_filing_via_rejects_supplier_grouping_for_the_carrier_read() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-6")
+        .unwrap();
+    fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.frontier" && step.args["group_by"] == "via")
+        .unwrap()
+        .args["group_by"] = json!("supplier");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-5: operation.frontier.steps[1].units[1].basis is missing")]
+async fn joint_filing_inference_rejects_an_outcome_after_the_requested_time() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-5")
+        .unwrap();
+    fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.record")
+        .unwrap()
+        .args["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|record| record["key"] == "issue-1")
+        .unwrap()["observed_at"] = json!("2030-01-02T10:00:00Z");
+    fixture.cases[index].setup.last_mut().unwrap().expect = Expect::Ok {
+        ok: json!({"steps":[{}, {"units":[{}, {"basis":"inferred"}]}, {}, {}]}),
+    };
     setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
 }

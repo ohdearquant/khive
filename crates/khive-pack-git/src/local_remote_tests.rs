@@ -186,6 +186,7 @@ impl Fixture {
                 "git.pr_edit",
                 "git.pr_close",
                 "git.pr_ready",
+                "git.pr_update_branch",
                 "git.gates",
                 "git.reconcile",
             ] {
@@ -584,6 +585,10 @@ async fn local_pr_verbs_refuse_remote_scheme_before_credentials() {
         ),
         ("git.pr_close", json!({"number":1,"expected_head":f.head})),
         ("git.pr_ready", json!({"number":1,"expected_head":f.head})),
+        (
+            "git.pr_update_branch",
+            json!({"number":1,"expected_head":f.head}),
+        ),
     ] {
         let receipt = f.refusal(verb, params, "remote_scheme").await;
         assert_eq!(receipt.credential, json!({"source":"none"}));
@@ -679,6 +684,27 @@ async fn local_check_log_refuses_remote_scheme_before_credentials() {
         .to_string();
     assert!(error.contains("remote_scheme"), "{error}");
     f.no_credential_read();
+}
+
+#[tokio::test]
+async fn local_check_runs_refuses_remote_scheme_before_credentials() {
+    let f = Fixture::file().await;
+    f.registry
+        .dispatch(
+            "tool.policy",
+            json!({"actor":f.actor,"tool":"git.check_runs","decision":"allow"}),
+        )
+        .await
+        .unwrap();
+    for params in [json!({"branch":"main"}), json!({"commit":"a".repeat(40)})] {
+        let error = f
+            .call(&f.actor, "git.check_runs", params)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote_scheme"), "{error}");
+        f.no_credential_read();
+    }
 }
 
 #[tokio::test]

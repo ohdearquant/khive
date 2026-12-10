@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use khive_db::StorageBackend;
 pub use khive_db::WalCeilingSource;
-use khive_gate::{ActorRef, AllowAllGate, GateRef};
+use khive_gate::{ActorRef, AllowAllGate, GateRef, GateRequest};
 use khive_types::Namespace;
 use lattice_embed::{EmbeddingModel, ModelConfig};
 
@@ -149,6 +149,10 @@ pub struct NamespaceToken {
     /// Namespaces the caller declared it owns (`[actor] owned_namespaces`).
     /// Read only through [`NamespaceToken::owns`]; it never widens visibility.
     owned: Vec<Namespace>,
+    /// The host-chosen scope of the call that minted this token (ADR-007).
+    /// Shared, so a token, which search and dispatch futures hold across their
+    /// await points, grows by one pointer rather than by the scope's lists.
+    request_scope: Option<Arc<crate::pack::RequestScope>>,
     _sealed: private::Sealed,
 }
 
@@ -182,6 +186,7 @@ impl NamespaceToken {
             actor_verified: false,
             process_ref: None,
             owned: Vec::new(),
+            request_scope: None,
             _sealed: private::Sealed,
         }
     }
@@ -235,7 +240,7 @@ impl NamespaceToken {
 
     /// The exact submitted namespace argument, if the caller supplied one.
     /// Pack handlers normally receive params after dispatch strips this key.
-    pub(crate) fn gate_explicit_namespace(&self) -> Option<&str> {
+    pub fn gate_explicit_namespace(&self) -> Option<&str> {
         self.gate_explicit_namespace.as_deref()
     }
 
@@ -266,9 +271,29 @@ impl NamespaceToken {
     /// argument. It equals [`Self::visible_namespaces`] except on the
     /// explicit-namespace dispatch path, which keeps it so a handler can tell an
     /// endpoint the request narrowed away from one the caller cannot read at all.
-    /// Nothing is read through it (ADR-048 section 9).
-    pub(crate) fn default_visible_namespaces(&self) -> &[Namespace] {
+    /// The GTD context reference also resolves within this set (ADR-019 Amendment 12).
+    pub fn default_visible_namespaces(&self) -> &[Namespace] {
         &self.default_visible
+    }
+
+    /// The caller's whole read set: [`Self::visible_namespaces`], then each
+    /// namespace of [`Self::default_visible_namespaces`] not already in it. On an
+    /// explicit-namespace call this is wider than the set the token reads, which
+    /// is what the Gate request's `read_set` holds.
+    pub fn caller_read_set(&self) -> Vec<Namespace> {
+        let mut set = self.visible.clone();
+        for namespace in &self.default_visible {
+            if !set.contains(namespace) {
+                set.push(namespace.clone());
+            }
+        }
+        set
+    }
+
+    /// `request` with this token's scope attached: it writes the token's
+    /// namespace and reads its visible set (ADR-007).
+    pub(crate) fn scope_gate_request(&self, request: GateRequest) -> GateRequest {
+        request.with_scope(Some(self.namespace.clone()), self.visible.clone())
     }
 
     pub(crate) fn with_default_visible(mut self, default_visible: Vec<Namespace>) -> Self {
@@ -348,6 +373,23 @@ impl NamespaceToken {
         self
     }
 
+    /// The scope a host chose for the call that minted this token, when it was made
+    /// through `VerbRegistry::dispatch_as_with_scope` or dispatched from a token
+    /// minted inside such a call (ADR-007). A call under a scope reads exactly
+    /// [`crate::RequestScope::read`] and writes [`crate::RequestScope::write`] when it
+    /// names no namespace. A token reminted by [`Self::with_namespace`] keeps it.
+    pub fn request_scope(&self) -> Option<&crate::pack::RequestScope> {
+        self.request_scope.as_deref()
+    }
+
+    pub(crate) fn with_request_scope(
+        mut self,
+        request_scope: Option<crate::pack::RequestScope>,
+    ) -> Self {
+        self.request_scope = request_scope.map(Arc::new);
+        self
+    }
+
     /// Keep the request identity and scope while discarding its ownership declarations.
     /// Approved proposal preparation needs this attenuation under ADR-021 Delta 4.
     pub fn without_declared_ownership(&self) -> Self {
@@ -367,10 +409,17 @@ impl NamespaceToken {
     ///
     /// The owned-namespace declaration describes the caller, not the target
     /// namespace, so it is kept on the new token.
+    ///
+    /// A request scope (ADR-007) is kept whatever `ns` is. A nested dispatch
+    /// made from the new token runs under the call's scope when `ns` is in the
+    /// scope's read set, and is refused as naming a namespace outside the set
+    /// when it is not, so it never runs with a wider read set than the call.
     pub fn with_namespace(&self, ns: Namespace) -> Self {
-        Self::mint_authorized(ns, self.actor.clone())
+        let mut token = Self::mint_authorized(ns, self.actor.clone())
             .with_process_ref(self.process_ref.clone())
-            .with_owned_namespaces(self.owned.clone())
+            .with_owned_namespaces(self.owned.clone());
+        token.request_scope = self.request_scope.clone();
+        token
     }
 }
 
@@ -623,6 +672,8 @@ pub struct RuntimeConfig {
     /// `[memory]` policy: the fusion strategy `memory.recall` uses when a request
     /// names none.
     pub memory: crate::engine_config::MemorySectionConfig,
+    /// Optional validated query-expansion policy (ADR-160 D9); absent is disabled.
+    pub query_expansion: Option<crate::query_expansion_config::QueryExpansionPolicy>,
     /// `[git_digest]` policy: the sources `git.digest` may read.
     pub git_digest: crate::engine_config::GitDigestSectionConfig,
     /// `[code_ingest]` policy: the directories `code.ingest` may use.
@@ -785,6 +836,7 @@ impl Default for RuntimeConfig {
             },
             knowledge: crate::engine_config::KnowledgeSectionConfig::default(),
             memory: crate::engine_config::MemorySectionConfig::default(),
+            query_expansion: None,
             git_digest: crate::engine_config::GitDigestSectionConfig::default(),
             code_ingest: crate::engine_config::CodeIngestSectionConfig::default(),
             exec: crate::engine_config::ExecSectionConfig::default(),
@@ -956,28 +1008,23 @@ impl RuntimeConfig {
         self
     }
 
-    /// Return the shipped pack set used when no CLI, environment, or
-    /// configuration-file selection is present.
+    /// Return the implicit linked pack set, excluding telemetry, when no CLI,
+    /// environment, or configuration-file selection is present.
     pub fn built_in_packs() -> Vec<String> {
-        [
-            "kg",
-            "gtd",
-            "memory",
-            "brain",
-            "comm",
-            "schedule",
-            "knowledge",
-            "session",
-            "tool",
-            "exec",
-            "git",
-            "code",
-            "workspace",
-            "blob",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect()
+        Self::linked_packs()
+            .into_iter()
+            .filter(|name| name != "telemetry")
+            .collect()
+    }
+
+    /// Return every pack registered by the linked pack factories.
+    pub fn linked_packs() -> Vec<String> {
+        let mut names: Vec<String> = crate::PackRegistry::discovered_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        names.sort();
+        names
     }
 
     /// Build a `RuntimeConfig` with embedding disabled entirely.
@@ -1384,11 +1431,33 @@ pub fn runtime_config_from_khive_config(
         .gate
         .as_ref()
         .map(|gate| {
-            Arc::new(khive_gate::CallerEnrollmentGate::with_write_denials(
+            let enrollment = khive_gate::CallerEnrollmentGate::with_write_denials(
                 gate.granted_actors.clone(),
                 gate.grant_unattributed,
                 gate.deny_writes_for.clone(),
-            )) as GateRef
+            );
+            // Config load refuses a table that cannot be built; a config that
+            // reaches this point without that check says so here. Under
+            // `enforce` the gate then refuses every call rather than serve with
+            // no binding; under `observe` it serves without bindings.
+            let enrollment = match gate.namespace_binding_table() {
+                Ok(bindings) => enrollment.with_namespace_bindings(bindings),
+                Err(error)
+                    if gate.namespace_binding_mode
+                        == Some(khive_gate::NamespaceBindingMode::Enforce) =>
+                {
+                    tracing::error!(
+                        %error,
+                        "[gate].namespace_bindings cannot be served under enforce; every call is refused"
+                    );
+                    enrollment.with_unservable_namespace_bindings()
+                }
+                Err(error) => {
+                    tracing::error!(%error, "[gate].namespace_bindings ignored");
+                    enrollment
+                }
+            };
+            Arc::new(enrollment) as GateRef
         })
         .unwrap_or_else(|| base.gate.clone());
     let gate = crate::mailbox_view::configured_mailbox_gate(&khive_cfg.actor, gate);
@@ -1400,6 +1469,7 @@ pub fn runtime_config_from_khive_config(
     };
     let knowledge = khive_cfg.knowledge.clone();
     let memory = khive_cfg.memory.clone();
+    let query_expansion = khive_cfg.query_expansion.clone();
     let git_digest = khive_cfg.git_digest.clone();
     let code_ingest = khive_cfg.code_ingest.clone();
     let exec = khive_cfg.exec.clone();
@@ -1446,6 +1516,7 @@ pub fn runtime_config_from_khive_config(
             blob,
             knowledge,
             memory,
+            query_expansion,
             git_digest,
             code_ingest,
             exec,
@@ -1493,6 +1564,7 @@ pub fn runtime_config_from_khive_config(
         blob,
         knowledge,
         memory,
+        query_expansion,
         git_digest,
         code_ingest,
         exec,

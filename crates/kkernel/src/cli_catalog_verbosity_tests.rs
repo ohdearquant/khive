@@ -1,35 +1,50 @@
 use super::{prepare_multi_backend_mcp_command, Args, Command};
 use clap::Parser;
-use khive_mcp::{serve, server::KhiveMcpServer};
+use khive_mcp::serve;
+#[cfg(feature = "pack-gtd")]
+use khive_mcp::server::KhiveMcpServer;
+#[cfg(feature = "pack-gtd")]
 use khive_runtime::KhiveConfig;
+#[cfg(feature = "pack-gtd")]
 use rmcp::{
     model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
+#[cfg(feature = "pack-gtd")]
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::time::Duration;
+#[cfg(feature = "pack-gtd")]
+use std::{collections::BTreeSet, path::PathBuf};
 
 const WAIT: Duration = Duration::from_secs(10);
+#[cfg(feature = "pack-gtd")]
 const HEADING: &str = "\n\nVerbs registered on this server:\n";
+#[cfg(feature = "pack-gtd")]
 const COMPACT_HEADER: &str = "Compact catalog: each entry shows the first nonempty line of its description, shortened to at most 160 characters where marked with …; verb(help=true) returns the full text.";
+#[cfg(feature = "pack-gtd")]
 const INDEX_HEADER: &str = "Index catalog: one row per pack with the number of verbs it serves here. verbs(pack=\"<pack>\") lists a pack's verbs with their descriptions; <verb>(help=true) returns one verb's full help.";
 
+#[cfg(feature = "pack-gtd")]
 struct RestoreDirectory(PathBuf);
 
+#[cfg(feature = "pack-gtd")]
 impl Drop for RestoreDirectory {
     fn drop(&mut self) {
         let _ = std::env::set_current_dir(&self.0);
     }
 }
 
+#[cfg(feature = "pack-gtd")]
 struct Client;
 
+#[cfg(feature = "pack-gtd")]
 impl ClientHandler for Client {
     fn get_info(&self) -> ClientConfig {
         ClientConfig::default()
     }
 }
 
+#[cfg(feature = "pack-gtd")]
 async fn observe_catalog(server: KhiveMcpServer) -> Result<(Value, Value), String> {
     let audit = server.clone();
     let (server_io, client_io) = tokio::io::duplex(65536);
@@ -94,6 +109,7 @@ async fn observe_catalog(server: KhiveMcpServer) -> Result<(Value, Value), Strin
     observed
 }
 
+#[cfg(feature = "pack-gtd")]
 fn request_descriptor(listed: &Value) -> &Value {
     let tools = listed["tools"].as_array().expect("tools/list array");
     assert_eq!(tools.len(), 1);
@@ -101,6 +117,7 @@ fn request_descriptor(listed: &Value) -> &Value {
     &tools[0]
 }
 
+#[cfg(feature = "pack-gtd")]
 fn verbs_result(reply: &Value) -> Value {
     let text = reply["content"][0]["text"].as_str().expect("request text");
     let body: Value = serde_json::from_str(text).expect("request envelope");
@@ -110,6 +127,7 @@ fn verbs_result(reply: &Value) -> Value {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-gtd")]
 async fn parsed_kkernel_multi_backend_catalog_verbosity_reaches_tools_list() {
     if crate::test_process::run_in_child() {
         return;
@@ -162,7 +180,7 @@ async fn parsed_kkernel_multi_backend_catalog_verbosity_reaches_tools_list() {
         assert_eq!(khive_cfg.backends.len(), 2);
         assert_eq!(khive_cfg.backends[0].path.as_ref(), Some(&main));
         assert_eq!(khive_cfg.backends[1].path.as_ref(), Some(&tasks));
-        let host = prepare_multi_backend_mcp_command(&args)
+        let host = prepare_multi_backend_mcp_command(&args, &serve::ServeRegistrations::default())
             .await
             .expect("actual parsed MCP preparation")
             .expect("actual kkernel coordinator host");
@@ -304,13 +322,71 @@ async fn multi_backend_mcp_read_only_non_stdio_refuses_before_opening_backends()
     )
     .unwrap();
     let args = parsed_mcp_args(&config, &["--transport", "http"]);
-    let error = prepare_multi_backend_mcp_command(&args)
+    let error = prepare_multi_backend_mcp_command(&args, &serve::ServeRegistrations::default())
         .await
         .err()
         .expect("read-only non-stdio boot must refuse");
     assert_eq!(
         error.to_string(),
         "[mcp].read_only requires the stdio transport"
+    );
+    assert!(!main.exists());
+    assert!(!tasks.exists());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn multi_backend_mcp_refuses_a_recipient_ingress_resident_before_opening_backends() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let main = root.join("main.db");
+    let tasks = root.join("tasks.db");
+    let config = root.join("multi.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[runtime]\npacks = ['kg', 'gtd']\n\
+             [packs.kg]\nbackend = 'main'\nengines = []\n\
+             [packs.gtd]\nbackend = 'tasks'\nengines = []\n\
+             [[backends]]\nname = 'main'\npath = {main:?}\n\
+             [[backends]]\nname = 'tasks'\npath = {tasks:?}\n"
+        ),
+    )
+    .unwrap();
+    let mut registrations = serve::ServeRegistrations::new();
+    registrations
+        .register_resident(
+            khive_mcp::components::ResidentComponentRegistration::with_recipient_ingress(
+                "spoke-ingress",
+                "khive",
+                "device",
+                |_| Err(khive_runtime::RuntimeError::InvalidInput("unused".into())),
+                |_, _, _| Box::pin(async { Ok(()) }),
+            ),
+        )
+        .unwrap();
+    let args = parsed_mcp_args(&config, &[]);
+    let result = tokio::time::timeout(
+        WAIT,
+        prepare_multi_backend_mcp_command(&args, &registrations),
+    )
+    .await
+    .expect("bounded multi-backend refusal");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("a recipient-ingress resident must refuse on the multi-backend host"),
+    };
+    assert_eq!(
+        error.to_string(),
+        "the configuration declares more than one [[backends]] entry, and that host \
+         builds its server before serving, so it cannot carry these registrations"
+    );
+    assert!(
+        format!("{error:#}").contains("a resident with recipient ingress"),
+        "{error:#}"
     );
     assert!(!main.exists());
     assert!(!tasks.exists());
@@ -332,9 +408,12 @@ async fn parsed_mcp_preparation_refuses_invalid_inputs_before_opening_backends()
     std::fs::write(&malformed, "[runtime\npacks = [").unwrap();
     for config in [&missing, &malformed] {
         let args = parsed_mcp_args(config, &[]);
-        let result = tokio::time::timeout(WAIT, prepare_multi_backend_mcp_command(&args))
-            .await
-            .expect("bounded explicit-config refusal");
+        let result = tokio::time::timeout(
+            WAIT,
+            prepare_multi_backend_mcp_command(&args, &serve::ServeRegistrations::default()),
+        )
+        .await
+        .expect("bounded explicit-config refusal");
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("invalid explicit config must refuse"),
@@ -360,9 +439,12 @@ async fn parsed_mcp_preparation_refuses_invalid_inputs_before_opening_backends()
     )
     .unwrap();
     let args = parsed_mcp_args(&config, &["--db", override_path.to_str().unwrap()]);
-    let result = tokio::time::timeout(WAIT, prepare_multi_backend_mcp_command(&args))
-        .await
-        .expect("bounded database-override refusal");
+    let result = tokio::time::timeout(
+        WAIT,
+        prepare_multi_backend_mcp_command(&args, &serve::ServeRegistrations::default()),
+    )
+    .await
+    .expect("bounded database-override refusal");
     let error = match result {
         Err(error) => error,
         Ok(_) => panic!("conflicting database override must refuse"),
@@ -392,10 +474,13 @@ async fn parsed_mcp_preparation_refuses_invalid_inputs_before_opening_backends()
     )
     .unwrap();
     let args = parsed_mcp_args(&single, &[]);
-    let host = tokio::time::timeout(WAIT, prepare_multi_backend_mcp_command(&args))
-        .await
-        .expect("bounded single-backend classification")
-        .expect("valid single-backend configuration");
+    let host = tokio::time::timeout(
+        WAIT,
+        prepare_multi_backend_mcp_command(&args, &serve::ServeRegistrations::default()),
+    )
+    .await
+    .expect("bounded single-backend classification")
+    .expect("valid single-backend configuration");
     assert!(host.is_none());
     assert!(!main.exists());
     assert!(!tasks.exists());
@@ -403,14 +488,18 @@ async fn parsed_mcp_preparation_refuses_invalid_inputs_before_opening_backends()
 }
 
 #[cfg(unix)]
+#[cfg(feature = "pack-gtd")]
 const STORE_CLAIM_TEST: &str =
     "cli::catalog_verbosity_tests::prepared_mcp_host_retains_daemon_store_claims_until_drop";
 #[cfg(unix)]
+#[cfg(feature = "pack-gtd")]
 const STORE_CLAIM_MODE: &str = "KKERNEL_CATALOG_STORE_CLAIM_MODE";
 #[cfg(unix)]
+#[cfg(feature = "pack-gtd")]
 const STORE_CLAIM_PATH: &str = "KKERNEL_CATALOG_STORE_CLAIM_PATH";
 
 #[cfg(unix)]
+#[cfg(feature = "pack-gtd")]
 fn run_store_claim_probe_child() -> bool {
     let mode = std::env::var_os(STORE_CLAIM_MODE);
     let path = std::env::var_os(STORE_CLAIM_PATH);
@@ -455,6 +544,7 @@ fn run_store_claim_probe_child() -> bool {
 }
 
 #[cfg(unix)]
+#[cfg(feature = "pack-gtd")]
 fn probe_store_claim(path: &std::path::Path) -> Result<String, String> {
     let stdout = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
     let stderr = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
@@ -515,6 +605,7 @@ fn probe_store_claim(path: &std::path::Path) -> Result<String, String> {
 #[test]
 #[cfg(unix)]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-gtd")]
 fn prepared_mcp_host_retains_daemon_store_claims_until_drop() {
     if run_store_claim_probe_child() || crate::test_process::run_in_child() {
         return;
@@ -542,11 +633,14 @@ fn prepared_mcp_host_retains_daemon_store_claims_until_drop() {
         )
         .unwrap();
         let args = parsed_mcp_args(&config, &["--daemon", "--catalog-verbosity", "compact"]);
-        let host = tokio::time::timeout(WAIT, prepare_multi_backend_mcp_command(&args))
-            .await
-            .expect("bounded actual daemon preparation")
-            .expect("actual daemon preparation")
-            .expect("actual multi-backend host");
+        let host = tokio::time::timeout(
+            WAIT,
+            prepare_multi_backend_mcp_command(&args, &serve::ServeRegistrations::default()),
+        )
+        .await
+        .expect("bounded actual daemon preparation")
+        .expect("actual daemon preparation")
+        .expect("actual multi-backend host");
         assert!(tasks.is_file());
         let tasks = tasks.canonicalize().unwrap();
         let socket = PathBuf::from(std::env::var_os("KHIVE_SOCKET").unwrap());
@@ -557,7 +651,7 @@ fn prepared_mcp_host_retains_daemon_store_claims_until_drop() {
         let boot_retained = host.boot_guard.is_some();
         let drained = tokio::time::timeout(WAIT, host.server.shutdown_audit_batch()).await;
         let transports = khive_mcp::transport::TransportRegistry::with_builtins();
-        let serving = host.serve(&args, &transports);
+        let serving = host.serve(&args, &transports, serve::ServeRegistrations::default());
         let held_unpolled = probe_store_claim(&tasks);
         drop(serving);
         let acquired = probe_store_claim(&tasks);

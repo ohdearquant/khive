@@ -14,7 +14,8 @@ use super::{
     audit_admission_refused_obligation_last_at_ms, audit_admission_unresolved_obligation_count,
     audit_admission_unresolved_obligation_last_at_ms, audit_retry_exhausted_obligation_count,
     audit_retry_exhausted_obligation_last_at_ms, build_audit_storage_event, fold_audit_obligation,
-    masked_audit_event, VerbRegistry, AUDIT_PERSISTENCE_SKIPPED_READ_ONLY,
+    masked_audit_event, observe_bindings, stamp_observed_bindings, VerbRegistry,
+    AUDIT_PERSISTENCE_SKIPPED_READ_ONLY,
 };
 #[cfg(doc)]
 use super::{PackRegistry, RequestIdentity, VerbCategory, VerbRegistryBuilder};
@@ -56,15 +57,15 @@ impl VerbRegistry {
                 params,
                 identity,
                 move |gate_token| async move {
-                    let token = if gate_token.gate_explicit_namespace().is_some() {
+                    // A call under a request scope already reads exactly that
+                    // scope's set (ADR-007).
+                    let token = if gate_token.gate_explicit_namespace().is_some()
+                        || gate_token.request_scope().is_some()
+                    {
                         gate_token
                     } else {
                         let mut visible = match identity {
-                            Some(identity) => identity
-                                .visible_namespaces
-                                .iter()
-                                .filter_map(|namespace| Namespace::parse(namespace).ok())
-                                .collect(),
+                            Some(identity) => identity.parsed_visible_namespaces()?,
                             None => self.visible_namespaces.clone(),
                         };
                         if let Some(namespace) = gate_token
@@ -193,12 +194,12 @@ impl VerbRegistry {
         if let Some(namespace) = token.gate_explicit_namespace() {
             effective_args["namespace"] = Value::String(namespace.to_owned());
         }
-        let gate_req = GateRequest::new(
+        let gate_req = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.gate_namespace().clone(),
             verb,
             effective_args,
-        );
+        ));
         self.authorize_secondary_kg_operation(token, gate_req, Some(effective_id))
             .await
     }
@@ -218,12 +219,12 @@ impl VerbRegistry {
         if let Some(namespace) = token.gate_explicit_namespace() {
             object.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
         }
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.gate_namespace().clone(),
             verb,
             args,
-        );
+        ));
         match khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &request) {
             Ok(GateDecision::Allow { .. }) => Ok(()),
             Ok(decision @ GateDecision::Deny { .. }) => {
@@ -277,12 +278,12 @@ impl VerbRegistry {
         if let Some(namespace) = token.gate_explicit_namespace() {
             args["namespace"] = Value::String(namespace.to_owned());
         }
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.gate_namespace().clone(),
             verb,
             args,
-        );
+        ));
         self.authorize_secondary_kg_operation(token, request, None)
             .await
     }
@@ -313,8 +314,21 @@ impl VerbRegistry {
             Some(_) => return Err(RuntimeError::InvalidInput("invalid namespace".into())),
             None => token.gate_namespace().clone(),
         };
+        // A constituent of a call under a request scope names a namespace of the
+        // scope's read set, as a direct call does (ADR-007).
+        if let Some(request_scope) = token.request_scope() {
+            if !request_scope.read().contains(&namespace) {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "namespace {:?} is not in this call's read set",
+                    namespace.as_str()
+                )));
+            }
+        }
+        // The constituent runs on the token returned below, which writes and reads
+        // `namespace` alone.
         let request =
-            GateRequest::new(token.actor().clone(), namespace.clone(), verb, args.clone());
+            GateRequest::new(token.actor().clone(), namespace.clone(), verb, args.clone())
+                .with_scope(Some(namespace.clone()), vec![namespace.clone()]);
         self.authorize_secondary_kg_operation(token, request, Some(target_id))
             .await?;
         Ok(token
@@ -359,6 +373,12 @@ impl VerbRegistry {
                     );
                     if let Some(id) = effective_id {
                         event = event.with_target(id);
+                    }
+                    if !denied {
+                        stamp_observed_bindings(
+                            &mut event,
+                            observe_bindings(self.gate.as_ref(), &gate_req, None).as_deref(),
+                        );
                     }
                     if denied {
                         self.append_gate_denied_row(store, event, verb).await
@@ -573,8 +593,8 @@ impl VerbRegistry {
     ///   receipt on every dispatch (checkout and diff also write a manifest
     ///   or diff blob), so their accounting row is not droppable.
     /// - `tool.check` persists a policy decision receipt. `git.receipts`,
-    ///   `git.gates`, `git.status`, `git.log`, `git.pr_state`, `git.pr_list`, `git.issue`,
-    ///   `git.issue_list` and `git.check_log`
+    ///   `git.gates`, `git.status`, `git.log`, `git.is_ancestor`, `git.pr_state`, `git.pr_list`, `git.issue`,
+    ///   `git.issue_list`, `git.check_log` and `git.check_runs`
     ///   dispatch that same check, so their read results also carry a required decision write;
     ///   `git.check_log` also stores the log it read as a blob.
     /// - `exec.tree_diff` writes the full change list as a blob whenever its
@@ -648,6 +668,7 @@ impl VerbRegistry {
         ("charter", "charter.runs"),
         ("charter", "charter.waiting"),
         // forms (graph reads only; the five writers commit one changeset each)
+        ("forms", "forms.fields"),
         ("forms", "forms.resolve"),
         ("forms", "forms.neighbourhood"),
         ("forms", "forms.check"),
@@ -655,12 +676,18 @@ impl VerbRegistry {
         ("forms", "forms.export"),
         ("forms", "forms.terms"),
         ("forms", "forms.subjects"),
-        // operation (SQL reader and forms reads only; the six writers commit one atomic
-        // unit each)
+        // operation (SQL reader, kg event and list reads and forms reads only; the writers
+        // commit one atomic unit each)
         ("operation", "operation.frontier"),
         ("operation", "operation.check"),
         ("operation", "operation.resolve"),
         ("operation", "operation.export_records"),
+        ("operation", "operation.trace"),
+        ("operation", "operation.traces"),
+        ("operation", "operation.list"),
+        ("operation", "operation.get"),
+        ("operation", "operation.contract"),
+        ("operation", "operation.conform"),
         // projects (reads of the server's project directory and counts over
         // each project store; no writes)
         ("projects", "projects.list"),

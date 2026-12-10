@@ -33,6 +33,59 @@ fn a_type_compiles_to_pinned_step_types() {
 }
 
 #[test]
+fn an_observation_without_by_keeps_its_stored_bytes_and_digest() {
+    let document = json!({
+        "step_types": [{"id": "stamp", "version": 1, "by": "clerk"}],
+        "operation_types": [{
+            "id": "plain", "version": 1, "slots": [{"name": "clerk"}],
+            "status_words": ["released"],
+            "steps": [{"name": "stamp", "step_type": {"id": "stamp", "version": 1}, "outcome": true}],
+            "rules": [{"step": "stamp", "action": "hold", "owner": "clerk",
+                "when": [[{"observation": {"word": "released"}}]]}]
+        }]
+    });
+    let compiled = compile_document(&document, &Available::new()).unwrap();
+    // The step type's digest and the operation type's canonical form predate `by`.
+    let expected = json!({
+        "kind": "operation_type", "id": "plain", "version": 1,
+        "slots": [{"name": "clerk", "repeats": false, "required": true}],
+        "status_words": ["released"],
+        "steps": [{"name": "stamp", "after": [], "outcome": true,
+            "step_type": {"id": "stamp", "version": 1,
+                "digest": "blake3:7beedbad2f617faf4621fc83ea37632e990c36408c24eb9380ee2668a575a590"}}],
+        "rules": [{"step": "stamp", "action": "hold", "owner": "clerk", "status": "active",
+            "when": [[{"observation": {"word": "released"}}]], "unless": []}]
+    });
+    let bytes = canonical_json(&expected).unwrap().into_bytes();
+    let stored = &compiled.operation_types[0].operation_type;
+    assert_eq!(stored.bytes, bytes);
+    assert_eq!(stored.digest, digest(&bytes));
+    assert_eq!(
+        stored.digest,
+        "blake3:d832fba7a23f66b5cb77bd6616a6a5286b557de4f43e08a84e2455a096db910e"
+    );
+    let old: OperationType = serde_json::from_slice(&bytes).unwrap();
+    let roundtrip = canonical_json(&serde_json::to_value(old).unwrap()).unwrap();
+    assert_eq!(digest(roundtrip.as_bytes()), digest(&bytes));
+}
+
+#[test]
+fn an_observation_by_an_unknown_slot_is_refused_in_when_and_unless() {
+    for position in ["when", "unless"] {
+        let mut source = base();
+        source["status_words"] = json!(["released"]);
+        let mut rule = json!({"step": "issue", "action": "hold", "owner": "office",
+            "when": [[{"fact": {"field": "paused", "present": true}}]]});
+        rule[position] = json!([[{"observation": {"word": "released", "by": "missing"}}]]);
+        source["rules"] = json!([rule]);
+        let refused = one(source).unwrap_err();
+        assert_eq!(refused.code, "unknown_slot", "{refused}");
+        assert!(refused.message.contains("by"), "{refused}");
+        assert!(refused.message.contains("missing"), "{refused}");
+    }
+}
+
+#[test]
 fn named_conditions_keep_rules_referential_and_empty_conditions_keep_old_bytes() {
     let before = one(base()).unwrap();
     let mut old = base();
@@ -574,7 +627,7 @@ fn a_step_type_given_alone_is_pinned_by_two_types_and_stored_once() {
 
 #[test]
 fn a_published_step_type_is_pinned_without_being_given_again() {
-    let (stored, step_type) = compile_step_type(&sign_v1()).expect("step type");
+    let (stored, step_type) = compile_step_type(&sign_v1(), "step_types[0]").expect("step type");
     let mut published = Available::new();
     published.insert(("sign".to_owned(), 1), (step_type, stored.digest.clone()));
     let pin = json!({"id": "sign", "version": 1});

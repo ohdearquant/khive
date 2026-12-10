@@ -50,7 +50,7 @@ impl MessageIdentity {
         holder: Uuid,
         attachments: &[khive_storage::NewAttachment],
     ) -> Result<Note, RuntimeError> {
-        let store = runtime.notes(token)?;
+        let store = runtime.notes_async(token).await?;
         let first = store
             .get_note(holder)
             .await?

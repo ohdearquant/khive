@@ -186,7 +186,20 @@ fn account_move() -> Value {
 /// Fixture A's transfer form: the owner's legal name and each account's number, required and
 /// filled by the owner.
 fn transfer_form() -> Value {
-    account_move()["cases"][0]["setup"][0]["args"]["document"].clone()
+    let fixture = account_move();
+    let case = fixture["cases"]
+        .as_array()
+        .expect("account-move cases")
+        .iter()
+        .find(|case| case["row"] == "6892-4.9-14")
+        .expect("account-move transfer form case");
+    let load = case["setup"]
+        .as_array()
+        .expect("transfer form setup")
+        .iter()
+        .find(|step| step["verb"] == "forms.load")
+        .expect("transfer form load");
+    load["args"]["document"].clone()
 }
 
 /// Fixture A's account move: the owner fills and signs the transfer form and attaches a
@@ -661,6 +674,117 @@ async fn one_row_answers_a_line_that_needs_at_least_one() {
         "{view}"
     );
     assert!(missing[0].get("identity").is_none(), "{view}");
+    assert!(missing[0]["line"].get("row").is_none(), "{view}");
+}
+
+async fn conditional_names_store(rows: u64, repeats: bool, stored: &str, effective: &str) -> Store {
+    let store = Store::new();
+    store
+        .load(json!({
+            "form_id": "CN-1",
+            "revision": "2030-01",
+            "title": "Conditional holder names",
+            "source": {"url": "https://forms.example/CN-1.pdf", "sha256": "5".repeat(64)},
+            "document_type": {"id": "conditional-names", "name": "Conditional holder names", "origin": "applicant"},
+            "terms": {"kinds": ["party"], "roles": ["holder"]},
+            "subjects": [{"id": "holder", "kind": "party", "role": "holder", "repeats": rows}],
+            "fields": [
+                {"name": "gate", "definition": "Whether names are needed", "value_type": "text"},
+                {"name": NAME, "definition": "The holder's name", "value_type": "text"}
+            ],
+            "items": [
+                {"label": "Gate", "page": 1, "order": 1, "item_kind": "text",
+                    "about": "holder", "field": "gate", "filled_by": "holder", "necessity": "optional"},
+                {"label": "Holder name", "page": 1, "order": 2, "item_kind": "text",
+                    "about": "holder", "field": NAME, "filled_by": "holder", "necessity": stored}
+            ],
+            "rules": [{"text": "When Gate is answered, the names have this necessity", "page": 1,
+                "depends_on": [{"field": "gate"}], "enables": [{"item": "Holder name"}],
+                "necessity": effective}]
+        }))
+        .await;
+    store
+        .define(json!({
+            "id": "conditional-names", "version": 1,
+            "slots": [{"name": "holder", "kind": "party", "role": "holder", "repeats": repeats}],
+            "steps": [{"name": "sign", "by": "holder", "act": "sign",
+                "document_type": "conditional-names", "outcome": true}]
+        }))
+        .await;
+    store
+}
+
+async fn conditional_names_frontier(
+    rows: u64,
+    repeats: bool,
+    stored: &str,
+    effective: &str,
+) -> Value {
+    let store = conditional_names_store(rows, repeats, stored, effective).await;
+    let mut records = if repeats {
+        two_holders()
+    } else {
+        vec![binding("first", "holder", who("person", "holder-1"))]
+    };
+    records.push(fact(
+        "gate",
+        "gate",
+        json!("yes"),
+        Some(who("person", "holder-1")),
+    ));
+    store
+        .frontier("conditional-names", json!({}), records, None)
+        .await
+}
+
+#[tokio::test]
+async fn a_rule_making_a_scalar_line_required_keeps_its_identity() {
+    let view = conditional_names_frontier(1, false, "optional", "required").await;
+    let missing = of_kind(&view, "value_missing");
+    assert_eq!(missing.len(), 1, "{view}");
+    assert_eq!(missing[0]["field"], NAME, "{view}");
+    assert_eq!(missing[0]["line"]["necessity"], "required", "{view}");
+    assert_eq!(missing[0]["identity"], who("person", "holder-1"), "{view}");
+    assert_eq!(
+        missing[0]["supplier"]["identity"],
+        who("person", "holder-1"),
+        "{view}"
+    );
+}
+
+#[tokio::test]
+async fn a_rule_making_each_row_required_counts_unbound_rows() {
+    let view = conditional_names_frontier(3, true, "optional", "required").await;
+    let missing = of_kind(&view, "value_missing");
+    assert_eq!(missing.len(), 2, "{view}");
+    for (row, identity) in [
+        (1, who("person", "holder-1")),
+        (2, who("person", "holder-2")),
+    ] {
+        let item = missing
+            .iter()
+            .find(|item| item["line"]["row"] == row)
+            .unwrap();
+        assert_eq!(item["field"], NAME, "{view}");
+        assert_eq!(item["line"]["necessity"], "required", "{view}");
+        assert_eq!(item["identity"], identity, "{view}");
+        assert_eq!(item["supplier"]["identity"], identity, "{view}");
+    }
+    assert_eq!(view["lines_waiting"]["row_unbound"], 1, "{view}");
+}
+
+#[tokio::test]
+async fn a_rule_needing_any_row_does_not_assign_a_holder() {
+    let view = conditional_names_frontier(3, true, "required", "at_least_one_row").await;
+    let missing = of_kind(&view, "value_missing");
+    assert_eq!(missing.len(), 1, "{view}");
+    assert_eq!(missing[0]["field"], NAME, "{view}");
+    assert_eq!(
+        missing[0]["line"]["necessity"], "at_least_one_row",
+        "{view}"
+    );
+    assert!(missing[0].get("identity").is_none(), "{view}");
+    assert!(missing[0]["supplier"].get("identity").is_none(), "{view}");
     assert!(missing[0]["line"].get("row").is_none(), "{view}");
 }
 

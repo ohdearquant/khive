@@ -933,7 +933,7 @@ the per-dispatch audit row for a verb on `VerbRegistry::ADMISSION_DEGRADE_SAFE_V
 dropped best-effort instead of failing the dispatch. The caller still receives the read's
 successful result. The set is the constant `VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS`
 (`crates/khive-runtime/src/pack/registry_access.rs`), and the list below is that constant grouped by
-owning pack. Its count is taken from the code: at this revision the constant holds 83 entries. A
+owning pack. Its count is taken from the code: at this revision the constant holds 90 entries. A
 test fails when this list or this count differs from the constant, so an entry added on one side
 only cannot pass unnoticed.
 
@@ -946,8 +946,8 @@ only cannot pass unnoticed.
 - comm: `comm.delivered`, `comm.transport_status`, `comm.inbox`, `comm.unread`, `comm.thread`,
   `comm.health`, `comm.probe`;
 - exec: `exec.tree_get`, `exec.receipt`, `exec.runs`, `exec.events`, `exec.identity`;
-- forms: `forms.resolve`, `forms.neighbourhood`, `forms.check`, `forms.lint`, `forms.export`,
-  `forms.terms`, `forms.subjects`;
+- forms: `forms.fields`, `forms.resolve`, `forms.neighbourhood`, `forms.check`, `forms.lint`,
+  `forms.export`, `forms.terms`, `forms.subjects`;
 - git: `git.ingest_cursor`;
 - gtd: `gtd.census`, `gtd.counts`, `gtd.next`, `gtd.tasks`;
 - kg: `get`, `list`, `stats`, `count`, `search`, `neighbors`, `traverse`, `context`, `query`,
@@ -955,7 +955,9 @@ only cannot pass unnoticed.
 - knowledge: `knowledge.get`, `knowledge.list`, `knowledge.export`, `knowledge.stats`, `knowledge.fold`,
   `knowledge.topic`;
 - moodboard: `moodboard.model`, `moodboard.search`, `moodboard.preference`;
-- operation: `operation.frontier`, `operation.check`, `operation.resolve`, `operation.export_records`;
+- operation: `operation.frontier`, `operation.check`, `operation.resolve`, `operation.export_records`,
+  `operation.trace`, `operation.traces`, `operation.list`, `operation.get`, `operation.contract`,
+  `operation.conform`;
 - projects: `projects.list`, `projects.describe`;
 - schedule: `schedule.agenda`;
 - session: `session.list`, `session.resume`, `session.export`, `session.search`, `session.stats`;
@@ -966,7 +968,7 @@ The cross-pack source census classifies every current public Assertive handler e
 `knowledge.search` / `knowledge.suggest` / `knowledge.compose` (persistent ANN
 consumer/checkpoint maintenance), `git.checkout` / `git.diff` / `git.reconcile` (a durable receipt
 on every dispatch), `tool.check` (a required policy decision receipt), `git.receipts` /
-`git.gates` / `git.status` / `git.log` / `git.pr_state` (each runs that policy check first, so it
+`git.gates` / `git.status` / `git.log` / `git.is_ancestor` / `git.pr_state` (each runs that policy check first, so it
 carries the same receipt write) and `telemetry.channels` / `telemetry.counts` / `telemetry.emit` /
 `telemetry.read` (telemetry answers that must refuse when their audit cannot be recorded) and
 `exec.tree_diff` (it writes the full change list as a blob whenever its reply cuts that list, ADR-181
@@ -1868,3 +1870,118 @@ Each arm names the control that must turn it red.
   ADR-133 Amendment 10 names this as an exception to that record's obligations.
 - A verb joins either set only by amendment, with the same evidence: its row count, what its row
   records that nothing else does, and which readers depend on it.
+
+## Amendment 8 (2026-12-06): Property Bytes on Successful Update Audit Rows (#7283)
+
+**Status**: Accepted (2026-12-06). The field, measurement and presence rules below are accepted
+for implementation. Until that implementation lands, successful update rows keep the two-field
+record object described in Decision (b).
+
+### Context
+
+Decision (b) already records `resource.record.kind` and `resource.record.text_bytes` for a
+successful `update`. Those fields describe the record after the update. Issue #7283 asks for its
+properties size alongside kind and text size.
+
+The common audit enrichment receives the successful update's full record result. Entity and note
+updates return their normalized properties there, including retained values and persisted derived
+fields. Measuring that value follows the existing text-size rule and uses data already available
+to the audit path. The request's `properties` can be absent on a content-only update or contain
+only a patch. A later store read can observe another update and attribute its size to the wrong
+request. Use the result size captured for this operation.
+
+### Measurement and presence rules
+
+Add `properties_bytes` to each successful `update` audit row that already carries
+`resource.record`:
+
+```json
+{ "kind": "observation", "text_bytes": 24, "properties_bytes": 18 }
+```
+
+The field is a nonnegative JSON integer measuring the effective `properties` value in that
+update's normalized successful record result. It describes the whole resulting properties value,
+including a successful unchanged result. For a successful atomic unit, use each supported update
+member's own resulting record. Each result belongs to that member's transition even when an
+existing supported workflow allows a later member to update the same record again.
+
+| Effective properties in the successful result                         | `properties_bytes`                         |
+| --------------------------------------------------------------------- | ------------------------------------------ |
+| Member absent                                                         | `0`                                        |
+| JSON `null`                                                           | `0`                                        |
+| Empty object `{}`                                                     | `2`                                        |
+| Any other non-null JSON value already admitted by the update contract | Compact UTF-8 JSON length as defined below |
+
+Absent and null both mean no effective properties document for this measurement. The current
+record serializers can represent an absent optional properties value as JSON null. Both receive
+zero because the common result preserves that shared representation. An explicit empty object
+remains distinct. Existing public update validation continues to determine which properties
+values are allowed. A null value _inside_ a properties object is part of that document and counts
+normally.
+
+For a non-null value, count exactly the bytes produced by compact `serde_json` serialization of
+that result's `serde_json::Value`, as with `serde_json::to_vec`. Include property names, values,
+punctuation and required JSON escapes. Non-ASCII characters use UTF-8 and retain their existing
+Unicode normalization. The encoding has no indentation, byte-order mark, trailing newline or
+outer `"properties":` wrapper. Use the serializer's normal representation of the typed JSON
+numbers. Object members can retain their order because member order leaves the byte count
+unchanged. For example, `{"label":"naïve"}` is 18 bytes, while `{}` is 2 bytes.
+
+The measurement covers the normalized logical JSON value. Physical SQLite encoding, the caller's
+original JSON whitespace, historical versions, indexes and other response fields are outside
+that value. All retained and derived fields actually present in the resulting properties count.
+Response metadata such as indexing reports and degradation notices remains outside `properties`.
+Content-only and properties-only updates use the same rule.
+
+### Compatibility and privacy
+
+Keep `kind` and `text_bytes` unchanged. Existing readers can continue selecting those fields and
+ignore the additive member. A historical audit row without `properties_bytes` means the size was
+not recorded. Preserve that unknown state and the stored row unchanged. New zero measurements
+remain distinguishable by the presence of the numeric field.
+
+The enrichment's complete field set is `kind`, `text_bytes` and `properties_bytes`. The two sizes
+contain only counts. Properties, keys, values, record identifiers, text, serialized documents and
+document digests remain excluded from this object. A byte count is diagnostic evidence of record
+size. Existing content comparison and authorization rules retain their own evidence. Derive the
+count directly from the already authorized successful result. Existing fields elsewhere in the
+audit envelope are unaffected.
+
+Keep `resource.record` beside `resource.units`. The response's `usage`, the closed usage counters,
+`cost_unit`, audit row counts, admission and settlement remain unchanged. Record enrichment is
+limited to successful updates. Failed, refused and rolled-back updates retain their existing
+audit shape. Existing compare-and-set, unchanged-update, embedding, indexing, retention and
+version semantics remain in force. This amendment applies only to existing supported update
+forms.
+
+### Acceptance before implementation release
+
+Use synthetic records through the normal registry and the supported atomic dispatch path,
+reading persisted audit rows as the integration oracle.
+
+1. A successful entity update and note update retain their exact kind and text size and add the
+   expected properties size. A content-only update with retained properties reports those
+   properties' size. A properties update counts the normalized resulting value, including
+   retained or derived fields where the existing route supplies them. A control that measures
+   only the request patch must fail this comparison.
+2. Cover UTF-8 and JSON escapes with a literal expected compact byte sequence. In particular,
+   `{"label":"naïve"}` measures 18 bytes. Include a nested null and an escaped control character
+   so a character count, raw string-content count or pretty-JSON count fails. Assert the
+   enrichment's exact three-field shape and expected numeric values. Fixture identifiers,
+   property names, values and text remain outside that object.
+3. An actual successful update of a record without effective properties records zero. A record
+   with an empty object records two. Cover both missing and null result members in the common
+   enrichment test while retaining public update validation. A historical two-field audit row
+   remains unchanged and its missing field remains unknown to a reader.
+4. Equivalent successful ordinary and supported atomic updates produce equal record enrichment.
+   Use distinct records for atomic members. If the existing workflow admits multiple writes to
+   the same record in one unit, also prove that each member uses its own resulting record. A
+   successful unchanged update reports the size of its retained properties and preserves its
+   existing version and write behavior.
+5. Missing-record, authorization and compare-and-set refusals, and an atomic unit rolled back by
+   another member, retain their existing error audit shape without successful record enrichment.
+   Their errors and domain snapshots remain unchanged. A successful control with the correct
+   version in the same fixture produces the expected enrichment. Verify that the refused path
+   preserves its existing read boundary for inaccessible records.
+6. Response `usage` and audit `resource.units` retain their existing closed fields and equality.
+   Audit row counts and admission behavior are unchanged.

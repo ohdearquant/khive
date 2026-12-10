@@ -641,7 +641,8 @@ impl MemoryPack {
         let caller_namespace = write_token.namespace().as_str();
         let held = self
             .runtime
-            .notes(write_token)?
+            .notes_async(write_token)
+            .await?
             .get_live_notes_by_key(caller_namespace, &key, Some("memory"))
             .await?;
         if let Some(existing) = held.first() {

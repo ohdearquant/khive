@@ -222,6 +222,7 @@ fn supervisor_unknown_config_pack_releases_prior_marker() {
 }
 
 #[test]
+#[cfg(feature = "pack-git")]
 fn supervisor_missing_pack_dependency_releases_prior_marker() {
     let fixture = Fixture::new();
     std::fs::write(&fixture.marker, format!("{LABEL}\n1\n10\n")).unwrap();

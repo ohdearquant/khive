@@ -58,6 +58,8 @@ pub mod graph_lint;
 /// Canonical physical store sets for cooperative maintenance metadata.
 #[cfg(unix)]
 pub mod maintenance;
+/// Caller-executed bounded reads for the supersede census.
+pub mod memory_census;
 /// Schema migration system (versioned migrations).
 pub mod migrations;
 /// What a live store's schema says about `namespace` (ADR-189).
@@ -154,7 +156,10 @@ pub use pool::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use read_cancellation::scope_test_read_progress;
-pub use read_cancellation::{sqlite_interrupt_grace_from_env, DEFAULT_SQLITE_INTERRUPT_GRACE_MS};
+pub use read_cancellation::{
+    scope_read_worker_settlement, sqlite_interrupt_grace_from_env,
+    DEFAULT_SQLITE_INTERRUPT_GRACE_MS,
+};
 pub use sql_bridge::SqlBridge;
 #[cfg(any(test, feature = "test-support"))]
 pub use statement_observer::{StartedStatement, StatementStartObservation};
@@ -170,3 +175,6 @@ mod reader_lease_tests;
 
 #[cfg(test)]
 mod raw_sql_reader_admission_tests;
+
+#[cfg(test)]
+mod memory_census_query_tests;

@@ -142,12 +142,17 @@ async fn default_schema_is_complete_attributed_and_does_not_write_domain_rows() 
         .as_array()
         .unwrap()
         .contains(&json!("resource")));
-    for note in ["message", "scheduled_event", "task"] {
-        assert!(
+    for (note, enabled) in [
+        ("message", cfg!(feature = "pack-comm")),
+        ("scheduled_event", cfg!(feature = "pack-schedule")),
+        ("task", cfg!(feature = "pack-gtd")),
+    ] {
+        assert_eq!(
             value["note_kinds"]
                 .as_array()
                 .unwrap()
                 .contains(&json!(note)),
+            enabled,
             "{note}"
         );
     }
@@ -181,9 +186,13 @@ async fn default_schema_is_complete_attributed_and_does_not_write_domain_rows() 
         base_entity_endpoint_rules().len() + registry.all_edge_rules_with_packs().len()
     );
     assert!(rows.contains(&json!({"source":"*", "source_substrate":"entity", "relation":"instance_of", "target":"concept", "target_substrate":"entity", "origin":"base"})));
-    assert!(rows.contains(&json!({"source":"task", "source_substrate":"note", "relation":"depends_on", "target":"task", "target_substrate":"note", "origin":"pack:gtd"})));
-    assert!(rows.iter().any(|row| row["origin"] == "pack:code"
-        && (row["source_entity_type"] == "function" || row["target_entity_type"] == "function")));
+    assert_eq!(rows.contains(&json!({"source":"task", "source_substrate":"note", "relation":"depends_on", "target":"task", "target_substrate":"note", "origin":"pack:gtd"})), cfg!(feature = "pack-gtd"));
+    assert_eq!(
+        rows.iter().any(|row| row["origin"] == "pack:code"
+            && (row["source_entity_type"] == "function"
+                || row["target_entity_type"] == "function")),
+        cfg!(feature = "pack-code")
+    );
     assert!(rows
         .iter()
         .filter(|row| row["origin"] == "base")
@@ -629,7 +638,7 @@ async fn schema_is_an_explicit_read_without_weakening_enrollment_or_unknown_deni
     }
     assert_eq!(classify_operation("schema"), Some(OperationAccess::Read));
     assert_eq!(classify_operation("schema.lookalike"), None);
-    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v47");
+    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v58");
     let gate = Arc::new(CallerEnrollmentGate::with_write_denials(
         vec!["schema-test".into()],
         false,

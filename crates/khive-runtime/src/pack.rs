@@ -215,8 +215,8 @@ pub(crate) use graph_lint::registry_with_lint_owners;
 mod request_identity;
 pub(crate) use request_identity::is_special_relation;
 pub use request_identity::{
-    InterceptedDispatchResult, PackSchemaCollisionError, RequestIdentity, VerbRegistry,
-    VerifiedActor,
+    CallScope, InterceptedDispatchResult, PackSchemaCollisionError, RequestIdentity, RequestScope,
+    VerbRegistry, VerifiedActor,
 };
 
 /// Relations `validate_edge_relation_endpoints`
@@ -244,8 +244,8 @@ pub(crate) const CHANNEL_INGEST_CAPABLE_PACKS: &[&str] = &["comm"];
 mod audit;
 use audit::{
     append_audit_event_best_effort, build_audit_storage_event, fold_audit_obligation,
-    link_audit_success_from_result, masked_audit_event, persist_git_digest_receipt,
-    GitDigestReceiptOutcome,
+    link_audit_success_from_result, masked_audit_event, observe_bindings,
+    persist_git_digest_receipt, stamp_observed_bindings, GitDigestReceiptOutcome,
 };
 pub use audit::{
     audit_admission_refused_obligation_count, audit_admission_refused_obligation_last_at_ms,
@@ -277,6 +277,14 @@ mod declaration_validation_tests;
 #[cfg(test)]
 #[path = "pack/declared_read_verbs_tests.rs"]
 mod declared_read_verbs_tests;
+
+#[cfg(test)]
+#[path = "pack/gate_scope_tests.rs"]
+mod gate_scope_tests;
+
+#[cfg(test)]
+#[path = "pack/request_scope_tests.rs"]
+mod request_scope_tests;
 
 // ── Note-update hook sequencing tests ───────────────────────────
 //
@@ -323,3 +331,7 @@ mod audit_success_rows_metrics_tests;
 #[cfg(test)]
 #[path = "pack/audit_success_rows_cut_tests.rs"]
 mod audit_success_rows_cut_tests;
+
+#[cfg(test)]
+#[path = "pack/create_hook_token_tests.rs"]
+mod create_hook_token_tests;

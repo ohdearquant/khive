@@ -149,6 +149,62 @@ async fn fix_true_with_no_candidates_keeps_empty_receipts_and_frozen_report() {
     assert_eq!(fixed["fixes"], json!([]));
 }
 
+/// Records the read set of every `knowledge.lint` the Gate is asked about.
+#[derive(Debug, Default)]
+struct LintReadSetGate {
+    told: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl khive_runtime::Gate for LintReadSetGate {
+    fn check(
+        &self,
+        req: &khive_runtime::GateRequest,
+    ) -> Result<khive_runtime::GateDecision, khive_runtime::GateError> {
+        if req.verb == "knowledge.lint" {
+            let mut read: Vec<String> = req
+                .read_set
+                .iter()
+                .map(|namespace| namespace.as_str().to_owned())
+                .collect();
+            read.sort();
+            self.told.lock().unwrap().push(read);
+        }
+        Ok(khive_runtime::GateDecision::allow())
+    }
+}
+
+#[tokio::test]
+async fn lint_naming_a_namespace_tells_the_gate_the_whole_read_set() {
+    let (runtime, _) = fixture();
+    let gate = Arc::new(LintReadSetGate::default());
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(Some("lint-reader".to_owned()));
+    builder.with_gate(gate.clone());
+    builder.register(KgPack::new(runtime.clone()));
+    builder.register(KnowledgePack::new(runtime.clone()));
+    let registry = builder.build().unwrap();
+    for params in [
+        json!({"rules":["stats-only"], "namespace": "alpha"}),
+        json!({"rules":["stats-only"]}),
+    ] {
+        registry.dispatch("knowledge.lint", params).await.unwrap();
+    }
+    // Named: the namespace and the default set beside it, which the capture
+    // reads to tell a narrowed-away endpoint from a hidden one. Unnamed: the
+    // default set, which is already the whole read set.
+    assert_eq!(
+        *gate.told.lock().unwrap(),
+        vec![
+            vec![
+                "alpha".to_owned(),
+                "lint-reader".to_owned(),
+                "local".to_owned()
+            ],
+            vec!["lint-reader".to_owned(), "local".to_owned()],
+        ]
+    );
+}
+
 #[tokio::test]
 async fn duplicate_fix_requires_the_ordinary_create_gate() {
     let (runtime, initial) = fixture();

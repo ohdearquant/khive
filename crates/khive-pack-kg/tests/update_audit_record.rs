@@ -91,8 +91,8 @@ async fn an_update_row_names_the_record_beside_the_unchanged_units() {
     ] {
         assert_eq!(
             row.pointer("/payload/resource/record"),
-            Some(&json!({"kind": kind, "text_bytes": text_bytes})),
-            "the record object names the kind and the text size only: {row}"
+            Some(&json!({"kind": kind, "text_bytes": text_bytes, "properties_bytes": 0})),
+            "the record object names the kind, the text size and the properties size only: {row}"
         );
         let units = row
             .pointer("/payload/resource/units")

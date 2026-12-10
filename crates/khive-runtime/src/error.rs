@@ -9,6 +9,17 @@ use uuid::Uuid;
 /// Convenience alias for `Result<T, RuntimeError>`.
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
 
+/// What the handler knows about writes before the failed storage call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedWritePhase {
+    /// The handler has no additional proof about the requested write.
+    Unproven,
+    /// The failed call was the operation's only possible domain write.
+    SoleAtomicWrite,
+    /// An earlier step may already have written, so a later refusal cannot authorize replay.
+    AfterPossibleWrite,
+}
+
 /// What this dispatch boundary can establish about its own domain operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -754,6 +765,13 @@ pub enum RuntimeError {
         detail: Box<crate::graph_lint::LintFixFailureDetail>,
     },
 
+    /// A later write failed and earlier domain effects are possible.
+    #[error("{source}")]
+    AfterPossibleDomainWrite {
+        #[source]
+        source: Box<RuntimeError>,
+    },
+
     /// The domain handler succeeded, but its post-dispatch obligation did not.
     #[error("{failure}")]
     AuditObligation {
@@ -778,6 +796,12 @@ pub enum RuntimeError {
 
     #[error("invalid input: {0}")]
     UnknownVerb(String),
+
+    /// A recipient ingress handle that can never commit again: minted by
+    /// another runtime instance, or for a channel registered again or
+    /// unregistered since. Its text is the invalid-input refusal it replaces.
+    #[error("invalid input: {0}")]
+    StaleRecipientIngress(crate::comm_recipient::StaleIngressHandle),
 
     #[error("unconfigured: {0} is not set")]
     Unconfigured(String),
@@ -1150,6 +1174,30 @@ impl RuntimeError {
         }
     }
 
+    /// Preserve a later failure's cause while withholding permission to replay the operation.
+    pub fn after_possible_domain_write(self) -> Self {
+        Self::AfterPossibleDomainWrite {
+            source: Box::new(self),
+        }
+    }
+
+    /// Project a bare storage refusal using the handler's proof about prior writes.
+    ///
+    /// Existing runtime error contexts already carry their own proof and pass through.
+    pub fn with_requested_write_phase(self, phase: RequestedWritePhase) -> Self {
+        match (phase, self) {
+            (RequestedWritePhase::SoleAtomicWrite, Self::Storage(error)) => {
+                Self::atomic_write_failure(error)
+            }
+            (RequestedWritePhase::AfterPossibleWrite, error @ Self::Storage(_))
+                if error.retryable_failure_context().is_some() =>
+            {
+                error.after_possible_domain_write()
+            }
+            (_, error) => error,
+        }
+    }
+
     /// Attach admission evidence established before any requested data write.
     pub fn with_batch_admission(self, admission: BatchAdmissionReport) -> Self {
         Self::BatchWrite {
@@ -1191,6 +1239,7 @@ impl RuntimeError {
         match self {
             Self::BatchMember { source, .. } => source.batch_write_disposition(),
             Self::BatchWrite { context } => Some(context.disposition),
+            Self::AfterPossibleDomainWrite { .. } => Some(DomainDisposition::Unknown),
             Self::RefusedWithEvents { context } => context.source.batch_write_disposition(),
             Self::SearchRead { context } => context.source.batch_write_disposition(),
             _ => None,
@@ -1237,7 +1286,9 @@ impl RuntimeError {
                 Self::BatchWrite { context } => &context.source,
                 Self::WithResolution { context } => context.source.as_ref(),
                 Self::SearchRead { context } => context.source.as_ref(),
-                Self::LintFix { source, .. } => source.as_ref(),
+                Self::LintFix { source, .. } | Self::AfterPossibleDomainWrite { source } => {
+                    source.as_ref()
+                }
                 Self::BatchMember { source, .. } | Self::CanonicalAdmission { source, .. } => {
                     source.as_ref()
                 }
@@ -1304,6 +1355,7 @@ impl RuntimeError {
             Self::NotFound(_) => "NotFound",
             Self::InvalidInput(_) => "InvalidInput",
             Self::UnknownVerb(_) => "UnknownVerb",
+            Self::StaleRecipientIngress(_) => "StaleRecipientIngress",
             Self::Unconfigured(_) => "Unconfigured",
             Self::UnknownModel(_) => "UnknownModel",
             Self::Embedding(_) => "Embedding",
@@ -1340,6 +1392,7 @@ impl RuntimeError {
             Self::WithResolution { context } => context.source.variant_name(),
             Self::SearchRead { context } => context.source.variant_name(),
             Self::LintFix { source, .. } => source.variant_name(),
+            Self::AfterPossibleDomainWrite { source } => source.variant_name(),
             Self::BatchMember { source, .. } | Self::CanonicalAdmission { source, .. } => {
                 source.variant_name()
             }
@@ -1483,7 +1536,7 @@ impl RuntimeError {
         let mut enclosing = self;
         loop {
             match enclosing {
-                Self::LintFix { .. } => return None,
+                Self::LintFix { .. } | Self::AfterPossibleDomainWrite { .. } => return None,
                 Self::BatchMember { source, .. } => enclosing = source,
                 Self::RefusedWithEvents { context } => enclosing = &context.source,
                 Self::BatchWrite { context } => enclosing = &context.source,

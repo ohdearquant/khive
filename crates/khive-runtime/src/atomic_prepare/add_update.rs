@@ -115,7 +115,7 @@ pub(crate) async fn prepare_add_entity_record(
         crate::secret_gate::check_at(d, "entity", "description")?;
     }
     if let Some(ref p) = properties {
-        crate::secret_gate::check_json_at(p, "entity", "properties")?;
+        crate::secret_gate::check_json_path_at(p, "entity", "properties")?;
     }
     crate::secret_gate::check_tags_at(&tags, "entity", "tags")?;
     crate::secret_gate::reject_reserved_secret_gate_property(properties.as_ref())?;
@@ -199,7 +199,7 @@ pub(crate) fn validate_import_entity_record(
         crate::secret_gate::check_at(description, "entity", "description")?;
     }
     if let Some(properties) = &entity.properties {
-        crate::secret_gate::check_json_at(properties, "entity", "properties")?;
+        crate::secret_gate::check_json_path_at(properties, "entity", "properties")?;
     }
     crate::secret_gate::check_tags_at(&entity.tags, "entity", "tags")?;
     crate::secret_gate::reject_reserved_secret_gate_property(entity.properties.as_ref())?;
@@ -371,10 +371,24 @@ pub(crate) async fn prepare_add_note_record(
         });
     }
 
+    let supersede_target = crate::note_write::NoteSupersedeTarget::prepare_create(
+        token,
+        &note.kind,
+        &note.namespace,
+        note.properties.as_ref(),
+    )?;
+    let note_guard = supersede_target.map(|target| crate::note_write::NoteWriteGuard {
+        namespace: note.namespace.clone(),
+        target_id: note.id,
+        expected_version: None,
+        fence: None,
+        create_key: None,
+        supersede_target: Some(target),
+    });
     Ok((
         note.clone(),
         AtomicOpPlan::AddNote(Box::new(AddNotePlan {
-            note_guard: None,
+            note_guard,
             note_id: note.id,
             statements,
             post_commit: PostCommitEffect::ReindexNote {

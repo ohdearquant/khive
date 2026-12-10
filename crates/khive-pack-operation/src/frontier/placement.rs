@@ -12,7 +12,7 @@ pub(crate) struct ActPlacement<'a> {
     step_types: &'a HashMap<String, StepType>,
     order: Vec<String>,
     rules_by_step: HashMap<&'a str, Vec<(usize, &'a Rule)>>,
-    selection: variants::Selection,
+    pub(super) selection: variants::Selection,
 }
 
 impl<'a> ActPlacement<'a> {
@@ -57,40 +57,58 @@ impl<'a> ActPlacement<'a> {
             rules_by_step,
             selection,
         } = self;
-        let fitting: Vec<&String> = order
-            .iter()
-            .filter(|name| selection.asks(name))
-            .filter(|name| {
-                step_types.get(name.as_str()).is_some_and(|step_type| {
-                    step_type.act == placed.act_type
-                        && match (&placed.by, &placed.role) {
-                            (Some(by), _) => step_type.by == *by,
-                            (None, Some(role)) => definition
-                                .slot(&step_type.by)
-                                .is_some_and(|slot| slot.role.as_ref() == Some(role)),
-                            (None, None) => false,
-                        }
+        fit_act(
+            definition,
+            step_types,
+            order,
+            |name| selection.asks(name),
+            |name| {
+                rules_by_step.get(name).is_some_and(|rules| {
+                    rules
+                        .iter()
+                        .any(|(_, rule)| rule.action == Action::Activate)
                 })
-            })
-            .collect();
-        if fitting.is_empty() {
-            return Placement::Unplaced;
-        }
-        let activated = |name: &str| {
-            rules_by_step.get(name).is_some_and(|rules| {
-                rules
-                    .iter()
-                    .any(|(_, rule)| rule.action == Action::Activate)
-            })
-        };
-        let unconditioned: Vec<String> = fitting
-            .iter()
-            .filter(|name| !activated(name))
-            .map(|name| (*name).clone())
-            .collect();
-        if unconditioned.is_empty() {
-            return Placement::Ambiguous(fitting.into_iter().cloned().collect());
-        }
-        Placement::On(unconditioned)
+            },
+            placed,
+        )
     }
+}
+
+/// Apply the same fit decision to the live selection or to a candidate's conformance read.
+pub(super) fn fit_act(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    order: &[String],
+    asks: impl Fn(&str) -> bool,
+    activated: impl Fn(&str) -> bool,
+    placed: &Placed,
+) -> Placement {
+    let fitting: Vec<&String> = order
+        .iter()
+        .filter(|name| asks(name))
+        .filter(|name| {
+            step_types.get(name.as_str()).is_some_and(|step_type| {
+                step_type.act == placed.act_type
+                    && match (&placed.by, &placed.role) {
+                        (Some(by), _) => step_type.by == *by,
+                        (None, Some(role)) => definition
+                            .slot(&step_type.by)
+                            .is_some_and(|slot| slot.role.as_ref() == Some(role)),
+                        (None, None) => false,
+                    }
+            })
+        })
+        .collect();
+    if fitting.is_empty() {
+        return Placement::Unplaced;
+    }
+    let unconditioned: Vec<String> = fitting
+        .iter()
+        .filter(|name| !activated(name))
+        .map(|name| (*name).clone())
+        .collect();
+    if unconditioned.is_empty() {
+        return Placement::Ambiguous(fitting.into_iter().cloned().collect());
+    }
+    Placement::On(unconditioned)
 }

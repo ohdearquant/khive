@@ -970,6 +970,8 @@ pub fn present_with_policy_at(
                 preserved_nulls: LIFECYCLE_NULL_PRESERVE.iter().copied().collect(),
                 scores: SCORE_FIELDS.iter().copied().collect(),
                 payload_timestamps: PAYLOAD_TIMESTAMP_FIELDS.iter().copied().collect(),
+                frontier_role_identities: policy == VerbPresentationPolicy::OperationFrontier,
+                forms_export_roles: policy == VerbPresentationPolicy::FormsExport,
                 now,
             };
             let mut value = transform_agent(
@@ -1081,6 +1083,8 @@ struct AgentTransformConfig {
     preserved_nulls: HashSet<&'static str>,
     scores: HashSet<&'static str>,
     payload_timestamps: HashSet<&'static str>,
+    frontier_role_identities: bool,
+    forms_export_roles: bool,
     now: PresentationNow,
 }
 
@@ -1107,6 +1111,19 @@ fn transform_agent(
         Value::Object(map) => {
             let preserve_list_envelope =
                 is_stable_list_envelope(&map) || is_keyset_cursor_envelope(&map);
+            let issuer_role = config.frontier_role_identities
+                && context.array_member
+                && map.get("role").is_some_and(Value::is_string)
+                && map.get("identities").is_some_and(Value::is_array);
+            let exported_role = config.forms_export_roles
+                && context.array_member
+                && map.get("role").is_some_and(Value::is_string)
+                && map.get("issuer_classes").is_some_and(Value::is_array);
+            let issuer_evidence = config.frontier_role_identities
+                && context.array_member
+                && map.contains_key("sequence")
+                && map.contains_key("issued_by")
+                && map.contains_key("recorded_by");
             let stream_entry = is_stream_entry(&map);
             let relative_created_at = (context.array_member
                 && !context.inside_properties
@@ -1167,7 +1184,11 @@ fn transform_agent(
                         preserve_list_envelope,
                         preserve_declared_array: context
                             .structural_root_arrays
-                            .contains(&k.as_str()),
+                            .contains(&k.as_str())
+                            || (issuer_role && k == "identities")
+                            || (exported_role && k == "issuer_classes"),
+                        preserve_declared_null: issuer_evidence
+                            && matches!(k.as_str(), "issued_by" | "recorded_by"),
                         receipt_context: child_receipt_context,
                     },
                 );
@@ -1229,6 +1250,7 @@ struct AgentFieldContext {
     object_properties: bool,
     preserve_list_envelope: bool,
     preserve_declared_array: bool,
+    preserve_declared_null: bool,
     receipt_context: ReceiptContext,
 }
 
@@ -1239,9 +1261,12 @@ fn transform_field_agent(
     context: AgentFieldContext,
 ) -> Option<Value> {
     match &value {
+        // Printed identifiers are caller-supplied text, including empty strings.
+        Value::String(_) if matches!(key, "printed_number" | "printed_edition") => Some(value),
         // Preserve lifecycle and stable-envelope nulls; drop other nulls.
         Value::Null => {
-            if config.preserved_nulls.contains(key)
+            if context.preserve_declared_null
+                || config.preserved_nulls.contains(key)
                 || (context.preserve_list_envelope && key == "next_after")
             {
                 Some(value)

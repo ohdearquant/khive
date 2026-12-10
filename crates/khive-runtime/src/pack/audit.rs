@@ -85,6 +85,63 @@ pub(super) fn masked_audit_event(
     audit
 }
 
+/// What observe mode (ADR-007) records on an allowed request's audit row.
+pub(super) struct ObservedBindings {
+    would_refuse: Vec<khive_gate::WouldRefuse>,
+    would_refuse_by_id: Vec<khive_gate::WouldRefuseById>,
+}
+
+/// The namespace bindings an allowed request crosses in observe mode
+/// (ADR-007) and, given its `result`, the records of bound namespaces it did
+/// not name; `None` when there is nothing to record.
+///
+/// Call it only for a request the gate allowed, after the operation ran. It
+/// stays out of line and returns one pointer so the dispatch futures that
+/// call it hold no more than that across their awaits: those futures run on
+/// the caller's stack, which has little room left in an unoptimized build.
+#[inline(never)]
+pub(super) fn observe_bindings(
+    gate: &dyn khive_gate::Gate,
+    gate_req: &GateRequest,
+    result: Option<&Value>,
+) -> Option<Box<ObservedBindings>> {
+    let would_refuse = gate.would_refuse(gate_req);
+    let would_refuse_by_id = result
+        .map(|value| gate.would_refuse_by_id(gate_req, value))
+        .unwrap_or_default();
+    if would_refuse.is_empty() && would_refuse_by_id.is_empty() {
+        return None;
+    }
+    Some(Box::new(ObservedBindings {
+        would_refuse,
+        would_refuse_by_id,
+    }))
+}
+
+/// Add what [`observe_bindings`] found to an audit row as the top-level
+/// payload fields `would_refuse` and `would_refuse_by_id`, each omitted when
+/// empty.
+#[inline(never)]
+pub(super) fn stamp_observed_bindings(event: &mut Event, observed: Option<&ObservedBindings>) {
+    let Some(observed) = observed else {
+        return;
+    };
+    if let Value::Object(ref mut payload) = event.payload {
+        if !observed.would_refuse.is_empty() {
+            payload.insert(
+                "would_refuse".into(),
+                serde_json::json!(observed.would_refuse),
+            );
+        }
+        if !observed.would_refuse_by_id.is_empty() {
+            payload.insert(
+                "would_refuse_by_id".into(),
+                serde_json::json!(observed.would_refuse_by_id),
+            );
+        }
+    }
+}
+
 /// Closed retention assignment for the generic dispatch producer only.
 fn expendable_dispatch_audit(kind: EventKind, verb: &str) -> bool {
     kind == EventKind::Audit
@@ -337,12 +394,12 @@ pub(super) fn enrich_search_success(
     }
 }
 
-/// ADR-103 Decision (b): a successful `update` row names the kind of the record
-/// it updated and the UTF-8 byte length of the record's text after the update,
-/// counting its `name`, `content` and `description` as the update returned
-/// them. The object sits in `resource` beside `units`, never inside it, so the
-/// response's `usage` is unchanged; it carries no id and no text. A failed or
-/// refused update has no result to read and gets no object.
+/// ADR-103 Decision (b) and A8: a successful `update` row names the kind and
+/// sizes of the resulting record. Text counts `name`, `content` and `description`.
+/// Properties count compact UTF-8 JSON, with absent/null measuring zero.
+/// Both measurements use the successful returned record. The audit object
+/// contains kind and both counts alongside units. Failed/refused updates have
+/// no successful result and keep their existing audit shape.
 pub(super) fn enrich_update_record_success(
     event: &mut Event,
     gate_req: &GateRequest,
@@ -360,9 +417,17 @@ pub(super) fn enrich_update_record_success(
         .map(str::len)
         .sum();
     if let Some(Value::Object(resource)) = event.payload.get_mut("resource") {
+        let properties_bytes = result
+            .get("properties")
+            .filter(|value| !value.is_null())
+            .map_or(0, |value| value.to_string().len());
         resource.insert(
             "record".into(),
-            serde_json::json!({"kind": kind, "text_bytes": text_bytes}),
+            serde_json::json!({
+                "kind": kind,
+                "text_bytes": text_bytes,
+                "properties_bytes": properties_bytes,
+            }),
         );
     }
 }
@@ -581,9 +646,11 @@ fn fail_git_digest_receipt(
 /// failure therefore replaces the handler success with a stable safe error.
 /// The error does not expose storage paths, source URLs, or command stderr and
 /// explicitly warns that ingest writes may already have committed.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_git_digest_receipt(
     store: Option<&Arc<dyn EventStore>>,
     audit_batch: Option<&Arc<crate::audit_batch::AuditBatch>>,
+    gate: &dyn khive_gate::Gate,
     gate_req: &GateRequest,
     audit: Option<&AuditEvent>,
     result: &mut Result<Value, RuntimeError>,
@@ -687,6 +754,10 @@ pub(super) async fn persist_git_digest_receipt(
     payload_object.insert("result".to_string(), report.clone());
     event.payload = payload;
     stamp_client_cwd(&mut event, gate_req);
+    stamp_observed_bindings(
+        &mut event,
+        observe_bindings(gate, gate_req, None).as_deref(),
+    );
 
     // Strict path (ADR-133): a git.digest success receipt must still commit
     // exactly once before the caller can see success, so this row waits on
@@ -1022,9 +1093,19 @@ pub fn resolve_explicit_namespace(
 mod stream_truncate_tests;
 
 #[cfg(test)]
+#[path = "binding_enforce_tests.rs"]
+mod binding_enforce_tests;
+#[cfg(test)]
+#[path = "binding_observe_tests.rs"]
+mod binding_observe_tests;
+#[cfg(test)]
 #[path = "audit_retention_tests.rs"]
 mod retention_tests;
 
 #[cfg(test)]
 #[path = "client_cwd_audit_tests.rs"]
 mod client_cwd_tests;
+
+#[cfg(test)]
+#[path = "update_record_audit_tests.rs"]
+mod update_record_tests;

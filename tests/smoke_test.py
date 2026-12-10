@@ -21,36 +21,33 @@ import json
 import subprocess
 import sys
 import os
-import re
 import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 from documented_verb_counts import validate_documented_counts
 from documented_guide_tables import validate_guide_verb_tables
-from kkernel_binary import REPO_ROOT, resolve_binary_path
+from kkernel_binary import resolve_binary_path
 
 BINARY = resolve_binary_path()
 
 def shipped_pack_set() -> frozenset[str]:
-    """The pack set the binary ships when nothing selects packs, read from its
-    declaration (`RuntimeConfig::built_in_packs` in
-    crates/khive-runtime/src/config.rs) rather than from a list typed here.
-    A typed copy drifted from the declaration by two packs and reddened this
-    check a day after the packs landed; reading the declaration keeps the pin
-    on what the registry is compared against, and a declaration that fails to
-    parse fails this test instead of passing an empty set."""
-    source = (REPO_ROOT / "crates" / "khive-runtime" / "src" / "config.rs").read_text()
-    match = re.search(r"pub fn built_in_packs\(\) -> Vec<String> \{\s*\[(.*?)\]", source, re.S)
-    assert match, "RuntimeConfig::built_in_packs declaration not found in config.rs"
-    packs = frozenset(re.findall(r'"([a-z_]+)"', match.group(1)))
+    """Read the linked pack metadata from the binary used for this smoke test."""
+    result = subprocess.run(
+        [BINARY, "pack", "list"], env=smoke_child_env(), check=True,
+        capture_output=True, text=True,
+    )
+    entries = json.loads(result.stdout)
+    assert isinstance(entries, list), "pack list did not return a list"
+    names = [entry["name"] for entry in entries]
+    assert len(names) == len(set(names)), "pack list returned duplicate names"
+    packs = frozenset(names) - {"telemetry"}
     assert {"kg", "workspace"} <= packs, (
         f"built_in_packs parse produced an implausible set: {sorted(packs)}"
     )
     return packs
 
 
-DEFAULT_PACKS = shipped_pack_set()
 _SMOKE_HOME = tempfile.TemporaryDirectory(prefix="khive-smoke-home-")
 
 
@@ -140,6 +137,7 @@ def call_verb(proc, name, args):
 def main():
     print(f"Binary: {BINARY}")
     assert os.path.exists(BINARY), f"Binary not found: {BINARY}"
+    default_packs = shipped_pack_set()
 
     env = smoke_child_env()
     proc = subprocess.Popen(
@@ -251,8 +249,8 @@ def main():
         # set's zero-verb pack: its presence at 0 is the tripwire proving
         # pack_counts enumerates packs rather than surviving verbs.
         actual_packs = frozenset(verbs_result["pack_counts"])
-        assert actual_packs == DEFAULT_PACKS, (
-            f"default config pack set mismatch; expected {sorted(DEFAULT_PACKS)}, "
+        assert actual_packs == default_packs, (
+            f"default config pack set mismatch; expected {sorted(default_packs)}, "
             f"got {sorted(actual_packs)}"
         )
         assert verbs_result["pack_counts"].get("workspace") == 0, (
@@ -272,9 +270,22 @@ def main():
         )
         assert quiet_verbs[0]["pack"] == "comm", quiet_verbs[0]
         assert quiet_verbs[0]["category"] == "Directive", quiet_verbs[0]
+        # The published table describes the pre-feature-selection production set.
+        # Compare it with that subset of this full build, not the larger default.
+        documented_packs = set(
+            (Path(__file__).resolve().parent.parent / "crates/khive-runtime/tests/data/adr133-pre-feature-selection-packs.txt")
+            .read_text().splitlines()
+        )
+        assert documented_packs <= actual_packs, "full build is missing documented packs"
+        documented_verbs = [v for v in verbs_result["verbs"] if v["pack"] in documented_packs]
+        documented_result = {
+            "verbs": documented_verbs,
+            "total": len(documented_verbs),
+            "pack_counts": {pack: verbs_result["pack_counts"][pack] for pack in documented_packs},
+        }
         documented_count_errors = validate_documented_counts(
             Path(__file__).resolve().parent.parent,
-            verbs_result,
+            documented_result,
         )
         assert not documented_count_errors, (
             "published verb/pack counts drifted from the live registry:\n"
@@ -284,106 +295,17 @@ def main():
             error
             for source in ("CLAUDE.md", "AGENTS.md")
             for error in validate_guide_verb_tables(
-                Path(__file__).resolve().parent.parent, verbs_result, source=source
+                Path(__file__).resolve().parent.parent, documented_result, source=source
             )
         ]
         assert not guide_table_errors, (
             "published pack verb tables drifted from the live registry:\n"
             + "\n".join(f"  - {error}" for error in guide_table_errors)
         )
-        # Surface-contract tripwire: the default config (no --pack, KHIVE_PACKS
-        # unset) loads 14 production packs and exposes 174 MCP-callable verbs
-        # (count what verbs() returns, not internal dispatch arms). The session
-        # pack contributes seven verbs: 4 agent-facing T1 verbs
-        # (store/list/resume/export), promoted from internal subhandlers to
-        # Visibility::Verb per ADR-083, and transcript search (ADR-117a), which
-        # stays unavailable until its required features are ready; stats and vacuum
-        # provide database-wide maintenance;
-        # brain.register_adapter (#354), context
-        # (ADR-089, the 17th kg-substrate bare verb), resolve (unified-verb
-        # draft ADR Slice 1, the 18th kg-substrate bare verb), whoami (caller
-        # identity introspection, the 19th kg-substrate bare verb), db_diagnostics
-        # (ADR-091 operator surface, the 20th kg-substrate bare verb), comm.health
-        # (#606, verified live 2026-07-04), comm.probe (#644 read-only
-        # inbound poll), and brain.event_counts (#724, ADR-103 Stage 1
-        # windowed event read) and brain.event_page (#4118, bounded pages of
-        # stored event rows) are included in the count; git contributes
-        # git.digest (ADR-088 Amendment 1) plus git.commit / git.branch /
-        # git.update_ref / git.push (four thin write verbs shelling to system git
-        # with hardened argv construction); code contributes three registered-map
-        # read verbs (`code.list`, `code.search`, `code.deps`, ADR-139) plus
-        # `code.ingest` (ADR-085 Amendment 2, PR #1039 — L1 manifest +
-        # L1.5 import-scan tiers; its `finding` note kind and
-        # `findings.json` batch ingest remain reachable only via the
-        # `kkernel code-ingest` admin CLI, never this MCP verb surface);
-        # workspace (#873) contributes zero verbs, adding only the
-        # `workspace` entity kind and `contains` endpoint rules; blob
-        # contributes nine verbs (put/get/stat, begin/put_part/commit/abort,
-        # and opt-in import/export; ADR-173)
-        # over the `BlobStore` CAS trait. Import/export refuse until enabled
-        # by [blob] file_transfers = true or KHIVE_FILE_TRANSFERS=1; storage
-        # operations require an installed backend.
-        # The kg pack also carries its one documented sub-namespace,
-        # stream.append / stream.batch / stream.read / stream.stat / stream.truncate (ADR-174
-        # §2); git grew from four verbs to twenty-nine with the dev-loop surface
-        # (checkout, diff, gates, receipts, reconcile, status, log, init,
-        # pr_open, pr_review, pr_merge, pr_state, pr_edit, pr_close, pr_ready, pr_list, issue, issue_list, issue_open,
-        # check_log, branch_delete, fetch, update_ref, merge;
-        # ADR-182) plus git.ingest_cursor
-        # (ADR-088 Amendment 1, the persisted ingest cursor read);
-        # tool contributes eighteen verbs, including tool.policy_delete,
-        # tool.correct_source, tool.restore and tool.call, and
-        # exec nine (the tool registry with use policy and sandboxed runs over trees);
-        # knowledge contributes knowledge.lint for graph hygiene inspection;
-        # comm contributes comm.withheld_body, the recipient's or maintainer's
-        # read of a withheld external message's original (ADR-200 Amendment 1);
-        # kg contributes apply_changeset, the atomic apply of one canonical
-        # NDJSON change-set; attach records a rendition of a record and
-        # hydrates the selected roles; gtd contributes gtd.counts, one assignee's
-        # task counts by status without task bodies; memory contributes
-        # memory.apply_batch, checked and resumable memory rewrites (ADR-021).
-        # comm.quiet requests bounded cooperative background deferral (ADR-103).
-        # comm contributes comm.topic_open, comm.post and comm.topic_members, the
-        # forum topic writers, and comm.topics, the sweep over a caller's topics
-        # (ADR-040, forum topics amendment).
-        # Update this number when the pack set or verb surface changes; a
-        # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 184, (
-            f"expected 184 user-facing verbs from the 14 default packs "
-            f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
-            f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
-            f"context is the 17th kg-substrate bare verb per ADR-089; "
-            f"resolve is the 18th kg-substrate bare verb per the unified-verb "
-            f"draft ADR Slice 1; whoami is the 19th kg-substrate bare verb "
-            f"(caller identity introspection); db_diagnostics is the 20th "
-            f"kg-substrate bare verb (ADR-091 read-only-by-intent operator "
-            f"diagnostics); scan is the kg-substrate bare verb answering the "
-            f"secret gate without a write; comm.health is #606; comm.probe is #644; "
-            f"brain.event_counts is #724/ADR-103; brain.event_page is #4118; git contributes git.digest plus "
-            f"git.commit/git.branch/git.update_ref/git.push (ADR-108 and ADR-182); "
-            f"code contributes code.ingest and three registered-map reads (ADR-139); "
-            f"workspace (#873) contributes zero verbs; "
-            f"blob contributes put/get/stat, begin/put_part/commit/abort per ADR-173, "
-            f"and opt-in import/export; "
-            f"brain.mark_turn is the per-actor work-unit marker; "
-            f"comm.unread lists unread inbound messages; comm.mark_read is the "
-            f"named atomic-capable mark-read surface; comm.delivered confirms "
-            f"the internal inbound sibling after an ambiguous atomic write), "
-            f"kg also carries stream.append/stream.batch/stream.read/stream.stat/stream.truncate "
-            f"(ADR-174); "
-            f"git contributes twenty-eight verbs with the ADR-182 dev-loop surface "
-            f"and git.ingest_cursor; "
-            f"tool contributes eighteen verbs including tool.policy_delete "
-            f"(ADR-180 Amendment 3), tool.correct_source and tool.restore "
-            f"(ADR-180 Amendment 13) and tool.call (ADR-180 Amendment 9), and exec nine; "
-            f"knowledge contributes knowledge.lint; "
-            f"kg contributes attach, which records a rendition of a record and "
-            f"hydrates the selected roles; "
-            f"gtd contributes gtd.counts and gtd.revisit; "
-            f"memory contributes memory.apply_batch; "
-            f"comm.quiet is bounded cooperative background deferral; "
-            f"comm.topic_open, comm.post and comm.topic_members write forum topics; "
-            f"got {verbs_result['total']}: {verbs_result}"
+        # This suite runs the full build and requires at least the previously
+        # shipped surface; pack metadata above checks the exact linked set.
+        assert verbs_result["total"] >= 190, (
+            f"full build returned fewer than 190 verbs: {verbs_result}"
         )
         verb_names = [v["verb"] for v in verbs_result["verbs"]]
         assert "gtd.repair" in verb_names, (

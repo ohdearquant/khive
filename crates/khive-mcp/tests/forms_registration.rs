@@ -1,10 +1,12 @@
+#![cfg(feature = "pack-forms")]
+
 use khive_mcp as _;
 use khive_runtime::{KhiveRuntime, PackRegistry, RuntimeConfig, VerbRegistryBuilder};
 
 #[test]
 fn forms_is_linked_for_explicit_selection_and_exposes_its_verbs() {
     assert!(PackRegistry::discovered_names().contains(&"forms"));
-    assert!(!RuntimeConfig::built_in_packs().contains(&"forms".to_string()));
+    assert!(RuntimeConfig::built_in_packs().contains(&"forms".to_string()));
     let packs = vec!["kg".to_string(), "forms".to_string()];
     PackRegistry::validate_pack_selection(&packs).expect("explicit forms selection beside kg");
     let runtime = KhiveRuntime::new(RuntimeConfig {
@@ -32,6 +34,7 @@ fn forms_is_linked_for_explicit_selection_and_exposes_its_verbs() {
             "forms.add_item",
             "forms.same",
             "forms.split",
+            "forms.fields",
             "forms.resolve",
             "forms.neighbourhood",
             "forms.terms",

@@ -67,6 +67,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import bench_pipeline_daemon as bpd  # noqa: E402  (reuse framing/lifecycle helpers)
+import bench_readback as br  # noqa: E402
 import mcp_bench_client as mbc  # noqa: E402  (shared MCP/daemon client plumbing, PR2)
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent.parent
@@ -208,27 +209,53 @@ _COMPOSE_PHRASES = [
 ]
 
 
-class OpOutcome:
-    __slots__ = ("op", "ok", "latency_us", "error")
+_WRITER_REFUSAL_CODES = {
+    "writer_pool_checkout_timeout", "writer_queue_saturated", "writer_task_begin_busy",
+}
 
-    def __init__(self, op, ok, latency_us, error=None):
+
+class OpOutcome:
+    __slots__ = ("op", "ok", "latency_us", "error", "error_code", "failure_class", "timeout_ms", "ack")
+
+    def __init__(self, op, ok, latency_us, error=None, *, wire_error=None):
         self.op = op
         self.ok = ok
         self.latency_us = latency_us
         self.error = error
+        self.error_code = None
+        self.failure_class = None if ok else "other_failed"
+        self.timeout_ms = None
+        self.ack = None
+        if not ok and isinstance(wire_error, dict):
+            code = wire_error.get("code")
+            self.error_code = code if isinstance(code, str) else None
+            timeout_ms = wire_error.get("timeout_ms")
+            self.timeout_ms = timeout_ms if type(timeout_ms) is int else None
+            if (self.error_code == "write_outcome_unknown"
+                    or wire_error.get("request_state") == "side_effects_unknown"):
+                self.failure_class = "outcome_unknown"
+            elif self.error_code in _WRITER_REFUSAL_CODES and wire_error.get("retryable") is True:
+                self.failure_class = "store_refused"
 
 
-def _timed_call(proc, verb, args, request_id=None, accept=None) -> OpOutcome:
+def _timed_call(proc, verb, args, request_id=None, accept=None, capture=None, refusal_details=None) -> OpOutcome:
     t0 = time.perf_counter_ns()
     try:
-        result = bpd._call_verb(proc, verb, args, request_id=request_id)
+        result = bpd._call_verb(proc, verb, args, request_id=request_id,
+                                **({"presentation": "verbose"} if capture is not None else {}))
         elapsed_us = (time.perf_counter_ns() - t0) // 1000
         if accept is not None and not accept(result):
-            return OpOutcome(verb, False, elapsed_us, f"unexpected result: {json.dumps(result)[:300]}")
-        return OpOutcome(verb, True, elapsed_us)
+            wire_error = refusal_details(result) if refusal_details is not None else None
+            return OpOutcome(verb, False, elapsed_us, f"unexpected result: {json.dumps(result)[:300]}",
+                             wire_error=wire_error)
     except Exception as exc:
         elapsed_us = (time.perf_counter_ns() - t0) // 1000
-        return OpOutcome(verb, False, elapsed_us, str(exc))
+        wire_error = exc.error if isinstance(exc, mbc.VerbFailure) else None
+        return OpOutcome(verb, False, elapsed_us, str(exc), wire_error=wire_error)
+    outcome = OpOutcome(verb, True, elapsed_us)
+    if capture is not None:
+        outcome.ack = capture(verb, args, result)
+    return outcome
 
 
 def _op_recall(proc, tenant, i, request_id=None):
@@ -284,59 +311,81 @@ SINK_SETTLE_S = 2 * SINK_HEARTBEAT_MS / 1000 + 1.0
 
 # The daemon reads these names in crates/khive-db/src/timeout_sink.rs; a test compares them with that file.
 ATTEMPT_LOG_ENV = "KHIVE_WRITER_ATTEMPT_LOG"
+CAPTURE_MIN_ENV = "KHIVE_WRITER_CAPTURE_REQUEST_ID_MIN"
+CAPTURE_MAX_ENV = "KHIVE_WRITER_CAPTURE_REQUEST_ID_MAX_EXCLUSIVE"
 SINK_DIR_ENV = "KHIVE_WRITER_TIMEOUT_SINK_DIR"
 SINK_HEARTBEAT_ENV = "KHIVE_WRITER_TIMEOUT_SINK_HEARTBEAT_MS"
 
 # A drain timeout is a load reading only if both the worker and the original scratch daemon are still running.
 # f7_sweep.py reads a failed run as a reading only when every error is this one.
 DRAIN_TIMEOUT_CRASH = "open-loop drain exceeded --worker-timeout"
+DEFAULT_WORKER_TIMEOUT_S = 120.0
+FIXTURE_WRITE_ATTEMPTS = 5
+# Bound startup and fixture writers independently of measured worker concurrency.
+FIXTURE_SETUP_CONCURRENCY = 4
 
 # The F7 transaction shapes (ADR-135 F7, #6743), one verb each. Every one is a write.
 BULK_INGEST_MEMBERS = 100
+UPDATE_FIXTURE_DESCRIPTION = "load-harness one-row mutation fixture"
 
 
-def _op_audit_append(proc, tenant, i, request_id=None):
+def _op_audit_append(proc, tenant, i, request_id=None, capture=None):
     # One immutable row appended to a per-tenant log; no embedding.
     return _timed_call(
         proc, "stream.append",
         {"stream": f"f7-audit-t{tenant}", "record": {"tenant": tenant, "i": i, "event": "load-harness audit"},
          "embed": False},
-        request_id,
+        request_id, capture=capture,
     )
 
 
-def _op_read_receipt(proc, tenant, i, request_id=None, fixtures=None):
+def _op_read_receipt(proc, tenant, i, request_id=None, fixtures=None, capture=None):
     # Marks one unread inbound message of the tenant's actor, each message once.
     try:
         message_id = fixtures["receipts"].popleft()
     except (TypeError, KeyError, IndexError):
         return OpOutcome("comm.mark_read", False, 0, "read-receipt fixture pool exhausted")
     return _timed_call(proc, "comm.mark_read", {"ids": [message_id]}, request_id,
-                       accept=lambda result: isinstance(result, dict) and result.get("marked_count") == 1)
+                       accept=lambda result: isinstance(result, dict) and result.get("marked_count") == 1,
+                       capture=capture, refusal_details=_mark_read_refusal_details)
 
 
-def _op_one_row_mutation(proc, tenant, i, request_id=None, fixtures=None):
-    # Rewrites the description of the worker's own fixture entity, so the update re-embeds one row.
+def _mark_read_refusal_details(result):
+    members = result.get("results") if isinstance(result, dict) else None
+    if not isinstance(members, list) or len(members) != 1 or not isinstance(members[0], dict):
+        return None
+    details = members[0].get("mark_error_details")
+    if not isinstance(details, dict):
+        return None
+    if details.get("domain_disposition") == "unknown":
+        return {**details, "request_state": "side_effects_unknown"}
+    return details
+
+
+def _op_one_row_mutation(proc, tenant, i, request_id=None, fixtures=None, capture=None):
+    # The read-back arm assigns each update a one-shot fixture so a later update cannot hide its effect.
+    entity_id = fixtures["update_ids"].popleft() if capture is not None else fixtures["entity_id"]
     return _timed_call(
         proc, "update",
-        {"id": fixtures["entity_id"], "description": f"load-harness mutation i={i} {uuid.uuid4().hex[:8]}"},
-        request_id,
+        {"id": entity_id, "description": f"load-harness mutation i={i} {uuid.uuid4().hex[:8]}"},
+        request_id, capture=capture,
     )
 
 
-def _op_comm_send(proc, tenant, i, request_id=None):
+def _op_comm_send(proc, tenant, i, request_id=None, capture=None):
     return _timed_call(
         proc, "comm.send",
         {"to": f"tenant_{tenant}_peer", "content": f"load-harness message tenant={tenant} i={i}"},
-        request_id,
+        request_id, capture=capture,
     )
 
 
-def _op_bulk_ingest(proc, tenant, i, request_id=None):
+def _op_bulk_ingest(proc, tenant, i, request_id=None, capture=None):
     members = [{"op": "append", "stream": f"f7-ingest-t{tenant}", "record": {"i": i, "member": member}}
                for member in range(BULK_INGEST_MEMBERS)]
     return _timed_call(proc, "stream.batch", {"ops": members, "atomic": True}, request_id,
-                       accept=lambda result: isinstance(result, dict) and result.get("committed") is True)
+                       accept=lambda result: isinstance(result, dict) and result.get("committed") is True,
+                       capture=capture)
 
 
 # weighted read-heavy op menu (recall-dominant), steady write fraction
@@ -391,38 +440,88 @@ def plan_arrivals(menu, operations, pick=_pick_op):
 def _page_inbox_ids(proc):
     ids, offset = [], 0
     while True:
-        page = bpd._call_verb(proc, "comm.inbox", {"limit": 200, "offset": offset, "fields": ["id"]})
-        ids.extend(message["id"] for message in page.get("messages", []))
+        page = bpd._call_verb(proc, "comm.inbox", {"limit": 200, "offset": offset, "fields": ["full_id"]})
+        ids.extend(message["full_id"] for message in page.get("messages", []))
         if not page.get("has_more"):
             return ids
         offset = page["next_offset"]
 
 
-def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool):
+def _call_fixture_write(proc, verb, args, deadline):
+    """Retry only a typed pre-admission refusal before measurement starts."""
+    for attempt in range(1, FIXTURE_WRITE_ATTEMPTS + 1):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"fixture {verb} exceeded the setup deadline")
+        try:
+            return bpd._call_verb(proc, verb, args)
+        except mbc.VerbFailure as error:
+            wire = error.error
+            if not isinstance(wire, dict):
+                raise
+            delay_ms = wire.get("retry_after_ms")
+            if (wire.get("code") != "writer_queue_saturated" or wire.get("retryable") is not True
+                    or wire.get("request_state") == "side_effects_unknown"
+                    or wire.get("domain_disposition") == "unknown"
+                    or type(delay_ms) is not int or delay_ms <= 0):
+                raise
+            if attempt == FIXTURE_WRITE_ATTEMPTS:
+                raise RuntimeError(f"fixture {verb} exhausted {attempt} attempts after writer saturation") from error
+            if delay_ms >= 1000 * (deadline - time.monotonic()):
+                raise RuntimeError(f"fixture {verb} retry delay exceeds the remaining setup budget") from error
+            time.sleep(delay_ms / 1000)
+
+
+def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool=None, update_count=0,
+                      *, capture_acks=False, setup_deadline=None):
     """Create the rows the planned arrivals act on, before arrival zero.
 
     `planned` counts arrivals per op over the whole run. Any worker of a tenant may serve any of them, so the
     tenant's first worker fills the tenant's shared receipt pool with one unread message per planned receipt.
     """
+    if setup_deadline is None:
+        setup_deadline = time.monotonic() + DEFAULT_WORKER_TIMEOUT_S
     fixtures = {}
-    if planned.get("update"):
-        created = bpd._call_verb(proc, "create", {
+    actor = None
+    if idx == 0 and (capture_acks or planned.get("comm.mark_read")):
+        actor = bpd._call_verb(proc, "whoami", {})["actor_id"]
+        if not isinstance(actor, str) or not actor:
+            raise RuntimeError(f"read-back fixtures: tenant {tenant} has no resolved actor")
+        if capture_acks:
+            fixtures["readback_actor"] = actor
+    if update_pool is not None:
+        fixtures["update_ids"] = update_pool
+        if idx == 0:
+            for start in range(0, update_count, 100):
+                count = min(100, update_count - start)
+                batch = _call_fixture_write(proc, "create", {"items": [
+                    {"kind": "concept", "name": f"f7-readback-t{tenant}-{i}",
+                     "description": UPDATE_FIXTURE_DESCRIPTION}
+                    for i in range(start, start + count)
+                ]}, setup_deadline)
+                ids = [row["result"]["full_id"] for row in batch["results"] if row["ok"]]
+                if len(ids) != count or len(set(ids)) != count:
+                    raise RuntimeError(f"readback fixtures: expected {count} new update IDs for tenant {tenant}")
+                update_pool.extend(ids)
+    elif planned.get("update"):
+        created = _call_fixture_write(proc, "create", {
             "kind": "concept", "name": f"f7-fixture-t{tenant}-w{idx}-{uuid.uuid4().hex[:8]}",
-            "description": "load-harness one-row mutation fixture",
-        })
+            "description": UPDATE_FIXTURE_DESCRIPTION,
+        }, setup_deadline)
         fixtures["entity_id"] = created["id"]
     if planned.get("comm.mark_read"):
         fixtures["receipts"] = receipt_pool
         if idx == 0:
             wanted = planned["comm.mark_read"]
             for n in range(wanted):
-                bpd._call_verb(proc, "comm.send", {"to": f"tenant_{tenant}_actor", "content": f"receipt fixture {n}",
-                                                   "self_send": True})
+                _call_fixture_write(proc, "comm.send", {"to": actor, "content": f"receipt fixture {n}",
+                                                        "self_send": True}, setup_deadline)
             ids = _page_inbox_ids(proc)
-            if len(ids) != wanted:
+            if len(ids) != wanted or len(set(ids)) != wanted:
                 raise RuntimeError(f"read-receipt fixtures: sent {wanted} messages to tenant {tenant}, "
-                                   f"its inbox lists {len(ids)} unread")
+                                   f"its inbox lists {len(set(ids))} distinct unread")
             receipt_pool.extend(ids)
+            if capture_acks:
+                fixtures["readback_receipt_ids"] = frozenset(ids)
     return fixtures
 
 
@@ -498,6 +597,36 @@ class WorkerResult:
         self.crashed: str | None = None
         self.stderr_path: str | None = None
         self.fixtures: dict | None = None
+        self.capture_acks = False
+
+
+STARTUP_STDERR_TAIL_BYTES = 4096
+
+
+def _record_startup_exit(result, proc, error):
+    """Keep diagnostics only for a front-end observed to exit before worker readiness."""
+    if proc is None:
+        return False
+    code = proc.poll()
+    if code is None:
+        # A closed stdout pipe can be observable just before the child is reaped.
+        try:
+            code = proc.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            return False
+    try:
+        with open(result.stderr_path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - STARTUP_STDERR_TAIL_BYTES))
+            tail = stream.read(STARTUP_STDERR_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError as exc:
+        tail = f"[stderr unavailable: {exc}]"
+    result.crashed = (
+        f"{error!r}; worker exited before ready (exit={code}); "
+        f"stderr tail (last {STARTUP_STDERR_TAIL_BYTES} bytes):\n{tail}"
+    )
+    print(format_worker_error(result.tenant, result.idx, result.crashed), file=sys.stderr)
+    return True
 
 
 def _spawn_worker_proc(binary, tenant, base_env, log_level, stderr_path):
@@ -519,6 +648,7 @@ def _run_worker(binary, tenant, idx, base_env, log_level, tmpdir, ops_per_worker
     stderr_path = os.path.join(tmpdir, f"worker-t{tenant}-w{idx}.stderr.log")
     result.stderr_path = stderr_path
     proc = None
+    ready = False
     try:
         proc = _spawn_worker_proc(binary, tenant, base_env, log_level, stderr_path)
         proc_registry[(tenant, idx)] = proc  # so a future-timeout can kill a wedged read
@@ -527,11 +657,14 @@ def _run_worker(binary, tenant, idx, base_env, log_level, tmpdir, ops_per_worker
         if is_leader:
             result.attribution = _attribution_probe(proc, tenant)
 
+        ready = True
         for i in range(ops_per_worker):
             fn = _pick_op()
             result.outcomes.append(fn(proc, tenant, i))
     except Exception as exc:
         result.crashed = repr(exc)
+        if not ready:
+            _record_startup_exit(result, proc, exc)
     finally:
         if proc is not None:
             with contextlib.suppress(Exception):
@@ -594,6 +727,8 @@ def _execute_arrival(worker, fn, sequence, clock, request_id=None):
     # A worker holds fixtures for the whole mix; only the ops that declare the parameter are handed them.
     if result.fixtures is not None and _takes_fixtures(fn):
         kwargs["fixtures"] = result.fixtures
+    if result.capture_acks:
+        kwargs["capture"] = functools.partial(br.capture_ack, request_id, result.tenant)
     try:
         outcome = fn(proc, result.tenant, sequence, **kwargs)
     except Exception as exc:
@@ -607,7 +742,7 @@ def _utc_text(seconds):
 
 def _drive_open_loop(workers, pool, rate, operations, drain_timeout, *,
                      pick_op=_pick_op, clock=time.monotonic, sleep=time.sleep, request_id_prefix=None,
-                     menu=_OP_MENU, wall_clock=time.time, schedule=None):
+                     menu=_OP_MENU, wall_clock=time.time, schedule=None, tenant_routes=None):
     if (not math.isfinite(rate) or rate <= 0 or operations < 0
             or not math.isfinite(drain_timeout) or drain_timeout < 0):
         raise ValueError("arrival rate must be finite and positive; operation count and drain timeout nonnegative")
@@ -634,9 +769,12 @@ def _drive_open_loop(workers, pool, rate, operations, drain_timeout, *,
                 workers[slot][1].outcomes.append(outcome)
                 record.update(state="completed" if outcome.ok else "failed",
                               started_s=began - started, finished_s=ended - started,
-                              latency_us=outcome.latency_us, error=outcome.error)
+                              latency_us=outcome.latency_us, error=outcome.error,
+                              failure_class=outcome.failure_class, error_code=outcome.error_code,
+                              timeout_ms=outcome.timeout_ms)
             except Exception as exc:
-                record.update(state="failed", finished_s=clock() - started, error=repr(exc))
+                record.update(state="failed", finished_s=clock() - started, error=repr(exc),
+                              failure_class="other_failed")
             idle.append(slot)
             del pending[future]
 
@@ -652,18 +790,23 @@ def _drive_open_loop(workers, pool, rate, operations, drain_timeout, *,
                       offered_s=clock() - started, started_s=None, finished_s=None,
                       tenant=None, worker=None, latency_us=None, state="outstanding", error=None)
         records.append(record)
-        if not idle:
+        tenant = None if tenant_routes is None else tenant_routes.get(sequence)
+        idle_index = (0 if idle else None) if tenant is None else next(
+            (index for index, slot in enumerate(idle) if workers[slot][1].tenant == tenant), None
+        )
+        if idle_index is None:
             record.update(state="refused", finished_s=clock() - started,
                           error="client concurrency capacity exhausted")
             continue
-        slot = idle.pop(0)
+        slot = idle.pop(idle_index)
         record.update(tenant=workers[slot][1].tenant, worker=workers[slot][1].idx)
         try:
             future = pool.submit(_execute_arrival, workers[slot], fn, sequence, clock, request_id)
             pending[future] = (slot, record)
         except Exception as exc:
             idle.append(slot)
-            record.update(state="failed", finished_s=clock() - started, error=repr(exc))
+            record.update(state="failed", finished_s=clock() - started, error=repr(exc),
+                          failure_class="other_failed")
 
     sleep(max(0.0, started + offered_duration - clock()))
     drain_deadline = clock() + drain_timeout
@@ -683,10 +826,18 @@ def _drive_open_loop(workers, pool, rate, operations, drain_timeout, *,
     for fn, weight in menu:
         op = _OP_NAMES[fn]
         rows = [row for row in records if row["op"] == op]
+        saturations = [row for row in rows if row.get("error_code") == "writer_queue_saturated"
+                       and row.get("failure_class") == "store_refused"]
         by_class[op] = {
             "submitted": len(rows),
             **{state: sum(row["state"] == state for row in rows)
                for state in ("completed", "failed", "refused", "outstanding")},
+            **{kind: sum(row.get("failure_class") == kind for row in rows)
+               for kind in ("store_refused", "outcome_unknown", "other_failed")},
+            "queue_saturated": len(saturations),
+            "saturation_reply_roundtrip_micros": max(
+                (row["latency_us"] for row in saturations), default=None
+            ),
             "configured_offered_rate_per_s": rate * weight / weights_sum,
             "offered_rate_per_s": len(rows) / offered_duration if offered_duration else 0.0,
             "achieved_rate_per_s": sum(row["state"] == "completed" for row in rows) / observed_duration
@@ -724,8 +875,10 @@ def _drive_open_loop(workers, pool, rate, operations, drain_timeout, *,
 
 
 def _prepare_open_worker(binary, tenant, idx, base_env, log_level, tmpdir, proc_registry, stop,
-                         planned=None, receipt_pool=None):
+                         planned=None, receipt_pool=None, update_pool=None, update_count=0, capture_acks=False,
+                         setup_deadline=None):
     result = WorkerResult(tenant, idx)
+    result.capture_acks = capture_acks
     result.stderr_path = os.path.join(tmpdir, f"worker-t{tenant}-w{idx}.stderr.log")
     proc = _spawn_worker_proc(binary, tenant, base_env, log_level, result.stderr_path)
     proc_registry[(tenant, idx)] = proc
@@ -735,34 +888,135 @@ def _prepare_open_worker(binary, tenant, idx, base_env, log_level, tmpdir, proc_
         bpd._handshake(proc)
         if idx == 0:
             result.attribution = _attribution_probe(proc, tenant)
-        if planned and (planned.get("update") or planned.get("comm.mark_read")):
-            result.fixtures = _prepare_fixtures(proc, tenant, idx, planned, receipt_pool)
-    except BaseException:
+        if capture_acks or (planned and (planned.get("update") or planned.get("comm.mark_read"))):
+            result.fixtures = _prepare_fixtures(
+                proc, tenant, idx, planned or {}, receipt_pool, update_pool, update_count,
+                capture_acks=capture_acks, setup_deadline=setup_deadline,
+            )
+    except BaseException as exc:
+        startup_exit = isinstance(exc, Exception) and _record_startup_exit(result, proc, exc)
         with contextlib.suppress(Exception):
             proc.kill()
             proc.wait(timeout=5)
+        if startup_exit:
+            raise RuntimeError(format_worker_error(tenant, idx, result.crashed)) from exc
         raise
     return proc, result
 
 
+def _verify_open_loop_acks(workers, pool, arrival, timeout, control):
+    acks = [outcome.ack for _, worker in workers for outcome in worker.outcomes if outcome.ack is not None]
+    captured_ids = {ack["request_id"] for ack in acks}
+    for row in arrival["records"]:
+        if row["state"] == "completed" and row["request_id"] not in captured_ids:
+            acks.append({"request_id": row["request_id"], "tenant": row["tenant"], "op": row["op"],
+                         "effects": [], "capture_error": "successful arrival has no captured receipt"})
+    acks.sort(key=lambda ack: ack["request_id"])
+    leaders = {worker.tenant: (proc, worker.fixtures or {}) for proc, worker in workers if worker.idx == 0}
+    fixture_context = {
+        "actor_by_tenant": {tenant: fixtures.get("readback_actor") for tenant, (_, fixtures) in leaders.items()},
+        "receipt_ids_by_tenant": {
+            tenant: fixtures.get("readback_receipt_ids") for tenant, (_, fixtures) in leaders.items()
+        },
+    }
+    target = next((ack for ack in acks if ack["op"] == "update" and not ack["capture_error"]), None) if control else None
+    deadline = time.monotonic() + timeout
+
+    def read(tenant, verb, args):
+        try:
+            return bpd._call_verb(leaders[tenant][0], verb, args, presentation="verbose")
+        except mbc.VerbFailure as error:
+            if isinstance(error.error, dict) and error.error.get("kind") == "not_found":
+                raise br.ReadbackNotFound() from error
+            raise
+
+    def verify():
+        if target is not None:
+            before = br.verify_acknowledgements([target], read, deadline=deadline, **fixture_context)
+            if before["found"] != 1:
+                raise RuntimeError("negative-control update was not present before reversal")
+            bpd._call_verb(leaders[target["tenant"]][0], "update", {
+                "id": target["effects"][0]["id"], "description": UPDATE_FIXTURE_DESCRIPTION,
+            }, presentation="verbose")
+        return br.verify_acknowledgements(acks, read, deadline=deadline, **fixture_context)
+
+    def incomplete(reason):
+        unverified = [{**ack, "capture_error": reason} for ack in acks]
+        report = br.verify_acknowledgements(unverified, read)
+        report.update(status="incomplete", detail=reason)
+        return report
+
+    if arrival["counts"]["outstanding"]:
+        report = incomplete("arrivals did not drain")
+    elif control and target is None:
+        report = incomplete("no acknowledged update is available for the negative control")
+    else:
+        try:
+            report = pool.submit(verify).result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeoutError:
+            report = incomplete("read-back exceeded the worker timeout")
+        except Exception as error:
+            report = incomplete(f"read-back or control failed ({type(error).__name__})")
+
+    for op in arrival["classes"]:
+        report["classes"].setdefault(op, dict(acknowledged=0, found=0, missing=0, unverified=0))
+    control_id = target["request_id"] if target is not None else None
+    report["control_request_id"] = control_id
+    expected_missing = [] if control_id is None else [control_id]
+    report["passed"] = (
+        bool(acks) and report["status"] != "incomplete" and report["missing_request_ids"] == expected_missing
+    )
+    if control_id is not None and report["passed"]:
+        report["passed"] = report["missing_requests"][0]["effects"] == [
+            {"id": target["effects"][0]["id"], "reason": "record description differs"},
+        ]
+    arrival["readback"] = report
+
+
 def _run_open_workers(binary, jobs, base_env, log_level, tmpdir, proc_registry,
-                      operations, rate, worker_timeout, *, daemon_pid, menu=_OP_MENU, schedule=None):
+                      operations, rate, worker_timeout, *, daemon_pid, menu=_OP_MENU, schedule=None,
+                      readback=False, readback_control=False, request_id_prefix=None):
     plan = plan_arrivals(menu, operations)
     planned = Counter(_OP_NAMES[fn] for fn in plan)
     receipt_pools = {tenant: deque() for tenant, _ in jobs}
+    tenant_routes = {}
+    if readback:
+        tenants = list(receipt_pools)
+        update_sequences = (sequence for sequence, fn in enumerate(plan) if fn is _op_one_row_mutation)
+        tenant_routes = {sequence: tenants[index % len(tenants)] for index, sequence in enumerate(update_sequences)}
+    update_counts = Counter(tenant_routes.values())
+    update_pools = {tenant: deque() for tenant in receipt_pools} if readback else {}
     pool = ThreadPoolExecutor(max_workers=len(jobs))
     stop = threading.Event()
-    workers = []
+    prepared = {}
     try:
-        futures = [pool.submit(_prepare_open_worker, binary, tenant, idx, base_env,
-                               log_level, tmpdir, proc_registry, stop, planned, receipt_pools[tenant])
-                   for tenant, idx in jobs]
-        setup_deadline = time.monotonic() + worker_timeout
-        for future in futures:
-            workers.append(future.result(timeout=max(0.0, setup_deadline - time.monotonic())))
+        # Setup is not the measured workload: retain every connection for arrival
+        # zero, but admit only one bounded wave of handshakes/fixture writers at a
+        # time. Start tenant leaders together because they seed the shared fixtures.
+        # Tenant-major setup would spend most waves waiting for just one leader.
+        setup_jobs = sorted(jobs, key=lambda job: job[1])
+        setup_waves = math.ceil(len(jobs) / FIXTURE_SETUP_CONCURRENCY)
+        setup_deadline = time.monotonic() + worker_timeout * setup_waves
+        for start in range(0, len(setup_jobs), FIXTURE_SETUP_CONCURRENCY):
+            wave_deadline = min(setup_deadline, time.monotonic() + worker_timeout)
+            wave = setup_jobs[start:start + FIXTURE_SETUP_CONCURRENCY]
+            futures = {
+                (tenant, idx): pool.submit(
+                    _prepare_open_worker, binary, tenant, idx, base_env,
+                    log_level, tmpdir, proc_registry, stop, planned, receipt_pools[tenant],
+                    update_pools.get(tenant), update_counts[tenant], readback, wave_deadline,
+                )
+                for tenant, idx in wave
+            }
+            for job, future in futures.items():
+                prepared[job] = future.result(timeout=max(0.0, wave_deadline - time.monotonic()))
+        # Arrival routing still receives the original tenant-major worker list.
+        workers = [prepared[job] for job in jobs]
         arrival = _drive_open_loop(workers, pool, rate, operations, worker_timeout,
-                                   request_id_prefix=new_request_id_prefix(),
-                                   pick_op=iter(plan).__next__, menu=menu, schedule=schedule)
+                                   request_id_prefix=(new_request_id_prefix() if request_id_prefix is None
+                                                      else request_id_prefix),
+                                   pick_op=iter(plan).__next__, menu=menu, schedule=schedule,
+                                   **({"tenant_routes": tenant_routes} if readback else {}))
         if arrival["counts"]["outstanding"]:
             # Check both processes before teardown closes the worker pipes.
             current_daemon_pid, _ = _read_pid_file(base_env["KHIVE_PID"])
@@ -781,6 +1035,8 @@ def _run_open_workers(binary, jobs, base_env, log_level, tmpdir, proc_registry,
                     result.crashed = f"scratch daemon (pid {daemon_pid}) could not be verified alive at the drain timeout"
                 else:
                     result.crashed = DRAIN_TIMEOUT_CRASH
+        if readback:
+            _verify_open_loop_acks(workers, pool, arrival, worker_timeout, readback_control)
         return [result for _, result in workers], arrival
     finally:
         stop.set()
@@ -849,7 +1105,7 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=100)
     ap.add_argument("--tenants", type=int, default=20)
     ap.add_argument("--ops-per-worker", type=int, default=20)
-    ap.add_argument("--worker-timeout", type=float, default=120.0)
+    ap.add_argument("--worker-timeout", type=float, default=DEFAULT_WORKER_TIMEOUT_S)
     ap.add_argument("--arrival-rate", type=float, default=None,
                     help="open-loop total operations/second; refuses arrivals when all worker connections are busy")
     ap.add_argument("--mix", choices=sorted(MIXES), default="read-heavy",
@@ -863,6 +1119,17 @@ def main() -> int:
     ap.add_argument("--writer-attempt-log", action="store_true",
                     help="set KHIVE_WRITER_ATTEMPT_LOG=1 on the daemon: one writer_attempt row per writer attempt; needs "
                          "--sink-dir. Without it the variable is removed from the spawned environment")
+    ap.add_argument("--writer-capture-arrivals", action="store_true",
+                    help="scope attempt/saturation telemetry to this open-loop arrival cohort, excluding setup "
+                         "and read-back; needs --writer-attempt-log and 1..1048576 planned arrivals")
+    ap.add_argument("--write-routing", choices=["strict"],
+                    help="require every logical write to use the scratch daemon's writer queue")
+    ap.add_argument("--write-queue-capacity", type=int)
+    ap.add_argument("--write-admission-deadline-ms", type=int)
+    ap.add_argument("--verify-acks", action="store_true",
+                    help="read back each acknowledged F7 write on the same scratch tenant after drain")
+    ap.add_argument("--readback-negative-control", action="store_true",
+                    help="revert one acknowledged update fixture before read-back and require its exact missing ID")
     ap.add_argument("--log-level", default="warn")
     ap.add_argument(
         "--packs",
@@ -889,8 +1156,27 @@ def main() -> int:
         ap.error("--burst-size needs --arrival-rate and a positive --burst-every")
     if args.writer_attempt_log and not args.sink_dir:
         ap.error("--writer-attempt-log needs --sink-dir, so the attempt rows land where the report reads them")
+    if args.writer_capture_arrivals and (
+        not args.writer_attempt_log or args.arrival_rate is None
+        or not 0 < args.workers * args.ops_per_worker <= (1 << REQUEST_ID_SEQUENCE_BITS)
+    ):
+        ap.error("--writer-capture-arrivals needs --writer-attempt-log, open-loop mode "
+                 "and 1..1048576 planned arrivals")
+    admission = (args.write_routing, args.write_queue_capacity, args.write_admission_deadline_ms)
+    if any(value is not None for value in admission) and (
+        None in admission or args.arrival_rate is None or args.write_queue_capacity <= 0
+        or not 100 <= args.write_admission_deadline_ms <= 10_000
+    ):
+        ap.error("explicit writer admission needs open-loop strict routing, positive queue capacity "
+                 "and a deadline from 100 to 10000 ms")
     if args.mix != "read-heavy" and args.arrival_rate is None:
         ap.error(f"--mix {args.mix} needs --arrival-rate: its fixtures are sized to the open-loop arrival plan")
+    if args.verify_acks and (args.arrival_rate is None or args.mix == "read-heavy"):
+        ap.error("--verify-acks needs an open-loop F7 mix")
+    if args.readback_negative_control and (
+        not args.verify_acks or not any(fn is _op_one_row_mutation for fn, _ in MIXES[args.mix])
+    ):
+        ap.error("--readback-negative-control needs --verify-acks and a mix with updates")
 
     if args.workers % args.tenants != 0:
         print(
@@ -899,6 +1185,13 @@ def main() -> int:
         )
         return 2
     workers_per_tenant = args.workers // args.tenants
+
+    # Choose before the first process starts, without consuming the operation menu's RNG.
+    capture_prefix = new_request_id_prefix(random.SystemRandom()) if args.writer_capture_arrivals else None
+    capture_range = None if capture_prefix is None else {
+        "request_id_min": capture_prefix << REQUEST_ID_SEQUENCE_BITS,
+        "request_id_max_exclusive": (capture_prefix << REQUEST_ID_SEQUENCE_BITS) + args.workers * args.ops_per_worker,
+    }
 
     binary = _resolve_binary(args.mode)
     print(f"Using {args.mode}-embedder binary: {binary}", flush=True)
@@ -938,14 +1231,23 @@ def main() -> int:
     base_env["KHIVE_DAEMON_STRICT"] = "1"
     base_env["KHIVE_WRITE_QUEUE"] = "1"
     base_env["KHIVE_CONFIG"] = scratch_config_path
+    if args.write_routing is not None:
+        base_env["KHIVE_WRITE_ROUTING"] = args.write_routing
+        base_env["KHIVE_WRITE_QUEUE_CAPACITY"] = str(args.write_queue_capacity)
+        base_env["KHIVE_WRITE_ADMISSION_DEADLINE_MS"] = str(args.write_admission_deadline_ms)
     base_env.pop("KHIVE_NO_DAEMON", None)
     base_env.pop(ATTEMPT_LOG_ENV, None)
+    base_env.pop(CAPTURE_MIN_ENV, None)
+    base_env.pop(CAPTURE_MAX_ENV, None)
     if args.sink_dir:
         pathlib.Path(args.sink_dir).mkdir(parents=True, exist_ok=True)
         base_env[SINK_DIR_ENV] = str(pathlib.Path(args.sink_dir).resolve())
         base_env[SINK_HEARTBEAT_ENV] = str(SINK_HEARTBEAT_MS)
     if args.writer_attempt_log:
         base_env[ATTEMPT_LOG_ENV] = "1"
+    if capture_range is not None:
+        base_env[CAPTURE_MIN_ENV] = str(capture_range["request_id_min"])
+        base_env[CAPTURE_MAX_ENV] = str(capture_range["request_id_max_exclusive"])
 
     report: dict = {
         "meta": {
@@ -967,6 +1269,8 @@ def main() -> int:
             "mode": "open-loop", "status": "setup_incomplete", "warmup_boundary": None,
             "counts": {"submitted": 0, "completed": 0, "failed": 0, "refused": 0, "outstanding": 0},
         }
+        if capture_range is not None:
+            report["arrival"]["writer_capture"] = capture_range
 
     bootstrap_proc = None
     worker_procs: dict = {}
@@ -1033,10 +1337,29 @@ def main() -> int:
                 menu=MIXES[args.mix],
                 schedule=arrival_schedule(args.workers * args.ops_per_worker, args.arrival_rate,
                                           args.burst_size, args.burst_every) if args.burst_size else None,
+                **({"readback": True, "readback_control": args.readback_negative_control} if args.verify_acks else {}),
+                **({"request_id_prefix": capture_prefix} if capture_prefix is not None else {}),
             )
+            if capture_range is not None:
+                report["arrival"]["writer_capture"] = capture_range
             if args.burst_size:
                 report["arrival"]["burst"] = {"size": args.burst_size, "every_s": args.burst_every}
             report["arrival"]["mix"] = args.mix
+            if args.write_routing is not None:
+                refusals = [row for row in report["arrival"]["records"]
+                            if row.get("error_code") == "writer_queue_saturated"
+                            and row.get("failure_class") == "store_refused"]
+                report["arrival"]["writer_admission"] = {
+                    "routing": args.write_routing,
+                    "queue_capacity": args.write_queue_capacity,
+                    "deadline_ms": args.write_admission_deadline_ms,
+                    "saturation_deadline_echo_mismatches": [
+                        row["request_id"] for row in refusals
+                        if row["timeout_ms"] != args.write_admission_deadline_ms
+                    ],
+                }
+                for counts in report["arrival"]["classes"].values():
+                    counts["late_admission"] = None
             report["arrival"]["writer_attempt_log"] = args.writer_attempt_log
             report["arrival"]["sink_dir"] = base_env.get(SINK_DIR_ENV)
             if args.sink_dir:
@@ -1204,7 +1527,8 @@ def main() -> int:
 
         report["smoke_result"] = "PASS" if not crashed else "FAIL"
         report["meta"]["finished_at"] = bpd._iso_now()
-        return 0 if report["smoke_result"] == "PASS" else 1
+        readback_passed = not args.verify_acks or report["arrival"]["readback"]["passed"]
+        return 0 if report["smoke_result"] == "PASS" and readback_passed else 1
 
     except SystemExit:
         raise

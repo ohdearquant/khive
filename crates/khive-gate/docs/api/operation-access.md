@@ -192,6 +192,61 @@ proposals and inbox notes; neither writes.
 Revision `domain-effects-v47` classifies `git.issue_open` as `Write`: it creates
 an issue on the configured remote and records the durable outcome.
 
+Revision `domain-effects-v48` classifies `git.is_ancestor` as `Read`. It compares
+two resolved commits without changing a repository or writing an operation receipt.
+Like `git.log`, it still requires the existing `tool.check` policy decision write,
+so its dispatch audit is not eligible for admission degradation.
+
+Revision `domain-effects-v49` classifies `memory.supersede_census` as `Read`. It
+pages stored supersede links in the caller's readable namespaces and changes no
+record; its continuation is sealed in the response, not stored. It is not on the
+admission degrade-safe list, so its dispatch audit is not eligible for admission
+degradation.
+
+Revision `domain-effects-v50` classifies `git.issue_comment` and `git.issue_close`
+as `Write`: each changes an issue on the configured remote and records the durable
+outcome.
+
+Revision `domain-effects-v51` classifies `git.pr_update_branch` as `Write`: it
+asks the configured remote to merge a pull request's base into its head branch
+and records the durable outcome.
+
+Revision `domain-effects-v52` classifies `git.check_runs` as `Read`: it reads the
+check runs at one commit, or at a branch's head, from the platform with the
+caller's credential and writes no receipt and no blob, so it is admitted as a read
+like `git.pr_state`. Like the other gated git reads it dispatches `tool.check`, so
+its policy decision row is retained under admission pressure.
+
+Revision `domain-effects-v53` classifies `operation.trace` and `operation.traces`
+as `Read`: they read operations, their records and the forms pack's lines and
+write nothing.
+
+Revision `domain-effects-v54` classifies `operation.list` and `operation.get` as
+`Read`: they read operations, their goal and observation records, the newest
+word list and, for `list` with a trace key, what `operation.trace` reads, and
+write nothing.
+
+Revision `domain-effects-v55` classifies `operation.propose` as `Write`: it reads
+the operations of one trace group and the forms pack's lines, then submits a kg
+proposal of an operation type and appends one row to the operation pack's
+proposal index, both in the namespace the call writes.
+
+Revision `domain-effects-v56` classifies `operation.contract` as `Read` and
+`operation.approve` as `Write`. `contract` reads a published operation type, or
+the candidate of a proposal in kg's event log, and the approval rows of one
+namespace, and writes nothing. `approve` appends one approval row in the
+namespace the call writes; the approval that completes a version 1 proposal
+also publishes the candidate, writes its working type graph and sends the kg
+review that approves the proposal.
+
+Revision `domain-effects-v57` classifies `operation.conform` as `Read`: it reads
+one operation's records and a version of a type, the one the operation pins, a
+published version or the candidate of a proposal in kg's event log, and writes
+nothing.
+
+Revision `domain-effects-v58` classifies `forms.fields` as `Read`: it reads
+matching fields and their form bindings and writes nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -290,6 +345,7 @@ an issue on the configured remote and records the durable outcome.
 | `forms.add_item`                  | Write  | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                               |
 | `forms.check`                     | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                               |
 | `forms.export`                    | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                               |
+| `forms.fields`                    | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                               |
 | `forms.lint`                      | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                               |
 | `forms.load`                      | Write  | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                               |
 | `forms.neighbourhood`             | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                               |
@@ -303,6 +359,7 @@ an issue on the configured remote and records the durable outcome.
 | `git.branch`                      | Write  | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
 | `git.branch_delete`               | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.check_log`                   | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.check_runs`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.checkout`                    | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.commit`                      | Write  | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
 | `git.diff`                        | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
@@ -310,7 +367,10 @@ an issue on the configured remote and records the durable outcome.
 | `git.fetch`                       | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.gates`                       | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.ingest_cursor`               | Read   | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
+| `git.is_ancestor`                 | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.issue`                       | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.issue_close`                 | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.issue_comment`               | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_list`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_open`                  | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.init`                        | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
@@ -324,6 +384,7 @@ an issue on the configured remote and records the durable outcome.
 | `git.pr_ready`                    | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.pr_review`                   | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.pr_state`                    | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.pr_update_branch`            | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.push`                        | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.receipts`                    | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.reconcile`                   | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
@@ -373,6 +434,7 @@ an issue on the configured remote and records the durable outcome.
 | `memory.recall_rerank`            | Read   | Subhandler | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.recall_score`             | Read   | Subhandler | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.remember`                 | Write  | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
+| `memory.supersede_census`         | Read   | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.vacuum`                   | Write  | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `merge`                           | Write  | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |
 | `moodboard.ingest`                | Write  | Verb       | [khive-pack-moodboard/src/vocab.rs](../../../khive-pack-moodboard/src/vocab.rs)                     |
@@ -383,16 +445,24 @@ an issue on the configured remote and records the durable outcome.
 | `moodboard.serve`                 | Write  | Verb       | [khive-pack-moodboard/src/vocab.rs](../../../khive-pack-moodboard/src/vocab.rs)                     |
 | `moodboard.train_preference`      | Write  | Verb       | [khive-pack-moodboard/src/vocab.rs](../../../khive-pack-moodboard/src/vocab.rs)                     |
 | `neighbors`                       | Read   | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |
+| `operation.approve`               | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.bind`                  | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.check`                 | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.conform`               | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.contract`              | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.decide`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.define`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.export_records`        | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.frontier`              | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.get`                   | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.import_records`        | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.list`                  | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.open`                  | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.propose`               | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.record`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.resolve`               | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.trace`                 | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.traces`                | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `projects.describe`               | Read   | Verb       | [khive-pack-projects/src/pack.rs](../../../khive-pack-projects/src/pack.rs)                         |
 | `projects.list`                   | Read   | Verb       | [khive-pack-projects/src/pack.rs](../../../khive-pack-projects/src/pack.rs)                         |
 | `propose`                         | Write  | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |

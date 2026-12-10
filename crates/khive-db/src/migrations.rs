@@ -440,6 +440,9 @@ pub const ENTITY_ALIASES_DDL: &str = V68_UP;
 
 const V69_UP: &str = include_str!("../sql/069-entity-key-kind-guard.sql");
 const V70_UP: &str = include_str!("../sql/070-brain-serve-ledger-observation.sql");
+const V71_UP: &str = include_str!("../sql/071-pending-entity-index-order.sql");
+const V72_UP: &str = include_str!("../sql/072-memory-supersede-census-indexes.sql");
+const V73_UP: &str = include_str!("../sql/073-comm-ack-recipient-due-index.sql");
 
 /// DDL for the trigger on `entities` that refuses a kind change of a live
 /// entity holding keys, and a restore under a kind other than the one its keys
@@ -968,6 +971,21 @@ pub const MIGRATIONS: &[VersionedMigration] = &[
         version: 70,
         name: "brain_serve_ledger_observation",
         up: V70_UP,
+    },
+    VersionedMigration {
+        version: 71,
+        name: "pending_entity_index_order",
+        up: V71_UP,
+    },
+    VersionedMigration {
+        version: 72,
+        name: "memory_supersede_census_indexes",
+        up: V72_UP,
+    },
+    VersionedMigration {
+        version: 73,
+        name: "comm_ack_recipient_due_index",
+        up: V73_UP,
     },
 ];
 

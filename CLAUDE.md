@@ -62,11 +62,9 @@ behavior isn't written there, it is an unspecified design decision → escalate,
 └──────────────────────────────────────────────────────────────┘
                             ↕ VerbRegistry dispatch
 ┌──────────────────────────────────────────────────────────────┐
-│  14 default packs (`RuntimeConfig::built_in_packs()`):        │
-│  kg, gtd, memory, brain, comm, schedule, knowledge, session, │
-│  tool, exec, git, code, workspace, blob — together exposing   │
-│  184 public verbs (see the verb-catalog paragraph below       │
-│  for the per-pack breakdown)                                   │
+│  Linked packs (`RuntimeConfig::built_in_packs()`):            │
+│  kg in a default build; optional features add further packs.   │
+│  Telemetry requires explicit selection and configuration.     │
 │  khive-vcs         — KG versioning: snapshots/branches (ADR-010)    │
 │  khive-merge       — KG merge algorithm (ADR-010, forward-deployed,  │
 │                       excluded from workspace members)               │
@@ -125,7 +123,7 @@ not shipped.
 | `crates/khive-pack-exec`                | Exec pack: `exec.tree`/`tree_get`/`tree_put`/`tree_diff`, `exec.run` of one registered tool in a seatbelt sandbox over a materialized tree, `exec.receipt`/`runs`/`events`/`identity` ([ADR-181](docs/adr/ADR-181-exec-verb-sandboxed-run.md))                                                                                                                                    |
 | `crates/khive-pack-blob`                | Blob pack: `blob.put`/`blob.get`/`blob.stat` over the `BlobStore` CAS trait ([ADR-111](docs/adr/ADR-111-blob-store.md))                                                                                                                                                                                                                                                           |
 | `crates/khive-pack-moodboard`           | Opt-in experimental visual-asset ingest, exact descriptor-space retrieval, and actor-scoped calibrated pairwise preference learning using BlobStore, Lattice embeddings, named Khive vectors, and a FANN serving head ([ADR-148](docs/adr/ADR-148-moodboard-visual-retrieval-pack.md), [ADR-149](docs/adr/ADR-149-moodboard-preference-learning.md)); not in the default pack set |
-| `crates/khive-pack-agent`               | Agent pack: spawn/resume/suspend/observe/kill wire surface; not self-registered — an embedder constructs it and registers it manually via `VerbRegistryBuilder::register`, and it is outside the default pack set ([ADR-142](docs/adr/ADR-142-agentic-process-runtime.md))                                                                                                        |
+| `crates/khive-pack-agent`               | Agent pack: spawn/resume/suspend/observe/kill wire surface; registered when linked ([ADR-142](docs/adr/ADR-142-agentic-process-runtime.md))                                                                                                                                                                                                                                       |
 | `crates/khive-pack-template`            | Reference scaffold for dynamically registered packs; developer-only, not in the default pack set                                                                                                                                                                                                                                                                                  |
 | `crates/khive-pack-formal`              | Formal-methods pack: typed edge endpoint rules for six formal-math concept subtypes (theorem, definition, structure, instance, axiom, goal); pure ontology, no verbs ([ADR-069](docs/adr/ADR-069-subject-model.md)); not in the default pack set                                                                                                                                  |
 | `crates/khive-subject`                  | Subject model library ([ADR-069](docs/adr/ADR-069-subject-model.md)): `OntologySpec` contract, Lean JSONL scanner and formal-math extractor producing typed graph operation plans; starts no server and writes no database                                                                                                                                                        |
@@ -133,7 +131,7 @@ not shipped.
 | `crates/khive-pack-telemetry`           | Telemetry pack: configured telemetry routing and bounded rollups over existing streams ([ADR-184](docs/adr/ADR-184-telemetry-pack.md)); linked only with the `pack-telemetry` feature, which is off by default; not in the default pack set                                                                                                                                       |
 | `crates/khive-pack-charter`             | Charter pack: charters compiled from a declarative language over a phrase registry, recorded runs advanced by observations, twelve `charter.*` verbs ([ADR-193](docs/adr/ADR-193-charter-runs.md), [ADR-208](docs/adr/ADR-208-charter-workflows.md)); not in the default pack set                                                                                                 |
 | `crates/khive-pack-forms`               | Forms pack: a typed graph of printed forms (issuers, forms, sections, items, fields, choice values, printed rules), one field per meaning across forms and wordings, ten `forms.*` verbs ([#6858](https://github.com/ohdearquant/khive/issues/6858)); not in the default pack set                                                                                                 |
-| `crates/khive-pack-operation`           | Operation pack: operation types published once as data (slots, steps, and the rules that ask or skip a step), operations that grow only by appended bindings, facts and acts, and a frontier read of the acts owed, the acts blocked and the slots still unbound; five `operation.*` verbs (ADR-222); not in the default pack set                                                 |
+| `crates/khive-pack-operation`           | Operation pack: operation types published once as data (slots, steps, and the rules that ask or skip a step), operations that grow only by appended bindings, facts and acts, and a frontier read of the acts owed, the acts blocked and the slots still unbound; eighteen `operation.*` verbs (ADR-222); not in the default pack set                                             |
 | `crates/khive-pack-projects`            | Projects pack: the project stores a server serves, one per registered repository, read through the graph verbs with a `project` selector; `projects.list` and `projects.describe` gated on each project's maintainers ([ADR-226](docs/adr/ADR-226-project-stores-and-the-projects-pack.md)); not in the default pack set                                                          |
 | `crates/khive-brain-core`               | Brain primitives: Beta posteriors, section types, profile state, weight derivation (used by `khive-pack-brain`)                                                                                                                                                                                                                                                                   |
 | `crates/khive-changeset`                | KG change-set op-list model and NDJSON-delta codec                                                                                                                                                                                                                                                                                                                                |
@@ -219,9 +217,9 @@ request(ops="[v1(...), v2(...), v3(...)]")
 request(ops="[{\"tool\":\"v1\",\"args\":{...}}, ...]")
 ```
 
-Verbs come from whichever packs are loaded via `KHIVE_PACKS` (env) or `--pack` (CLI). Default
-loads all 14 production packs: kg, gtd, memory, brain, comm, schedule, knowledge, session, tool, exec, git,
-code, workspace, blob (the aggregate is registry-discovered with `verbs()`; the `code` pack contributes `code.list`, `code.search`,
+Verbs come from whichever packs are loaded via `KHIVE_PACKS` (env) or `--pack` (CLI). By default,
+linked packs load except telemetry. A default build links kg; `operations` adds forms and operation,
+and `full` links all packs. The aggregate is registry-discovered with `verbs()`; the `code` pack contributes `code.list`, `code.search`,
 and `code.deps` for registered-map reads (ADR-139), plus `code.ingest`
 (ADR-085 Amendment 2, PR #1039 — L1 manifest + L1.5 import-scan source ingest into a
 dedicated map database); its `finding` note kind and `findings.json` batch ingest are
@@ -230,8 +228,8 @@ still reached only through the `kkernel code-ingest` admin CLI path (ADR-085 Ame
 commit/issue/pull_request note kinds, a batch ingester, the git.digest and git.ingest_cursor verbs
 (ADR-088 Amendment 1), four write verbs — git.commit / git.branch / git.update_ref / git.push — that
 shell to system git with hardened, allowlisted argv construction and unconditional force-push denial
-(ADR-108), and twenty-three dev-loop verbs — git.init / git.status / git.log / git.diff / git.checkout /
-git.fetch / git.merge / git.pr_open / git.pr_review / git.pr_merge / git.pr_state / git.pr_list / git.issue / git.issue_list / git.issue_open / git.pr_edit / git.pr_close / git.pr_ready / git.check_log / git.branch_delete / git.gates / git.receipts / git.reconcile (ADR-182);
+(ADR-108), and twenty-eight dev-loop verbs — git.init / git.status / git.log / git.is_ancestor / git.diff / git.checkout /
+git.fetch / git.merge / git.pr_open / git.pr_review / git.pr_merge / git.pr_state / git.pr_list / git.issue / git.issue_list / git.issue_open / git.issue_comment / git.issue_close / git.pr_edit / git.pr_close / git.pr_ready / git.pr_update_branch / git.check_log / git.check_runs / git.branch_delete / git.gates / git.receipts / git.reconcile (ADR-182);
 comm.probe (#644) added 2026-07-07; brain.event_counts (ADR-103 Stage 1, #724
 Ask A) added 2026-07-08; resolve (kg) added 2026-07-09; workspace (#873) contributes zero verbs,
 adding only the `workspace` entity kind and `contains` endpoint rules to git/gtd/session notes;
@@ -286,7 +284,7 @@ Mixing a granular `kind` with a contradicting `entity_kind`/`note_kind` sub-filt
 
 ### GTD pack verbs (9 — ADR-019)
 
-In the default pack set; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
+When linked, the pack loads by default; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
 must name `gtd`. Adds the `task` note kind.
 
 | Verb             | Args                                                                                        | What it does                                                           |
@@ -301,19 +299,20 @@ must name `gtd`. Adds the `task` note kind.
 | `gtd.repair`     | `items`, `apply?`                                                                           | Preview or explicitly apply observed-value task repairs with audit     |
 | `gtd.revisit`    | `id`, `revisit_at`, `expected_status`                                                       | Set or clear the date while the task stays parked                      |
 
-### Memory pack verbs (6 — ADR-021)
+### Memory pack verbs (7 — ADR-021)
 
-In the default pack set; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
+When linked, the pack loads by default; a non-empty `KHIVE_PACKS` or `--pack` list replaces that set, so it
 must name `memory`. Adds the `memory` note kind.
 
-| Verb                 | Args                                                                                   | What it does                                                                                                                    |
-| -------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `memory.remember`    | `content`, `salience?`, `decay_factor?`, `memory_type?`, `source_id?`                  | Create a memory note with salience + decay; optionally annotates a source                                                       |
-| `memory.recall`      | `query`, `limit?`, `min_score?`, `min_salience?`, `memory_type?`, `tags?`, `tag_mode?` | Hybrid FTS + vector recall with RRF fusion, decay-weighted ranking                                                              |
-| `memory.feedback`    | `id`, `signal`                                                                         | Emit explicit feedback on a recalled entity; updates recall posteriors                                                          |
-| `memory.prune`       | `min_salience?`, `before?`, `namespace?`, `dry_run?`                                   | Soft-delete memories below a salience floor and/or past `expires_at` (curation-layer, ADR-014)                                  |
-| `memory.vacuum`      | —                                                                                      | Run SQLite `VACUUM` to reclaim space freed by soft-deleted rows                                                                 |
-| `memory.apply_batch` | `batch`, `rows`, `dry_run?`                                                            | Supersede, create, skip or list up to 200 memories under one batch name; dry run by default, re-runs write only what is missing |
+| Verb                      | Args                                                                                   | What it does                                                                                                                    |
+| ------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `memory.remember`         | `content`, `salience?`, `decay_factor?`, `memory_type?`, `source_id?`                  | Create a memory note with salience + decay; optionally annotates a source                                                       |
+| `memory.recall`           | `query`, `limit?`, `min_score?`, `min_salience?`, `memory_type?`, `tags?`, `tag_mode?` | Hybrid FTS + vector recall with RRF fusion, decay-weighted ranking                                                              |
+| `memory.feedback`         | `id`, `signal`                                                                         | Emit explicit feedback on a recalled entity; updates recall posteriors                                                          |
+| `memory.prune`            | `min_salience?`, `before?`, `namespace?`, `dry_run?`                                   | Soft-delete memories below a salience floor and/or past `expires_at` (curation-layer, ADR-014)                                  |
+| `memory.vacuum`           | —                                                                                      | Run SQLite `VACUUM` to reclaim space freed by soft-deleted rows                                                                 |
+| `memory.apply_batch`      | `batch`, `rows`, `dry_run?`                                                            | Supersede, create, skip or list up to 200 memories under one batch name; dry run by default, re-runs write only what is missing |
+| `memory.supersede_census` | `cursor?`                                                                              | Page stored supersede findings in readable namespaces; pass back `next_cursor` until it is null                                 |
 
 `get`/`update`/`delete`/`merge` resolve the substrate from the UUID, so `kind` is optional there;
 `get` also accepts a note `key` in place of `id`. `create`/`list`/`search` require `kind`.

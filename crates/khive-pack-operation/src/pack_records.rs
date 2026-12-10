@@ -5,8 +5,8 @@ use serde_json::json;
 
 use super::{
     col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text,
-    AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params, Payload, Refusal,
-    RuntimeError, SqlRow, SqlValue, StorageResult, Value,
+    validate_identity_kind, AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params,
+    Payload, Refusal, RuntimeError, SqlRow, SqlValue, StorageResult, Value,
 };
 use crate::definition::canonical_json;
 
@@ -239,7 +239,9 @@ fn known_payload_keys(
             "document_type",
         ],
         Payload::Variant { .. } => &["variant"],
-        Payload::Observation { .. } => &["word", "producer", "identity", "check", "text", "about"],
+        Payload::Observation { .. } => &[
+            "word", "producer", "identity", "by", "check", "text", "about",
+        ],
         Payload::Document { .. } => &[
             "document_type",
             "reference",
@@ -250,6 +252,7 @@ fn known_payload_keys(
             "revision",
         ],
         Payload::Goal { .. } => &["goal"],
+        Payload::Typing { .. } => &["namespace", "type", "version", "digest"],
     };
     let object = object_of(params, what, payload)?;
     match object
@@ -344,6 +347,22 @@ fn parse_record(
         ));
     }
     known_payload_keys(params, &format!("{what}.payload"), payload, &parsed)?;
+    let (identity, member) = match &parsed {
+        Payload::Binding { identity, .. } => (Some(identity), "identity"),
+        Payload::Fact { identity, .. }
+        | Payload::Act { identity, .. }
+        | Payload::Observation { identity, .. } => (identity.as_ref(), "identity"),
+        Payload::Document { issued_by, .. } => (issued_by.as_ref(), "issued_by"),
+        Payload::Variant { .. } | Payload::Goal { .. } | Payload::Typing { .. } => {
+            (None, "identity")
+        }
+    };
+    if let Some(identity) = identity {
+        validate_identity_kind(params, &format!("{what}.payload.{member}"), identity)?;
+    }
+    if let Payload::Observation { by: Some(by), .. } = &parsed {
+        validate_identity_kind(params, &format!("{what}.payload.by"), by)?;
+    }
     let encode_error = |e: serde_json::Error| params.invalid(format!("{what}: {e}"));
     let bytes = canonical_json(payload).map_err(encode_error)?.into_bytes();
     // Counted before the digest, so a document over the payload bound costs no further digest.
@@ -710,6 +729,64 @@ impl OperationPack {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        // A typing record pins the version it names as an operation opened with a type pins its
+        // type, and is checked as operation.record checks the item, against the namespace this
+        // call writes (ADR-222 A27.5, A27.6): it is the only typing of an operation opened with no
+        // type, which is checked before anything else of the document.
+        let mut typed: Vec<(&str, PinnedDefinition)> = Vec::new();
+        for operation in &operations {
+            let mut typings = operation
+                .records
+                .iter()
+                .filter(|record| record.kind == "typing");
+            let Some(record) = typings.next() else {
+                continue;
+            };
+            let other = if operation.definition.is_some() {
+                Some("was opened with a type")
+            } else if typings.next().is_some() {
+                Some("holds another typing record")
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                return Err(params.refused(Refusal::new(
+                    "operation_typed",
+                    format!(
+                        "operation {} holds a typing record and {other}; an operation is typed once",
+                        operation.operation_id
+                    ),
+                )));
+            }
+            let payload: Payload = serde_json::from_slice(&record.bytes).map_err(|e| {
+                RuntimeError::Internal(format!(
+                    "operation {}: typing record: {e}",
+                    operation.operation_id
+                ))
+            })?;
+            let Payload::Typing {
+                namespace: type_namespace,
+                type_id,
+                version,
+                digest,
+            } = payload
+            else {
+                return Err(RuntimeError::Internal(format!(
+                    "operation {}: a typing record holds a {} payload",
+                    operation.operation_id,
+                    payload.kind()
+                )));
+            };
+            typed.push((
+                operation.operation_id.as_str(),
+                PinnedDefinition {
+                    namespace: type_namespace,
+                    id: type_id,
+                    version,
+                    digest,
+                },
+            ));
+        }
         let mut reader = self.runtime.sql().reader().await?;
         // A namespace that publishes types holds no operation, typed or not (ADR-222 A10.5,
         // Amendment 19).
@@ -731,21 +808,29 @@ impl OperationPack {
                 ));
             }
         }
-        for operation in &operations {
-            let Some(pinned) = &operation.definition else {
-                continue;
-            };
+        // Each operation pins at most one version, its opened type or its typing record, and the
+        // pins are checked in document order (ADR-222 A27.6).
+        let mut typings = typed.iter().peekable();
+        let pins = operations
+            .iter()
+            .filter_map(|operation| match &operation.definition {
+                Some(pinned) => Some((operation.operation_id.as_str(), pinned)),
+                None => typings
+                    .next_if(|(operation_id, _)| *operation_id == operation.operation_id)
+                    .map(|(operation_id, pinned)| (*operation_id, pinned)),
+            });
+        for (operation_id, pinned) in pins {
             let name = format!("{} v{}", pinned.id, pinned.version);
             if pinned.namespace == namespace {
                 return Err(instance_in_type_namespace(
                     &params,
-                    format!("operation {} pins {name}, published in {namespace}, the namespace this call writes; import it into a namespace that publishes no types", operation.operation_id),
+                    format!("operation {operation_id} pins {name}, published in {namespace}, the namespace this call writes; import it into a namespace that publishes no types"),
                 ));
             }
             if publishes {
                 return Err(instance_in_type_namespace(
                     &params,
-                    format!("operation {} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", operation.operation_id, pinned.namespace),
+                    format!("operation {operation_id} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", pinned.namespace),
                 ));
             }
             let held = if visible.contains(pinned.namespace.as_str()) {
@@ -767,7 +852,7 @@ impl OperationPack {
                 _ => {
                     return Err(params.refused(Refusal::new(
                         "definition_missing",
-                        format!("operation {} pins the operation type {name} of {}, which no namespace this call reads publishes; define it first", operation.operation_id, pinned.namespace),
+                        format!("operation {operation_id} pins the operation type {name} of {}, which no namespace this call reads publishes; define it first", pinned.namespace),
                     )))
                 }
             };
@@ -775,11 +860,34 @@ impl OperationPack {
             if held_digest != pinned.digest {
                 return Err(params.refused(Refusal::new(
                     "definition_mismatch",
-                    format!("operation {} pins {name} of {} at {}, and the store publishes it at {held_digest}", operation.operation_id, pinned.namespace, pinned.digest),
+                    format!("operation {operation_id} pins {name} of {} at {}, and the store publishes it at {held_digest}", pinned.namespace, pinned.digest),
                 )));
             }
         }
         drop(reader);
+        // The version a typing record names must be approved in the namespace this call writes,
+        // as operation.record requires of the item (ADR-222 A27.1).
+        for (operation_id, pinned) in &typed {
+            let contract = self
+                .published_contract(
+                    &params,
+                    token,
+                    &pinned.id,
+                    pinned.version,
+                    Some(&pinned.namespace),
+                    &namespace,
+                )
+                .await?;
+            if contract["approved"] != json!(true) {
+                return Err(params.refused(Refusal::new(
+                    "type_not_approved",
+                    format!(
+                        "operation {operation_id} is typed by {} v{} of {}, which is not approved in {namespace}: each of its parts needs an approval that counts there (operation.contract)",
+                        pinned.id, pinned.version, pinned.namespace
+                    ),
+                )));
+            }
+        }
 
         let verb = params.verb.clone();
         let ids: Vec<String> = operations

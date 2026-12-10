@@ -189,6 +189,15 @@ async fn no_env_control_forwards_built_in_default_packs_to_spawn_seam() {
     })
     .expect("resolve exec-shaped config with no pack-selection input");
 
+    let linked: std::collections::BTreeSet<_> = khive_runtime::PackRegistry::discovered_names()
+        .into_iter()
+        .filter(|name| *name != "telemetry")
+        .map(str::to_owned)
+        .collect();
+    let selected: std::collections::BTreeSet<_> = cfg.packs.iter().cloned().collect();
+    assert!(selected.contains("kg"));
+    assert_eq!(selected, linked);
+
     // Isolating HOME/cwd only keeps the ambient machine's config from
     // leaking in; it does not by itself prove resolution landed on the
     // built-in set rather than some other value. Certify that directly

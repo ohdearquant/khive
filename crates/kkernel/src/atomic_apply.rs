@@ -12,10 +12,14 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+#[cfg(feature = "pack-gtd")]
 use khive_pack_gtd::handlers::{ensure_audit_schema, write_audit_record_with_status};
+#[cfg(feature = "pack-gtd")]
 use khive_pack_gtd::schema::{is_terminal, normalize_status};
+use khive_runtime::atomic_plan::PostCommitEffect;
+#[cfg(feature = "pack-gtd")]
 use khive_runtime::atomic_plan::{
-    AffectedRowGuard, GtdCompletePlan, GtdTransitionPlan, PlanStatement, PostCommitEffect,
+    AffectedRowGuard, GtdCompletePlan, GtdTransitionPlan, PlanStatement,
 };
 use khive_runtime::atomic_runner::{AtomicOpFailure, AtomicOpPlan, AtomicRunOutcome};
 use khive_runtime::pack::{PackRegistry, VerbRegistry, VerbRegistryBuilder};
@@ -24,7 +28,7 @@ use khive_runtime::{
     RuntimeConfig, RuntimeError,
 };
 use khive_storage::EdgeRelation;
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-gtd"))]
 use khive_storage::{types::SqlValue, SqlStatement};
 use khive_types::RefusalReason;
 
@@ -34,9 +38,11 @@ mod arg_validation;
 use arg_validation::{normalize_atomic_args, validate_atomic_args};
 mod reindex_report;
 use reindex_report::{add_post_commit_embedding_warning, model_degradations};
+#[cfg(feature = "pack-gtd")]
 mod gtd_prepare;
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-gtd"))]
 use gtd_prepare::{prepare_gtd_complete, prepare_gtd_transition};
+#[cfg(feature = "pack-gtd")]
 use gtd_prepare::{
     prepare_gtd_complete_in_batch, prepare_gtd_transition_in_batch, GtdBatchContext,
 };
@@ -488,7 +494,9 @@ async fn execute_atomic_ops_file_with_runtime_setup(
     // can re-derive natural keys (e.g. a link's canonical edge lookup)
     // without re-parsing the ops file.
     let mut resolved_args_list: Vec<Value> = Vec::with_capacity(ops.len());
+    #[cfg(feature = "pack-gtd")]
     let batch_event_id = Uuid::now_v7();
+    #[cfg(feature = "pack-gtd")]
     let mut needs_gtd_anchor = true;
     for (op_index, op) in ops.iter().enumerate() {
         // Prepared event statements keep parser provenance when the atomic
@@ -498,6 +506,7 @@ async fn execute_atomic_ops_file_with_runtime_setup(
             op_index: u32::try_from(op_index).expect("ops-file bounds operation count"),
             ref_resolution: khive_types::RefResolution::Literal,
         };
+        #[cfg(feature = "pack-gtd")]
         let gtd_batch = GtdBatchContext {
             member: khive_runtime::gtd_audit::GtdBatchMember {
                 batch_event_id,
@@ -513,12 +522,14 @@ async fn execute_atomic_ops_file_with_runtime_setup(
                 &verb_registry,
                 &op.tool,
                 &op.args,
+                #[cfg(feature = "pack-gtd")]
                 Some(gtd_batch),
             ),
         )
         .await
         {
             Ok((plan, resolved_args)) => {
+                #[cfg(feature = "pack-gtd")]
                 if matches!(&plan, AtomicOpPlan::GtdComplete(_))
                     || matches!(&plan, AtomicOpPlan::GtdTransition(change) if !change.is_idempotent_noop())
                 {
@@ -566,8 +577,11 @@ async fn execute_atomic_ops_file_with_runtime_setup(
             // DDL/INSERT. Best-effort: append errors are logged and returned
             // as per-task booleans for result rendering — a missing audit row
             // never fails an already-committed atomic unit, but is visible.
+            #[cfg(feature = "pack-gtd")]
             let gtd_audit_outcomes =
                 apply_gtd_audit_post_commit_effects(&runtime, post_commit.as_slice()).await;
+            #[cfg(not(feature = "pack-gtd"))]
+            let gtd_audit_outcomes = HashMap::new();
             let mut degradations = Vec::new();
             let effects_report =
                 khive_runtime::atomic_prepare::apply_post_commit_effects_with_failures(
@@ -681,6 +695,7 @@ async fn execute_atomic_ops_file_with_runtime_setup(
 /// affected task's append outcome so response rendering can expose degradation. See
 /// `crates/kkernel/docs/design.md#atomic-exec---ops-file---atomic-execution-path-adr-099-slice-b3`
 /// for why this lives in `kkernel` rather than `khive-runtime`.
+#[cfg(feature = "pack-gtd")]
 async fn apply_gtd_audit_post_commit_effects(
     runtime: &KhiveRuntime,
     effects: &[PostCommitEffect],
@@ -748,7 +763,7 @@ fn describe_failure(failure: &AtomicOpFailure) -> String {
 /// id-rewritten form `resolve_kg_ids_in_args` produces, carried forward so
 /// the post-commit result-rendering pass can re-derive natural
 /// keys (e.g. a link's canonical edge lookup) without re-resolving ids.
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-gtd"))]
 async fn prepare_one(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
@@ -756,7 +771,16 @@ async fn prepare_one(
     tool: &str,
     args: &Value,
 ) -> anyhow::Result<(AtomicOpPlan, Value)> {
-    prepare_one_in_batch(runtime, token, registry, tool, args, None).await
+    prepare_one_in_batch(
+        runtime,
+        token,
+        registry,
+        tool,
+        args,
+        #[cfg(feature = "pack-gtd")]
+        None,
+    )
+    .await
 }
 
 async fn prepare_one_in_batch(
@@ -765,16 +789,18 @@ async fn prepare_one_in_batch(
     registry: &VerbRegistry,
     tool: &str,
     args: &Value,
-    gtd_batch: Option<GtdBatchContext>,
+    #[cfg(feature = "pack-gtd")] gtd_batch: Option<GtdBatchContext>,
 ) -> anyhow::Result<(AtomicOpPlan, Value)> {
     let normalized = normalize_atomic_args(tool, args)?;
     let args = &normalized;
     validate_atomic_args(tool, args)?;
     match tool {
+        #[cfg(feature = "pack-gtd")]
         "gtd.transition" => {
             let plan = prepare_gtd_transition_in_batch(runtime, token, args, gtd_batch).await?;
             Ok((plan, args.clone()))
         }
+        #[cfg(feature = "pack-gtd")]
         "gtd.complete" => {
             let plan = prepare_gtd_complete_in_batch(runtime, token, args, gtd_batch).await?;
             Ok((plan, args.clone()))
@@ -1064,6 +1090,7 @@ fn update_expected_kind(
 
 /// Extract `(from_status, to_status)` from a gtd lifecycle post-commit
 /// effect — used by [`build_op_result`] below.
+#[cfg(feature = "pack-gtd")]
 fn gtd_audit_from_to(effect: &PostCommitEffect) -> Option<(String, String)> {
     match effect {
         PostCommitEffect::GtdAudit {
@@ -1095,6 +1122,8 @@ async fn build_op_result(
     plan: &AtomicOpPlan,
     gtd_audit_outcomes: &HashMap<Uuid, bool>,
 ) -> anyhow::Result<Value> {
+    #[cfg(not(feature = "pack-gtd"))]
+    let _ = gtd_audit_outcomes;
     match (tool, plan) {
         // Canonical update result: entity timestamps are normalized; note
         // timestamps are normalized and the note status is projected to the
@@ -1253,9 +1282,11 @@ async fn build_op_result(
         // :1107-1118 (transitioned). The plan carries an explicit no-op bit:
         // same-status plans now contain a guarded snapshot assertion rather
         // than an empty statement list.
+        #[cfg(feature = "pack-gtd")]
         ("gtd.transition", AtomicOpPlan::GtdTransition(p)) => {
             let note = runtime
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_note(p.task_id())
                 .await?
                 .ok_or_else(|| {
@@ -1313,9 +1344,11 @@ async fn build_op_result(
             }
         }
         // Canonical shape: handlers.rs:918-926.
+        #[cfg(feature = "pack-gtd")]
         ("gtd.complete", AtomicOpPlan::GtdComplete(p)) => {
             let note = runtime
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_note(p.task_id())
                 .await?
                 .ok_or_else(|| {
@@ -1367,6 +1400,6 @@ async fn build_op_result(
 #[path = "atomic_apply_validate_atomic_args_tests.rs"]
 mod validate_atomic_args_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-gtd"))]
 #[path = "atomic_apply_tests.rs"]
 mod tests;

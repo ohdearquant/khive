@@ -18,12 +18,17 @@ Rule 8 constraints 1 and 4 name it beside `restore`'s ownership comparison. No r
 rule to the memory row a `supersedes` write names; Rule 9's qualifications and Rule 8 constraint 1 name it under the same
 comparison. The id still resolves unscoped, and a target that is not a memory row keeps Rule 9 as written. No read
 gains a check.
-**Proposed qualification**, not in force until accepted: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
+**Qualified**: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
 lets a verb declare that it reads the caller's default read set while it writes the named namespace; every verb
-that does not declare keeps Rule 3 as written.
-**Proposed qualification**, not in force until accepted: 2026-12-04, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
+that does not declare keeps Rule 3 as written (proposed 2026-12-04; accepted 2026-12-04, #7567).
+**Qualified**: 2026-12-06, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
 lets an operator name, per namespace, the actors that may read it and the actors that may write it. A namespace
-with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written.
+with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written (proposed 2026-12-04;
+accepted 2026-12-06, #7527).
+**Qualified**: 2026-12-07, [a read set chosen per request by a verified host](#qualification-a-read-set-chosen-per-request-by-a-verified-host)
+lets an embedding host that holds a `VerbRegistry` dispatch one call as a verified actor with a read set it names
+for that call. A call made through any other entry keeps every rule as written (proposed 2026-12-07; accepted
+2026-12-07, #7567).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -109,8 +114,8 @@ callers to `memory.remember`. New `stream.batch` memory writes also refuse throu
 the memory-owned creation hook, as specified in ADR-021.
 
 This qualification changes admission, not namespace routing or storage isolation.
-`memory.remember` retains episodic actor attribution, semantic token-namespace
-attribution, and its explicit namespace override. Existing-memory operations and
+`memory.remember` by an attributed caller writes the actor's id, for episodic and
+semantic memories alike, and keeps its explicit namespace override. Existing-memory operations and
 internal note constructors keep their prior behavior. There is no new actor-based
 authorization rule, by-ID namespace check, data migration or change to Rule 8.
 The qualification requires acceptance before its dependent implementation merges.
@@ -199,8 +204,12 @@ list.
 
 ### Qualification: a verb that writes the named namespace and reads the caller's default read set
 
-**Status**: proposed, dated 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
-changes nothing for any other verb.
+**Status**: accepted 2026-12-04 (#7567), proposed 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
+changes nothing for any other verb. Points 2 and 3 and arm (iv) amended, accepted 2026-12-10 (#7653): a
+read set chosen for a request is named by a verified host and seen by the gate, as the
+qualification on a read set chosen per request by a verified host has it (points 7 and 8); no gate
+chooses a read set. The declared list extended to the reads that load an operation with the type
+it pins, accepted 2026-12-10 (#7661).
 
 **Context.** Under Rule 3, a call that names `namespace=X` reads and writes exactly `[X]`. A verb
 that writes one namespace and must read records published in another cannot be called that way.
@@ -219,24 +228,29 @@ For a declared verb called with `namespace=X`:
 
 1. The write namespace is `X` alone. The verb writes no row into any other namespace.
 2. The read set is the set the same caller would read with no namespace named: `['local'] ∪
-   visible_namespaces` as Rule 3b assembles it, or, under a TenantGate, the set that gate mints from
-   the authenticated identity, never the configured list. The named namespace `X` is read as well,
-   as Rule 3 already reads it for any call naming it, under a TenantGate as under any other: when
-   the Gate admits the write to `X`, `X` is read, and when it refuses `X` the call is refused and
-   nothing is read. The read set of a declared verb is therefore that default set together with `X`,
-   and it grants no read that the caller does not already have through either path.
+   visible_namespaces` as Rule 3b assembles it, or, when a verified host names the read set for the
+   request (the qualification on a read set chosen per request by a verified host), the set the host
+   names, never the configured list. Under a host-named set, `X` must be a member of it (that
+   qualification, point 4). A gate, a TenantGate included, does not choose the set: the request
+   carries it as `read_set`, and the gate may refuse it (that qualification, points 7 and 8). The
+   named namespace `X` is read as well, as Rule 3 already reads it for any call naming it, under a
+   host-named set as under any other: when the Gate admits the write to `X`, `X` is read, and when
+   it refuses `X` the call is refused and nothing is read. The read set of a declared verb is
+   therefore that default set, or the host-named set, together with `X`, and it grants no read
+   that the caller does not already have through either path.
 3. The Gate is consulted for the write to `X` exactly as for any explicit-namespace write (Rule 4),
    and the request the Gate sees says that the verb is declared. A gate that refuses the request
    refuses the whole call: nothing is read and nothing is written, and the call never continues with
-   a narrower read set or without the declaration. A gate that mints the read set mints it as for a
-   call with no namespace named. With no gate configured, the runtime's default applies, as for
+   a narrower read set or without the declaration. The request carries the read set of point 2
+   (the default or host-named set, together with `X`) as its `read_set`, and a gate that refuses
+   that set refuses the whole call. With no gate configured, the runtime's default applies, as for
    every call. The bound in point 2 does not rest on the Gate: the read set is minted by the path
    that mints the same caller's read set with no namespace named, so a gate that ignores the
    declaration still grants no read the caller lacks.
 
 A token is what the runtime mints for one call: its write namespace and its read set. When a
 declared verb, while it runs, dispatches another verb with no namespace of its own (as
-`operation.open` reads the forms pack), the dispatched call is minted from the declared call's
+`operation.record` reads the forms pack), the dispatched call is minted from the declared call's
 token: it writes `X` alone and reads the same set. That is the declared call's own read, made
 through another verb, and it gains nothing the outer call did not have. The dispatched call passes
 the Gate as its own request, and the declared verb receives a refusal there as it receives any
@@ -254,9 +268,37 @@ A declared verb called with no namespace named behaves exactly as an undeclared 
 verb that does not declare keeps Rule 3 unchanged when a caller calls it:
 `list(namespace="ns-beta")` returns only `ns-beta`.
 
-The declared verbs are `operation.open`, `operation.record` and `operation.import_records` (ADR-222
+The declared verbs are `operation.open`, `operation.record`, `operation.import_records` (ADR-222
 A10.5), which writes the named namespace and finds the types its operations pin in the default read
-set. Declaring any other verb is a change that names that verb in its own pull request, with the
+set, and `operation.propose` (ADR-222 A15.6, Amendment 23), which writes a proposal of a type in the
+named namespace and reads the operations of the default read set, and `operation.approve` (ADR-222
+A15.7), which writes an approval row in the named namespace and reads a type published in another
+namespace of the default read set, and `operation.contract` (ADR-222 A25.5), which writes nothing
+and lists the named namespace's approvals of a type it reads in the default read set, and `operation.conform` (ADR-222 A26.1), which writes
+nothing and reads an operation of the named namespace against a type or proposal of the default
+read set.
+
+The reads that load an operation together with the type it pins are declared as well:
+`operation.frontier`, `operation.check`, `operation.bind`, `operation.trace`, `operation.traces`,
+`operation.list` (with `trace` named it loads each operation it lists) and `operation.resolve`
+(with `operation` named it loads that operation; with `type` named it finds the type in the read
+set as `operation.open` does). For these seven, what is read in the read set of point 2 is the
+type an operation pins and its step types (ADR-222 section 10); the named namespace keeps
+its job of bounding which operations the call finds or lists. Each dispatches only reads of the
+forms pack: `operation.frontier` dispatches `forms.terms`, `forms.subjects`, `forms.neighbourhood`
+and `forms.check`, and `forms.resolve` as well for an operation opened with no type;
+`operation.check` dispatches `forms.neighbourhood` for an operation opened with no type;
+`operation.trace`, `operation.traces` and `operation.list` with `trace` dispatch `forms.subjects`
+and `forms.neighbourhood`; `operation.resolve` dispatches `forms.subjects` and `forms.terms`; and
+`operation.bind` dispatches none. An
+operation held in another namespace of the read set is not found when a namespace is named, as
+when the verb was undeclared, and nothing is written. `operation.bind` writes its binding only into
+an operation of the named namespace. A typed operation whose type namespace is outside the read set
+is refused, and the refusal names no record of that namespace. The bound on operations is for these
+seven: `operation.propose` keeps reading the operations of a goal across the default read set
+(ADR-222 A15.6).
+
+Declaring any other verb is a change that names that verb in its own pull request, with the
 arms below run for it.
 
 Arms:
@@ -268,8 +310,13 @@ Arms:
   returns only `X`, as before.
 - (iii) A declared verb called with `namespace=X` writes rows only into `X`, counted per namespace
   before and after the call.
-- (iv) Arm (i) under a TenantGate: the declared verb's read set is the gate-minted set, and a
-  namespace in the configured list but outside the gate-minted set gives nothing.
+- (iv) Arm (i) under a verified host that names the read set: the declared verb's read set is the
+  set the host names for the request, never the configured list, and a namespace in the configured
+  list but outside the host-named set gives nothing. For each declared verb: the gate request
+  carries exactly that set as `read_set` and says the verb is declared; a namespace in the
+  configured list but outside the set returns nothing; a gate that refuses that set refuses the
+  call, with nothing read and nothing written. Control: the same call with no host-named set reads
+  the configured list, and the second check fails.
 - (v) Control: the same declared verb with no namespace named reads and writes as it does today.
 - (vi) A declared verb reads the operation it appends to in `X` when `X` is outside the caller's
   default read set.
@@ -283,10 +330,10 @@ Arms:
 - (x) A type published under the same id in two namespaces of the read set is refused as
   ambiguous, and the refusal names both.
 
-This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`.
-The tokens `operation.replay` and `operation.propose` need, which write the type namespace and read
-operation namespaces, are the same declaration applied to those verbs when they land, each in its own
-pull request.
+This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`,
+and the one it stated for `operation.frontier`, `operation.check` and `operation.bind`.
+`operation.propose` writes the type namespace and reads operation namespaces under this declaration;
+`operation.replay`, which needs the same, takes it when it lands, in its own pull request.
 
 **Alternatives considered.**
 
@@ -295,8 +342,14 @@ pull request.
 - A call parameter that widens the read. Rejected: a caller could turn it on for any verb.
 
 **Consequences.** No behaviour change for an undeclared verb that a caller calls. A declared verb
-called with a namespace named starts finding records it refused before, and so do the verbs it
-dispatches inside that call.
+called with a namespace named starts finding records it refused before. For the seven reads that
+load an operation with its type, which operations a call finds does not change: an operation of
+the named namespace whose type is published in another namespace of the read set is read with its
+type, and a caller whose read set omits the type namespace is refused on reads of a typed operation,
+where before the type was read whatever the read set held. Of these seven, `operation.resolve`
+dispatches `forms.subjects` and `forms.terms` without a namespace, so they inherit its read set.
+Their other Forms dispatches name a namespace and query only that namespace, which must be in the
+call's read set.
 
 **Refs.** #7238, #7239.
 
@@ -304,8 +357,8 @@ dispatches inside that call.
 
 ### Qualification: namespace bindings at the enrollment gate
 
-**Status**: proposed, dated 2026-12-04. It adds a policy to the static enrollment gate of
-[ADR-129](ADR-129-fail-closed-gate-default.md) and three fields to the gate request. A deployment
+**Status**: accepted 2026-12-06 (#7527), proposed 2026-12-04. It adds a policy to the static enrollment gate of
+[ADR-129](ADR-129-fail-closed-gate-default.md) and three values to the gate request. A deployment
 that configures no binding sees no change in behaviour or in its configuration fingerprint.
 
 **What this is and what it is not.** A binding prevents accidental reads and writes. It is not a
@@ -342,8 +395,9 @@ convention between those records and every other enrolled actor.
    write = ["actor-a", "actor-a:console"]
    ```
 
-   Each row names one namespace exactly, with no pattern, and two lists of exact actor ids. `read`
-   and `write` are separate: an actor in `write` alone may write the namespace and may not read it.
+   Each row names one namespace exactly, with no pattern, and two lists of exact actor ids. Every
+   actor in `write` is also in `read`, since a write of a namespace reads it (point 2): startup fails
+   for a row whose `write` lists an actor its `read` leaves out, naming the namespace and the actor.
    The table stays closed: an unknown key fails startup. Startup also fails for a row naming
    `local`, for two rows naming one namespace, for bindings with no mode, and for a mode with no
    bindings. The unattributed caller never matches a binding, whatever `grant_unattributed` says,
@@ -353,18 +407,24 @@ convention between those records and every other enrolled actor.
    [ADR-143](ADR-143-store-held-caller-grants.md) section 5 when that ships. They are not records in
    the store, so no verb an enrolled actor can call writes them.
 
-2. **The gate request says what the call reads and writes.** `GateRequest` gains three fields,
-   each defaulted when absent so that a policy written against the current fields keeps parsing:
+2. **The gate request says what the call reads and writes.** The gate request carries three values,
+   each defaulted when absent so that a policy written against the current fields keeps parsing.
+   `write_namespace` and `read_set` are new fields of `GateRequest`; `declared_default_read` is the
+   key of the same name in the request's `context`, where dispatch already sets it, serialized only
+   when true:
 
    - `write_namespace`: the namespace the call writes. It is the named namespace when the call names
-     one, and otherwise the namespace the default path writes: `local` (Rule 0), or the actor's id for
-     an episodic memory (Rev 6).
+     one, and otherwise the namespace the default path writes: `local` (Rule 0), or the actor's id
+     for a `memory.remember` by an attributed caller, whatever its memory type. An unattributed
+     caller's `memory.remember` writes `local`.
    - `read_set`: the namespaces the call's token will read, computed before the check by the same
      code that mints them: the named namespace alone (Rule 3); for a declared verb, the named
      namespace and the default read set (the qualification above); with no namespace named, `local`,
-     the actor's own id and `visible_namespaces` (Rule 3b); for a nested dispatch, the outer token's
-     set.
-   - `declared_default_read`: whether the verb is declared under the qualification above.
+     the actor's own id and `visible_namespaces` (Rule 3b). A nested dispatch computes its own
+     `read_set` the same way, from the identity it is dispatched with, and is checked against it
+     (point 4).
+   - `declared_default_read`: whether the verb is declared under the qualification above, read
+     from `context.declared_default_read`.
 
    The `namespace` field keeps its meaning (Rule 9 point 1). Computing `read_set` reads no record.
 
@@ -384,10 +444,24 @@ convention between those records and every other enrolled actor.
      namespace injected as the named namespace, and a reminder is delivered on the default path
      with `local` as its namespace. Each firing is a dispatched call with its own three fields, so
      a binding added after the action was created refuses it when it fires.
+   - `memory.apply_batch` by an attributed caller writes every row it creates, and the edges
+     between them, in the actor's id, whether or not the call names a namespace. Its
+     `write_namespace` is the actor's id.
    - A write by id, for example an update, delete or restore of a record, an edge update or delete,
      or an entity merge, resolves the record after the check and writes it in the record's stored
      namespace. Its `write_namespace` is the named or default namespace, never the record's; point
      5 says what follows.
+
+   `memory.recall` with `include_source_id` resolves each hit's source among the caller's whole
+   default read set even when the call names one namespace, and `knowledge.lint` reads that set
+   too. Each reports so through `PackRuntime::reads_default_read_set`, and dispatch then puts the
+   caller's whole default read set in the request's `read_set`, so a binding checks every
+   namespace such a call can read.
+
+   Every dispatched call carries a `write_namespace`, a verb that writes nothing included. A
+   binding counts the request as a write of it only when the gate does not classify the verb as a
+   read, so `list(namespace=N)` by an actor in `N`'s `read` list and outside its `write` list is
+   admitted, and the control of arm (i) holds for such an actor.
 
 3. **What a binding refuses.** For a bound namespace `N`, a request is a read of `N` when `N` is in
    its `read_set`, and a write of `N` when `N` is its `write_namespace`. A read by an actor not in
@@ -421,13 +495,9 @@ convention between those records and every other enrolled actor.
    one. `neighbors` and `traverse` return the edges and neighbour records in the caller's read
    scope, as point 2 of the accepted qualification on `neighbors` and `traverse` decides, so an
    actor outside `N`'s `read` list, whose read set cannot hold `N` (point 3), receives no record of
-   `N` from them. The implementation today returns more: a neighbour reached through an edge in
-   the read scope is returned whatever its own namespace, and a note neighbour outside the scope
-   carries its name and kind, and under `projection="full"` its content (#7285). `get` on an edge
-   also lists the notes that annotate it, and that list is a multi-record read as well: the
-   `annotates` edges of a record named by id are listed with no namespace predicate, and each note
-   is returned with its content whatever its namespace. That departs from Rule 3b (#7286). Until
-   both are fixed, the observe rows of point 6 show how often they happen.
+   `N` from them, in any projection (#7285). `get` on an edge also lists the notes that annotate it,
+   and that list is a multi-record read as well: it holds only the notes in the caller's read scope
+   (#7286).
 
 6. **Observe mode.** With `namespace_binding_mode = "observe"` the gate admits every request a
    binding would refuse, and the dispatch audit row of that request carries `would_refuse` with the
@@ -457,21 +527,22 @@ convention between those records and every other enrolled actor.
   the same identity without `N` passes and reads `local`.
 - (iv) Named write. An actor outside `N`'s `write` list calls `create(namespace=N)`: refused, and the
   count of rows in `N` is the same before and after. Control: an actor in the list writes one row.
-- (v) Default write. With `N` equal to actor A's id and A outside `N`'s `write` list, A's episodic
-  `memory.remember` is refused naming `N` and write. Control: A's semantic `memory.remember`, which
-  writes `local`, passes.
-- (vi) Write without read. An actor in `write` and not in `read` writes `N` and is refused a read
-  of `N`.
+- (v) Default write. With `N` equal to actor A's id and A outside `N`'s `write` list, A's
+  `memory.remember` with no namespace named is refused naming `N` and write, for an episodic and a
+  semantic memory alike. Control: the unattributed caller's `memory.remember`, admitted by
+  `grant_unattributed`, writes `local` and passes.
+- (vi) Write outside read. A row whose `write` lists an actor its `read` leaves out fails startup,
+  naming the namespace and the actor. Control: the same row with that actor in both lists starts.
 - (vii) Nested dispatch. A declared verb called with `namespace=X` by an actor outside `N`'s `read`
-  list, with `N` in its default set, is refused, and so is the nested dispatch it makes; the
-  nested request's `read_set` equals the outer token's set. Control: the same calls by an actor in
-  the list pass.
+  list, with `N` in its default set, is refused and nests nothing. Under `observe` the same call
+  runs and the dispatch it nests is a gate request of its own. Control: the same calls by an actor
+  in the list pass under `enforce`, the outer call and the nested one each checked once.
 - (viii) Programmatic mint. `authorize_with_visibility` with `N` as an extra visible namespace, for
   an actor outside the list, refuses naming `N`. Control: an actor in the list mints the token.
 - (ix) By ID. An actor outside the list calls `get` with the id of a record in `N` and receives the
   record. This arm pins point 5; it is not a refusal.
 - (x) No bindings. With no `namespace_bindings`, the fingerprint equals today's and every request of
-  arms (i) to (viii) is admitted for every actor.
+  arms (i) to (v), (vii) and (viii) is admitted for every actor.
 - (xi) Configuration. Startup fails for a row naming `local`, a duplicate row, an unknown key,
   bindings without a mode, and a mode without bindings. The unattributed caller is refused a read
   and a write of `N` when `grant_unattributed` admits it.
@@ -496,8 +567,7 @@ convention between those records and every other enrolled actor.
   a record in `local`. An actor outside `N`'s `read` list calls `neighbors` on the `local` record
   in each projection: neither record of `N` is among the hits, under `enforce` and under
   `observe`. Controls: a `local` neighbour of the same record is among the hits, and the same
-  call by an actor in `N`'s `read` list returns both records of `N`. This arm fails today (#7285)
-  and passes when that fix lands.
+  call by an actor in `N`'s `read` list returns both records of `N` (#7285).
 - (xvii) Scheduled action. An actor outside `N`'s `write` list schedules an action with
   `namespace=N`: refused when it is created. An action scheduled in `N` by an actor in the list
   before a binding leaving that actor out is configured is refused when it fires. Control: an
@@ -520,6 +590,217 @@ the gate's policy-input contract and are documented with it. `docs/configuration
 that no `[gate]` key names a namespace changes with the code that implements this.
 
 **Refs.** ADR-018, ADR-129, ADR-143.
+
+### Qualification: a read set chosen per request by a verified host
+
+**Status**: accepted 2026-12-07 (#7567), proposed 2026-12-07. It adds one public dispatch entry and two types to `khive-runtime`,
+carries the scope on `NamespaceToken` and `RequestIdentity`, and changes how dispatch treats a
+visible namespace it cannot parse.
+
+**Context.** A host that serves many projects of one tenant from one warm registry needs each
+request to read only the namespaces of its own project. Such a host names one namespace on every
+call, so its calls take the explicit-namespace path (Rule 3). That path reads the named namespace
+alone, but it keeps the default read set beside it as the token's default-visible set, and some
+reads screen against that set: `memory.recall` checks a hit's `source_id` against
+`token.caller_read_set()` (`recall.rs` line 384), which is the named namespace followed by the
+default-visible set. The default-visible set is built from Rule 3b, so it holds `local`, the
+actor's own namespace and the registry's baked `visible_namespaces`, and it does not hold the
+project's sibling namespace (its knowledge graph namespace beside its memory namespace). A recall
+naming the project's memory namespace therefore screens out a source in the same project's
+knowledge graph namespace, and admits one in the tenant's `local`. `dispatch_as` marks the actor as
+verified but takes the baked lists; `dispatch_with_identity` takes a read set per request but does
+not mark the actor as verified, and both add `local` and the actor's namespace. A registry per
+project costs one warm registry per project.
+
+**Decision.**
+
+1. **A scoped entry.** `VerbRegistry::dispatch_as_with_scope(verb, params, verified_actor:
+   VerifiedActor, scope: RequestScope)` dispatches one call as `dispatch_as` does, with the actor
+   marked verified, and with the namespaces of `scope` in place of the registry's baked lists.
+   Every entry of a `RequestScope` is a typed `Namespace`, so the dispatcher parses nothing from it
+   and nothing in it can be dropped. `RequestScope::new(write, read, owned)` returns an error when
+   `read` is empty, when `read` does not contain `write`, when an `owned` entry is not in `read`,
+   when an `owned` entry is `local`, or when `owned` holds an entry twice; an entry listed twice in
+   `read` is kept once, at its first position. `dispatch_as_with_scope` also refuses, before
+   anything runs, a scope whose `owned` holds the verified actor's own id. These are the rules the
+   configuration loader applies to `[actor] owned_namespaces`, plus one: owned outside read would
+   be a write effect outside the set. Two configuration rules are met by construction: an entry
+   always parses (it is typed), and the actor is always explicit (it is verified).
+
+2. **The read set is exact.** A call under a scope reads the namespaces of `scope.read` and no
+   other: the dispatcher adds neither `local` nor the actor's own namespace. A host that wants
+   either read puts it in the set. This is the one place Rule 3b's additions do not apply.
+
+3. **The default-visible set is `scope.read`, on every path.** On the explicit-namespace path the
+   token's default-visible set is `scope.read`, not the Rule 3b set. So `caller_read_set()` of a
+   scoped call naming P is P followed by the rest of `scope.read`, with no `local` and no actor
+   namespace, and a `memory.recall` naming P admits a `source_id` in any namespace of `scope.read`
+   and screens one outside it. Every other reader of the default-visible set sees the same set.
+
+4. **A named namespace must be in the set.** A call under a scope that names `namespace` reads and
+   writes that namespace (Rule 3) only when it is a member of `scope.read`. Otherwise it is refused
+   before the gate check as invalid input naming the namespace, and nothing is read or written. An
+   operation of a canonical change set names its namespace the same way and is held to the same
+   rule: one outside `scope.read` refuses the whole change set, and none of its operations is applied. A
+   declared verb (the qualification on a verb that writes the named namespace and reads the
+   default read set) reads the named namespace and `scope.read`.
+
+5. **Nested dispatch keeps the scope.** `RequestIdentity` and `NamespaceToken` carry the call's
+   scope, and `RequestIdentity::from_token` copies it, so a nested dispatch made from a handler's
+   token runs under the outer scope: it reads `scope.read`, is held to point 4 when it names a
+   namespace, and when it names none writes its token's namespace, which is the outer call's named
+   namespace or else `scope.write`, and is a member of `scope.read` either way. Without this copy a
+   nested `dispatch_with_identity` would re-add `local` and the actor's namespace and write
+   `local`. The scope is set only by `dispatch_as_with_scope` and copied by `from_token`;
+   `NamespaceToken::with_namespace` keeps it whatever the new namespace. A nested dispatch from a
+   token re-minted inside `scope.read` runs under the scope (`memory.recall` re-mints its token
+   for a named namespace before its nested `brain.profile` and `brain.record_serve`); one from a
+   token re-minted outside it, as a by-id act does for a record's own namespace, has that
+   namespace as its own and is refused under point 4, so it never reads a wider set. It is
+   never read from a daemon frame or from any other wire form: the daemon builds each call's
+   identity from its frame with no scope (`daemon/connection.rs` lines 419-428), so a frame cannot
+   produce a scoped call. The nested sites at the base, and what each does under a scope whose set
+   lacks a namespace it names:
+   - `dispatch_in_scope`, which `tool.call` uses to dispatch its target verb with the arguments
+     the grant decided on: a `namespace` key in them is read as on any dispatch, and refused under
+     point 4 when it is outside the set, as the direct call would be.
+   - `dispatch_with_identity(RequestIdentity::from_token(token))` naming the token's own namespace
+     or gate namespace: `brain.resolve`, `brain.profile` (from knowledge and from `memory.recall`),
+     the knowledge feedback write, `brain.feedback` from memory, `brain.record_serve` from
+     `memory.recall`, `comm.send` from the tool pack, and the git pack's nested `get`. Under a scope
+     the token's namespace and gate namespace are members of `scope.read`, so none of these is
+     refused.
+   - `operation` forms pass a namespace the caller supplied, or none: refused under point 4 when
+     the caller names one outside the set, as the direct call would be.
+   - No non-test nested site names `local` itself. The scheduled replay builds its own identity
+     with namespace `local` and no visible set; it runs from the drain, never inside a scoped call,
+     so a scope cannot reach it.
+
+6. **Default writes go to `scope.write`.** A call under a scope that names no namespace writes
+   `scope.write` where Rule 0 would write `local`:
+   - Every handler that writes `token.namespace()` (knowledge graph create, gtd, comm, knowledge,
+     brain and the rest): `scope.write`.
+   - `memory.remember` writes the named namespace, else the attributed actor's id, else `local`:
+     under a scope, the named namespace, else `scope.write`. Memory is the only pack at the base
+     that overrides `write_namespace`.
+   - `memory.apply_batch` writes the actor's namespace: under a scope, `scope.write`.
+   - `comm.send` stores the sender's copy and the recipient's inbound row both in
+     `token.namespace()`: under a scope both rows land in `scope.write`. A recipient sees such a
+     message only when its own read set holds `scope.write`.
+   - The audit event row of a call is written in the gate request's `namespace`: under a scope,
+     the call's write namespace (`scope.write`, or the named namespace).
+   - An edge with no namespace of its own takes the stamping token's namespace (Rule 3a):
+     `scope.write`.
+   - The gtd task hook links a task's `depends_on` edges with a token for the namespace in the
+     create arguments, and every caller writes the creating token's namespace into those arguments
+     before the hook runs (knowledge graph create, its bulk writes and stream batches), so under a
+     scope the edges land in `scope.write` beside the task, and an unscoped create writes them
+     where it does today. `gtd.assign` links them with its own token. gtd's own audit events are
+     written in the stored task's namespace, so they follow the task.
+
+   `owned` replaces the registry's `owned_namespaces` for the call.
+
+7. **The gate sees the scope.** The gate request of a scoped call carries `scope.read` as its
+   `read_set`, the namespace the call writes (`scope.write`, or the named namespace) as its
+   `write_namespace`, and that same namespace as its `namespace` (Rule 9 point 1).
+
+8. **Who bounds the set.** The host is trusted for the read set as it is for the actor: both are
+   Rust-side arguments that only code holding a `VerbRegistry` can pass, and the runtime compares
+   neither with any baked list. `dispatch_with_identity` has carried a per-request read set on the
+   same trust since ADR-096, and this qualification writes it down for both entries. The
+   runtime-side bound is the gate. When namespace bindings run in `enforce` mode, a call whose
+   `read_set` holds a bound namespace whose `read` list leaves the actor out is refused whole as
+   `namespace_not_bound`, and so is a call whose `write_namespace` is bound with the actor outside
+   its `write` list (the qualification on namespace bindings, point 3). A namespace with no binding
+   is not bounded by the runtime at all, and bindings are static `[gate]` configuration, so a host
+   that wants the runtime to bound every project namespace configures one binding per namespace or
+   installs a policy gate that reads `read_set`.
+
+9. **By-ID reach is unchanged, for reads and writes.** Rule 9 stands as written: an id argument
+   resolves with no namespace predicate, so a scoped call that names the id of a record outside
+   `scope.read` reads it, and `update`, `delete`, `restore` and `link` by such an id succeed as
+   Rule 2 has it, as the bindings qualification point 5 says for bound namespaces. The scope bounds
+   what a call lists, searches, recalls and traverses, and where it writes by default, not what it
+   reaches by id. A host that treats a project as an access boundary checks the ids a request
+   carries itself.
+
+10. **A visible namespace that does not parse is refused.** Before this qualification an entry of
+    `RequestIdentity.visible_namespaces` that failed `Namespace::parse` was dropped with a warning
+    on the ordinary dispatch path, the intercepted read path and the registry search path, so the
+    call read a smaller set and returned an answer shaped like a complete one. Such an entry now
+    refuses the call as invalid input naming the entry, on all three paths. Where it is caught: a
+    client whose identity comes from its own configuration never sends one, because configuration
+    load refuses an unparseable `visible_namespaces` entry at start; a daemon builds the identity of
+    each call from the frame's `visible_namespaces` as sent, so a frame holding one is refused for
+    that call and the next well-formed frame is served. An `owned_namespaces` entry that does not
+    parse is still dropped: an owned namespace lost that way surfaces as a refused write, not as a
+    quietly smaller answer.
+
+**Arms.** Each must-refuse arm has a control on the same fixture.
+
+- (i) Exact set. Under scope `read = [P]`, `write = P`, `list` returns P's rows and none of
+  `local`'s, the host actor's namespace or the registry actor's namespace. Control: with `local`
+  added to `read`, the same call also returns `local`'s rows.
+- (ii) Scope construction. `RequestScope::new` returns an error, and no call is dispatched, for
+  each of: an empty `read`; `write` outside `read`; an `owned` entry outside `read`; an `owned`
+  entry `local`; an `owned` entry listed twice. `dispatch_as_with_scope` refuses a scope whose
+  `owned` holds the verified actor's id, and nothing runs. Control: the same scope with `owned` a
+  distinct subset of `read` that leaves out `local` and the actor's id dispatches.
+- (iii) Named namespace outside the set. `list(namespace=Q)` under scope `[P]` is refused naming Q
+  before the gate is asked. Control: `list(namespace=P)` passes.
+- (iv) Default writes. Under scope `write = P` with no namespace named, each of `create`,
+  `memory.remember`, `memory.apply_batch` and `comm.send` adds its rows to P and none to `local`
+  or the actor's namespace (for `comm.send`, the sender copy and the recipient's inbound row both
+  in P); the call's audit row is in P; a task created with `depends_on`, through `gtd.assign` and
+  through `create`, has its edge in P. Control: the same calls through `dispatch_as` with no scope
+  write where they write today.
+- (v) Verified actor. The handler's token reports the scoped call's actor as verified, and an
+  `actor` key in `params` does not change it.
+- (vi) Nested dispatch. Under a scope: a nested dispatch from `RequestIdentity::from_token` inside
+  the call reads `scope.read` and not `local`, a nested call through `dispatch_in_scope` naming a
+  namespace outside the set is refused naming it, and a nested call naming no namespace writes its
+  token's namespace. Control: the same nested calls naming a member of the set pass.
+- (vii) Gate input. A capturing gate receives `read_set` equal to `scope.read` and
+  `write_namespace` equal to `scope.write`.
+- (viii) By ID. Under scope `[P]`, `get` with the id of a record in Q returns it, and `update` by
+  that id changes it. This arm pins point 9; it is not a refusal.
+- (ix) Unparseable visible namespace. `dispatch_with_identity` with an unparseable entry in
+  `visible_namespaces` is refused naming the entry, on the ordinary, intercepted-read and search
+  paths; a daemon frame holding one is refused for that call and the next well-formed frame is
+  served. A frame carrying a scope key is served unscoped. Control: the same identity with the
+  entry removed passes.
+- (x) Bound under enforce. A scoped call whose `read` holds a namespace bound with the actor
+  outside its `read` list is refused `namespace_not_bound`, and so is one whose `write` is bound
+  with the actor outside its `write` list. Control: actors in the lists pass.
+- (xi) The cloud case. Under scope `read = [P_kg, P_mem]`, `write = P_mem`,
+  `memory.recall(namespace=P_mem)` returns a memory whose `source_id` is a record in P_kg, and
+  screens one whose `source_id` is a record in Q outside the set. Control on the same fixture: the
+  same recall through `dispatch_with_identity` naming P_mem screens the P_kg source, which is the
+  failure this qualification removes.
+
+**Alternatives considered.**
+
+- A ceiling baked into the registry, with the request set required to be a subset of it. Rejected:
+  the ceiling is the per-project bake the scoped entry exists to avoid, and with one ceiling per
+  tenant it bounds nothing between that tenant's projects.
+- Keep Rule 3b's additions under a scope. Rejected: every project would read the tenant's `local`
+  and the actor's own namespace.
+- Leave the default write at `local`. Rejected: a project's records would land in a namespace its
+  own reads exclude, beside every other project's.
+- Leave `owned` independent of `read`. Rejected: a write effect would land outside the set the call
+  is bounded to.
+
+**Consequences.** One registry can serve many projects with per-request isolation of
+multi-record reads and of default writes, bounded by the host and, for bound namespaces under
+`enforce`, by the gate; reach by id is not isolated, and a host that needs that checks ids itself.
+A host that already checks every id against the project before dispatch keeps that check: the
+scoped entry replaces nothing a host does today. Following point 6, mail sent from a scoped call is
+stored in `scope.write` and is read by a recipient whose read set holds it, and mail stored in
+`local` is not visible to a scoped call unless the host puts `local` in the set.
+`crates/khive-runtime/docs/api/pack.md` states the host trust for `dispatch_as`,
+`dispatch_with_identity` and the scoped entry.
+
+**Refs.** ADR-096, ADR-129, the qualification on namespace bindings.
 
 ---
 
@@ -621,7 +902,9 @@ when the id is a full UUID. This does not add a namespace predicate to by-ID res
 used as given. A short prefix on a parameter carrying this contract resolves through an unfiltered
 lookup: no namespace predicate at all, not the caller's visible set. Visibility-bounded resolution
 and unfiltered resolution are different reaches, and only the unscoped-by-ID parameters take the
-second one. Rule 3b's visible set governs multi-record reads; it does not narrow by-ID resolution,
+second one. `context_entity_id` on the gtd task writes is the first parameter to take the first: it resolves a full UUID within the call's read set and refuses an id outside that set exactly as it refuses an id that names nothing ([ADR-019 Amendment 12](ADR-019-gtd-pack.md#amendment-12-2026-12-05-context-entity-resolves-within-the-read-set-7406)).
+
+Rule 3b's visible set governs multi-record reads; it does not narrow by-ID resolution,
 and a deployment must not read it as if it did. The prefix-scoped parameters noted above are the
 narrower case. The entity-name fallback, where a verb has one, does scope to the caller's primary
 namespace.

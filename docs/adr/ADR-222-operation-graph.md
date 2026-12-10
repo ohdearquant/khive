@@ -333,7 +333,9 @@ Decided as the lean.
 Operation records go only to the caller's write namespace, and `open` and `record` refuse when that
 namespace is the one holding the pinned definition. Instance rows live in pack tables, which no kg
 verb reads, so a token that sees only the type namespace receives no instance row from any kg verb;
-every `operation.*` read filters by the token's visible namespaces. Nothing from an instance flows
+every `operation.*` read filters by the token's visible namespaces. The filter covers the type an
+operation pins and its step types as it covers instance rows: a type is read only when its
+namespace is in the call's read set. Nothing from an instance flows
 into the type graph except the scoreboard row below.
 
 `operation.replay` runs with a token whose write namespace is the type namespace and whose visible
@@ -361,10 +363,17 @@ reads the caller's default read set beside it. So the pack publishes types with 
 named, and opens and records operations by a caller whose read set includes the type namespace,
 with no namespace named or with the operation's own namespace named. A `record` that names one
 namespace for an operation found in another namespace of the read set is refused as
-`operation_not_in_write_namespace`, and nothing is written. `frontier`, `check` and `bind` are not
-declared: a caller that names the type namespace reads no operation through them, and they refuse
-the operation as not found, which is how #6892 section 4.9 row 13 is tested. The replaying token
-above, which writes the type namespace and reads operation namespaces, is the same shape, so
+`operation_not_in_write_namespace`, and nothing is written. `frontier`, `check`, `bind`, `trace`,
+`traces`, `list` and `resolve` are declared (ADR-007): the type an operation pins and its step
+types are read in the call's read set, the default read set for a caller with no host-named set
+and the host-named set for a scoped one, and the gate request carries that set and says the verb
+is declared. `resolve` dispatches `forms.subjects` and `forms.terms` without a namespace, so they
+inherit that read set. The other Forms calls these seven dispatch name a namespace and query only
+that namespace, which must be in the call's read set. The namespace a call names still bounds which
+operations these seven find or list: an operation held in another namespace of the read set is
+refused as not found, and nothing is written. So a caller that names the type namespace reads no
+operation through them, which is how #6892 section 4.9 row 13 is tested. The replaying token above,
+which writes the type namespace and reads operation namespaces, is the same shape, so
 `operation.replay` is declared under ADR-007 in its own pull request.
 
 ### 11. Contract projection and approval by part
@@ -409,6 +418,14 @@ in its own shape. Replay over histories, its scoreboard rows and `conform` stay.
 done before a precondition held, required steps neither recorded nor inferred, and requirements
 unmet when a later step was done. Over a population it returns the departures with counts, largest
 first, and no instance content.
+
+Conformance measures an act at its own time even when its unit was skipped, not activated or not
+bound yet: it reports unmet preconditions and firing hold and require rules without the live
+frontier's asked-unit suppression. An act whose unit was not asked then is not inference evidence
+for earlier steps; inference still traverses a skipped intermediate step. Conformance reports
+every firing hold separately, while the frontier keeps its first-declared blocker (A6.2). These
+are historical departures, not the frontier's answer about the next act owed; an earlier effective
+completion still prevents a later redundant act from being reported as done while held.
 
 `operation.propose(type, change, population?)` builds a kg change set over the working type graph,
 which is made of entities and edges and so is in reach of change sets (fact 3). It compiles the
@@ -2920,6 +2937,9 @@ Each `missing` finding of A12.1 gives one item for the operation:
 `{kind: "value_missing", field, line: {form, revision, items, necessity, row?, group?, state?},
 subject, slot, identity?, steps, supplier}`
 
+The item's necessity is the effective necessity reported by the finding, or is inferred from the
+stored line necessities and group when the finding does not report one.
+
 - `field`, `subject`, `row` and `state` are the finding's, and `items` its printed lines.
 - The finding for a `one_of` group carries its form, `group` and printed lines only. The item
   gives `group`, and reads `field`, `subject` and `state` from the item of the group's first
@@ -3343,9 +3363,12 @@ widens `conform`, lets a first version be proposed without replay, and changes t
 `operation.open` takes `type` optionally. With no type the operation is untyped: its definition
 columns are null (section 9), and `version` and `type_namespace` are refused beside an absent
 `type`. `open` takes `observed_at`, the time the operation was opened as the caller states it, which
-applies to the operation and to every binding given with it. Without it, the recorded time is used,
+applies to the operation and to the goals given with it. Without it, the recorded time is used,
 as for every record. The operation also keeps `recorded_at`, the time the store wrote it, which
 `open` and `frontier` return; an operation an earlier build opened reads null there.
+
+An untyped `open` takes no bindings. A binding on an untyped operation names its role (A15.3) and
+`open`'s bindings name none, so `open` refuses them as `kind_not_available` and `record` binds.
 
 An open with no type is refused with `instance_in_type_namespace`, writing nothing, when the
 namespace it writes publishes any operation definition, as a typed open is refused in the namespace
@@ -3420,7 +3443,7 @@ Every such slot repeats, because an untyped slot holds any number of identities,
 may reach one slot. No binding defines its slot by a relation, so the relation rung places nothing;
 the carried rung runs as A1.3 states. Decisions are not read: the reply gives `decisions_read` 0
 and an empty `lapsed`, and names the operation in place of the type. A subject it cannot place is
-`undecided`, and its lines are counted under `lines_waiting.subject_unresolved` (A12.4). `decide`
+`no_slot`, and its lines are counted under `lines_waiting.subject_unresolved` (A12.4). `decide`
 stays keyed by type.
 
 ### A15.4 The trace
@@ -3596,7 +3619,9 @@ is current, and a revision with no stored revision string ranks below one that h
 the revision `forms.subjects(form)` returns when no revision is named. It is not the greatest
 revision label or the newest revision among only the lines that state the field. An idempotent
 reload of an existing revision leaves its stored creation time, and so the current revision,
-unchanged.
+unchanged. ADR-223 Amendment 11 replaces this rule: the current revision is the one with the
+greatest stored load order, then the same revision-string tie rule, and a reload leaves the
+revision's load order, and so the current revision, unchanged.
 
 Apply the same filter to `stated_in_part`, at every broader-field depth. If the current revision
 omits a field or broader-field stating line, no older line substitutes for it. Other forms'
@@ -3921,7 +3946,7 @@ accepted (controls).
 
 ## Amendment 20 (2026-12-05): what a trace element reads
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08 (#7589). It does not change the status of the base ADR.
 
 A15.4 defines a trace element and the order between elements, and leaves five readings open: where
 before and after an element fall for its field names, which role a binding lookup gives when
@@ -3973,6 +3998,12 @@ between. Bindings that give more than one distinct role are not resolved by the 
 recorded in: `trace` refuses with `trace_role_ambiguous`, naming the operation, the record and the
 roles, and returns nothing else.
 
+Under `voided=drop` (A15.4) a document's element follows the acts that are kept. A document named
+only by an act that an observation sent back is an element of its own, read as a document no act
+names: the document was issued and not sent back. A kept act that names a document an observation
+sent back keeps that document's type: an act's document type is read from the document record it
+names, and drop leaves that record out of the elements, not out of what an act names.
+
 ### A20.3 An act on a typed operation
 
 An act on a typed operation names no `document` or `document_type`; its step gives the document
@@ -3983,7 +4014,12 @@ the step type names none. Every stored step type names an act, since `act` defau
 name (A2.1), so no element lacks an act type. An act whose record names a step the pinned version
 does not give has no step type to read, and `trace` refuses with `trace_step_unknown`, naming the
 operation, the record and the step. `record` refuses such an act (`unknown_step`), so only an
-imported record can carry one (A10.5).
+imported record can carry one (A10.5). An act on a typed operation whose record names neither
+`step` nor `steps` is placed on no step, has no step type to read either, and `trace` refuses it
+with `trace_step_unknown`, naming the operation and the record. `record` writes no such act: it
+places an act on a typed operation on at least one step or refuses it (`act_unplaced`,
+`act_ambiguous`, A3.6). `import_records` runs none of those checks again, so an imported record can
+be one.
 
 An act placed on several steps (A3.6) is one element when those steps give the same act type, role
 and document type. `record` places an act given by `act_type` only on steps whose step type has that
@@ -4016,7 +4052,9 @@ record, reply or stored line changes.
 Each element's act type carries section 2's key for a node of that act type,
 `operation/act_type/<canonical name>`, and its document type carries the key the forms pack gives a
 document type node, `forms/document_type/<id>`. An element whose document type is null carries a
-null document type key; no `forms/document_type/` key is formed for it. The act type key is the key
+null document type key; no `forms/document_type/` key is formed for it. An element whose act type is
+null, the element of a document record that no act names (A15.4), carries a null act type key; no
+`operation/act_type/` key is formed for it. The act type key is the key
 such a node holds when one is written. `trace` writes no node and does not say that the node
 exists; the working graph (A2.10) writes no `act_type` node today, and writing them is a separate
 change. `trace` and `traces` stay read-only.
@@ -4035,6 +4073,18 @@ operations the token reads (A15.4), so every matched operation is grouped or ref
 every operation the filter matched, and the group counts and the refused rows add up to N. No
 operation is left out or grouped under an element it does not resolve to. The four codes are new,
 and a `traces` read with no refused operation gives `refused` empty.
+
+`traces` reads the operations of the namespaces the token reads that `typed` and `goal` select,
+both narrowed in the store's query, and refuses with `traces_too_large` when more than 10000 of them
+remain, before it reads any record. `document_type` and `act_type` are applied after that, to each
+operation's records: on a typed operation an act's act type and document type are those of the step
+types of its pinned version, which the query does not read. A caller narrows a refused read by
+`typed`, `goal` or the namespaces it reads. Under `voided=drop` the filter matches only the records
+the trace keeps.
+
+`trace` gives beside each element `directly_before`: the positions, in its elements, of the
+elements directly before it. `traces` gives beside each element of a group `before`: every element
+before it, directly or not, as elements. The two names are two readings of the order.
 
 Acceptance arms:
 
@@ -4065,8 +4115,15 @@ Acceptance arms:
   and an imported act naming a step the pinned version does not give refuses with
   `trace_step_unknown`.
 - An imported act on two steps that give different document types and different roles refuses with
-  `trace_document_type_ambiguous` alone. With two refusing records, the refusal names the earlier
-  in sequence.
+  `trace_document_type_ambiguous` alone. With two refusing records, the refusal names the first in
+  section 9's order, though it was written after the other. An imported act on a typed operation
+  placed on no step refuses with `trace_step_unknown`.
+- Under `voided=drop` a document named only by an act that was sent back is an element of its own,
+  and a kept act naming a document that was sent back keeps that document's type. Over one
+  population, `keep` and `drop` give their group counts side by side, and an operation whose only
+  act of the filtered act type was sent back is matched under `keep` and not under `drop`. `goal`
+  and `typed` select in the query: the operations of another goal, or of the other kind, are not
+  matched.
 - A document type whose form asks a field that an earlier element's document type states comes
   after that element; with the asking line removed from the current revision the pair is unordered
   (control). An attachment requiring line orders as before. Two documents of one type whose form
@@ -4077,12 +4134,13 @@ Acceptance arms:
 - Each element carries `operation/act_type/<canonical name>` and `forms/document_type/<id>`, and
   the working graph holds the same nodes before and after the read. An untyped act that names
   neither `document` nor `document_type` carries a null document type and a null document type key.
+  A document record that no act names carries a null act type and a null act type key.
 - A `traces` filter matching one refusing operation and two readable ones returns the two grouped,
   one `refused` row naming the operation and its code, and N = 3.
 
 ## Amendment 21 (2026-12-05): what a contract part covers
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08 (#7594). It does not change the status of the base ADR.
 
 Section 11 makes the requirements, the steps each slot performs and the outcome the parts of a
 contract, and matches approvals by part digest, so that a new version keeps the approvals of every
@@ -4263,7 +4321,12 @@ tokens carry. Because an approval row counts for every later version whose part 
 the read checks the author again: a stored approval counts for a version only when its actor is not
 that version's author, so an actor that approved a part and then publishes a version keeping it
 does not approve its own version by that row. A type published before this amendment stores no
-author, and it declares no approvers (A21.1), so no actor may approve it. Whether a stored approval
+author, and it declares no approvers (A21.1), so no actor may approve it. A version published
+after this amendment and before `define` stored `published_by` declares approvers and stores no
+author: the author rule refuses no actor for it, `contract` gives its `author` as null, and its
+publisher, given an allowed role by the approver list (A25.1), may approve it. Publishing it again
+as a new version records the author, and the part digests, so the approvals that count, carry over.
+Whether a stored approval
 counts is read against the version being read: an approval row matching a part's digest counts
 only when that version allows the row's role for that part and the row's actor is not the version's
 author. A new version that changes only who may approve keeps every part digest, and of the
@@ -4355,3 +4418,1276 @@ left out included; this amendment leaves that open.
 - Reordering the type's `facts`, its steps, a step's `after` or `supplies`, or a variant's steps
   keeps every digest. Swapping two rules on one step changes that step's slot part; swapping two
   rules on different steps changes no part.
+
+## Amendment 22 (2026-12-07): `define` reads the forms nodes of one check in one read
+
+**Status**: Accepted 2026-12-07 (#7560). It does not change the status of the base ADR.
+
+`define` checks each field a requirement or product names (A2.2), each place of a source order
+(A2.6) and each document type a step type names (A8.1a) through `forms.neighbourhood`, one call per
+name. Each call loads the whole forms graph of the namespace, so a `define` costs the number of names
+it checks times the size of the namespace. Measured in process, with no embedding model, on a store
+holding 100 forms of 74 lines each over 188 fields: a `define` whose steps produce 60 fields took
+30.8 seconds, past the 30-second default request deadline (`KHIVE_REQUEST_READ_TIMEOUT_SECS`), and
+one producing 10 took 3.7 seconds; with 40 forms loaded, 8.0 and 1.4 seconds. Every name one check
+reads is read against the same forms graph, so the graph is loaded once per check.
+
+### A22.1 `forms.neighbourhood` answers a list of nodes
+
+`forms.neighbourhood` takes `nodes`, a list of 1 to 1,000 node names, each in any form `node`
+takes, in place of `node`. A call that gives both, or neither, or an empty list or a longer one, is
+refused as invalid input. With `nodes` it loads the forms graph once and answers
+`{"depth", "replies"}`. `replies` has one entry per name, in the order given, and a name given twice
+is answered at each place. An entry is `{"node", "reply"}`: the name as given, and the reply a call
+with that name as `node` gives. Where that call would be refused for its name (no node by that name,
+a malformed name), the entry is `{"node", "refused"}` with that refusal's message instead. Any other
+failure (a `depth` out of range, a namespace the caller may not read, a storage error) refuses the
+whole call as the one-name call is refused. The one-name form, `node`, is unchanged.
+
+### A22.2 What `define` reads
+
+In A2.2's last sentence, "one read per distinct field the document names" is replaced: `define`
+reads the distinct fields the document names in one `forms.neighbourhood` call with `nodes`, as the
+caller, and reads each field's value type from the `field` part of its entry's reply. A2.6's places
+and A8.1a's document types are each read the same way, as `document_type:<id>`, one call for the
+places of the source order and one for the document types the step types name. A check that names
+more than 1,000 distinct nodes reads them in calls of 1,000. Each check reads its entries in the
+order it read the one-name replies and decides each entry as it decided that reply, so its codes
+(`unknown_field`, `value_type_mismatch`, `unknown_place`, `unknown_document_type`), its messages,
+and which refusal a document with several faults receives do not change; a refused entry gives the
+message the one-name call gave. A check that names no node makes no call. `define` then loads the
+forms graph at most three times for these checks when each names at most 1,000 nodes, beside its one
+`forms.terms` read (A1.1). What `define` accepts, refuses and publishes does not change.
+
+The working graph write after publication (A2.10) reads the id of each field an edge of one target's
+graph points to through `forms.neighbourhood` as well, one call per field. It now collects the
+fields of the links it plans for one target and reads them in one call with `nodes`; a target that
+plans no link to a field makes no call, and an entry that is refused or is not a field gives the
+same outcome for that target as the one-name read gave.
+
+`operation.frontier` and `operation.resolve` keep their one-name reads; this amendment does not
+measure or change them.
+
+### A22.3 Tests
+
+- `forms.neighbourhood` with `nodes` gives, for each name, the reply or the refusal message a call
+  with that name as `node` gives, in the order given, a repeated name at each place; `node` and
+  `nodes` together, neither, an empty list and a list of 1,001 names are refused, and a `depth` out
+  of range refuses the whole call.
+- `define` with 60 produced fields beside 100 loaded forms of 74 lines each loads the forms graph at
+  most three times for these checks, counted at the forms graph loader, where it loaded it once per
+  name it checked before. The test prints the time `define` took as a measurement and does not assert it: a
+  wall-clock bound fails on a loaded machine for reasons that are not this code.
+- The existing `define` refusals for an unknown field, a non-canonical field name, a node that is not
+  a field, a value type mismatch, an unknown place, a place naming a form revision and an unknown
+  document type keep their codes and messages; a document with two of these faults is refused with
+  the same one as before.
+
+## Amendment 23 (2026-12-08): what a version 1 proposal holds, and how it is read from a group
+
+**Status**: Accepted 2026-12-08 (#7594). It does not change the status of the base ADR.
+
+Serves #7237 and A15.12 step 4. A15.6 builds a version 1 from a trace group and section 12 submits
+it as a kg change set over the working type graph. Four things stand between that text and code.
+kg `propose` refuses a change set with more than one step, the containment #423 put in place until
+multi-step proposals apply in one unit (#6592), and a type's graph write is many creates and links.
+`define` derives the working graph from published versions after it publishes (A2.10), so a version
+1 has no graph to change before it is approved. The definition grammar has no member for sources,
+which are item 6's and come later (A15.12), while A15.6 gives every line of a version 1 a source.
+And A15.6 does not say how a step's lines are told apart, what a product's class is, or what the
+slots and steps are called. This amendment says each.
+
+### A23.1 The proposal record
+
+For a version 1 this departs from section 12 and A15.6, which have `propose` submit "a kg change
+set over the working type graph" that approval applies: kg takes a change set of one step until
+#6592 is built, and a version 1 has no working graph before it is published. Once #6592 is built, a
+version 1 proposal is a change set over the working graph as section 12 says, and this section is
+replaced. A later version is not proposed under this amendment (A23.7).
+
+`propose` submits a kg proposal whose change set is one `add_note` step. The note it would add holds
+the candidate document in `define`'s grammar with `approvers`, the digest of that document, the
+sources of A23.2, the measure, and what was counted: the goal, the trace key and its mode, n and N,
+the digest of the set counted and the digest of the traces reply. The proposal's id is the kg
+proposal's id, as A15.6 to A15.8 use it. A reader of the kg proposal sees that note: the candidate
+document with its sources and measure, not a graph delta. Its title names the type and version 1,
+and its description the goal, the trace key and n of N.
+
+The candidate is read from the proposal's change set, which the kg event log keeps as submitted.
+Before the proposal is applied in kg no note record exists, so no kg `update` or `delete` reaches
+the candidate. After it is applied, the note is a record like any other, and an `update` or
+`delete` of it changes that record and not the change set. `contract`, `conform` and `approve` read
+the change set, never the note record. `approve` computes the digest of the candidate document it
+reads there and refuses with `proposal_digest_mismatch`, writing nothing, when it differs from the
+digest `propose` returned, which the proposal's row holds. No sequence of verbs reaches that
+refusal today, as kg keeps the change set as submitted: the check guards the stored candidate,
+and is tested at the function that compares the two digests.
+
+Only `operation.approve` publishes. The approval that completes the last part (A15.7) writes, in one
+transaction, its approval row and the definitions of the candidate through `define`'s path; the
+published version records the proposal's id. As for every publish (A2.10), the working graph is
+then derived from the published version in a write of its own, after that transaction commits, and
+the publish stands whatever that write does. kg cannot yet review a proposal inside another pack's
+transaction, so the kg proposal is settled by a kg `review` that approves it, sent after that
+transaction commits. A crash between the two leaves the version published and the kg proposal open.
+`operation.approve` on that proposal then finds, inside its transaction, the version published from
+it, writes nothing of its own, derives the working graph again, sends the settling review and
+answers with the published version; `contract` and `conform` over the proposal read the
+published bytes. A kg `review` that approves the proposal before `operation.approve` publishes
+applies the note and publishes nothing; `operation.approve` still publishes from the change set.
+
+kg cannot sit in `approve`'s transaction either, so `approve` reads the proposal's kg status at the
+call, as late as it can before that transaction. A proposal the status read gives as withdrawn or
+rejected publishes no version and writes nothing in the type's graph: `approve` refuses it with
+`proposal_closed`, and `contract` and `conform` over it still read the candidate, marked closed.
+For a proposal kg no longer lists, the status is the decision kg's event log holds for it, as in
+`propose`'s check below: one applied and then archived by kg's cleanup is not closed and still
+publishes, one withdrawn or rejected is closed, and one whose log holds no decision is closed. A
+withdrawal or rejection that commits after that read does not stop the publish, and one that lands
+after the publishing transaction commits and before the settling review does not undo it. The
+version stands, and `approve` on the proposal answers with that version, writes no row, derives the
+working graph again as after a crash, and sends no review; the version's sources are still read
+from the proposal's change set (A23.2), which the kg event log keeps whatever the proposal's state.
+
+`propose` accepts a second version 1 proposal for a type while an earlier one is open: two groups
+of one goal may each be proposed, and approval decides between them. Once one of them publishes,
+every `approve` through another version 1 proposal for that type refuses `type_published` inside
+its transaction and writes no approval row. The check and the approval row are in that one
+transaction, so of two approvals that would complete both proposals at once, one publishes and the
+other refuses. Of two approvals that complete the same proposal at once, one publishes and the
+other finds, inside its transaction, the version published from that proposal, writes no row and
+answers with it.
+
+Section 12's "the same change against the same base" is, for a version 1, a proposal for the same
+type in the same namespace from the same goal, trace key and mode whose candidate document has the
+same digest; its evidence is the digest of the set counted. `propose` refuses `proposal_repeated`,
+naming the earlier proposal, for every such proposal except one withdrawn and one rejected over a
+set counted with another digest. So it refuses for one that is open, and for one kg approved or
+applied: the type is not yet published, as `type_published` is refused first, and
+`operation.approve` still publishes from it. A withdrawal records no judgment, so a proposal
+withdrawn, by mistake or not, may be made again at once. A rejected one is made again once the
+set counted changes, or under another type id.
+
+`propose` submits the kg proposal, then writes the row of `operation_proposals` that names it in a
+unit of its own: kg cannot write inside another pack's transaction. A proposal of this pack is a kg
+proposal with that row: `contract` and `approve` refuse any other id as `proposal_unknown`, a kg
+proposal made by hand with the same note included, and read the type, the version and the candidate
+digest from the row. When the row is not written, `propose` withdraws the kg proposal it submitted
+and fails with the row's error, so the same call can be made again at once. When the withdrawal
+fails too, `propose` fails with both errors and names the kg proposal as still open. A crash
+between the submission and the withdrawal leaves an open kg proposal with no row: it is no proposal
+of this pack, the check above does not see it, and a kg `review` of it applies its note and
+publishes nothing. The check reads the rows and kg's status of each. kg's cleanup archives applied
+and rejected proposals, so for a proposal kg no longer lists the check reads the decision kg's event
+log holds for it, which outlives the cleanup; one whose log holds no decision refuses as an open one
+does. The check, the submission and the row are not one transaction, so two identical calls at
+once can both pass the check and both propose.
+
+### A23.2 Sources of a version 1
+
+A version 1's sources are held in the proposal's change set, one entry per line, outside the
+definition bytes: a slot by name, a step by name, a step's `after` entry, a step's requirement or
+product by field, and the outcome. A21.2 keeps sources out of every part digest, so where they are
+held changes no digest, and `define`'s accepted shape does not change. Each entry is the `observed`
+source of A15.6, and where the forms graph states the line (a requiring line of the step's document
+type, a field that document type states or asks, or for a product of class `read` the field the
+document in the change states, A23.4) a `declared` source as well: the document type, the form and
+revision, the item's page and label, and the form's source digest. The declared source of a `read`
+product is that document's type and form, not the step's. Once the
+version is published, its sources are read from the change set of the proposal its version records
+(A23.1) until item 6 builds sources, so publishing loses none.
+
+### A23.3 Names
+
+A slot is named by its role, followed by `:` and the qualifier when it has one. A step is named by
+its act type. Where two steps would share a name, each of them takes `@` and its document type, and
+where they still share one, `@` and its role. A step whose element appears more than once in the
+trace takes `#` and its place among those elements, after the rest.
+
+The place is counted from 1, the element with fewer elements before it first. Of two such elements
+the trace orders, the later has more, since every element before the earlier is before it too. Two
+with as many are taken in order of the canonical form of their sorted lists of elements before, the
+form the trace key digests (A15.4); the key fixes those lists for the whole group, so each operation
+numbers these elements the same way. Two with the same elements before them are taken in order of
+the canonical form of the elements after them, directly or not, in each operation. Where those are
+the same too, the two steps differ only in their numbers, and either numbering gives the same lines. Where
+operations of the group number them differently, a line one operation gives under its numbering and
+another does not is a line seen in part of the group (A23.5). Names are read from the group alone,
+so the same group gives the same names.
+
+`define` accepts the three characters. `check_name` in `definition.rs` refuses a name that is
+empty, has surrounding space or holds `/`, and nothing else, and it is the check `define` runs on
+every slot name and every step name. A role, qualifier, act type or document type holding `/` gives
+a name `define` refuses, and `propose` refuses that group with `define`'s `invalid_name` (A23.7).
+
+### A23.4 Requires and produces, from a change
+
+A15.6 reads a step's lines "from the facts and documents that share a `change` key with its act".
+This section narrows that sentence: the facts in the change group of an act (A15.4, A20.1) give its
+step's lines, and a document record in the change gives none. A document sets a product's class and
+gives a line its `declared` source (A23.2). Its type is the element's own, or that of a document the
+act issued, which its document type's requiring lines already say.
+
+A fact whose field an asking line of the step's document type's current form asks is a requirement
+of the step: the document asked for the value to be filled in. Every other fact of the change is a
+product, with class `read` when a document record in the same change is of a type whose current
+form states the field, and `stated` otherwise. `computed` is never read from a trace; a person
+states it in a later proposal. A step with no document type has no asking lines, so each fact of
+its change is a product.
+
+Section 3's other members of a line are read this way. A requirement's value type is the field's
+own, read from the `field` part of `forms.neighbourhood` as `define` reads it (A2.2), so a proposal
+gives no `value_type_mismatch`. Its places are not part of the published bytes: A1.4 derives them
+from `states` at each read, so the candidate carries none.
+
+A fact about the operation gives a line about the operation, with no slot. A fact about an identity
+gives a line about the slot of that identity's binding in the operation, matched by role and
+qualifier as A15.6 matches slots, one line per slot where the identity is bound under more than
+one. A fact about an identity with no binding in the operation, or bound only under a role no
+element of the group carries, has no slot in version 1. It would be a line about neither the
+operation nor a slot, which A2.10 refuses for a `produces` edge, so it gives no line. It is listed
+in the reply and in the proposal's change set beside the lines of A23.5, with its field, the
+identity's kind and its count, for a person.
+
+A requirement read this way is met at its act's time. Its fact is in the act's own change, and a
+change group is read as one unit (A15.4), so `conform` of the candidate counts it held when the act
+was done and reports no unmet requirement for it.
+
+Version 1 takes its order from the trace (A15.6), and A2.3 would add an edge from every step that
+produces (field, slot) to every step that requires it. Where a product of step X and a requirement
+of step Y would give an edge from X to Y and the trace does not place X's element before Y's,
+directly or not, the group did not show that order. When the trace leaves the two unordered, the
+edge would order them, against A15.6's sentence that steps the trace leaves unordered are unordered
+in version 1. When the trace has Y before X, the edge would close a cycle that `define` refuses as
+`derived_cycle` although the group happened. In both cases `propose` leaves that product out of the
+candidate and lists it beside the lines of A23.5, with the step that requires it and the reason
+`order_not_observed`. The requirement stays, and its value is found at the places A1.4 derives. A
+product whose derived edges all follow the trace stays. This narrows A15.6's sentence that A2.3's
+derived edges are read as for any type: in a version 1 they are read where the trace gives the same
+order. A later version's derived edges are A2.3's as written.
+
+### A23.5 Lines seen in part of the group
+
+A line goes into version 1 when every operation of the group gives it. A line that only some give
+would make version 1 a fork, which A15.6 rules out. Such a line is listed in the reply and in the
+proposal's change set with its count, k of n, for a person to add in a later proposal, and it is not
+in the candidate document.
+
+### A23.6 An untyped act read against a type
+
+When an act on an operation opened with no type is placed on the steps of a version (A3.6, A15.8),
+the act's `by` names a slot of that operation, the caller's name. It is read as the role and
+qualifier of that operation's binding of the slot, and fits a step whose slot carries that role and
+qualifier. An act that gives `role` alone fits a step whose slot carries that role with no
+qualifier. The measure of A15.6 and `conform` read untyped acts this way.
+
+### A23.7 Refusals
+
+`propose` refuses, writing nothing:
+
+- `trace_unknown` when no group of `traces` under the goal and the mode carries the key;
+- `type_published` when the type has a published version in the namespace: a later version is
+  proposed against the current one, by replay (section 12);
+- `approver_part_missing`, naming every part, when `approvers` is absent: A21.1 requires a proposal
+  to carry it and A15.6 gives no default;
+- `proposal_repeated`, naming the earlier proposal (A23.1);
+- and the refusals of A15.6 and A21.1, and those `define` gives the candidate document.
+
+`approve` through a version 1 proposal (A15.12 step 5) refuses, writing nothing, `proposal_unknown`
+for an id with no row (A23.1), `proposal_not_in_write_namespace` when the proposal is kept in
+another namespace than the one the call writes, as an approval through a proposal is written where
+the proposal is kept, `proposal_digest_mismatch`, `proposal_closed`, and `type_published` when
+another proposal for the type has published (A23.1).
+
+### A23.8 Tests
+
+- A group of operations whose acts share a change with their facts gives a version 1 whose steps
+  require the asked fields and produce the others, a produced field stated by a document of the same
+  change being `read`. Each requirement carries the field's value type and no places. `conform` of
+  the candidate over the group's own operations counts no departure for those requirements.
+- A fact about the operation gives a line with no slot. A fact about an identity the operation does
+  not bind is in no line and is listed with its field, kind and count.
+- Step X produces f as `stated` and step Y's form asks f, in a group whose trace leaves X and Y
+  unordered: the candidate leaves X's product of f out, lists it as `order_not_observed`, keeps Y's
+  requirement, and `define`'s compile takes the two steps unordered. The same with the trace placing
+  Y before X: the same product is left out and `define`'s compile refuses no cycle, where with the
+  product kept it refuses `derived_cycle`. The control, where a requiring line of Y's document type
+  names X's so the trace places X before Y, keeps the product.
+- A line that one operation of the group lacks is not in the candidate and is listed with its count.
+- Two acts of one act type on two document types are named by act type and document type; the
+  control with one document type keeps the bare name.
+- An element that appears twice is numbered by the elements before each, and two copies with the
+  same elements before them by the elements after them. A slot named with `:` and steps named with
+  `@` and `#` publish through `define` and its working graph write.
+- A second version 1 proposal for a type is accepted while the first is open. After the first
+  publishes, an approval of the second refuses `type_published` and writes no approval row.
+- A proposal made again with the same type, goal, trace key, mode, candidate digest and set counted
+  is refused `proposal_repeated` while the first is open and after it is rejected; after a
+  withdrawal it is accepted.
+- An act whose `by` names the caller's slot is placed on the step whose slot carries that binding's
+  role and qualifier; the measure over all N counts no departure for the group's operations.
+- Each refusal of A23.7 is given, and nothing is written: no kg proposal, no row, no ProposalCreated
+  event and no definition.
+- A field two operations spell in two cases gives one line, under its folded name.
+- A kg proposal whose row is not written is withdrawn and the call fails; the same call then
+  proposes. A rejection kg's cleanup archives still refuses the same set counted; a withdrawal is
+  still listed after a cleanup and is made again; a withdrawal kg lists nowhere is read as a
+  withdrawal from kg's event log and is made again.
+- The proposal's change set, read back from kg, holds the candidate document and the sources the
+  reply gave, and a digest equal to one computed apart from the pack over the candidate's canonical
+  form; `contract` over the proposal gives the parts of that document.
+- Step 5: a crash between the publishing transaction and the settling review, simulated by
+  stopping before the review, leaves the version published and the kg proposal open; `approve` again
+  settles it, derives the working graph again and writes no second version. A kg `review` that
+  approves first applies the note and publishes nothing, and `approve` then publishes; after kg's
+  cleanup archives that applied proposal it is still not closed and `approve` publishes, while a
+  rejection the cleanup archives stays `proposal_closed`. A withdrawn
+  proposal is refused as `proposal_closed`, and the type's working graph holds no node of it. A
+  rejection that lands after the publishing transaction and before the settling review leaves the
+  version published; `approve` answers with it, writes no row and sends no review, and its sources
+  are still read from the change set. Two approvals completing one proposal at once publish it
+  once: the other answers with the version, writing no row, with `approved` true. A kg proposal
+  made by hand with the note `propose` writes, or with a malformed note, is refused
+  `proposal_unknown` by `contract` and `approve`. A contract through a proposal lists the approvals
+  of the namespace the proposal is kept in, before it publishes and after.
+
+## Amendment 24 (2026-12-08): what `list` and `get` read
+
+**Status**: Accepted 2026-12-08 (#7593). It does not change the status of the base ADR.
+
+Serves #7235. A15.5 names `list`'s filters and the header `list` and `get` return. This amendment
+says what each filter reads, what the header holds where A15.5 leaves it open, and how a page is
+cut. It is numbered after Amendment 23, which step 4's pull request carries.
+
+### A24.1 The header
+
+`get` returns one header and `list` a page of them. A header is
+`{operation_id, namespace, type, parent, opened_at, goals, latest}`:
+
+- `namespace` is the namespace the operation is written in. `list` reads every namespace the call
+  reads, so the header names it; A15.5's list of fields did not.
+- `type` is null for an operation opened with no type, else `{namespace, id, version, digest}` as
+  `open` returns it.
+- `opened_at` is the time `open` stated (A15.1), else the time it was recorded.
+- `goals` are the terms of the operation's goal records, those `open` was given and those a `goal`
+  item added, in sequence, each once.
+- `latest` is the latest observation in section 9's order (observed time, then sequence) that no
+  record supersedes, whatever it is about, as `{word, means, observed_at}`, or null when the
+  operation holds none. On an operation opened with no type, `means` is what the newest word list
+  of the operation's namespace says the word means when the call is made: `reached`, `abandoned`,
+  `sent_back` or `none`, and null when that list does not hold the word. A type's status words carry
+  no meaning (section 6), so on a typed operation `means` is null. A later word list that gives a
+  word another meaning changes what `list` and `get` say of an observation recorded before it; the
+  word recorded does not change.
+
+`get(id)` answers an id held by no operation, and one held by an operation in a namespace the call
+does not read, with the same not found, as every read of one operation does.
+
+### A24.2 What each filter reads
+
+Every filter given must hold.
+
+- `goal`: a goal record of that term.
+- `opened_from` and `opened_to`, RFC 3339 times: `opened_from` <= `opened_at` < `opened_to`. An
+  `opened_from` that is not earlier than `opened_to` is invalid input.
+- `typed`: `true` selects operations opened with a type, `false` those opened with none.
+- `identity`, `{kind, key}`: a binding record whose identity has that kind and key and that no
+  record supersedes (`supersedes_sequence`, which only `import_records` writes). A fact or an
+  observation about the identity does not select the operation.
+- `trace`, with `voided`: the operations whose trace under `voided` (default `keep`) has that key.
+  An operation `trace` refuses has no key, so none selects it. A key taken under the other mode
+  selects nothing (A15.4), so a wrong mode gives an empty page rather than a refusal. `voided`
+  without `trace` is invalid input.
+
+A15.5's order of precedence is kept this way: the filters the store answers from its rows, `goal`,
+the opened range, `typed` and `identity`, are applied in its query, and `trace`, which needs each
+operation traced, after it. The store holds no index on `(namespace, opened_at)` and this amendment
+adds none: `list` reads one namespace's operations in that order as `traces` does, and an index
+waits for a measured need.
+
+### A24.3 Pages
+
+`page` is `{size?, after?}`. `size` runs from 1 to 200, default 50. Headers come in order of
+`opened_at`, then `operation_id`. The reply is `{headers, next}`. `next` is null when no operation
+past the page is left to read; otherwise it names the place the page ended, and `after` takes it to
+read the next page. `next` names a place and not the filters: the same `after` under other filters
+continues from the same place under those. `after` is read by its form, the opened time in
+microseconds, `:` and an operation id: an `after` not of that form is invalid input, and one of that
+form that `list` did not return reads from the place it names.
+
+With `trace`, one page traces at most 10,000 operations, the cap `traces` reads under (A20.6). A
+page that reaches that many before it holds `size` headers ends there with a `next`, so a page may
+hold fewer headers than `size`, or none, and still give a `next`.
+
+`open` takes a stated time, so an operation opened after a walk began may sort before the place the
+walk has reached, and that walk does not reach it. A read of the range again from the start finds
+it.
+
+### A24.4 What they write
+
+Nothing. The gate classifies both as reads.
+
+### A24.5 Tests
+
+- `get` on an operation opened with no type gives its goals in sequence, each once, its parent, its
+  stated `opened_at`, and `latest` with the meaning the word list gives, and `list` gives the same
+  header; on a typed operation `type` names the pinned version and `means` is null; an unknown id
+  and an operation in a namespace the call does not read get the same not found, and `list` does
+  not reach the second.
+- `latest` is the observation observed last though it was recorded first; a newer word list that
+  gives the word another meaning changes `means`, and one that drops the word gives null.
+- `list` with each filter alone and with two together selects the operations the filter names; an
+  identity bound only by a binding record that a later record supersedes is not selected, with a
+  control imported the same way in which that record supersedes nothing.
+- Pages of 2 over 5 operations, two of them opened at one time and split by the first page's end,
+  give 2, 2 and 1 headers and then a null `next`, together the one-page list in its order; a
+  `size` of 0 or 201, an `after` not of `next`'s form, an unknown `page` member, an
+  `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
+- `trace` with a key from `traces` selects that group's operations, also one header a page past an
+  operation of another key; the same key under the other mode selects none.
+
+## Amendment 25 (2026-12-08): who holds an approving role
+
+**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
+
+Serves #7237 point 11:
+
+> **How an approval is written, and by whom for a version 1.** Section 11 defines the approval
+> record and no verb writes one. Proposed: `operation.approve(type, version, part, part_digest)`
+> writes one approval of one part. A type declares the roles that may approve each part; a version
+> 1 built from traces declares none, so `operation.propose` takes them for that version. The
+> approval record is built whole, as section 11 has it. The contract's vocabulary rendering and the
+> list of disagreeing sources come later. A version not yet published is approved through its
+> proposal: `approve` takes the id `propose` returned.
+
+Section 11 stores a role on every approval row, A15.7 refuses an actor whose role the version does
+not allow for the part, and A21.3 reads each row's role against the version's `approvers`. None of
+them says how the pack knows which role a caller holds. A call carries an actor and the namespaces
+it writes and reads, and no role, and the names in `approvers` are names a type chooses. This
+amendment says where a caller's role is read from. The question is on #7237, with this answer
+proposed. The issue does not ask for an approver list, so this amendment stays Proposed, and step 5
+does not merge, until that question is answered.
+
+### A25.1 The approver list
+
+`define` takes a third namespace list beside the goal list and the word list (A15.2), one per
+namespace and versioned as a source order is:
+
+- `approver_list: {version, approvers: [{actor, roles: [...]}]}`. `actor` is an actor id as a
+  call's token carries it. `roles` are the roles that actor holds in the namespace, each a name as
+  a role in `approvers` is. A list that names one actor twice is refused `invalid_document`. An empty
+  `approvers` is a list that gives no actor a role.
+
+The same version loaded again with the same content is reported as already published, and a
+different list under a held version is refused `version_conflict`, as for the other lists. The
+newest version is the list in force. An earlier version is kept and nothing in this amendment reads
+it.
+
+Whoever may call `define` in a namespace may load its approver list, and so may give any actor any
+role there, itself included. The pack adds no check of its own: who may call `define` is the gate's
+to decide. The author rule (A21.3) still keeps an actor from approving a version it wrote, so a
+namespace worked by one actor still needs a second actor to publish a version 1.
+
+The list is kept in a table of its own. The namespace list table checks its list name against the
+goal list and the word list, and a store that has created that table keeps its check.
+
+### A25.2 What `approve` reads
+
+`operation.approve` takes `role`, the role the caller approves in. `role` is required, and an
+`approve` without it is invalid input. At the call it reads the newest approver list of the
+namespace it writes, which is the namespace the approval row belongs to (A15.7), and refuses,
+writing nothing:
+
+- `no_approvers_listed` when that namespace publishes no approver list, or its newest list gives no
+  actor a role;
+- `role_not_held` when the newest list does not give the caller's actor that role;
+- `role_not_allowed` when the roles A21.1 and A21.3 read for the part, from the version or from the
+  proposal, do not include that role;
+- `approver_is_author` as A21.3 says.
+
+They are checked in that order, after the refusals of the proposal and of the part (A15.7, A23.7).
+The row keeps the role given, the one the list gave the caller at the call.
+
+### A25.3 A row after the list changes
+
+Whether a row counts is read as A21.3 says, from the row's role, the version's `approvers` and the
+version's author. The approver list is not read again. A row whose actor a later list no longer
+gives that role still counts wherever its digest matches, its role is allowed and its actor is not
+the author, and `contract` gives it under `approvals` as any other. Taking a role away stops that
+actor approving from then on and leaves its earlier approvals standing. Withdrawing an approval is
+outside A21.3 and outside this amendment.
+
+### A25.4 Tests
+
+- With no approver list in the namespace, and with a newest list whose `approvers` is empty, every
+  `approve` is refused `no_approvers_listed` and nothing is written; the control, with the caller
+  listed in an allowed role, is accepted.
+- A caller the newest list does not give the role is refused `role_not_held`, and a caller it gives
+  a role the part does not allow is refused `role_not_allowed`; nothing is written in either.
+- The row keeps the role given. A later list that drops the actor's role leaves that row counted:
+  `contract` gives it under `approvals` and the part reads approved. The same actor's next
+  `approve` in that role is refused `role_not_held`.
+- The same list version loaded again is reported already published, another list under that
+  version is refused `version_conflict`, and a newer version is the one `approve` reads.
+- The version's author, listed in an allowed role, is refused `approver_is_author`.
+- An `approve` without `role` is invalid input, and nothing is written.
+
+### A25.5 `contract` as a declared verb
+
+A15.8 has `contract`, `approve` and `propose` look types and proposals up as `conform` does, in the
+namespaces the call reads, and #7237 point 7 needs the namespace that approves to read a type
+published in another namespace and to list its own approvals of it. Declaring `approve` alone
+(A15.7) leaves the second half out: an undeclared `contract` called with a namespace named reads
+that namespace alone, so a caller naming an office finds no type of the types namespace and cannot
+list the office's approvals of it.
+
+`operation.contract` is a declared verb under ADR-007. Called with a namespace named, it looks the
+type or the proposal up in that namespace and the caller's default read set. For a published type it
+lists the approvals of the namespace named. For a proposal it lists the approvals of the namespace
+the proposal is kept in, where every approval through it is written (A23.7), whichever namespace
+the call names. `approvals_namespace` names the namespace listed. It writes nothing. The limit of
+#7237 point 10 holds: the declaration gives no caller a read it did not have, and a type in a
+namespace outside the default read set is refused as not found, as before.
+
+Tests:
+
+- A caller naming the office, whose default read set holds the types namespace, reads a type of
+  that namespace through `contract` and sees the office's approvals of it.
+- A caller naming the office reads a proposal kept in the types namespace through `contract` and sees
+  the types namespace's approvals of it; its `approve` through that proposal is refused
+  `proposal_not_in_write_namespace`, and nothing is written.
+- A caller naming the office whose default read set does not hold the types namespace is refused
+  `type_not_found`, as before, and the refusal names nothing of the types namespace.
+- ADR-007's arms (i), (iii) with no row written, (v), (viii) and (x) are run for `contract`. Arms
+  (vi) and (ix) have no subject, as `contract` appends to no operation and writes nothing, and (vii)
+  has none, as what it dispatches names its namespace. Arm (iv) waits as for the other declared
+  verbs.
+
+## Amendment 26 (2026-12-09): what conform reads an act against
+
+**Status**: Accepted 2026-12-09 (#7597). It does not change the status of the base ADR.
+
+Serves #7237 point 6, A15.12 step 6: `operation.conform` over one operation (A15.8). It adds one
+parameter, declares the verb under ADR-007, and says what A3.6 and A23.6 leave open when an act is
+read against a version other than the one its operation pins.
+
+### A26.1 `type_namespace`
+
+`conform` takes `type_namespace` beside `type` and `version`, as `contract` does: it narrows the
+lookup to one namespace the call reads. Without it a type that two namespaces the call reads publish
+is refused `ambiguous_type`, whose message tells the caller to name one as `type_namespace`. It is
+not given with `proposal`, and is invalid input there.
+
+`operation.conform` is a declared verb under ADR-007, as `contract` is. An operation cannot live in
+a type's namespace (`instance_in_type_namespace`), so the operation and the type or proposal it is
+read against are in two namespaces by construction, and an undeclared `conform` called with a
+namespace named could never read both. Called with a namespace named, it reads the operation there
+and looks the type or the proposal up in that namespace and the caller's default read set. A15.8's
+rule still bounds the lookup: a type or proposal outside what the call reads is refused as `open`
+refuses it, naming nothing of it. It writes nothing.
+
+### A26.2 The slot an act is read on
+
+Against the version its operation pins, an act is read on the steps it was recorded on, whether
+the version is named or not. Its order is checked against the variant its recorded steps were placed
+under, the one the selection gave over the records before it, even where the selection has since
+changed. The variant is the one the records observed before the act select, in observed
+order, so a record backdated before the act can change it. Against any other version, A23.6 reads an act's `by` as the role and qualifier of its slot:
+the binding's on an operation opened with no type, the slot's own on a typed one. A version may hold
+two slots that carry one role and qualifier, since `define` refuses only
+two that also share a kind. A3.6 as written then fits the act on the steps of both.
+
+That gives a wrong answer on a real shape. A version has slots `signer` (kind person, role
+applicant) and `signer_org` (kind organisation, role applicant), and each performs a step of act
+type `sign`. An operation whose slot binds a person as applicant records one `sign` act. Read by
+A3.6 as written, both steps are done, and the organisation's step is done by a person.
+
+So where more than one slot of the version carries the role and qualifier, the act is read on the
+one whose kind is the kind of the identity bound in the act's slot (on a typed operation, its slot's
+kind, else its binding's). Where no slot carries them, or the kind chooses none, the act fits no
+step. A binding is read in the slot the same choice gives. Qualifiers are compared folded, as
+`define` compares them. An act that gave `role` alone (A23.6, third sentence) is read the same way
+with no qualifier: on the slot carrying that role and none, the kind of the act's identity choosing
+between two.
+
+On an operation opened with no type, an act naming a slot uses the choice shared by the bindings
+of its identity, or by all the slot's bindings if it names no identity; if they do not all choose
+the same slot, or there is no choice, it fits no step. Where a typed slot has no kind, the same
+binding rule applies if its role and qualifier alone do not choose a slot.
+
+The measure of A15.6 reads acts the same way, so a proposal's measure and `conform` of its
+candidate agree. A version 1 has one slot per role and qualifier, so the kind never chooses there.
+Two things change in that measure: an act that gave its role alone, which before fitted a slot
+carrying the role with any qualifier, and an act whose slot no slot of the version carries, whose
+`by` before kept the operation's own slot name.
+
+### A26.3 What a read reports where `record` refuses
+
+A read refuses no act. An act that fits no step, or whose every fitting step has an activating
+condition, which `record` would refuse as `act_unplaced` or `act_ambiguous`, is the departure
+`unplaced_act`: it is on no step.
+
+### A26.4 The population form
+
+Section 12's `conform` over a population (departures with counts, largest first, and no instance
+content) is not part of step 6, which reads one operation and gives its counts. It stays with the
+rest of item 8, which A15.12 orders after the untyped frontier and the rest of item 6.
+
+Tests:
+
+- An operation read against the version it pins, named or not, lists an act done before a step it
+  comes after as `before_precondition`, and writes no row.
+- An operation opened with no type and named alone is invalid input, as are `version` without
+  `type`, `type` without `version`, and `type_namespace` without `type` or with `proposal`.
+- Against the version above, a person's act is read on `signer` and an organisation's on
+  `signer_org`, the other step missing in each; an act of a slot bound to a kind neither carries is
+  `unplaced_act`.
+- An act that gave its role alone is `unplaced_act` against a version whose only slot of the role
+  has a qualifier, and is placed against one whose slot has none.
+- An act whose only fitting step has an activating condition is `unplaced_act`.
+- `conform` over a proposal gives the departures its measure gave for the operation, and the same
+  over the version published from it, marked `published_from_proposal`.
+- Declared under ADR-007: a call naming the office reads its operation against a type of the types
+  namespace, writes nothing, and the Gate is told the call is declared; a caller whose default read
+  set lacks the types namespace is refused the type and the proposal and shown nothing of either; a
+  Gate refusing declared requests refuses the call; a type that two namespaces of the read set
+  publish is `ambiguous_type`.
+
+## Amendment 27 (2026-12-09): the typing record
+
+**Status**: Accepted 2026-12-09 (#7637). It does not change the status of the base ADR.
+
+Serves A15.12's order after step 6: the typing record of A15.9. A15.9 says what the record does.
+This amendment says what the item carries, what `record` checks, and how each read and each later
+write takes the records written before it.
+
+### A27.1 The item
+
+`{kind: typing, key, observed_at?, type, version, type_namespace?}`, alone in its call: a typing
+item beside any other item is refused `typing_not_alone`, so no other record shares its change
+group. `record` resolves the version as `contract` does, `type_namespace` narrowing the lookup to
+one namespace the call reads, and stores `{namespace, type, version, digest}` of the version it
+found. The version must be approved in the namespace the operation is written in, every part
+counting as A21.3 and A25 count it there (`type_not_approved`). A version published in that
+namespace is refused `instance_in_type_namespace`, as `open` refuses one.
+
+An operation holds at most one typing record. A second, under another key, is refused
+`operation_typed`, as is one on an operation opened with a type, before the version it names is
+looked up, so an unpublished or unapproved version is refused the same way. The same key with the
+same item is a replay, as for any item: on an operation already typed it is read from the typing
+record the operation holds and not looked up again, so it replays when a lookup would now find
+another version or two; the same key naming another type, version or namespace is
+`caller_key_conflict`. The write checks, inside its unit, that the operation holds no typing
+record, so of two calls racing to type one operation one writes and the other is refused.
+
+The kind check of the records table has admitted `typing` since 0.25.0, so no table is rebuilt.
+
+### A27.2 Reads
+
+An operation with a typing record is typed for every read: `frontier`, `check`, `trace`,
+`conform`, the `typed` filter of `list` and `traces`, and `resolve`, which refuses it
+`operation_typed`. The typing record itself is in none of them. The header `get` and `list` give
+names the bound version as `type`, with `typed_by`, the sequence of the typing record: the
+operation row keeps the operation as opened, and the header says where its type came from. The operation is typed whatever
+`as_of` and `basis` a read takes: a read as of a time before the typing record reads it on the bound
+version too, so the record's `observed_at` changes no read's type. Before and after are the order
+records were written in. The records after it are read as a typed operation's are.
+The records before it are read on the bound version as A26.2 reads an operation opened with no type
+against a version:
+
+- A binding is read in the slot of the version that carries its role and qualifier, the bound
+  identity's kind choosing between two. A binding no slot carries is left out of `frontier` and
+  `check`.
+- An observation is kept when its word is a status word of the version, without its `about`.
+  Any other observation is left out of `frontier` and `check`.
+- An act is placed by A3.6's fit rule on the records written before it, read as this list reads
+  them, in the order they were written, as a write places an act on the records already held. A
+  record written after the typing record is none of them, however early it was observed. One that
+  fits no step, or whose every fitting step has an activating condition, is left out of `frontier`
+  and `check`, and `conform` lists it as `unplaced_act` (A26.3).
+- Facts, documents and goals are read as recorded.
+
+`trace` reads an act before the typing record as an act of an operation opened with no type (its
+`act_type` and role) and an act after it from its steps' step types.
+
+`conform` with no version named reads the bound version, and that version is pinned: the records
+after the typing record keep the steps they were recorded on. The typing record is not counted
+against the 4096 records `conform` reads at most.
+
+### A27.3 Writes after it
+
+From the typing record on, `record` takes a typed operation's items: an act names its step or is
+placed by act type, a binding names a slot of the version and gives no role. A binding written
+before the typing record counts as bound to the slot it is read in, so an act of a step asked of
+that slot is not refused `act_slot_unbound`.
+
+An item whose key the operation already holds is a retry, typing record and earlier records
+included: the write replays it, or refuses it `caller_key_conflict` when it is another item, and
+it is not checked again against the type the operation took since it was written. A call that read
+the operation with no type is refused `operation_typed` in its unit, with nothing written, when a
+typing record was written after its read: its items were checked as an untyped operation's.
+
+### A27.4 `conform` with a proposal
+
+`type` and `version` given beside `proposal` are invalid input, as `type_namespace` is (A26.1): a
+proposal names its version, and a call that names two versions is refused rather than read against
+one of them. `conform` refused them before this amendment; it records that rule and adds no
+refusal.
+
+### A27.5 Not covered
+
+- `export_records` with `type` selects the operations that pin the type when opened. An operation
+  typed by a typing record is exported by `ids`, its typing record among its records.
+
+### A27.6 Import
+
+`import_records` checks a typing record as `record` checks the item, against the namespace the
+call writes, and writes nothing when it refuses. The version it names is checked as an operation's
+opened type is (A10.5): published in a namespace the call reads (`definition_missing`), at the
+digest the record holds (`definition_mismatch`), and not in the namespace the call writes
+(`instance_in_type_namespace`). It must be approved in the namespace the call writes
+(`type_not_approved`), since an approval counts only where it is written: a version approved
+where the operation was exported from is not approved where it is imported. An operation opened
+with a type that holds a typing record, and an operation holding two, are `operation_typed`. The
+other records of the document are checked as A10.5 says, against no type.
+
+A document with more than one fault is answered by the first of these that applies, so it gives
+one code every time: `operation_typed`, for any operation of the document, before anything else
+of it; then `instance_in_type_namespace` for any operation while the namespace the call writes
+publishes types (A10.5); then the pin of each operation in document order, its opened type or
+its typing record (an operation has at most one once `operation_typed` has passed), checked for
+`instance_in_type_namespace`, then `definition_missing`, then `definition_mismatch`; then
+`type_not_approved`, in document order. For one version this is the order A10.5 already checks an
+opened type in, so the two pins answer alike; it differs from `record` in one place, which looks
+the version up before it compares namespaces, and a version both missing and named in the
+namespace written is `instance_in_type_namespace` here. One refusal writes nothing of any
+operation of the document.
+
+Tests:
+
+- An operation opened with no type, holding a clerk's binding and an act, takes a typing record of
+  an approved version; the same item again is a replay. `frontier` gives the earlier act's step
+  done; `list` gives the operation as typed and no longer as opened with no type, and the header
+  `get` and `list` give names the bound version with `typed_by`.
+- After it, an act naming its step is recorded with no new binding, and a binding giving a role is
+  refused; `conform` with no version named reads the bound version, pinned, with no
+  `unplaced_act`; `trace` gives both acts.
+- An earlier act of an act type no step of the version has is `unplaced_act` in `conform`, and the
+  other earlier act's step is done.
+- A version not approved in the operation's namespace is `type_not_approved`; a typing item beside
+  an act is `typing_not_alone`; a second typing record under another key, and one on an operation
+  opened with a type, are `operation_typed`.
+- `conform` with `proposal` and `type`, or `proposal` and `version`, is invalid input.
+- Earlier items retried after the typing record, a role-giving binding and an act by act type,
+  are replayed; another item under one of their keys is `caller_key_conflict`.
+- A write that read the operation with no type, when a typing record lands before its unit opens,
+  is `operation_typed` with nothing written, and `frontier` reads as before it.
+- On a type with a variant selected by `prepare` done, an earlier act of the variant's step is not
+  placed on an act of `prepare` written after the typing record and observed before it.
+- A second typing key naming an unpublished version, or a type nobody publishes, is
+  `operation_typed`; the typing record retried after the office publishes a version of the same
+  name replays, and its key naming another version is `caller_key_conflict`.
+- `conform` reads 4096 records and the typing record; one record more is refused.
+- An operation typed by a typing record, exported and imported into a store whose office has not
+  approved the version, is `type_not_approved`; the record with another digest is
+  `definition_mismatch`; with a second typing record, or on an operation opened with a type, it is
+  `operation_typed`. Imported into the namespace that publishes the type, it is
+  `instance_in_type_namespace`, and with a second typing record `operation_typed`. Its typing
+  record naming a type nobody publishes, ahead of an operation opened with a type at another
+  digest, is `definition_missing`, and behind it `definition_mismatch`. Once the office approves
+  the version, a document holding that operation and a second whose typing record has another
+  digest is `definition_mismatch` and writes neither; the two as exported are then written, and
+  `frontier` reads the first against the bound version.
+
+## Amendment 28 (2026-12-09): the identity that produced a rule's observation
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+An observation item of `operation.record` may carry `by: {kind, key}` naming the identity that
+produced the observation, as asserted by the caller recording it. Both `kind` and `key` are
+required. This identity is stored on the observation and is not derived from the recording actor;
+its existing `identity` names the subject, and `producer` remains free text. `recorded_by`
+continues to identify the actor whose call wrote the record (A11.1).
+
+An observation term may name a producer slot: `{observation: {word, slot?, by?}}`. `slot`
+continues to name the subject; `by` names a declared slot of the operation type. A term with
+`by` holds only when the observation carries `by` and that identity's reference equals the
+identity bound to the slot when the frontier is read. An identity bound after the observation
+was recorded therefore satisfies the term. The producer is matched on `kind` and `key` as a pair.
+An observation without `by`, or an unbound slot,
+cannot meet it. A repeating `by` slot is permitted when it is the slot the step or requirement
+is asked per; it then names that unit's identity. An unknown `by` slot is refused by `define` as
+`unknown_slot`, naming the field.
+
+A term without `by` continues to accept a matching observation regardless of producer identity.
+Omitting `by` adds no member to a compiled term, so the bytes and digest of a previously stored
+type remain unchanged. A hold can use an `unless` term with `by` naming its owner's slot. An
+observation whose asserted `by` names another identity does not lift the hold; one whose `by`
+names the bound owner does. The same restriction applies in `when`, named conditions and other
+uses of an observation term.
+
+An observation recorded before a typing record keeps its `by`: reading the operation as typed drops only
+what the observation is about (A27.2). A release recorded while the operation was untyped with `by`
+asserting the owner therefore lifts a hold restricted to the owner's slot once the operation is typed.
+
+## Amendment 29 (2026-12-09): trace element bound
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+A trace orders at most 1024 elements; a larger trace is refused as `trace_too_many_elements`, naming the count and the bound.
+The trace element bound is the one exception to A20.6's statement that an operation the token reads gives `trace` no other reason to refuse.
+The bound is on the elements a trace would hold, counted before any is built. The records of the
+operation are still read to count them. The bound limits the ordering work and the number of
+elements in the reply, not the read of a long history of facts, nor the field names beside each
+element or the left_out list.
+
+## Amendment 30 (2026-12-09): boolean and list fields
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+The requirement type equality in A2.2 includes the `boolean` and `list` form field types. A
+step can require a boolean field as `boolean` and a list field as `list`. A declared fact for
+those fields can take JSON types `boolean` and `array` respectively. As in A4.1, the declared
+JSON type is checked against the recorded value and is not checked against the form field type
+at definition time. The behavior of the five earlier field types is unchanged.
+
+## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
+
+**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
+
+An `operation.approve` that finds a version already published from its proposal must pass the
+checks in A21.3 and A25.2 before it may return the published version, derive the working graph
+again, or send the settling review.
+
+Tests: on a proposal already published, an `approve` by its proposer, by an actor the newest list
+does not give the role, and in a role the part does not allow is refused as before publication,
+with no row written, no working graph write and no settling review; an `approve` by a listed actor
+in an allowed role still returns the published version.
+
+## Amendment 32 (2026-12-09): a frontier and check without a type
+
+**Status**: Accepted 2026-12-09 (#7623). It does not change the status of the base ADR. This amendment serves #7236. It defines a read of recorded work opened without a type. It changes no stored operation, Forms record, definition, digest or schema.
+
+### A32.1 Accepted baseline
+
+A15.10 remains accepted unchanged, including requiring-line traversal to any depth and a depth on each item. Its text is:
+
+> After the chain. `frontier` on an untyped operation reads the forms its document records name (by
+> `form`, or every form of the type when none is named) and the forms the call names. For each it
+> gives `value_missing` and `document_missing` as A8.3 and Amendment 12 give them, with the
+> operation's facts as answers, from the revision loaded last. A missing document's supplier is its
+> issuer class, with the identity bound under a role that carries it when there is one. Several
+> document types that state a missing field come in the namespace's `source_order`, then those it
+> does not list, in name order, as A1.4 point 3 orders places, and the frontier names the
+> `source_order` version it read. From each document type it adds, it follows that type's requiring
+> lines, read exactly as A8.3 reads a line under a step, to any depth, with a visited guard, and each
+> item gives the depth it was reached at. The typed frontier is unchanged: a type that wants the
+> second hop names an issue step on that document type (A8.3, A14.1).
+
+A15.11 governs current form revisions. This amendment supplies the following decisions for those reads; it does not amend the quoted text.
+
+### A32.2 Scope and history
+
+`operation.frontier` and `operation.check` accept an operation opened without a type. Typed operations retain their existing behavior for existing inputs. Neither read changes operation or Forms domain records; normal read-dispatch audit records may be written. A goal names no form.
+
+The frontier's initial forms are the union of forms named by applying document records and forms named in the call. For a document type with any applying document that names no form, the initial set contains every form of that type. Multiple named forms are a union. A document's stored form and revision remain historical content; they do not pin the Forms revision read.
+
+`operation.frontier` takes optional `forms`, an array of form IDs. Omission or an empty array adds no roots. It refuses `forms` on a typed frontier as `invalid_input`. A member is a form ID, not a `form_id@revision` selector; invalid members and revision selectors are refused as `invalid_input`, naming the member. `forms.subjects(form=...)` resolves the current revision in the operation's namespace, as the caller. An absent form gives the Forms read's refusal; a denied or malformed Forms response is an error.
+
+As in section 9, observed basis applies records observed at or before `as_of` in observed-time, sequence order; recorded basis applies records recorded at or before it in sequence order. Without `as_of`, the cut is the read time and the reply's `as_of` is null. Equal observed times use sequence. An in-cut observation that sends back a document makes that document ineligible to satisfy or wait on a requiring line; its record still contributes its named form as a root. An observation outside the cut has no effect on it. Frontier has no `voided` parameter.
+
+The cut selects operation records. Forms are read at the time of the read, not at the operation cutoff. The current revision is the one with greatest stored creation time, ties broken by the greater revision string in byte order, with an absent revision below a present one (A15.11). A current revision that dropped a line does not fall back to an older revision. A failed current-revision read is an error.
+
+### A32.3 Forms, values and suppliers
+
+Each form is checked at its current revision in the operation namespace under the caller's identity. `forms.check` decides which lines its rules ask and supplies the missing findings and requiring lines. Required, `at_least_one_row` and `one_of` lines, optional and unstated lines, rule-excluded lines, and waiting lines follow A12 and A13. An unmet `one_of` group gives one `document_missing` item per group and subject, with its alternative member types in printed order; one qualifying member meets that subject’s group. Each member remains an alternative during traversal.
+
+Applying bindings supply slot, identity kind, role and qualifier to A15.3's untyped subject resolution. Each untyped slot repeats. A subject matching entries of different slot names remains unresolved; no type-level decision is read or made. Binding order under the selected basis supplies rows. The latest applying fact for a field and bound identity answers that identity's row; an operation-wide fact answers a line about no subject, not each subject's line.
+
+Each asked missing value gives `value_missing` with `field`, `line` (`form`, current `revision`, `items`, `necessity`, and applicable `row`, `group` and `state`), `subject`, resolved `slot`, applicable `identity`, `steps: []`, and `supplier`. It omits the type-specific `fact_declared` member. The supplier is the slot and applicable identity of `known_to`, otherwise `filled_by`; an unresolved supplier subject is `{subject}`, and a line with neither has null supplier.
+
+A missing `one_of` value group is one item per Forms group, even when its printed alternatives name different subjects; its top-level `field` is null and its `subject` is the shared subject when every alternative has one in common, else null. Its `alternatives` are in printed order and each names its own subject, nullable field and value, supplier, printed-line provenance, `places` and `stated_in_part`. A value-only printed item has `field: null`; the field is not inferred from the value's wording. An answer to any member satisfies the group. If every alternative waits on its subject, the group gives no item and is counted once by the first printed reason. If any alternative is eligible, the item retains every alternative, gives no waiting count and is grouped only under eligible suppliers. Each alternative gives `waiting: null` when eligible, otherwise `{reason}` naming the corresponding `lines_waiting` reason. Top-level `slot` and `supplier` are null when the alternatives differ. Supplier groups are deduplicated after the `by` projection; `via` follows supplier because an untyped operation has no carrier.
+
+The item also gives `places` and `stated_in_part` arrays, empty when there are none, in A1.4's existing place and part shapes. They carry the available form, current revision and subject provenance; the current stating read supplies no exact printed-line identifier. Places whose document types occur in the operation namespace's `source_order` come first in that order; unlisted types follow in name order. A broader field's stating line appears in `stated_in_part`, ordered first by parent depth (nearest first), then by source order within each depth. The reply names the source-order version and every current form revision consulted, including one that dropped a former place. Source order ranks alternatives; it does not require all of them.
+
+An asked requiring line with no applying, eligible document of its required type gives `document_missing` in the typed line or group shape, with `steps: []` and the required type's issuer class as supplier. An absent role-to-issuer mapping supplies no identity and does not suppress this item.
+
+A present, eligible untyped document of the required type cannot yet be checked against a role carrying its issuer class: untyped bindings do not store that mapping. The line is counted under `lines_waiting.issuer_unresolved`; it is neither met nor `document_missing`, and its type is not recursed from that line. The top-level `issuer_unresolved` array has one entry per such present document and affected line, carrying `sequence`, `issued_by`, `recorded_by`, the required `issuer_class`, and the form, revision, line, subject and group provenance, with authorized values only; `lines_waiting.issuer_unresolved` counts the affected lines or one-of groups. A one-of group with an unresolved present document waits rather than being reported missing. It is not described as `unattested` or as a wrong issuer. This behavior stands until a later amendment establishes the mapping and its plurality rules. A typed operation continues to use its declared slot `issuer_classes` and A11.3 unchanged.
+
+### A32.4 Recursion, grouping and limits
+
+Initial-form items have `depth: 0`. Each hop from an added document type to a type required by its current forms increases depth by one. At every depth, a type whose applying document records all name forms is read through those named forms alone, including forms named by returned records. If any applying record of the type names no form, or no record of the type applies, every current form of that type is read. The visited key is document type ID. A type added as `document_missing` is followed; a met or issuer-unresolved line adds no type to traverse. A single-line `document_missing` item is keyed by document type, requiring line and subject. A `one_of` item is keyed by group and subject and lists its member document types as alternatives; the traversal follows each member type separately without making them all required.
+
+Every item carries its shortest `depth` and `paths`, the IDs of only its own incoming provenance edges. The reply carries one top-level `graph` of distinct edges. Each edge has an ID, a source naming a root form or parent item, a target naming a result item, and provenance naming the requiring line and alternative where applicable. Edge IDs are stable within one reply only. The sum of the lengths of top-level items' `paths` equals the number of graph edges; readers follow incoming edges backward to reconstruct routes. A later route to an already expanded type and a cycle-closing edge are retained without expanding that type again. The traversal has no default depth bound.
+
+`group_by="supplier"` groups items by supplier, including one group per distinct supplier of a one-of group's eligible members. `by` groups by a resolved slot where present. `via` uses the non-carrier grouping because an untyped operation declares no carrier. Unresolved subjects are not assigned to the opener. Distinct kind/key identity pairs remain distinct even where their colon-joined text is equal.
+
+The whole read accepts at most 1,000 explicit form IDs, assesses at most 1,000 distinct form revisions, visits at most 1,000 distinct document types, and retains at most 10,000 distinct provenance edges. Exceeding a limit refuses the whole read as `untyped_frontier_too_large`, naming the limit and observed count; no partial result is returned.
+
+### A32.5 Reply and Forms uncertainty
+
+The untyped reply gives `operation_id`, `namespace`, `type: null`, `parent`, `opened_by`, `opened_at`, `recorded_at`, `as_of`, `basis`, `records_applied`, `items`, `groups`, `graph`, line counters, `source_order`, and `form_revisions`. The `as_of` cut selects operation records; `form_revisions` identifies the Forms revisions read at the time of the call. `complete` and `outcome_step` are null, `steps` is empty, and `acts` is absent: no published outcome or type steps were assessed. This list is the canonical reply. Agent presentation applies its ADR-045 compaction: it drops null members (here `type`, `complete` and `outcome_step`) and empty strings and arrays below the top level, and keeps the top-level `items`, `groups`, `graph`, `steps` and `form_revisions` even when they are empty.
+
+`assessment` gives `type: "not_assessed"` and `forms: "assessed"` only when the Forms checks have no unresolved or unchecked portions; otherwise it gives `forms: "incomplete"`. `forms_uncertainty` identifies affected forms and authorized counts and reasons for `rules_unchecked`, `constraints_unchecked`, `unresolved_answers`, and `unplaced_answers`, without exposing hidden answer values. An empty form set or item list does not establish completion. Missing required response members or malformed values are errors. Existing `lines_not_asked`, `lines_waiting` and `lines_not_owed` retain their A12 and A13 meanings, with `issuer_unresolved` added for the waiting case above.
+
+### A32.6 Untyped check
+
+`operation.check` reports `field_not_loaded` for each applying fact whose field the Forms pack does not hold, in selected history order, with `kind`, `field`, and the fact's key, sequence, observed time and recorder. It reads as the caller in the operation namespace. The field lookup reads `forms.neighbourhood`: its null result gives `field_not_loaded`, and a different node type gives the existing error naming the field. Permission denial, storage failure and malformed replies remain errors, not findings. In particular, a same-name form and field must not cause a false `field_not_loaded` finding.
+
+The untyped reply gives `operation_id`, `namespace`, `type: null`, `as_of`, `basis`, `records_applied`, `findings`, and `type_checks: "not_assessed"`. The type's `fact_before_step` check is not assessed without a type. Empty findings do not establish conformance or completion. `operation.check` takes no `forms` parameter under this amendment.
+
+### A32.7 Refusals and acceptance
+
+Missing `operation`, invalid `as_of`, `basis`, `group_by` or `forms` give `invalid_input`. An absent operation and one outside the caller's visible namespaces give the same `not_found` refusal. A punctuation-only field whose name is shadowed by a non-field node, or an exact field lookup whose truncated candidates cannot determine a unique result, is refused as `untyped_frontier_field_unresolved`, naming the field and cause; a truncated refusal names the candidate count. A required document type not returned by Forms in the operation namespace gives `unknown_document_type`. Explicit missing forms retain the Forms refusal. Denials, malformed responses and storage errors are not converted to empty results or missing-field findings. `operation.bind`, `operation.trace`, `operation.traces`, and typed checks retain their existing admission and refusals.
+
+Acceptance covers:
+
+- Empty and goal-only work; named-only, record-named and unnamed-document form roots and their union; current revisions, including nonlexical load order, ties and a removed stating line.
+- Required, optional, unstated, rule-disabled, waiting and one-of lines; distinct identities, binding rows and latest applying facts; source-order ranking and broader-field places, including a nearer unlisted parent ahead of a farther listed parent.
+- Missing document with no role mapping; a present document reported as `issuer_unresolved` with its sequence, issuer, recorder and required issuer class, never as met or missing and never traversed from that line.
+- Observed and recorded cutoff boundaries, including a future-observed record already recorded before the recorded cutoff; an in-cut sent-back document that neither satisfies nor waits, gives a missing item when no other eligible document exists, and still contributes its form root, and an out-of-cut return that has no effect.
+- A three-or-more-hop chain, a late diamond reaching an already-expanded type, a cycle, multiple paths to one item, distinct subject and line provenance, a `one_of` group for each subject, a met or issuer-unresolved document, and one-of alternatives; mutation controls that remove the visited guard or require every alternative fail.
+- Unknown and loaded fields, including a same-name form and field; denied and malformed Forms replies; incomplete Forms checks; absent versus hidden operations; typed regressions; and each whole-read limit at and over its boundary.
+
+## Amendment 33 (2026-12-09): an outside system's history words
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+Serves #6904. A1.5 ends by saying that an outside system's declaration maps its own
+wording to an act type and a party class, or to a status word, and to nothing else. It does not say
+how that mapping is declared, read or changed. This amendment says so. It adds no node kind and no
+table, and it adds no rule to how `record` places an act.
+
+### A33.1 The declaration
+
+A system's declaration (A1.4 point 2: a `forms.load` document whose `document_type` is marked
+`system: true`) may give `history_words`, a list of rows. Each row has `wording`, the text the
+system prints in its history, and exactly one target:
+
+- an act: `act_type` and `role`, where `role` is a role of the namespace's role list (A1.1), by
+  name or alias. The role is the party class.
+- a status word: `status_word`.
+
+Two wordings are the same when they are equal after folding case and collapsing each run of white
+space to one space, the folding A1.1 uses for qualifiers. Matching is that equality and nothing
+looser.
+
+### A33.2 What `forms.load` refuses
+
+The load is refused whole, nothing of the declaration is written, and the refusal names every row
+at fault:
+
+- `history_words` on a document not marked as a system;
+- a wording given twice, after folding;
+- a row with both targets or with neither, and an act target that gives `act_type` without `role`
+  or `role` without `act_type`;
+- a role that is not in the role list.
+
+The forms pack does not hold act types or status words: the operation pack loads those lists
+(section 8). The forms pack keeps them as given. An act type or a status word the operation pack
+does not know is refused where it is used, by `record`, as `record` refuses one today.
+
+### A33.3 One wording, one target
+
+A wording has one target. A system that prints one word for two different acts is not declared
+with two rows: the caller tells the two apart before it records, and names the step. A wording the
+declaration does not hold reads `unmapped`. The read never guesses and never returns the nearest
+wording.
+
+### A33.4 Revisions
+
+The history words are part of the system's revision, as lines are part of a form's. A new revision
+replaces the whole list for every later read, and the read names the revision it answered from.
+Records already written do not move. An act recorded by act type keeps `placed: {act_type, by |
+role}` as submitted (A3.6) and never held the wording, so a changed mapping changes no record and no
+replay count.
+
+### A33.5 The read
+
+`forms.history_words(system, wording?)` reads the current revision of a system's declaration in the
+namespaces the caller reads:
+
+- with `wording`: the target and the system revision, or `unmapped` and the system revision;
+- without `wording`: every row of the current revision in the order of its folded wording, and the
+  system revision.
+
+A name that is not a loaded system is refused as the forms pack refuses an unknown form. The read
+writes nothing: it adds no row, log line or event payload that holds the wording asked for. A
+mapped wording stays where A33.1 put it, in the declaration's own row, and the read makes no other
+copy of it.
+
+### A33.6 Who applies it
+
+The caller reads the target, then submits the act to `record` by `act_type` and `role` (A3.6), or
+records an observation with the status word (A3.1). `record` takes no wording and does not read the
+declaration. After the mapping, an act is placed by A3.6 as written.
+
+### A33.7 Tests
+
+- A1.5's arm, entered through the mapping. The portal's declaration maps "signed, by the applicant
+  side" to (sign, applicant). The read returns that target, and `record` with it places the act on
+  the unconditional one of the two signing steps for that side and reports the choice.
+- The same wording in other letter case and with doubled spaces returns the same target. A wording
+  not declared returns `unmapped`. A declaration that gives one wording twice is refused, and
+  nothing of it loads.
+- A row with both targets, a row with neither, a role not in the role list, and `history_words` on
+  a document not marked as a system are each refused, naming the row.
+- A later revision that maps the wording to another act type: the read names the new revision and
+  the new target, and an act recorded before it keeps its `placed`, its steps and the frontier it
+  gave.
+- For a mapped wording and for one not declared, the rows, log lines and event payloads that hold
+  the wording asked for are the same after the read as before it: for the mapped wording, the
+  declaration's row and nothing else.
+
+## Amendment 34 (2026-12-09): entry by text
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+Serves section 15 of this record and is build order item 13: `enter` is still built last. It adds no
+node kind, no table and no member to an operation type's published bytes.
+
+It corrects two statements of section 15. Section 15 says a purpose leads to the operation types and
+the forms that declare it. Operation types declare no purpose: purposes are a term list of the forms
+pack (A1.1), and a form names the purposes it serves. So a purpose leads to the forms that name it,
+and an operation type is reached through the forms it touches. Section 15 also says text resolves
+to a purpose through its names in vocabularies. A purpose is a term, and a term's other names are
+its aliases (A1.1): text resolves to a purpose through its name and its aliases.
+
+### A34.1 What a type touches
+
+A type touches a form when a step type that the type's current published version holds names the
+form's document type, in `document_type` or `documents_required`, read at the form's current
+revision. A step that requires or produces a field a form states does not make its type touch that
+form: a form that states a common field would make every type a candidate, and the rank would mean
+nothing. A type whose steps name no document type touches no form, and `enter` does not return it.
+
+### A34.2 The call
+
+`operation.enter(text?, purpose?, limit?)` takes `text`, `purpose`, or both. A call with neither is
+refused as `invalid_input`.
+
+### A34.3 How a type becomes a candidate
+
+Two ways, and no third:
+
+- By purpose. The matched purposes are the one `purpose` names and any purpose whose name or alias
+  (A1.1) equals `text`, compared after the folding of A33.1. A type is a candidate when it touches a
+  form that names a matched purpose.
+- By form. `text` is passed to `forms.resolve`. A type is a candidate when it touches a form that
+  `forms.resolve` returns.
+
+Text is not matched against type names, step names or descriptions, and this verb runs no embedding
+search of its own.
+
+### A34.4 Order
+
+Candidates come in three groups, and each candidate is placed in the first group it meets:
+
+1. reached through a form that names a matched purpose and that `forms.resolve` also returned for
+   the text;
+2. reached through a form that names a matched purpose;
+3. reached through a form that `forms.resolve` returned.
+
+Inside the first and third groups a candidate is ordered by the best position `forms.resolve` gave
+any form that places it in its group. Inside the second group there is nothing to order by.
+
+### A34.5 Ties
+
+Each candidate carries a `rank`. Candidates the rules above cannot separate share one rank and are
+listed in canonical name order, and the next candidate takes the next number. The reply never
+presents a tie as an order: a caller that sees two candidates at rank 1 knows the graph did not
+decide between them.
+
+### A34.6 Why
+
+Each candidate gives the type and the version read, its rank, and how it matched: each matched
+purpose, and whether it was named by `purpose` or matched the text by its name or by an alias; and
+each form `forms.resolve` returned that the type touches, with the position `forms.resolve` gave it.
+It also gives every form the type touches, with the form's current revision and the document type
+through which the type touches it.
+
+### A34.7 Visibility
+
+`enter` reads the type level only: operation types, purposes and forms in the namespaces the
+caller's token reads, and the current published version of each type. `forms.resolve` is called as
+the caller. `enter` never reads an operation, a record or a fact, so nothing private can rank or
+appear. A type or form the caller cannot see is not counted, not hinted at and not in any total.
+
+### A34.8 No match, and the limit
+
+An empty candidate list, with what the text resolved to (`purposes` and `forms`, each possibly
+empty), is a successful reply. Only a malformed call is an error, so "nothing fits" and "the read
+failed" cannot be confused.
+
+`limit` defaults to 20, and the reply never holds more than `limit` candidates. The reply gives the
+total number of candidates before the limit. When a tie group crosses the limit, the reply returns
+the first members of that group in canonical name order up to the limit, and says so: the rank of
+the cut group, its size, and how many of it were returned.
+
+### A34.9 Nothing stored
+
+The text is held in no row, log line or event payload. The audit event for the call carries the
+verb and the counts. `enter` writes nothing, and the gate classifies it as a read.
+
+### A34.10 Tests
+
+- A purpose two types reach, each through a form that names it, with text equal to the purpose's
+  alias: both are returned at rank 1 in name order, and each says the purpose matched by its alias.
+- Text that `forms.resolve` answers with form A first and form B second, one type touching each:
+  A's type is at rank 1 and B's type at rank 2.
+- A type reached through a form that names the purpose and was also returned by `forms.resolve`
+  ranks above a type reached through a form that names the purpose only.
+- A type in a namespace the token cannot read is absent, and the total does not count it.
+- Text that resolves to nothing gives an empty list and no error. A call with neither `text` nor
+  `purpose` is refused.
+- A type that only requires a field a form states, and names no document type, is not a candidate
+  for text that resolves to that form.
+- A tie group that crosses the limit is cut at the limit, the reply names the group's rank and size
+  and how many of it were returned, and the total counts every candidate.
+- After the call, a search of the event plane for the text finds nothing.
+
+## Amendment 35 (2026-12-10): the issuer of a document on untyped work
+
+**Status**: Accepted 2026-12-10 (#7648). It does not change the status of the base ADR. This amendment
+replaces A32.3's issuer-unresolved rule for an operation opened without a type. ADR-223 Amendment 10
+declares which issuer classes a Forms role carries. No operation record or payload changes.
+
+### A35.1 The roles that carry a class
+
+ADR-223 A10.1 owns the declaration rule: which roles carry a class, how a class is compared, and
+which forms contribute to the classes a caller sees. This amendment reads that mapping as the caller,
+through `forms.terms` in the operation's namespace, and does not restate it. For a frontier read,
+current means A32.2's current revision, not the revision at the operation's history cutoff. A form
+the caller cannot read is neither named nor counted in the reply, and a failed or malformed Forms
+read is an error, not an empty mapping.
+
+The eligible issuers for a class are the identities of applying bindings under any role carrying
+that class. Identity equality is the kind and key of section 9; a label or optional entity id does
+not change it. A binding's role is resolved as a Forms role under the existing term-name and alias
+rules.
+
+### A35.2 A requiring line and its supplier
+
+For an asked requiring line whose document type has an issuer class that at least one readable role
+carries, A11.3 applies using the eligible identities of all such roles. Any applying eligible document
+of that type whose `issued_by` equals one of those identities meets the line. If none matches, the
+line gives `document_missing`; its `unattested` lists each applying document of that type that does
+not match, with `sequence`, `issued_by` and `recorded_by`, including a null `issued_by`; when there
+is no such document, `unattested` is absent. A matched line gives no missing item or unattested
+list. A later binding can make an earlier document meet the line without changing either record.
+A11.3's limits apply unchanged: `issued_by` is the caller's statement of who issued the document,
+and `recorded_by` names the actor who stated it, so a match is not proof that the issuer made it.
+
+For a missing document whose class has readable carrying roles, the item's `supplier` is
+`{issuer_class, roles}`, where `roles` lists each carrying role as `{role, identities}` in role name
+order, one entry per role however many carry the class. `identities` holds the distinct applying
+bound identities under that role, compared by kind and key and in binding order under the selected
+history basis. A carrying role with no applying binding is listed with `identities: []`. An
+identity bound under more than one carrying role is listed under each. `group_by="supplier"` puts
+the item in one group per listed role; this does not choose one role or assert that all roles must
+supply a document.
+
+If no readable role carries the issuer class, any applying eligible document of that type meets the
+line, as in A11.3's unmapped fallback. If none exists, the line gives `document_missing`, with the
+issuer class as supplier. A document type with no issuer class likewise is met by any applying
+eligible document of that type; without one it gives `document_missing`. Neither fallback asserts
+that an issuer was checked against a binding.
+
+### A35.3 Reporting an unmapped class
+
+The untyped frontier gives a top-level `issuer_unmapped` array beside `issuer_unresolved`, including
+when empty. For each asked requiring line whose document type has an issuer class that no readable
+role carries, it gives one entry naming `issuer_class`, `document_type`, `form`, current `revision`,
+`line`, and `subject` and `group` where present. It gives the entry whether an applying document
+meets the line or the line is missing, so an answer met through the fallback can be distinguished
+from one whose issuer was checked. A line with no issuer class gives no entry. The entry names only
+readable provenance and does not disclose a hidden form or role. Agent presentation keeps the
+top-level array when empty.
+
+For the cases in A35.2 there is no remaining `issuer_unresolved` wait: a document is met or the
+line gives `document_missing`. The canonical reply retains `issuer_unresolved: []` and
+`lines_waiting.issuer_unresolved: 0` for those cases; Agent presentation may compact the empty
+`issuer_unresolved` array under A32.5. A denied, failed or malformed Forms read is an error rather
+than an unresolved entry. `issuer_unmapped` is added only to the untyped frontier. Untyped
+`operation.check` assesses no document line: under A32 its findings are `field_not_loaded` alone,
+with `type_checks: "not_assessed"`, so it has no issuer to report and its reply is unchanged. Typed
+A11.3 is unchanged.
+
+### A35.4 Groups, traversal and time
+
+A `one_of` group is met by a member met under A9.8 and A11.3 as amended above. An unmet group
+gives the A32.3 item with its alternatives; each missing member is followed under A32.4. A met
+member adds no document type to traverse. A32's ordering, graph provenance, cycle guard and
+whole-read limits remain unchanged.
+
+The selected `as_of` and `basis` cut selects bindings, documents and observations as A32.2 states.
+The role-to-class declarations are read from current Forms at the time of the call. Once a typing
+record governs the read under A27, the typed version's slot `issuer_classes` and A11.3 govern it;
+the untyped role mapping is not read. Existing operation records, caller keys, payloads and their
+digests are unchanged.
+
+### A35.5 Acceptance
+
+- Through the public Forms and Operation calls, one role carries two classes, two roles carry one
+  class, and a role name without classes carries none. A missing document names every carrying role
+  with its bound identities; an unbound carrying role is named with an empty identity list. Repeated
+  identities are compared by kind and key, not label or entity id.
+- A matching issuer meets the line; wrong and null issuers give `document_missing` with their
+  authorized `unattested` evidence. A matching document beside a wrong one meets the line. A later
+  binding makes an earlier matching document meet it without rewriting the document.
+- A class no readable role carries takes the fallback and appears once per asked line in
+  `issuer_unmapped`, including when met. A type with no issuer class takes the fallback without an
+  unmapped entry. A role declared only on an unreadable form does not affect the answer and is not
+  disclosed; an explicit failed or malformed Forms response is an error.
+- Observed and recorded cutoff boundaries select bindings and documents; a current Forms revision
+  can change the mapping on a later read. A typed operation continues to use its type's slot classes.
+  A one-of mixture, a recursive chain and a cycle retain A32's item, edge, depth and limit rules.
+- Canonical and default Agent replies expose `issuer_unmapped`, including an empty array; the
+  canonical `issuer_unresolved` list and count are empty and zero for these cases. Typed replies
+  are unchanged. Removing the issuer identity comparison, including an unreadable role, or dropping
+  the new member must each make its corresponding assertion fail.
+
+## Amendment 36 (2026-12-10): an unmapped issuer class on typed work
+
+**Status**: Accepted 2026-12-10 (#7656). It does not change the status of the base ADR. This
+amendment gives the typed frontier A35.3's `issuer_unmapped` member, with the slots of the type
+version the operation is typed with in place of Forms roles. For this one member it replaces
+A35.3's "`issuer_unmapped` is added only to the untyped frontier" and A35.5's "Typed replies are
+unchanged": the typed frontier reply gains `issuer_unmapped`, and nothing else in a typed reply
+changes. No operation record, definition, payload or digest changes.
+
+### A36.1 The member on a typed read
+
+The typed frontier gives a top-level `issuer_unmapped` array, including when empty. For each asked
+requiring line whose document type has an issuer class that no slot of the operation's type version
+carries, it gives one entry with A35.3's fields: `issuer_class`, `document_type`, `form`,
+`revision`, `line`, and `subject` and `group` where present, where `revision` is the revision the
+read took the line from. As on the untyped read, there is one entry per asked line, in the order the
+lines are read. The entry is given whether an applying document meets the line through A11.3's
+rule for a class no slot holds or the line is missing, so a line met without an issuer check can be
+told from one whose issuer was checked.
+
+A document type with no issuer class gives no entry, as in A35.3: such a type declares nothing to
+check. A slot that carries the class but is unbound is not unmapped. A11.3 already gives the line
+as `document_missing` naming that slot, with records that do not meet it listed as `unattested`.
+A `one_of` group gives entries per member line, as A35.3 counts asked lines, and no entry for the
+group as a whole.
+
+### A36.2 What does not change
+
+A11.3's rule for meeting a line, the lines held back under A9.2 and the `document_missing` items are
+unchanged; the member reports, and decides nothing. `operation.check` is unchanged and gains no
+`issuer_unmapped`. Agent presentation keeps the array when empty, as A35.3 has it for the untyped
+read.
+
+### A36.3 Acceptance
+
+- A typed frontier whose line's document type has an issuer class no slot carries gives one
+  `issuer_unmapped` entry for that line when a record meets it and when it is missing.
+- A type with a slot carrying the class gives no entry, bound or unbound; while the slot is unbound
+  the line stays `document_missing` naming the slot.
+- A document type with no issuer class gives no entry. A `one_of` group gives one entry per member
+  line that qualifies.
+- Canonical and default Agent replies carry the array, empty when no line qualifies, and
+  `operation.check` replies are unchanged.
+- Removing the member from the typed read must make the acceptance assertions fail.

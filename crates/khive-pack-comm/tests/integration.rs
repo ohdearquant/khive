@@ -1626,6 +1626,75 @@ async fn test_send_writes_outbound_in_caller_ns() {
     );
 }
 
+/// ADR-007: a send and a reply by an unattributed caller to another actor store both copies
+/// of each message in the caller's namespace and none in the recipient's, which is why the
+/// Gate is told one write namespace per call.
+#[tokio::test]
+async fn unattributed_send_and_reply_to_another_actor_keep_both_copies_in_the_caller_namespace() {
+    let (registry, rt) = build_registry();
+
+    let sent = registry
+        .dispatch(
+            "comm.send",
+            serde_json::json!({ "to": "fixture-other", "content": "scope arm send" }),
+        )
+        .await
+        .expect("send to another actor succeeds");
+    let sent_id = sent["full_id"].as_str().expect("send returns full_id");
+    registry
+        .dispatch(
+            "comm.reply",
+            serde_json::json!({ "id": sent_id, "content": "scope arm reply" }),
+        )
+        .await
+        .expect("reply succeeds");
+
+    let local = rt.authorize(Namespace::local()).unwrap();
+    let notes = rt
+        .list_notes(&local, Some("message"), 100, 0)
+        .await
+        .expect("list local messages");
+    for content in ["scope arm send", "scope arm reply"] {
+        let copies: Vec<_> = notes
+            .iter()
+            .filter(|n| n.deleted_at.is_none() && n.content == content)
+            .collect();
+        let mut directions: Vec<&str> = copies
+            .iter()
+            .map(|n| {
+                assert_eq!(n.namespace, "local", "{content}: {n:?}");
+                assert_eq!(
+                    n.properties
+                        .as_ref()
+                        .and_then(|p| p.get("to_actor"))
+                        .and_then(|v| v.as_str()),
+                    Some("fixture-other"),
+                    "{content} is addressed to the other actor: {n:?}"
+                );
+                n.properties
+                    .as_ref()
+                    .and_then(|p| p.get("direction"))
+                    .and_then(|v| v.as_str())
+                    .expect("every copy names its direction")
+            })
+            .collect();
+        directions.sort_unstable();
+        assert_eq!(directions, ["inbound", "outbound"], "{content}: {copies:?}");
+    }
+
+    let other = rt
+        .authorize(Namespace::parse("fixture-other").unwrap())
+        .unwrap();
+    let elsewhere = rt
+        .list_notes(&other, Some("message"), 100, 0)
+        .await
+        .expect("list the recipient namespace");
+    assert!(
+        elsewhere.iter().all(|n| n.namespace != "fixture-other"),
+        "no copy lands in the recipient's namespace: {elsewhere:?}"
+    );
+}
+
 /// send() within the same namespace writes one inbound note alongside the outbound copy.
 #[tokio::test]
 async fn test_send_writes_inbound_in_recipient_ns() {

@@ -529,7 +529,7 @@ jobs:
       # so every branch names every job it produces.
       matrix:
         include: ${{ fromJSON(github.event_name == 'pull_request'
-          && (startsWith(github.head_ref, 'codex/')
+          && (startsWith(github.head_ref, 'work/')
           || startsWith(github.head_ref, 'split/')
           || startsWith(github.head_ref, 'app/')
           || startsWith(github.head_ref, 'docs/'))
@@ -1086,7 +1086,7 @@ jobs:
       - name: No-stub placeholder scan (before any cargo)
         run: scripts/ci.sh no-stubs-scan
       - name: Build debug kkernel
-        run: cargo build --manifest-path crates/Cargo.toml --locked -p kkernel --bin kkernel
+        run: cargo build --manifest-path crates/Cargo.toml --locked -p kkernel --bin kkernel --features full
       - name: Install dependencies and run Python tests
         # pytest exits nonzero when no tests are collected; no separate floor is needed.
         run: |
@@ -1285,6 +1285,8 @@ jobs:
         run: python3 scripts/tests/test_coverage_profile_diagnostics.py
       - name: Local artifact verifier and install target tests
         run: python3 scripts/tests/test_verify_local_artifact.py
+      - name: Python wheel packaging tests
+        run: python3 scripts/tests/test_python_wheels.py
 
   secret-scan:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Secret scan (gitleaks)
@@ -1981,6 +1983,14 @@ jobs:
         if: steps.model-cache.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
         run: scripts/warm-model-cache.sh all-minilm-l6-v2
+      - name: Build and boot each default pack set
+        run: |
+          cargo build -p kkernel --bin kkernel --no-default-features --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg
+          cargo build -p kkernel --bin kkernel --no-default-features --features operations --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,forms,operation
+          cargo build -p kkernel --bin kkernel --no-default-features --features full --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,gtd,memory,brain,comm,schedule,knowledge,session,tool,exec,git,code,workspace,blob,charter,forms,operation,projects
       - name: Compile every target without the optional packs
         run: cargo check -p kkernel -p khive-mcp --no-default-features --all-targets --locked
       - name: Keep Git's normal dependency graph independent of Exec and Tool
@@ -1998,29 +2008,34 @@ jobs:
         run: cargo test -p kkernel -p khive-mcp --no-default-features --lib --locked
       # These integration tests assert which packs are linked and selectable. Their
       # feature-off branches are what catch a core crate linking an optional pack.
-      - name: Run the pack composition tests without the optional packs
-        run: cargo test -p kkernel --no-default-features --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers
-      # The default features leave the agent, telemetry and web packs out, so the ci
-      # job runs only their feature-off branches. These three steps run the
-      # feature-on branches and the suites that need an optional pack.
-      - name: Run the library tests with every optional pack
-        run: cargo test -p kkernel -p khive-mcp --features pack-agent,pack-telemetry,pack-web --lib --locked
-      - name: Run the pack composition tests with every optional pack
-        run: cargo test -p kkernel --features pack-agent,pack-telemetry,pack-web --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture --test mounts
+      - name: Run all available kkernel tests without the optional packs
+        run: cargo test -p kkernel --no-default-features --locked
+      # Exercise these individually selectable packs and their feature-on suites.
+      - name: Run the library tests with all packs
+        run: cargo test -p kkernel -p khive-mcp --features full --lib --locked
+      - name: Run the pack composition tests with all packs
+        run: cargo test -p kkernel --features full --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture
+      # The mount suite selects the agent pack in every scenario, and the agent pack is
+      # not part of `full`, so it is named here. The suite starts the fixture binary
+      # built beside it, so the fixture is named in the same command.
+      - name: Run the kkernel mount suite with the agent pack
+        run: cargo test -p kkernel --features full,pack-agent --locked --test mount_fixture --test mounts
       - name: Run the server suites that need an optional pack
         run: cargo test -p khive-mcp --features pack-agent,pack-telemetry,pack-web --locked --test mcp_mount_fixture --test mounts --test telemetry_activation --test web_backend_routing
+      - name: Run full-pack server catalog and namespace census
+        run: cargo test -p khive-mcp --features full --locked --test namespace_move_pack_census --test verb_surface_conformance
       # kg-adapters and repo-showcase are off by default, so the ci job runs only the
       # refusal side of kg import and none of the repo commands. This step runs the
       # import adapter and repository showcase suites with both features on.
       - name: Run the kg import adapter and repository showcase suites
-        run: cargo test -p kkernel --features kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
+        run: cargo test -p kkernel --features full,kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
       # The install gate probes the operator build with an isolated config, and a pack
       # that refuses to register under that config fails every install. This step
       # builds kkernel with the build-local feature set and runs the same probe on it,
       # so that refusal fails the pull request instead.
       - name: Probe a kkernel built with the operator feature set
         run: |
-          cargo build -p kkernel --bin kkernel --locked --features channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
+          cargo build -p kkernel --bin kkernel --locked --features full,channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
           make -C .. fleet-check FLEET_ARTIFACT="$PWD/target/debug/kkernel"
 
       - name: Check each optional pack independently
@@ -2028,7 +2043,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          for feature in pack-agent pack-telemetry pack-web pack-formal pack-moodboard; do
+          for feature in pack-gtd pack-memory pack-brain pack-comm pack-schedule pack-code pack-knowledge pack-session pack-tool pack-exec pack-git pack-blob pack-workspace pack-charter pack-forms pack-operation pack-projects pack-agent pack-telemetry pack-web pack-formal pack-moodboard; do
             started=$SECONDS
             if cargo check -p kkernel --no-default-features --features "$feature" --locked; then
               result=passed
@@ -2217,7 +2232,16 @@ jobs:
       available: ${{ steps.compute_coverage.outcome == 'success' }}
       current: ${{ steps.compute_coverage.outputs.current }}
     env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # No debug info. Coverage maps live in the sections the instrumentation
+      # writes, not in DWARF, and on Linux every test binary links the line
+      # tables of everything it depends on, so the build tree carries them once
+      # per test binary. The test profile is named as well because it would
+      # otherwise follow any later change to the dev profile.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # The target dir is not cached between runs, so the incremental caches of
+      # the workspace crates are disk this job writes and never reads again.
+      CARGO_INCREMENTAL: "0"
       # See the model cache steps below: with this set the cache is load-bearing.
       LATTICE_OFFLINE: "1"
     steps:
@@ -2229,6 +2253,15 @@ jobs:
       # normal target dir, overflowing the ubuntu runner's ~21GB and surfacing as
       # `No space left on device`. The matrix `ci` job already purges the unused
       # preinstalled toolchains to reclaim ~25GB; this gate needs the same purge.
+      #
+      # Even after the purge, the measurement took the root volume, the only
+      # volume on this runner, from 112 GiB free to about 1 GiB, and the store's
+      # own free-space floor refused test writes under /tmp. Measured, that
+      # space is the instrumented build tree: 105 GiB 22 minutes in, when the
+      # raw profiles and /tmp held under 0.1 GiB. The job env above takes
+      # debug info and incremental caches out of that tree; the step after the
+      # measurement records how the rest splits. The floor itself is not
+      # changed.
       - name: Free runner disk (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -2346,10 +2379,31 @@ jobs:
           else
             echo "coverage profile diagnostics unavailable; running the original coverage command" >&2
           fi
+          # The free space before the measurement; the step below prints it
+          # again after, so every run's margin is in its log.
+          df -h /
           cargo llvm-cov --workspace --summary-only --json > /tmp/cov.json
           CURRENT=$(jq -r '.data[0].totals.lines.percent' /tmp/cov.json)
           echo "Current line coverage: ${CURRENT}%"
           echo "current=${CURRENT}" >> "$GITHUB_OUTPUT"
+      # What the measurement left on the root volume, split three ways: the
+      # instrumented build, the raw profiles and the temporary files. The build
+      # is split again by directory, with the count and size of the test
+      # binaries and the ten largest files in deps.
+      - name: Disk after coverage
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: crates
+        run: |
+          df -h /
+          target="${CARGO_LLVM_COV_TARGET_DIR-${CARGO_TARGET_DIR-$PWD/target}/llvm-cov-target}"
+          du -sh "$target" || true
+          du -sh "$target"/debug/* || true
+          find "$target/debug/deps" -maxdepth 1 -type f -perm -u+x -printf '%s\n' | awk '{n += 1; s += $1} END {printf "test binaries: %d files, %.1f GiB\n", n, s / 1073741824}'
+          find "$target/debug/deps" -maxdepth 1 -type f -printf '%s %f\n' | sort -rn | head -10
+          find "$target" -maxdepth 1 -name '*.profraw' -printf '%s\n' | awk '{n += 1; s += $1} END {printf "raw profiles: %d files, %.1f GiB\n", n, s / 1073741824}'
+          du -sxh /tmp 2>/dev/null || true
       - name: Collect failed coverage profiles
         if: always() && steps.compute_coverage.outcome == 'failure' && steps.compute_coverage.outputs.profile_diagnostics != ''
         continue-on-error: true

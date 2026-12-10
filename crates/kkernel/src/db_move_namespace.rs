@@ -153,6 +153,7 @@ fn refusal_kind(error: &MoveError) -> &'static str {
         MoveError::DuplicateRoute { .. } => "duplicate_route",
         MoveError::TargetIsSource { .. } => "target_is_source",
         MoveError::UnknownTable { .. } => "unknown_table",
+        MoveError::PinnedPackTable { .. } => "pinned_pack_table",
         MoveError::UnroutedClass { .. } => "unrouted_class",
         MoveError::StreamMembers { .. } => "stream_members",
         MoveError::UnroutableVector { .. } => "unroutable_vector",

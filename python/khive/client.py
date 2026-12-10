@@ -2,8 +2,8 @@
 
 khive is treated here as a database: entities, notes, and edges are the
 substrate; search, graph traversal, and GQL/SPARQL are the read planes;
-`diagnostics()`/`metrics()` are the observability plane. There is no
-pack/verb surface in this API — the wire carries substrate operations only.
+`diagnostics()`/`metrics()` are the observability plane. Operation methods
+provide access to the operation pack.
 
 Write semantics, stated once because every experiment depends on them:
 
@@ -20,12 +20,16 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Sequence, Self
 
 from .errors import BatchError, OperationError
 from .models import Attachment, Edge, EdgeRelation, Entity, Incidence, Note, OpResult, Page
 from .ops import encode, op
 from .transport import Session, SocketTransport, Transport
+
+if TYPE_CHECKING:
+    from .local import DaemonHandle
 
 
 def _one(results: list[dict[str, Any]]) -> Any:
@@ -105,10 +109,43 @@ class Khive:
         if transport is None:
             transport = SocketTransport(socket_path)
         self.session = Session(transport, namespace=namespace, actor_id=actor_id, timeout=timeout)
+        self.daemon: DaemonHandle | None = None
         self.entities = _Entities(self)
         self.notes = _Notes(self)
         self.graph = _Graph(self)
         self.blobs = _Blobs(self)
+        self.operation = _Operations(self)
+
+    @classmethod
+    def local(
+        cls,
+        *,
+        socket_path: str | Path | None = None,
+        packs: Sequence[str] | None = None,
+        timeout: float = 30.0,
+        namespace: str = "local",
+        actor_id: str | None = None,
+    ) -> Self:
+        """Connect to a local daemon, starting one if needed.
+
+        The returned client's ``daemon`` handle can stop a daemon started by
+        this call. It does not stop a daemon that was already running.
+        """
+        from .local import ensure_daemon
+
+        daemon = ensure_daemon(socket_path=socket_path, packs=packs, timeout=timeout)
+        try:
+            client = cls(
+                socket_path=str(daemon.socket_path),
+                namespace=namespace,
+                actor_id=actor_id,
+                timeout=timeout,
+            )
+        except BaseException:
+            daemon.stop()
+            raise
+        client.daemon = daemon
+        return client
 
     # -- raw planes --------------------------------------------------------
 
@@ -474,3 +511,158 @@ class _Blobs:
 
 def _json_pretty(value: Any) -> str:
     return json.dumps(value, indent=2, default=str)
+
+
+class _Operations:
+    """Read and record operations using the operation pack."""
+
+    def __init__(self, db: Khive) -> None:
+        self._db = db
+
+    def _call(self, verb: str, **args: Any) -> Any:
+        return _one(self._db.session.request(encode([op(f"operation.{verb}", **args)])))
+
+    def define(self, document: dict[str, Any]) -> dict[str, Any]:
+        return self._call("define", document=document)
+
+    def open(
+        self,
+        *,
+        type: str | None = None,
+        version: int | None = None,
+        type_namespace: str | None = None,
+        bindings: dict[str, Any] | None = None,
+        parent: str | None = None,
+        observed_at: str | None = None,
+        goals: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "open", type=type, version=version, type_namespace=type_namespace,
+            bindings=bindings, parent=parent, observed_at=observed_at, goals=goals,
+        )
+
+    def bind(
+        self,
+        operation: str,
+        slot: str,
+        identity: dict[str, Any],
+        *,
+        key: str | None = None,
+        observed_at: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "bind", operation=operation, slot=slot, identity=identity,
+            key=key, observed_at=observed_at,
+        )
+
+    def record(self, operation: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._call("record", operation=operation, items=items)
+
+    def frontier(
+        self,
+        operation: str,
+        *,
+        as_of: str | None = None,
+        basis: str | None = None,
+        group_by: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "frontier", operation=operation, as_of=as_of, basis=basis, group_by=group_by,
+        )
+
+    def check(
+        self,
+        operation: str,
+        *,
+        as_of: str | None = None,
+        basis: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call("check", operation=operation, as_of=as_of, basis=basis)
+
+    def resolve(
+        self,
+        form: str,
+        *,
+        type: str | None = None,
+        operation: str | None = None,
+        version: int | None = None,
+        type_namespace: str | None = None,
+        revision: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "resolve", form=form, type=type, operation=operation, version=version,
+            type_namespace=type_namespace, revision=revision,
+        )
+
+    def decide(
+        self,
+        type: str,
+        form: str,
+        subjects: list[str],
+        reason: str,
+        *,
+        slot: str | None = None,
+        not_this_type: bool | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "decide", type=type, form=form, subjects=subjects, reason=reason,
+            slot=slot, not_this_type=not_this_type,
+        )
+
+    def export_records(
+        self, *, ids: list[str] | None = None, type: str | None = None
+    ) -> dict[str, Any]:
+        return self._call("export_records", ids=ids, type=type)
+
+    def import_records(self, document: dict[str, Any]) -> dict[str, Any]:
+        return self._call("import_records", document=document)
+
+    def trace(self, operation: str, *, voided: str | None = None) -> dict[str, Any]:
+        return self._call("trace", operation=operation, voided=voided)
+
+    def traces(
+        self,
+        *,
+        goal: str | None = None,
+        document_type: str | None = None,
+        act_type: str | None = None,
+        typed: bool | None = None,
+        voided: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "traces", goal=goal, document_type=document_type, act_type=act_type,
+            typed=typed, voided=voided,
+        )
+
+    def list(
+        self,
+        *,
+        goal: str | None = None,
+        opened_from: str | None = None,
+        opened_to: str | None = None,
+        typed: bool | None = None,
+        trace: str | None = None,
+        voided: str | None = None,
+        identity: dict[str, Any] | None = None,
+        page: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "list", goal=goal, opened_from=opened_from, opened_to=opened_to, typed=typed,
+            trace=trace, voided=voided, identity=identity, page=page,
+        )
+
+    def get(self, id: str) -> dict[str, Any]:
+        return self._call("get", id=id)
+
+    def propose(
+        self,
+        goal: str,
+        trace: str,
+        type: str,
+        *,
+        voided: str | None = None,
+        approvers: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "propose", goal=goal, trace=trace, type=type, voided=voided, approvers=approvers,
+        )

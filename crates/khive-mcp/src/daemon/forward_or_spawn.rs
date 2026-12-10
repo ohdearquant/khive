@@ -1,9 +1,12 @@
 //! Daemon forwarding entrypoints, boot fencing and recovery policy.
 
+use crate::args::DaemonConfigSelection;
+
 #[cfg(test)]
 use super::spawn_daemon_with_exe;
 use super::{
-    acquire_supervisor_marker_lock, bounded_retry_deadline, daemon_mcp_error,
+    acquire_supervisor_marker_lock, bounded_retry_deadline,
+    daemon_boot_lock_held_before_dispatch_error, daemon_mcp_error,
     daemon_reconnect_expired_before_dispatch_error, daemon_slow_before_dispatch_error,
     daemon_unreachable_error, env_truthy, fallback_or_reject, incumbent_still_alive_error,
     kill_and_respawn, map_response, opaque_config_id, post_write_error, probe_daemon_identity,
@@ -21,6 +24,26 @@ use super::{
 /// matching the 500ms bound already used by the identity probe inside
 /// [`kill_and_respawn`].
 pub(super) const BOOT_FENCE_PROBE_TIMEOUT_MS: u64 = 500;
+
+/// Longest [`wait_for_boot_quiescence_then_reprobe`] waits for the
+/// boot/recovery lock when the request carries no earlier deadline (#7546).
+/// A holder that keeps the lock past this, whether a long cold boot or a
+/// stalled process, gets a `daemon_slow` refusal before dispatch: nothing was
+/// written, so a retry is safe, and the client still never falls back to
+/// local dispatch while that boot may be initializing the index.
+pub(super) const BOOT_FENCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The instant the boot fence stops waiting for the boot/recovery lock: the
+/// request's own deadline when it has one, never later than
+/// [`BOOT_FENCE_LOCK_WAIT`] from now. On the blocking clock, because the lock
+/// is polled on the blocking pool.
+fn boot_fence_lock_deadline() -> std::time::Instant {
+    let bound = std::time::Instant::now() + BOOT_FENCE_LOCK_WAIT;
+    khive_storage::capture_request_read_context()
+        .deadline()
+        .map(khive_storage::RequestReadDeadline::blocking_at)
+        .map_or(bound, |caller| caller.min(bound))
+}
 
 /// Configuration refused before daemon recovery or request dispatch.
 const DAEMON_LAUNCH_PREFLIGHT_REASON: &str = "daemon_launch_preflight";
@@ -46,23 +69,38 @@ enum BootFenceOutcome {
 /// plans (FTS DDL). A local writer/searcher racing in at exactly that moment
 /// could observe or create a partially-initialized `notes`/`fts_notes` schema.
 ///
-/// This blocks on the SAME boot guard the daemon holds across cold-boot
+/// This waits on the SAME boot guard the daemon holds across cold-boot
 /// schema init (ADR-D3): acquiring it here can only succeed once no boot is
 /// in progress, so acquiring-then-immediately-dropping it is a pure
 /// quiescence wait. Only after that wait does it re-probe daemon identity —
 /// distinguishing "was still booting, now ready" from "genuinely no daemon"
 /// so the caller never has to guess which one caused the original timeout.
+///
+/// #7546: the wait is bounded by [`boot_fence_lock_deadline`]. A lock still
+/// held at that deadline is a hard `daemon_slow` refusal before dispatch,
+/// never a local fallback, so a stalled holder cannot block the caller
+/// indefinitely and cannot make it race an initializing index either.
 async fn wait_for_boot_quiescence_then_reprobe(frame: &DaemonRequestFrame) -> BootFenceOutcome {
-    // `acquire_daemon_boot_guard` performs a blocking `flock`; run it on the
-    // blocking pool rather than the async executor.
-    let quiesced =
-        tokio::task::spawn_blocking(khive_runtime::daemon::acquire_daemon_boot_guard).await;
+    // The lock is polled with `flock(LOCK_NB)` and blocking sleeps; run it on
+    // the blocking pool rather than the async executor.
+    let fence_started = tokio::time::Instant::now();
+    let deadline = boot_fence_lock_deadline();
+    let quiesced = tokio::task::spawn_blocking(move || {
+        khive_runtime::daemon::try_acquire_daemon_boot_guard_until(deadline)
+    })
+    .await;
     match quiesced {
-        Ok(Ok(guard)) => {
+        Ok(Ok(Some(guard))) => {
             // The guard's only purpose here is proving quiescence; drop it
             // immediately so it does not itself block a real boot or the
             // re-probe below.
             drop(guard);
+        }
+        Ok(Ok(None)) => {
+            let elapsed_ms = u64::try_from(fence_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return BootFenceOutcome::HardError(daemon_boot_lock_held_before_dispatch_error(
+                elapsed_ms,
+            ));
         }
         Ok(Err(e)) => {
             return BootFenceOutcome::HardError(daemon_mcp_error(
@@ -133,7 +171,7 @@ async fn wait_for_boot_quiescence_then_reprobe(frame: &DaemonRequestFrame) -> Bo
 /// locally (#644). See `crates/khive-mcp/docs/api/daemon-lifecycle.md`.
 pub async fn forward_or_spawn(frame: &DaemonRequestFrame) -> Option<Result<String, McpError>> {
     forward_or_spawn_with_preflight(frame, &spawn_daemon, false, &|| {
-        super::launch::preflight_daemon_launch(None, None, None)
+        super::launch::preflight_daemon_launch_with_selection(None, None, None)
     })
     .await
 }
@@ -160,6 +198,17 @@ pub async fn forward_or_spawn_with_config_and_packs(
     db: Option<&str>,
     packs: Option<&[String]>,
 ) -> Option<Result<String, McpError>> {
+    let config = config.map(|path| DaemonConfigSelection::Explicit(path.to_owned()));
+    forward_or_spawn_with_config_selection_and_packs(frame, config.as_ref(), db, packs).await
+}
+
+/// Forward or spawn while retaining a selected configuration file's origin.
+pub async fn forward_or_spawn_with_config_selection_and_packs(
+    frame: &DaemonRequestFrame,
+    config: Option<&DaemonConfigSelection>,
+    db: Option<&str>,
+    packs: Option<&[String]>,
+) -> Option<Result<String, McpError>> {
     let replay_read_only = !frame.probe_only
         && !frame.metrics_only
         && !frame.plan
@@ -169,7 +218,7 @@ pub async fn forward_or_spawn_with_config_and_packs(
 
 pub(crate) async fn forward_or_spawn_with_replay_policy(
     frame: &DaemonRequestFrame,
-    config: Option<&std::path::Path>,
+    config: Option<&DaemonConfigSelection>,
     db: Option<&str>,
     packs: Option<&[String]>,
     replay_read_only: bool,
@@ -183,7 +232,7 @@ pub(crate) async fn forward_or_spawn_with_replay_policy(
         spawn_daemon_with_exe_and_config(&exe, config, db, packs)
     };
     forward_or_spawn_with_preflight(frame, &spawn, replay_read_only, &|| {
-        super::launch::preflight_daemon_launch(config, db, packs)
+        super::launch::preflight_daemon_launch_with_selection(config, db, packs)
     })
     .await
 }

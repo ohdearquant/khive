@@ -104,6 +104,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("forms.add_item", OperationAccess::Write),
     ("forms.check", OperationAccess::Read),
     ("forms.export", OperationAccess::Read),
+    ("forms.fields", OperationAccess::Read),
     ("forms.lint", OperationAccess::Read),
     ("forms.load", OperationAccess::Write),
     ("forms.neighbourhood", OperationAccess::Read),
@@ -117,6 +118,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("git.branch", OperationAccess::Write),
     ("git.branch_delete", OperationAccess::Write),
     ("git.check_log", OperationAccess::Write),
+    ("git.check_runs", OperationAccess::Read),
     ("git.checkout", OperationAccess::Write),
     ("git.commit", OperationAccess::Write),
     ("git.diff", OperationAccess::Write),
@@ -125,7 +127,10 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("git.gates", OperationAccess::Read),
     ("git.ingest_cursor", OperationAccess::Read),
     ("git.init", OperationAccess::Write),
+    ("git.is_ancestor", OperationAccess::Read),
     ("git.issue", OperationAccess::Read),
+    ("git.issue_close", OperationAccess::Write),
+    ("git.issue_comment", OperationAccess::Write),
     ("git.issue_list", OperationAccess::Read),
     ("git.issue_open", OperationAccess::Write),
     ("git.log", OperationAccess::Read),
@@ -138,6 +143,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("git.pr_ready", OperationAccess::Write),
     ("git.pr_review", OperationAccess::Write),
     ("git.pr_state", OperationAccess::Read),
+    ("git.pr_update_branch", OperationAccess::Write),
     ("git.push", OperationAccess::Write),
     ("git.receipts", OperationAccess::Read),
     ("git.reconcile", OperationAccess::Write),
@@ -187,6 +193,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("memory.recall_rerank", OperationAccess::Read),
     ("memory.recall_score", OperationAccess::Read),
     ("memory.remember", OperationAccess::Write),
+    ("memory.supersede_census", OperationAccess::Read),
     ("memory.vacuum", OperationAccess::Write),
     ("merge", OperationAccess::Write),
     ("moodboard.ingest", OperationAccess::Write),
@@ -197,16 +204,24 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("moodboard.serve", OperationAccess::Write),
     ("moodboard.train_preference", OperationAccess::Write),
     ("neighbors", OperationAccess::Read),
+    ("operation.approve", OperationAccess::Write),
     ("operation.bind", OperationAccess::Write),
     ("operation.check", OperationAccess::Read),
+    ("operation.conform", OperationAccess::Read),
+    ("operation.contract", OperationAccess::Read),
     ("operation.decide", OperationAccess::Write),
     ("operation.define", OperationAccess::Write),
     ("operation.export_records", OperationAccess::Read),
     ("operation.frontier", OperationAccess::Read),
+    ("operation.get", OperationAccess::Read),
     ("operation.import_records", OperationAccess::Write),
+    ("operation.list", OperationAccess::Read),
     ("operation.open", OperationAccess::Write),
+    ("operation.propose", OperationAccess::Write),
     ("operation.record", OperationAccess::Write),
     ("operation.resolve", OperationAccess::Read),
+    ("operation.trace", OperationAccess::Read),
+    ("operation.traces", OperationAccess::Read),
     ("projects.describe", OperationAccess::Read),
     ("projects.list", OperationAccess::Read),
     ("propose", OperationAccess::Write),
@@ -270,7 +285,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
 
 #[test]
 fn proposal_cleanup_revision_preserves_every_existing_classification() {
-    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v47");
+    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v58");
     assert_eq!(CLASSIFIED_OPERATIONS, EXPECTED);
     for &(name, access) in EXPECTED {
         assert_eq!(classify_operation(name), Some(access), "{name}");

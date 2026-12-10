@@ -230,11 +230,15 @@ pub enum VerbPresentationPolicy {
     /// same-named nested member, or changes scalar/null presentation. Array
     /// members still receive the ordinary Agent transform.
     StructuralRootArrays(&'static [&'static str]),
+    /// Retain frontier root collections and empty identities of issuer roles.
+    OperationFrontier,
+    /// Retain Forms export collections and empty role issuer declarations.
+    FormsExport,
     /// Always use `Verbose` output regardless of the caller's mode.
     ///
     /// Declared verbs: `get`, `link`, `query`, `traverse`, `neighbors`,
     /// `brain.feedback`, `brain.auto_feedback`, `memory.feedback`,
-    /// `comm.delivered`, `comm.transport_status`, `git.digest`, `git.ingest_cursor`, `schema`.
+    /// `comm.delivered`, `comm.transport_status`, `forms.terms`, `git.digest`, `git.ingest_cursor`, `schema`.
     ///
     /// `link` is included because the returned edge ID is the only handle for
     /// follow-up `neighbors`/`traverse` calls; short-form IDs risk prefix
@@ -256,6 +260,7 @@ pub enum VerbPresentationPolicy {
     /// otherwise make the returned result differ from the stored result.
     /// `git.ingest_cursor` preserves raw checkpoint strings, full project UUIDs,
     /// and stored microsecond timestamps for persisted-position inspection.
+    /// `forms.terms` retains each role's empty issuer class list in Agent output.
     /// `schema` preserves empty vocabulary arrays and its complete content-hashed payload.
     AlwaysVerbose,
     /// Preserve only the root append receipt's `created_at` string in Agent mode.
@@ -286,6 +291,15 @@ impl VerbPresentationPolicy {
     pub const fn structural_root_arrays(self) -> &'static [&'static str] {
         match self {
             Self::StructuralRootArrays(fields) => fields,
+            Self::FormsExport => &["edges", "log", "nodes"],
+            Self::OperationFrontier => &[
+                "form_revisions",
+                "graph",
+                "groups",
+                "issuer_unmapped",
+                "items",
+                "steps",
+            ],
             Self::StreamBatchReceipts | Self::RecallCompact => &["results"],
             Self::GtdTaskPage => &["items", "tasks"],
             Self::AgendaContinuation => &["events"],
@@ -318,8 +332,10 @@ impl HandlerDef {
             | "memory.feedback"
             | "comm.delivered"
             | "comm.transport_status"
+            | "forms.terms"
             | "git.digest"
             | "git.ingest_cursor"
+            | "forms.fields"
             | "schema" => VerbPresentationPolicy::AlwaysVerbose,
             "stream.append" => VerbPresentationPolicy::StreamAppendReceipt,
             "stream.batch" => VerbPresentationPolicy::StreamBatchReceipts,
@@ -365,6 +381,11 @@ impl HandlerDef {
             "git.issue_list" => VerbPresentationPolicy::StructuralRootArrays(&["issues"]),
             "exec.runs" | "charter.runs" => VerbPresentationPolicy::StructuralRootArrays(&["runs"]),
             "exec.tree_diff" => VerbPresentationPolicy::StructuralRootArrays(&["changed"]),
+            "forms.check" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "findings",
+                "learned_rules",
+                "requiring",
+            ]),
             "forms.resolve" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["general", "hits", "near"])
             }
@@ -392,15 +413,33 @@ impl HandlerDef {
                 "unbound_items",
                 "values_without_options",
             ]),
-            "forms.export" => {
-                VerbPresentationPolicy::StructuralRootArrays(&["edges", "log", "nodes"])
+            "forms.export" => VerbPresentationPolicy::FormsExport,
+            "operation.check" => VerbPresentationPolicy::StructuralRootArrays(&["findings"]),
+            "operation.conform" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["counts", "departures"])
             }
-            "operation.frontier" => {
-                VerbPresentationPolicy::StructuralRootArrays(&["groups", "items"])
+            "operation.contract" => VerbPresentationPolicy::StructuralRootArrays(&["parts"]),
+            "operation.export_records" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["operations"])
             }
+            "operation.frontier" => VerbPresentationPolicy::OperationFrontier,
+            "operation.get" => VerbPresentationPolicy::StructuralRootArrays(&["goals"]),
             "operation.resolve" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["lapsed", "subjects"])
             }
+            "operation.list" => VerbPresentationPolicy::StructuralRootArrays(&["headers"]),
+            "operation.trace" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["elements", "left_out", "sent_back"])
+            }
+            "operation.traces" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["groups", "refused"])
+            }
+            "operation.propose" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "order_not_observed",
+                "partial",
+                "sources",
+                "unbound",
+            ]),
             "charter.waiting" => VerbPresentationPolicy::StructuralRootArrays(&["waiting"]),
             "charter.list" => VerbPresentationPolicy::StructuralRootArrays(&["charters"]),
             "moodboard.search" => VerbPresentationPolicy::StructuralRootArrays(&["hits"]),

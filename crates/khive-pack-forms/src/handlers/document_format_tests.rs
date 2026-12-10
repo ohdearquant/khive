@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use super::super::super::{document_format, params, replay_premises, rule_origin};
-use crate::vocab::{FORM, FORM_ITEM, FORM_RULE, FORM_SUBJECT};
+use crate::vocab::{FIELD, FORM, FORM_ITEM, FORM_RULE, FORM_SUBJECT};
 
 fn rule(properties: Value) -> Value {
     let mut properties = properties.as_object().unwrap().clone();
@@ -24,6 +24,24 @@ fn document(node: Value, format: &str) -> Value {
             "properties":{"form_key":"form:F@1","subject_id":"party"}},
         node
     ],"edges":[]})
+}
+
+#[test]
+fn role_issuer_format_includes_earlier_value_types_and_rejects_downgrades() {
+    let node = json!({"type": FORM, "properties": {"role_issuer_classes": []}});
+    assert_eq!(
+        document_format::export_format(std::slice::from_ref(&node)),
+        "khive.forms/4"
+    );
+    for format in ["khive.forms/1", "khive.forms/2", "khive.forms/3"] {
+        let error = document_format::check_node(format, &node).expect_err("must refuse downgrade");
+        assert!(error
+            .to_string()
+            .contains("require document format khive.forms/4"));
+    }
+    let boolean_field = json!({"type": FIELD, "properties": {"value_type": "boolean"}});
+    assert!(document_format::check_node("khive.forms/4", &boolean_field).is_ok());
+    assert!(document_format::check_node("khive.forms/4", &node).is_ok());
 }
 
 fn guards(doc: &Value) -> [(&'static str, Result<(), khive_runtime::RuntimeError>); 3] {
@@ -219,6 +237,71 @@ fn valid_v2_features_pass_every_guard_without_erasing_shape_checks() {
         error.to_string().contains("stating line has no necessity"),
         "{error}"
     );
+}
+
+#[test]
+fn field_value_types_and_proposals_require_version_three() {
+    for value_type in ["boolean", "list"] {
+        for kind in [FIELD.to_owned(), format!(" {FIELD} ")] {
+            let node = json!({"key":"field:example", "type":kind,
+                "properties":{"value_type":value_type}});
+            assert_eq!(
+                document_format::export_format(std::slice::from_ref(&node)),
+                "khive.forms/3"
+            );
+            for marker in ["khive.forms/1", "khive.forms/2"] {
+                for (guard, result) in guards(&document(node.clone(), marker)) {
+                    let error = result.expect_err(guard).to_string();
+                    assert!(
+                        error.contains("require document format khive.forms/3"),
+                        "{guard}: {error}"
+                    );
+                }
+            }
+            for (guard, result) in guards(&document(node, "khive.forms/3")) {
+                result.unwrap_or_else(|error| panic!("{guard}: {error}"));
+            }
+        }
+        for kind in [FORM_ITEM.to_owned(), format!(" {FORM_ITEM} ")] {
+            let mut proposal = item(json!({"proposed_field": {
+                "name":"Example", "definition":"An example", "value_type":value_type,
+                "aliases":[], "values":[], "exclusive":false
+            }}));
+            proposal["type"] = json!(kind);
+            assert_eq!(
+                document_format::export_format(std::slice::from_ref(&proposal)),
+                "khive.forms/3"
+            );
+            for marker in ["khive.forms/1", "khive.forms/2"] {
+                for (guard, result) in guards(&document(proposal.clone(), marker)) {
+                    let error = result.expect_err(guard).to_string();
+                    assert!(
+                        error.contains("require document format khive.forms/3"),
+                        "{guard}: {error}"
+                    );
+                }
+            }
+            for (guard, result) in guards(&document(proposal, "khive.forms/3")) {
+                result.unwrap_or_else(|error| panic!("{guard}: {error}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn text_only_proposals_keep_the_older_format() {
+    let proposal = item(json!({"proposed_field": {
+        "name":"Example", "definition":"An example", "value_type":"text",
+        "aliases":[], "values":[], "exclusive":false
+    }}));
+    let doc = document(proposal, "khive.forms/1");
+    assert_eq!(
+        document_format::export_format(doc["nodes"].as_array().unwrap()),
+        "khive.forms/1"
+    );
+    for (guard, result) in guards(&doc) {
+        result.unwrap_or_else(|error| panic!("{guard}: {error}"));
+    }
 }
 
 #[test]

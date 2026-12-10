@@ -96,7 +96,9 @@ use compose_helpers::{
     KG_BLEND_CAP,
 };
 
+mod finish;
 mod handlers;
+pub(super) mod query_expansion;
 mod rerank;
 
 use rerank::*;

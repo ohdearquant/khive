@@ -2,6 +2,7 @@
 
 mod actor;
 mod audit;
+mod bindings;
 mod context;
 mod decision;
 mod enrollment;
@@ -14,6 +15,10 @@ mod request;
 
 pub use actor::{split_stamped_label, ActorRef, RUNTIME_STAMPED_ACTOR_KINDS};
 pub use audit::{AuditDecision, AuditEvent};
+pub use bindings::{
+    BindingAccess, NamespaceBinding, NamespaceBindingError, NamespaceBindingMode,
+    NamespaceBindings, WouldRefuse, WouldRefuseById,
+};
 pub use context::GateContext;
 pub use decision::GateDecision;
 pub use enrollment::CallerEnrollmentGate;

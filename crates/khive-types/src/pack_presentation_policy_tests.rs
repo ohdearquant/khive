@@ -24,6 +24,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("exec.runs", &["runs"]),
     ("exec.tree_diff", &["changed"]),
     ("exec.tree_get", &["entries"]),
+    ("forms.check", &["findings", "learned_rules", "requiring"]),
     ("forms.export", &["edges", "log", "nodes"]),
     (
         "forms.lint",
@@ -70,8 +71,30 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("knowledge.topic", &["results"]),
     ("memory.recall", &["results"]),
     ("moodboard.search", &["hits"]),
-    ("operation.frontier", &["groups", "items"]),
+    ("operation.check", &["findings"]),
+    ("operation.conform", &["counts", "departures"]),
+    ("operation.contract", &["parts"]),
+    ("operation.export_records", &["operations"]),
+    (
+        "operation.frontier",
+        &[
+            "form_revisions",
+            "graph",
+            "groups",
+            "issuer_unmapped",
+            "items",
+            "steps",
+        ],
+    ),
+    ("operation.get", &["goals"]),
+    ("operation.list", &["headers"]),
+    (
+        "operation.propose",
+        &["order_not_observed", "partial", "sources", "unbound"],
+    ),
     ("operation.resolve", &["lapsed", "subjects"]),
+    ("operation.trace", &["elements", "left_out", "sent_back"]),
+    ("operation.traces", &["groups", "refused"]),
     ("session.list", &["sessions"]),
     ("telemetry.channels", &["channels"]),
     ("telemetry.read", &["events"]),
@@ -96,7 +119,7 @@ fn handler(name: &'static str) -> HandlerDef {
 
 #[test]
 fn paired_collection_census_has_exact_root_declarations() {
-    assert_eq!(COLLECTIONS.len(), 49);
+    assert_eq!(COLLECTIONS.len(), 59);
     assert!(COLLECTIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     for &(name, fields) in COLLECTIONS {
         assert_eq!(
@@ -137,8 +160,10 @@ fn specialized_policies_keep_their_modes_and_root_declarations() {
         "memory.feedback",
         "comm.delivered",
         "comm.transport_status",
+        "forms.terms",
         "git.digest",
         "git.ingest_cursor",
+        "forms.fields",
         "schema",
     ] {
         assert_eq!(handler(name).presentation_policy(), AlwaysVerbose, "{name}");
@@ -154,7 +179,6 @@ fn undeclared_verbs_and_lookalikes_keep_standard_presentation() {
         "stream.read",
         "session.search",
         "gtd.census",
-        "forms.terms",
         "brain.event_counts",
         "comm.inbox.other",
         "other.comm.inbox",

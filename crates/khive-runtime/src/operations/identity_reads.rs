@@ -265,7 +265,7 @@ impl KhiveRuntime {
         token: &NamespaceToken,
         id: Uuid,
     ) -> RuntimeResult<Option<Resolved>> {
-        // Entity: use the namespace-checked getter (errors on mismatch/absent).
+        // Entity: use the unscoped by-ID getter, including its merged-entity refusal.
         match self.get_entity(token, id).await {
             Ok(entity) => return Ok(Some(Resolved::Entity(entity))),
             Err(RuntimeError::NotFound(_) | RuntimeError::NamespaceMismatch { .. }) => {}

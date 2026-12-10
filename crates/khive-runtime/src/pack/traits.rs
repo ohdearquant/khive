@@ -168,6 +168,31 @@ pub trait PackRuntime: Send + Sync {
         &[]
     }
 
+    /// The namespace a call of `verb` writes when its handler writes somewhere other
+    /// than the dispatch token's namespace, or `None` for the token's namespace.
+    /// Dispatch puts the answer in the Gate request's `write_namespace` before the
+    /// check (ADR-007), so a handler that redirects its write computes the target
+    /// through the function it answers with here. `params` are the submitted
+    /// arguments. Defaults to `None`.
+    fn write_namespace(
+        &self,
+        _verb: &str,
+        _params: &Value,
+        _token: &NamespaceToken,
+    ) -> Option<khive_types::Namespace> {
+        None
+    }
+
+    /// Whether a call of `verb` with `params` reads the caller's default read set
+    /// beside the namespace it names (the token's default-visible namespaces), so
+    /// dispatch puts that whole set in the Gate request's `read_set` before the
+    /// check (ADR-007). Answer `true` only for the arguments that make the
+    /// handler read there. `params` are the submitted arguments. Defaults to
+    /// `false`.
+    fn reads_default_read_set(&self, _verb: &str, _params: &Value) -> bool {
+        false
+    }
+
     /// NoteKindSpec declarations for note kinds this pack owns.
     ///
     /// Packs that introduce note kinds with explicit lifecycle semantics
@@ -520,6 +545,17 @@ pub trait KindHook: Send + Sync + std::fmt::Debug {
         runtime: &KhiveRuntime,
         args: &mut Value,
     ) -> Result<(), RuntimeError>;
+
+    /// Prepare shared create fields using the already-authorized caller token.
+    /// Hooks that do not inspect caller visibility retain their existing behavior.
+    async fn prepare_create_with_token(
+        &self,
+        runtime: &KhiveRuntime,
+        _token: &NamespaceToken,
+        args: &mut Value,
+    ) -> Result<(), RuntimeError> {
+        self.prepare_create(runtime, args).await
+    }
 
     /// Fire side effects after a successful storage write — graph edges,
     /// derived observations, etc. The newly created record's UUID is passed

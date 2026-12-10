@@ -1,23 +1,17 @@
 # Pending events — design notes
 
-Design rationale for `src/pending_events.rs`, the scheduled-event drain that
-backs `kkernel exec --pending-events` (one-shot) and the daemon-resident tick
-(ADR-106, `schedule_tick_loop`). See the module-level rustdoc for the
-callable contract (invocation modes, namespace isolation, repeat
-advancement, missed-event policy); this document carries the narrative and
-history behind those contracts. The drain's API-level contract rationale
-(the `rt`/`server` pair, claim/finalize semantics) lives in the sibling
-[`api/pending-events.md`](api/pending-events.md).
+The scheduled-event drain backs `kkernel exec --pending-events` and the daemon's
+`schedule_tick_loop`. Its core lives in `khive-pack-schedule` with the scheduled
+event records. The [API contract](api/pending-events.md) covers the runtime and
+executor handles, claim and finalization semantics, and replay identity.
 
-## Why this module lives in `khive-mcp`, not `kkernel`
+## Drain and host entry points
 
-The module originated in `kkernel` but was moved to `khive-mcp` because the
-daemon tick loop needs to call it in-process from `khive-mcp::serve`, and
-`khive-runtime` (where the daemon's socket/accept loop lives) cannot depend
-back on `khive-mcp` — `khive-mcp` already depends on `khive-runtime`, so a
-dependency the other way would cycle. `kkernel` already depends on
-`khive-mcp`, so its `exec --pending-events` entry point simply calls
-`run_pending_events` here instead of keeping a local module.
+`khive-mcp` builds the server for one-shot CLI invocations and passes the live
+server to the daemon ticker. Both use the same Schedule drain while retaining
+the MCP request executor and its response envelope. Embedded hosts can use
+`khive_pack_schedule::pending_events::run_pending_events_on_registry` with their
+own registry and installed gate (ADR-106 Amendment I).
 
 ## Invocation modes
 

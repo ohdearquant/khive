@@ -109,7 +109,8 @@ async fn posts(
         property_filters.push(filter("$.tag", FilterOp::Eq, text(tag)));
     }
     let page = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .query_notes_filtered_count_free(
             token.namespace().as_str(),
             &NoteFilter {
@@ -144,7 +145,8 @@ async fn marked_by_caller(
     // current when it is written.
     let limit = u32::try_from(refs.len()).unwrap_or(u32::MAX);
     let page = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .query_notes_filtered_count_free(
             token.namespace().as_str(),
             &NoteFilter {

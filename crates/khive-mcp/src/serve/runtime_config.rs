@@ -488,7 +488,7 @@ pub struct RuntimeConfigInputs<'a> {
     /// Disable embedding entirely (still resolves actor namespace from config).
     pub no_embed: bool,
     /// Explicit CLI packs to register. `None` falls through to `KHIVE_PACKS`,
-    /// `[runtime].packs`, then the built-in production set.
+    /// `[runtime].packs`, then the linked packs.
     pub packs: Option<Vec<String>>,
     /// Explicit brain profile ID (highest-priority tier).
     ///
@@ -522,8 +522,15 @@ pub fn resolve_serving_runtime_config(
 pub fn resolve_serving_runtime_config_with_db_anchor(
     inputs: RuntimeConfigInputs<'_>,
 ) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>)> {
+    resolve_serving_runtime_config_from_selection(inputs, false)
+}
+
+pub(super) fn resolve_serving_runtime_config_from_selection(
+    inputs: RuntimeConfigInputs<'_>,
+    config_discovered: bool,
+) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>)> {
     let (mut config, db_anchor, ownership) =
-        resolve_serving_runtime_config_with_actor_ownership(inputs)?;
+        resolve_runtime_config_inner(inputs, true, config_discovered)?;
     ownership.finalize(&mut config);
     Ok((config, db_anchor))
 }
@@ -532,7 +539,7 @@ pub fn resolve_serving_runtime_config_with_db_anchor(
 pub fn resolve_serving_runtime_config_with_actor_ownership(
     inputs: RuntimeConfigInputs<'_>,
 ) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>, ConfiguredActorOwnership)> {
-    resolve_runtime_config_inner(inputs, true)
+    resolve_runtime_config_inner(inputs, true, false)
 }
 
 /// Ownership declared by the selected configuration, before actor overrides.
@@ -570,12 +577,13 @@ pub fn resolve_runtime_config_with_db_anchor(
 pub fn resolve_runtime_config_with_actor_ownership(
     inputs: RuntimeConfigInputs<'_>,
 ) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>, ConfiguredActorOwnership)> {
-    resolve_runtime_config_inner(inputs, false)
+    resolve_runtime_config_inner(inputs, false, false)
 }
 
 fn resolve_runtime_config_inner(
     inputs: RuntimeConfigInputs<'_>,
     serving: bool,
+    config_discovered: bool,
 ) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>, ConfiguredActorOwnership)> {
     let db_anchor = khive_runtime::resolve_db_anchor(inputs.db);
     let db_path = db_anchor.clone();
@@ -604,6 +612,11 @@ fn resolve_runtime_config_inner(
     // unset, #689) — an unset db must fall through to cwd-anchored discovery
     // instead of silently searching the home directory.
     let db_path_for_config = config_discovery_db_anchor(inputs.db);
+    let selected = gate_boot_disclosure::load(
+        inputs.config,
+        db_path_for_config.as_deref(),
+        config_discovered,
+    )?;
 
     let resolved = if inputs.no_embed {
         // Retain unsuppressed declarations until the compatibility comparison;
@@ -618,9 +631,8 @@ fn resolve_runtime_config_inner(
             ..RuntimeConfig::default()
         };
         resolve_actor_from_config(
-            inputs.config,
+            selected.as_ref(),
             no_embed_base,
-            db_path_for_config.as_deref(),
             packs_overridden,
             inputs.db == Some(":memory:"),
             serving,
@@ -636,9 +648,8 @@ fn resolve_runtime_config_inner(
             ..RuntimeConfig::default()
         };
         resolve_config(
-            inputs.config,
+            selected.as_ref(),
             base_config,
-            db_path_for_config.as_deref(),
             packs_overridden,
             inputs.db == Some(":memory:"),
             serving,
@@ -829,21 +840,16 @@ pub fn apply_env_output_format(toml_default: Option<OutputFormat>) -> OutputForm
 /// Precedence for embedding engines:
 /// 1. Config file `[[engines]]`
 /// 2. Env vars `KHIVE_EMBEDDING_MODEL` + `KHIVE_ADDITIONAL_EMBEDDING_MODELS`
-///
-/// `db_path` is the already-resolved database path (or `None` for an in-memory
-/// database); it anchors tier-3 project-local config discovery to the
-/// database's own directory instead of the process cwd.
 fn resolve_config(
-    config_path: Option<&std::path::Path>,
+    selected: Option<&KhiveConfig>,
     base: RuntimeConfig,
-    db_path: Option<&std::path::Path>,
     packs_overridden: bool,
     force_memory: bool,
     serving: bool,
 ) -> anyhow::Result<RuntimeConfig> {
-    match gate_boot_disclosure::load(config_path, db_path)? {
+    match selected {
         Some(khive_cfg) => {
-            let base = apply_config_pack_selection(&khive_cfg, base, packs_overridden);
+            let base = apply_config_pack_selection(khive_cfg, base, packs_overridden);
             let env_primary = std::env::var("KHIVE_EMBEDDING_MODEL").ok();
             let env_additional = std::env::var("KHIVE_ADDITIONAL_EMBEDDING_MODELS").ok();
             if !khive_cfg.engines.is_empty() && (env_primary.is_some() || env_additional.is_some())
@@ -855,8 +861,8 @@ fn resolve_config(
                 );
             }
 
-            let mut resolved = runtime_config_from_khive_config(&khive_cfg, base);
-            emit_embed_compatibility_warning(&khive_cfg, &resolved, serving);
+            let mut resolved = runtime_config_from_khive_config(khive_cfg, base);
+            emit_embed_compatibility_warning(khive_cfg, &resolved, serving);
             resolve_runtime_wal_ceiling(&mut resolved, &khive_cfg.backends, force_memory)?;
             if serving && !khive_cfg.embed.auto_embed {
                 resolved.disable_embedding_models();
@@ -948,23 +954,20 @@ pub(super) fn resolve_runtime_wal_ceiling(
 
 /// Resolve configuration without enabling embedding engines (no-embed path).
 ///
-/// `db_path` anchors tier-3 project-local config discovery to the database's
-/// own directory instead of the process cwd (see [`resolve_config`]). The
-/// caller-owned namespace remains in `base`, while non-actor sections such as
-/// `[git_write]` are still loaded and validated.
+/// The caller-owned namespace remains in `base`. The selected configuration
+/// has already been loaded and validated, including `[git_write]`.
 fn resolve_actor_from_config(
-    config_path: Option<&std::path::Path>,
+    selected: Option<&KhiveConfig>,
     base: RuntimeConfig,
-    db_path: Option<&std::path::Path>,
     packs_overridden: bool,
     force_memory: bool,
     serving: bool,
 ) -> anyhow::Result<RuntimeConfig> {
-    match gate_boot_disclosure::load(config_path, db_path)? {
+    match selected {
         Some(khive_cfg) => {
-            let base = apply_config_pack_selection(&khive_cfg, base, packs_overridden);
-            let mut resolved = runtime_config_from_khive_config(&khive_cfg, base);
-            emit_embed_compatibility_warning(&khive_cfg, &resolved, serving);
+            let base = apply_config_pack_selection(khive_cfg, base, packs_overridden);
+            let mut resolved = runtime_config_from_khive_config(khive_cfg, base);
+            emit_embed_compatibility_warning(khive_cfg, &resolved, serving);
             resolve_runtime_wal_ceiling(&mut resolved, &khive_cfg.backends, force_memory)?;
             resolved.disable_embedding_models();
             Ok(resolved)

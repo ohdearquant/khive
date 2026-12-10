@@ -5,7 +5,7 @@
 
 /// Revision of the reviewed classification contract, included in policy identity.
 /// Bump whenever a classification or the allowed-read contract changes.
-pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v47";
+pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v58";
 
 /// Strongest caller-requested effect of a reviewed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +118,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("forms.add_item", OperationAccess::Write),
     ("forms.check", OperationAccess::Read),
     ("forms.export", OperationAccess::Read),
+    ("forms.fields", OperationAccess::Read),
     ("forms.lint", OperationAccess::Read),
     ("forms.load", OperationAccess::Write),
     ("forms.neighbourhood", OperationAccess::Read),
@@ -131,6 +132,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.branch", OperationAccess::Write),
     ("git.branch_delete", OperationAccess::Write),
     ("git.check_log", OperationAccess::Write),
+    ("git.check_runs", OperationAccess::Read),
     ("git.checkout", OperationAccess::Write),
     ("git.commit", OperationAccess::Write),
     ("git.diff", OperationAccess::Write),
@@ -139,7 +141,10 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.gates", OperationAccess::Read),
     ("git.ingest_cursor", OperationAccess::Read),
     ("git.init", OperationAccess::Write),
+    ("git.is_ancestor", OperationAccess::Read),
     ("git.issue", OperationAccess::Read),
+    ("git.issue_close", OperationAccess::Write),
+    ("git.issue_comment", OperationAccess::Write),
     ("git.issue_list", OperationAccess::Read),
     ("git.issue_open", OperationAccess::Write),
     ("git.log", OperationAccess::Read),
@@ -152,6 +157,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.pr_ready", OperationAccess::Write),
     ("git.pr_review", OperationAccess::Write),
     ("git.pr_state", OperationAccess::Read),
+    ("git.pr_update_branch", OperationAccess::Write),
     ("git.push", OperationAccess::Write),
     ("git.receipts", OperationAccess::Read),
     ("git.reconcile", OperationAccess::Write),
@@ -201,6 +207,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("memory.recall_rerank", OperationAccess::Read),
     ("memory.recall_score", OperationAccess::Read),
     ("memory.remember", OperationAccess::Write),
+    ("memory.supersede_census", OperationAccess::Read),
     ("memory.vacuum", OperationAccess::Write),
     ("merge", OperationAccess::Write),
     ("moodboard.ingest", OperationAccess::Write),
@@ -211,16 +218,24 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("moodboard.serve", OperationAccess::Write),
     ("moodboard.train_preference", OperationAccess::Write),
     ("neighbors", OperationAccess::Read),
+    ("operation.approve", OperationAccess::Write),
     ("operation.bind", OperationAccess::Write),
     ("operation.check", OperationAccess::Read),
+    ("operation.conform", OperationAccess::Read),
+    ("operation.contract", OperationAccess::Read),
     ("operation.decide", OperationAccess::Write),
     ("operation.define", OperationAccess::Write),
     ("operation.export_records", OperationAccess::Read),
     ("operation.frontier", OperationAccess::Read),
+    ("operation.get", OperationAccess::Read),
     ("operation.import_records", OperationAccess::Write),
+    ("operation.list", OperationAccess::Read),
     ("operation.open", OperationAccess::Write),
+    ("operation.propose", OperationAccess::Write),
     ("operation.record", OperationAccess::Write),
     ("operation.resolve", OperationAccess::Read),
+    ("operation.trace", OperationAccess::Read),
+    ("operation.traces", OperationAccess::Read),
     ("projects.describe", OperationAccess::Read),
     ("projects.list", OperationAccess::Read),
     ("propose", OperationAccess::Write),

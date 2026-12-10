@@ -57,10 +57,11 @@ pub use note::{FilterOp, Note, NoteFilter, NoteStore, NoteVisibility, SortDir};
 pub use request_context::{
     await_request_read_phase, capture_request_read_context, current_request_client_cwd,
     current_request_id, effective_request_read_deadline, ensure_request_read_active,
-    inherit_request_read_cancellation, inherit_request_read_context, request_read_is_cancelled,
-    request_read_timeout_from_env, scope_request_client_cwd, scope_request_id,
-    scope_request_read_cancellation, scope_request_read_deadline, scope_request_read_deadline_at,
-    wait_for_request_read_cancellation, RequestReadContext, RequestReadDeadline,
+    inherit_request_read_cancellation, inherit_request_read_context, request_read_ceiling_passed,
+    request_read_is_cancelled, request_read_timeout_from_env, scope_request_client_cwd,
+    scope_request_id, scope_request_read_cancellation, scope_request_read_ceiling,
+    scope_request_read_deadline, scope_request_read_deadline_at,
+    wait_for_request_read_cancellation, PassedReadCeiling, RequestReadContext, RequestReadDeadline,
     RequestReadStopReason, DEFAULT_REQUEST_READ_TIMEOUT_SECS,
 };
 pub use sparse::{SparseStore, SparseStoreFactory};
