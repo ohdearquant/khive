@@ -23,6 +23,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("exec.runs", &["runs"]),
     ("exec.tree_diff", &["changed"]),
     ("exec.tree_get", &["entries"]),
+    ("forms.check", &["findings", "learned_rules", "requiring"]),
     ("forms.export", &["edges", "log", "nodes"]),
     (
         "forms.lint",
@@ -70,9 +71,15 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("memory.recall", &["results"]),
     #[cfg(feature = "pack-moodboard")]
     ("moodboard.search", &["hits"]),
+    ("operation.check", &["findings"]),
     ("operation.conform", &["counts", "departures"]),
     ("operation.contract", &["parts"]),
-    ("operation.frontier", &["groups", "items"]),
+    ("operation.export_records", &["operations"]),
+    (
+        "operation.frontier",
+        &["form_revisions", "graph", "groups", "items", "steps"],
+    ),
+    ("operation.get", &["goals"]),
     ("operation.list", &["headers"]),
     (
         "operation.propose",
@@ -98,7 +105,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
 pub(super) fn assert_registered_collections(handlers: &[(&str, &'static HandlerDef)]) {
     assert_eq!(
         COLLECTIONS.len(),
-        51 + usize::from(cfg!(feature = "pack-moodboard"))
+        55 + usize::from(cfg!(feature = "pack-moodboard"))
             + 2 * usize::from(cfg!(feature = "pack-telemetry"))
             + usize::from(cfg!(feature = "pack-web"))
     );

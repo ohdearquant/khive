@@ -2,6 +2,8 @@
 //! A15.9). The records written before the typing record are not rewritten: each read places
 //! them on the bound version, computed and not written, as a variant is (A5.2).
 
+use std::collections::HashMap;
+
 use super::proposing::read_names;
 use super::record_items::{prepare, Prepared};
 use super::{
@@ -252,20 +254,65 @@ fn earlier_named(
 }
 
 /// `records` with the ones `pick` selects replaced by what `rename` makes of them, read together
-/// and in order, each left in its place.
+/// and in order, each left in its place. `rename` may leave records out: each record it returns
+/// goes back to the place its sequence held, so a record left out moves no other.
 fn rename_where(
     records: Vec<Applied>,
     pick: impl Fn(&Applied) -> bool,
     rename: impl FnOnce(Vec<Applied>) -> Vec<Applied>,
 ) -> Vec<Applied> {
-    type Indexed = Vec<(usize, Applied)>;
-    let (picked, kept): (Indexed, Indexed) = records
-        .into_iter()
-        .enumerate()
-        .partition(|(_, record)| pick(record));
-    let (places, picked): (Vec<usize>, Vec<Applied>) = picked.into_iter().unzip();
-    let mut all: Vec<(usize, Applied)> =
-        places.into_iter().zip(rename(picked)).chain(kept).collect();
+    let mut places = HashMap::new();
+    let mut picked = Vec::new();
+    let mut all: Vec<(usize, Applied)> = Vec::with_capacity(records.len());
+    for (place, record) in records.into_iter().enumerate() {
+        if pick(&record) {
+            places.insert(record.sequence, place);
+            picked.push(record);
+        } else {
+            all.push((place, record));
+        }
+    }
+    all.extend(
+        rename(picked)
+            .into_iter()
+            .filter_map(|record| places.get(&record.sequence).map(|place| (*place, record))),
+    );
     all.sort_by_key(|(place, _)| *place);
     all.into_iter().map(|(_, record)| record).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rename_where, Applied, Payload};
+
+    fn goal(sequence: i64, key: &str) -> Applied {
+        Applied {
+            sequence,
+            observed_us: 0,
+            key: key.to_owned(),
+            recorded_by: None,
+            payload: Payload::Goal {
+                goal: key.to_owned(),
+            },
+        }
+    }
+
+    // A record the rename leaves out takes no other record's place: each record it keeps
+    // returns to its own, past a record it did not pick.
+    #[test]
+    fn a_record_left_out_moves_no_other_record() {
+        let records = vec![goal(1, "left-out"), goal(5, "later"), goal(3, "kept")];
+        let read = rename_where(
+            records,
+            |record| record.sequence < 4,
+            |picked| {
+                picked
+                    .into_iter()
+                    .filter(|record| record.key != "left-out")
+                    .collect()
+            },
+        );
+        let keys: Vec<&str> = read.iter().map(|record| record.key.as_str()).collect();
+        assert_eq!(keys, ["later", "kept"]);
+    }
 }

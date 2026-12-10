@@ -788,10 +788,11 @@ pub(crate) fn subjects_revision<'a>(
 /// Reads the parts of a `forms.check` reply the frontier uses into `check` (A12.1, A12.4):
 /// the `missing` and `line_without_field` findings, the `requiring` listing and the
 /// `lines_not_asked` count. A reply whose `findings` or `requiring` is absent or not a list,
-/// whose `lines_not_asked` is absent or not a count, or with a `requiring` entry that does not
-/// say whether it is `asked`, is refused naming the key: read as empty, zero or asked, a check
-/// that did not run would read as one that found nothing. The kept findings then pass
-/// [`check_findings`].
+/// whose `lines_not_asked` is absent or not a count, with a finding whose `kind` is not a string,
+/// or with a `requiring` entry that does not say whether it is `asked`, is refused naming the
+/// key: read as empty, zero, passed over or asked, a check that did not run would read as one
+/// that found nothing. Findings of another named kind are passed over. The kept findings then
+/// pass [`check_findings`].
 pub(crate) fn read_check_reply(check: &mut FormCheck, reply: &Value) -> Result<(), String> {
     let of = format!("forms.check of {} revision {}", check.form, check.revision);
     let list = |key: &str| {
@@ -809,6 +810,9 @@ pub(crate) fn read_check_reply(check: &mut FormCheck, reply: &Value) -> Result<(
         .any(|entry| entry["asked"].as_bool().is_none())
     {
         return Err(format!("{of} listed a requiring line with no `asked` flag"));
+    }
+    if findings.iter().any(|finding| !finding["kind"].is_string()) {
+        return Err(format!("{of} listed a finding with no `kind`"));
     }
     check.findings = findings
         .iter()
