@@ -476,6 +476,42 @@ async fn an_earlier_act_is_placed_on_the_records_written_before_it() {
     assert_eq!(departures(&conform, "unplaced_act").len(), 1, "{conform}");
 }
 
+// An observation written before the typing record is read as the frontier reads it: on a version
+// that does not hold its word it is left out, so an act it sent back stays done.
+#[tokio::test]
+async fn an_earlier_sent_back_observation_is_read_as_the_frontier_reads_it() {
+    let store = Store::new().await;
+    store.published(true).await;
+    store
+        .call(
+            clerk(),
+            "operation.define",
+            json!({"document": {"word_list": {"version": 1,
+                "words": [{"word": "returned", "means": "sent_back"}]}}}),
+        )
+        .await;
+    let operation = store
+        .untyped(&[
+            act("act-prepare", "prepare", D1),
+            json!({"kind": "observation", "key": "sent-back", "word": "returned",
+                "producer": "registry", "about": ["act-prepare"], "observed_at": D1}),
+        ])
+        .await;
+    store
+        .record(&operation, json!([typing("type-it")]))
+        .await
+        .expect("typing recorded");
+    let frontier = store.read("operation.frontier", &operation).await;
+    assert_eq!(step_status(&frontier, "prepare"), "done", "{frontier}");
+    let conform = store.read("operation.conform", &operation).await;
+    assert_eq!(conform["pinned"], true, "{conform}");
+    let prepare_missing = departures(&conform, "required_step_missing")
+        .into_iter()
+        .filter(|row| row["step"] == "prepare")
+        .count();
+    assert_eq!(prepare_missing, 0, "{conform}");
+}
+
 /// Two slots of different roles: `office` (clerk) prepares and issues, `desk` (reviewer) checks.
 fn split() -> Value {
     json!({"id": "split", "version": 1,

@@ -25,33 +25,57 @@ pub(super) fn typed_view(loaded: &Loaded, records: Vec<Applied>) -> Result<Vec<A
     let Some(typed_by) = &loaded.typed_by else {
         return Ok(records);
     };
-    let from = typed_by.sequence;
-    let records = earlier_named_in_order(loaded, from, without_typing(records));
+    earlier_read(loaded, typed_by.sequence, without_typing(records), false)
+}
+
+/// `records`, the typing record at `from` taken out, with each record before it read against the
+/// bound version on the earlier records already read, in the order they were written, as
+/// `typed_view` describes; the records after it keep their places. This is the one reading of the
+/// earlier records: the frontier and `check` take it through `typed_view`, and `conform` on the
+/// bound version through `conform_names` (A27.2). A record it leaves out is dropped, except that
+/// with `keep_unplaced` an act is kept with no step, so that `conform` lists it as unplaced.
+fn earlier_read(
+    loaded: &Loaded,
+    from: i64,
+    records: Vec<Applied>,
+    keep_unplaced: bool,
+) -> Result<Vec<Applied>, String> {
+    let records = earlier_named_in_order(loaded, from, records);
     let mut slots: Vec<Option<Applied>> = records.into_iter().map(Some).collect();
     let mut earlier: Vec<(i64, usize)> = slots
         .iter()
         .enumerate()
         .filter_map(|(index, record)| {
             let sequence = record.as_ref()?.sequence;
-            (sequence <= from).then_some((sequence, index))
+            (sequence < from).then_some((sequence, index))
         })
         .collect();
     earlier.sort_unstable();
     // Each earlier record read is kept with its place in the read; the records after the typing
     // record keep theirs.
     let mut written: Vec<Applied> = Vec::with_capacity(earlier.len());
-    let mut places = Vec::with_capacity(earlier.len());
     for (_, index) in earlier {
         let Some(mut record) = slots[index].take() else {
             continue;
         };
-        if read_earlier(loaded, &written, &mut record)? {
-            places.push(index);
-            written.push(record);
+        let mut read = copy(&record);
+        if read_earlier(loaded, &written, &mut read)? {
+            slots[index] = Some(copy(&read));
+            written.push(read);
+        } else if keep_unplaced {
+            if let Payload::Act {
+                step,
+                steps,
+                placed,
+                ..
+            } = &mut record.payload
+            {
+                *step = None;
+                steps.clear();
+                *placed = None;
+                slots[index] = Some(record);
+            }
         }
-    }
-    for (index, record) in places.into_iter().zip(written) {
-        slots[index] = Some(record);
     }
     Ok(slots.into_iter().flatten().collect())
 }
@@ -173,7 +197,7 @@ pub(super) fn conform_names(
     // frontier places it (A27.2); against another version the earlier records are named together
     // (A26.2).
     if pinned {
-        return earlier_placed(loaded, from, records);
+        return earlier_read(loaded, from, records, true);
     }
     let records = earlier_named(loaded, version, from, records);
     Ok(rename_where(
@@ -181,47 +205,6 @@ pub(super) fn conform_names(
         |record| record.sequence > from,
         |later| read_names(target, version, later),
     ))
-}
-
-/// What `conform` reads before the typing record on the bound version: each act as `typed_view`
-/// places it, on the earlier records already read in the order they were written, so the variant
-/// that places it is the one those records select (A27.2). An act `typed_view` leaves out is kept
-/// with no step, and `conform` lists it as unplaced; any other record it leaves out is kept as
-/// named.
-fn earlier_placed(
-    loaded: &Loaded,
-    from: i64,
-    records: Vec<Applied>,
-) -> Result<Vec<Applied>, String> {
-    let mut records = earlier_named_in_order(loaded, from, records);
-    let mut earlier: Vec<(i64, usize)> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| record.sequence < from)
-        .map(|(index, record)| (record.sequence, index))
-        .collect();
-    earlier.sort_unstable();
-    let mut written: Vec<Applied> = Vec::with_capacity(earlier.len());
-    for (_, index) in earlier {
-        let mut read = copy(&records[index]);
-        if read_earlier(loaded, &written, &mut read)? {
-            if matches!(read.payload, Payload::Act { .. }) {
-                records[index] = copy(&read);
-            }
-            written.push(read);
-        } else if let Payload::Act {
-            step,
-            steps,
-            placed,
-            ..
-        } = &mut records[index].payload
-        {
-            *step = None;
-            steps.clear();
-            *placed = None;
-        }
-    }
-    Ok(records)
 }
 
 /// What a write reads of an operation typed by a typing record: the bindings written before it,
@@ -374,6 +357,10 @@ fn rename_where(
     all.sort_by_key(|(place, _)| *place);
     all.into_iter().map(|(_, record)| record).collect()
 }
+
+#[cfg(test)]
+#[path = "pack_typing_agreement_tests.rs"]
+mod agreement_tests;
 
 #[cfg(test)]
 mod tests {
