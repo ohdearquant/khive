@@ -268,6 +268,7 @@ mod tests {
     async fn the_losing_revisit_records_a_refusal_and_no_lifecycle_event() {
         let runtime = KhiveRuntime::memory().unwrap();
         let mut registry = VerbRegistryBuilder::new();
+        registry.register(khive_pack_kg::KgPack::new(runtime.clone()));
         registry.register(GtdPack::new(runtime.clone()));
         registry.with_default_namespace("local");
         registry.with_actor_id(Some("revisit-race".into()));
