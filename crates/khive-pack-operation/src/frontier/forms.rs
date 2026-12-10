@@ -587,6 +587,70 @@ fn check_steps<'a>(
     steps
 }
 
+/// Asked requiring lines whose issuer class no slot of the type carries (A36.1).
+/// This is informational: it includes met and missing lines, as well as asked lines
+/// that wait or owe no document, before A12.4 filters the missing-item read.
+pub(super) fn issuer_unmapped(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    requiring: &Requiring,
+) -> Vec<Value> {
+    let lines: HashMap<(&str, &str, &str), &RequiringLine> = requiring
+        .lines
+        .values()
+        .flatten()
+        .map(|line| {
+            (
+                (
+                    line.form.as_str(),
+                    line.revision.as_str(),
+                    line.line.as_str(),
+                ),
+                line,
+            )
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut unmapped = Vec::new();
+    for check in &requiring.checks {
+        if check_steps(definition, step_types, evals, check).is_empty() {
+            continue;
+        }
+        for entry in &check.requiring {
+            if entry["asked"].as_bool() != Some(true) {
+                continue;
+            }
+            let Some(line_id) = entry["line"].as_str() else {
+                continue;
+            };
+            let key = (check.form.as_str(), check.revision.as_str(), line_id);
+            let Some(line) = lines.get(&key) else {
+                continue;
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(Some(class)) = requiring.issuer_classes.get(&line.document_type) else {
+                continue;
+            };
+            if issuer_slot(definition, requiring, &line.document_type).is_some() {
+                continue;
+            }
+            let mut row = json!({"issuer_class": class, "document_type": line.document_type,
+                "form": line.form, "revision": line.revision, "line": line.line});
+            if let Some(subject) = entry["about"].as_str() {
+                row["subject"] = json!(subject);
+            }
+            if let Some(group) = &line.group {
+                row["group"] = json!(group);
+            }
+            unmapped.push(row);
+        }
+    }
+    unmapped
+}
+
 /// A `one_of` group of a checked revision as A13.2 counts it: whether an asked member does not
 /// wait, and each waiting member with its printed place and reason.
 #[derive(Default)]

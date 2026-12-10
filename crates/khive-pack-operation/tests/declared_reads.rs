@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use khive_pack_operation::OperationPack;
 use khive_runtime::{
-    AllowAllGate, Gate, GateDecision, GateError, GateRequest, KhiveRuntime, PackRegistry,
-    RequestIdentity, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
+    AllowAllGate, Gate, GateDecision, GateError, GateRequest, KhiveRuntime, Namespace,
+    PackRegistry, RequestIdentity, RequestScope, RuntimeConfig, RuntimeError, VerbRegistry,
+    VerbRegistryBuilder, VerifiedActor,
 };
 use khive_storage::SqlStatement;
 use khive_types::Pack;
@@ -17,6 +18,12 @@ use serde_json::{json, Value};
 
 use khive_pack_forms as _;
 use khive_pack_kg as _;
+
+#[path = "declared_scope_7274/four.rs"]
+mod scoped_four;
+
+#[path = "declared_scope_7274/core.rs"]
+mod scoped_core;
 
 const TYPES: &str = "filing-types";
 const OTHER_TYPES: &str = "filing-types-2";
@@ -26,6 +33,7 @@ const SECOND_OFFICE: &str = "office-3";
 
 const OFFICE_OWNER: &str = "office-owner";
 const DECLARED_DENIAL: &str = "declared requests are refused";
+const HOST_SCOPE_DENIAL: &str = "this host read set is refused";
 const OFFICE_DENIAL: &str = "actor may not write this office";
 const TYPES_DENIAL: &str = "actor may not propose these types";
 const GOAL: &str = "zoning permit";
@@ -35,14 +43,19 @@ enum Policy {
     #[default]
     Allow,
     RefuseDeclared,
+    RefuseHostScope,
     OfficeOwner,
     TypesOwner,
 }
 
 /// Keeps the verb, the namespace and the declared flag of every request the gate is asked about.
+/// One Gate request as the scoped tests read it: verb, write namespace, declared flag, read set.
+type ScopedRequest = (String, String, bool, Vec<String>);
+
 #[derive(Debug, Default)]
 struct Seen {
     requests: Mutex<Vec<(String, String, bool)>>,
+    scopes: Mutex<Vec<ScopedRequest>>,
     policy: Mutex<Policy>,
 }
 
@@ -50,10 +63,24 @@ impl Seen {
     fn take(&self) -> Vec<(String, String, bool)> {
         std::mem::take(&mut *self.requests.lock().expect("seen"))
     }
+
+    fn take_scopes(&self) -> Vec<ScopedRequest> {
+        std::mem::take(&mut *self.scopes.lock().expect("seen scopes"))
+    }
 }
 
 impl Gate for Seen {
     fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+        self.scopes.lock().expect("seen scopes").push((
+            request.verb.to_string(),
+            request.namespace.as_str().to_owned(),
+            request.context.declared_default_read,
+            request
+                .read_set
+                .iter()
+                .map(|ns| ns.as_str().to_owned())
+                .collect(),
+        ));
         self.requests.lock().expect("seen").push((
             request.verb.to_string(),
             request.namespace.as_str().to_owned(),
@@ -62,6 +89,20 @@ impl Gate for Seen {
         match *self.policy.lock().expect("policy") {
             Policy::RefuseDeclared if request.context.declared_default_read => {
                 Ok(GateDecision::deny(DECLARED_DENIAL))
+            }
+            Policy::RefuseHostScope
+                if request
+                    .read_set
+                    .iter()
+                    .map(Namespace::as_str)
+                    .eq([OFFICE, SECOND_OFFICE])
+                    || request
+                        .read_set
+                        .iter()
+                        .map(Namespace::as_str)
+                        .eq([TYPES, OTHER_TYPES]) =>
+            {
+                Ok(GateDecision::deny(HOST_SCOPE_DENIAL))
             }
             Policy::OfficeOwner
                 if request.namespace.as_str() == OFFICE
@@ -210,6 +251,10 @@ impl Store {
         let seen = Arc::new(Seen::default());
         let mut builder = VerbRegistryBuilder::new();
         builder.with_actor_id(Some(PREPARER.to_owned()));
+        builder.with_visible_namespaces(vec![
+            Namespace::parse(TYPES).unwrap(),
+            Namespace::parse(OFFICE).unwrap(),
+        ]);
         builder.with_gate(seen.clone());
         PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
             .expect("the operation pack and the packs it requires are discovered");
@@ -227,6 +272,38 @@ impl Store {
 
     async fn dispatch(&self, caller: &Caller, verb: &str, params: Value) -> Result<Value, String> {
         self.dispatch_result(caller, verb, params)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    fn scoped_requests(&self) -> Vec<ScopedRequest> {
+        self.seen.take_scopes()
+    }
+
+    async fn host_dispatch(
+        &self,
+        verb: &str,
+        params: Value,
+        write: &str,
+        read: &[&str],
+    ) -> Result<Value, String> {
+        let scope = RequestScope::new(
+            Namespace::parse(write).unwrap(),
+            read.iter()
+                .map(|name| Namespace::parse(name).unwrap())
+                .collect(),
+            vec![],
+        )
+        .unwrap();
+        self.registry
+            .dispatch_as_with_scope(verb, params, VerifiedActor::new(PREPARER).unwrap(), scope)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn unscoped_dispatch(&self, verb: &str, params: Value) -> Result<Value, String> {
+        self.registry
+            .dispatch_as(verb, params, VerifiedActor::new(PREPARER).unwrap())
             .await
             .map_err(|error| error.to_string())
     }
@@ -601,7 +678,7 @@ async fn an_unnamed_import_writes_local_as_before() {
     assert!(!seen[0].2, "{seen:?}");
 }
 
-// Arm (iv) needs a Gate-minted read-set API; the present Gate returns Allow/Deny only.
+// Arm (iv) host-named read-set coverage is in the scoped test modules above.
 // These cases exercise the separate, executable denial arms (viii) and (ix).
 
 async fn denied_write_fixture(verb: &str, document: &Value, caller: &Caller) -> (Store, Value) {
@@ -631,6 +708,7 @@ async fn denied_write_fixture(verb: &str, document: &Value, caller: &Caller) -> 
 fn set_policy(store: &Store, policy: Policy) {
     *store.seen.policy.lock().expect("policy") = policy;
     store.seen.take();
+    store.seen.take_scopes();
 }
 
 async fn assert_policy_refusal(store: &Store, verb: &str, params: &Value, reason: &str) {
@@ -883,7 +961,7 @@ async fn proposal_ids(store: &Store, caller: &Caller) -> Vec<String> {
 
 // Propose reads operations and writes a proposal of a type. Arm (vi) has no subject here, as
 // propose appends to no operation, and neither has arm (x), as propose names a type to propose
-// in the namespace it writes and resolves none in the read set. Arm (iv) waits as above.
+// in the namespace it writes and resolves none in the read set. Arm (iv) is covered by the scoped test modules above.
 
 // Arm (i) for propose: a caller naming the type namespace whose default read set does not hold
 // the office reads no trace of the office's operations, names nothing of it, and writes nothing.
@@ -1038,7 +1116,7 @@ async fn a_gate_refusing_the_type_namespace_refuses_propose_but_allows_the_autho
 
 // Approve reads a published version in the default read set and writes one approval in the
 // namespace the call writes, checked against that namespace's newest approver list. Arm (vi) has
-// no subject here, as approve appends to no operation. Arm (iv) waits as above.
+// no subject here, as approve appends to no operation. Arm (iv) is covered by the scoped test modules above.
 
 const SIGN_OFF: &str = "sign-off";
 
@@ -1239,7 +1317,7 @@ async fn an_approve_of_a_type_in_two_namespaces_of_the_read_set_is_ambiguous() {
 // Contract reads a type in the default read set and lists the approvals of the namespace named
 // (A25.5). It writes nothing, so arm (iii) counts no row; arms (vi) and (ix) have no subject, as it
 // appends to no operation and writes nothing, and (vii) has none, as what it dispatches names its
-// namespace. Arm (iv) waits as above.
+// namespace. Arm (iv) is covered by the scoped test modules above.
 
 // A25.5 with arms (iii) and (v) for contract: a caller naming the office reads a type of the types
 // namespace and sees the office's approvals of it, writing nothing, and the Gate is told the call
@@ -1345,7 +1423,7 @@ async fn a_contract_of_a_type_in_two_namespaces_of_the_read_set_is_ambiguous() {
 // Conform reads one operation against a version of a type: the version the operation pins, one
 // looked up by type and version, or a proposal's (A15.8, A26.1). It writes nothing, so arm (iii)
 // counts no row; arms (vi) and (ix) have no subject, as it appends to no operation and writes
-// nothing, and (vii) has none, as it dispatches no verb. Arm (iv) waits as above.
+// nothing, and (vii) has none, as it dispatches no verb. Arm (iv) is covered by the scoped test modules above.
 
 /// The office's operation of the sign-off type, opened naming the office.
 async fn sign_off_operation(store: &Store) -> String {
