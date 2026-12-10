@@ -29,12 +29,14 @@ pub(super) async fn resolve_field(
     namespace: &str,
     wording: &str,
 ) -> Result<Option<(String, String)>, RuntimeError> {
-    if let Ok(requested_id) = uuid::Uuid::parse_str(wording) {
+    // Forms trims answer fields before checking whether they are IDs.
+    let id_wording = wording.trim();
+    if let Ok(requested_id) = uuid::Uuid::parse_str(id_wording) {
         return match forms_read(
             registry,
             token,
             "forms.neighbourhood",
-            json!({"node":wording,"namespace":namespace}),
+            json!({"node":id_wording,"namespace":namespace}),
         )
         .await
         {
@@ -64,7 +66,7 @@ pub(super) async fn resolve_field(
                 Ok(Some((id.to_string(), name.to_owned())))
             }
             Err(RuntimeError::InvalidInput(message))
-                if message == format!("no forms node has id {wording}") =>
+                if message == format!("no forms node has id {id_wording}") =>
             {
                 Ok(None)
             }
