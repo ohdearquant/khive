@@ -905,3 +905,121 @@ async fn an_imported_typing_record_is_checked_against_the_namespace_it_is_writte
     let frontier = target.read("operation.frontier", &operation).await;
     assert_eq!(step_status(&frontier, "prepare"), "done", "{frontier}");
 }
+
+// The untyped role and the typed slot both carry the issuing class, but typing is a
+// present-day classification even when the frontier reads history from before the typing record.
+#[tokio::test]
+async fn issuer_mapping_crosses_typing_and_respects_the_history_basis() {
+    let store = Store::new().await;
+    for who in [author(), clerk()] {
+        for document in [
+            json!({"form_id":"CERT", "revision":"1", "title":"Certificate",
+                "source":{"url":"https://forms.example/cert.pdf", "sha256":"1".repeat(64)},
+                "document_type":{"id":"certificate", "name":"Certificate", "origin":"third_party", "issuer_class":"court"},
+                "terms":{"roles":[{"name":"clerk", "issuer_classes":["court"]}]}}),
+            json!({"form_id":"APP", "revision":"1", "title":"Application",
+                "source":{"url":"https://forms.example/app.pdf", "sha256":"2".repeat(64)},
+                "document_type":{"id":"application", "name":"Application", "origin":"applicant"},
+                "items":[{"label":"Certificate", "page":1, "order":1, "item_kind":"attachment",
+                    "relation":"requires", "filled_by":"applicant", "document_type":"certificate", "necessity":"required"}]}),
+        ] {
+            store
+                .call(who.clone(), "forms.load", json!({"document":document}))
+                .await;
+        }
+    }
+    store.call(author(), "operation.define", json!({"document":{"operation_types":[{
+        "id":"issuer-review", "version":1,
+        "slots":[{"name":"office", "kind":"person", "role":"clerk", "issuer_classes":["court"]}],
+        "steps":[{"name":"submit", "by":"office", "document_type":"application", "documents_required":true, "outcome":true}],
+        "approvers":{"slot:office":["auditor"], "outcome":["auditor"]}
+    }]}})).await;
+    store
+        .call(
+            clerk(),
+            "operation.define",
+            json!({"document":{"approver_list":{"version":1,
+        "approvers":[{"actor":AUDITOR, "roles":["auditor"]}]}}}),
+        )
+        .await;
+    store.approve("issuer-review").await;
+
+    let missing = |view: &Value| {
+        view["items"]
+            .as_array()
+            .expect("frontier items")
+            .iter()
+            .filter(|item| {
+                item["kind"] == "document_missing" && item["document_type"] == "certificate"
+            })
+            .count()
+    };
+    for (issuer, expected) in [("c1", 0), ("other", 1)] {
+        let document = json!({"kind":"document", "key":"certificate", "document_type":"certificate",
+            "reference":"copy", "digest":format!("sha256:{}", "3".repeat(64)),
+            "issued_by":{"kind":"person", "key":issuer}, "observed_at":D1});
+        let operation = store.untyped(&[document]).await;
+        let before = store
+            .call(
+                clerk(),
+                "operation.frontier",
+                json!({"operation":operation, "forms":["APP"], "as_of":D1}),
+            )
+            .await;
+        assert_eq!(before["assessment"]["type"], "not_assessed", "{before}");
+        assert_eq!(missing(&before), expected, "{before}");
+
+        store
+            .record(
+                &operation,
+                json!([{"kind":"typing", "key":"typed", "type":"issuer-review",
+            "version":1, "type_namespace":TYPES, "observed_at":D2}]),
+            )
+            .await
+            .expect("typing approved");
+        // D1 precedes typing's observed time. The bound type still selects the typed frontier.
+        let at_document = store
+            .call(
+                clerk(),
+                "operation.frontier",
+                json!({"operation":operation, "as_of":D1, "basis":"observed"}),
+            )
+            .await;
+        assert!(
+            at_document["steps"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty()),
+            "{at_document}"
+        );
+        assert_eq!(missing(&at_document), expected, "{at_document}");
+        let before_document = store
+            .call(
+                clerk(),
+                "operation.frontier",
+                json!({"operation":operation, "as_of":D0, "basis":"observed"}),
+            )
+            .await;
+        assert!(
+            before_document["steps"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty()),
+            "{before_document}"
+        );
+        assert_eq!(missing(&before_document), 1, "{before_document}");
+        // The records were written now, not in 2001, so the same cut on recorded time sees none.
+        let recorded = store
+            .call(
+                clerk(),
+                "operation.frontier",
+                json!({"operation":operation, "as_of":D1, "basis":"recorded"}),
+            )
+            .await;
+        assert!(
+            recorded["steps"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty()),
+            "{recorded}"
+        );
+        assert_eq!(missing(&recorded), 1, "{recorded}");
+    }
+}

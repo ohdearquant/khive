@@ -62,6 +62,31 @@ async fn default_result(server: &KhiveMcpServer, ops: &str) -> Value {
 }
 
 #[tokio::test]
+async fn forms_terms_keeps_each_roles_issuer_classes_in_default_presentation() {
+    let server = server();
+    let document = json!({
+        "form_id": "ISSUER-TERMS", "revision": "1", "title": "Issuer terms",
+        "source": {"url": "https://forms.example/issuer-terms.pdf", "sha256": "e".repeat(64)},
+        "terms": {"roles": ["applicant", {"name": "office", "issuer_classes": ["agency"]}]}
+    });
+    result(
+        &server,
+        &format!("forms.load(document={document})"),
+        "verbose",
+    )
+    .await;
+    let reply = default_result(&server, "forms.terms()").await;
+    let roles = reply["terms"]["roles"].as_array().expect("role terms");
+    for (name, expected) in [("applicant", json!([])), ("office", json!(["agency"]))] {
+        let role = roles
+            .iter()
+            .find(|role| role["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}: {reply}"));
+        assert_eq!(role.get("issuer_classes"), Some(&expected), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn empty_operation_read_arrays_survive_every_presentation() {
     let server = server();
     // A store with no operation: no header, no group, no refusal.
@@ -95,9 +120,164 @@ async fn empty_operation_read_arrays_survive_every_presentation() {
     assert_empty(
         &server,
         &format!(r#"operation.frontier(operation="{operation}")"#),
-        &["form_revisions", "graph", "groups", "items", "steps"],
+        &[
+            "form_revisions",
+            "graph",
+            "groups",
+            "issuer_unmapped",
+            "items",
+            "steps",
+        ],
     )
     .await;
+    let frontier = format!(r#"operation.frontier(operation="{operation}")"#);
+    let reply = default_result(&server, &frontier).await;
+    assert_eq!(reply.get("issuer_unmapped"), Some(&json!([])), "{reply}");
+}
+
+#[tokio::test]
+async fn an_unmapped_issuer_is_visible_when_the_document_meets_the_line() {
+    let server = server();
+    for document in [
+        json!({
+            "form_id": "LICENSE", "revision": "1", "title": "License",
+            "source": {"url": "https://forms.example/license.pdf", "sha256": "a".repeat(64)},
+            "document_type": {"id": "license", "name": "License", "origin": "third_party", "issuer_class": "agency"}
+        }),
+        json!({
+            "form_id": "APPLICATION", "revision": "1", "title": "Application",
+            "source": {"url": "https://forms.example/application.pdf", "sha256": "b".repeat(64)},
+            "document_type": {"id": "application", "name": "Application", "origin": "applicant"},
+            "items": [{"label": "License", "page": 1, "order": 1, "item_kind": "attachment",
+                "relation": "requires", "filled_by": "applicant", "document_type": "license", "necessity": "required"}]
+        }),
+    ] {
+        result(
+            &server,
+            &format!("forms.load(document={document})"),
+            "verbose",
+        )
+        .await;
+    }
+    let opened = result(&server, "operation.open()", "verbose").await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let items = json!([{"kind":"document", "key":"license", "document_type":"license",
+        "reference":"copy", "digest":format!("sha256:{}", "c".repeat(64))}]);
+    result(
+        &server,
+        &format!(r#"operation.record(operation="{operation}", items={items})"#),
+        "verbose",
+    )
+    .await;
+    let ops = format!(r#"operation.frontier(operation="{operation}", forms=["APPLICATION"])"#);
+    let canonical = result(&server, &ops, "verbose").await;
+    let agent = default_result(&server, &ops).await;
+    for reply in [&canonical, &agent] {
+        let unmapped = reply["issuer_unmapped"].as_array().expect("unmapped array");
+        assert_eq!(unmapped.len(), 1, "{reply}");
+        assert_eq!(unmapped[0]["issuer_class"], "agency", "{reply}");
+        assert_eq!(unmapped[0]["document_type"], "license", "{reply}");
+        assert_eq!(unmapped[0]["form"], "APPLICATION", "{reply}");
+        assert!(
+            reply["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["kind"] != "document_missing"),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unbound_issuer_role_keeps_its_empty_identities_in_default_presentation() {
+    let server = server();
+    for document in [
+        json!({
+            "form_id": "LICENSE", "revision": "1", "title": "License",
+            "source": {"url": "https://forms.example/license.pdf", "sha256": "a".repeat(64)},
+            "document_type": {"id": "license", "name": "License", "origin": "third_party", "issuer_class": "agency"},
+            "terms": {"roles": [{"name": "office", "issuer_classes": ["agency"]}]}
+        }),
+        json!({
+            "form_id": "APPLICATION", "revision": "1", "title": "Application",
+            "source": {"url": "https://forms.example/application.pdf", "sha256": "b".repeat(64)},
+            "document_type": {"id": "application", "name": "Application", "origin": "applicant"},
+            "items": [{"label": "License", "page": 1, "order": 1, "item_kind": "attachment",
+                "relation": "requires", "filled_by": "applicant", "document_type": "license", "necessity": "required"}]
+        }),
+    ] {
+        result(
+            &server,
+            &format!("forms.load(document={document})"),
+            "verbose",
+        )
+        .await;
+    }
+    let opened = result(&server, "operation.open()", "verbose").await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let ops = format!(r#"operation.frontier(operation="{operation}", forms=["APPLICATION"])"#);
+    for reply in [
+        result(&server, &ops, "verbose").await,
+        default_result(&server, &ops).await,
+    ] {
+        assert_eq!(
+            reply["items"][0]["supplier"],
+            json!({"issuer_class": "agency", "roles": [{"role": "office", "identities": []}]}),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["groups"][0]["supplier"]["roles"][0]["identities"],
+            json!([]),
+            "{reply}"
+        );
+    }
+    let items = json!([{"kind":"document", "key":"license", "document_type":"license",
+        "reference":"copy", "digest":format!("sha256:{}", "c".repeat(64))}]);
+    result(
+        &server,
+        &format!(r#"operation.record(operation="{operation}", items={items})"#),
+        "verbose",
+    )
+    .await;
+    for reply in [
+        result(&server, &ops, "verbose").await,
+        default_result(&server, &ops).await,
+    ] {
+        assert_eq!(
+            reply["items"][0]["unattested"][0].get("issued_by"),
+            Some(&Value::Null),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn forms_export_keeps_an_explicit_empty_issuer_declaration() {
+    let server = server();
+    let document = json!({
+        "form_id": "ISSUER", "revision": "1", "title": "Issuer",
+        "source": {"url": "https://forms.example/issuer.pdf", "sha256": "d".repeat(64)},
+        "terms": {"roles": [{"name": "office", "issuer_classes": []}]}
+    });
+    result(
+        &server,
+        &format!("forms.load(document={document})"),
+        "verbose",
+    )
+    .await;
+    let export = default_result(&server, "forms.export()").await;
+    assert_eq!(export["format"], "khive.forms/4");
+    let form = export["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["type"] == "form")
+        .expect("exported form");
+    assert_eq!(
+        form["properties"]["role_issuer_classes"][0]["issuer_classes"],
+        json!([])
+    );
 }
 
 #[tokio::test]

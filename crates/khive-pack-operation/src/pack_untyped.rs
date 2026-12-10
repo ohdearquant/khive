@@ -273,6 +273,59 @@ pub(super) fn checked_terms(reply: &Value) -> Result<Terms, RuntimeError> {
     Ok(Terms::from_reply(reply))
 }
 
+fn checked_issuer_roles(
+    reply: &Value,
+) -> Result<Vec<crate::frontier::untyped::IssuerRole>, RuntimeError> {
+    let roles = reply["terms"]["roles"]
+        .as_array()
+        .ok_or_else(|| RuntimeError::Internal("forms.terms gave no roles list".to_owned()))?;
+    roles
+        .iter()
+        .map(|role| {
+            let classes = role["issuer_classes"].as_array().ok_or_else(|| {
+                RuntimeError::Internal("forms.terms gave a role without issuer_classes".to_owned())
+            })?;
+            let classes = classes
+                .iter()
+                .map(|class| {
+                    class
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            RuntimeError::Internal(
+                                "forms.terms gave a malformed issuer class".to_owned(),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(crate::frontier::untyped::IssuerRole {
+                name: role["name"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        RuntimeError::Internal("forms.terms gave a malformed role".to_owned())
+                    })?
+                    .to_owned(),
+                aliases: role["aliases"]
+                    .as_array()
+                    .ok_or_else(|| {
+                        RuntimeError::Internal("forms.terms gave malformed role aliases".to_owned())
+                    })?
+                    .iter()
+                    .map(|alias| {
+                        alias.as_str().map(str::to_owned).ok_or_else(|| {
+                            RuntimeError::Internal(
+                                "forms.terms gave a malformed role alias".to_owned(),
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                classes,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn checked_subjects(form: &str, views: &[Value]) -> Result<Vec<Subject>, RuntimeError> {
     views
         .iter()
@@ -694,15 +747,16 @@ impl OperationPack {
         let terms = if roots.is_empty() {
             None
         } else {
-            Some(checked_terms(
-                &forms_read(
-                    registry,
-                    token,
-                    "forms.terms",
-                    json!({"namespace": namespace}),
-                )
-                .await?,
-            )?)
+            let reply = forms_read(
+                registry,
+                token,
+                "forms.terms",
+                json!({"namespace": namespace}),
+            )
+            .await?;
+            let terms = checked_terms(&reply)?;
+            requiring.issuer_roles = checked_issuer_roles(&reply)?;
+            Some(terms)
         };
         let mut field_ids = HashMap::new();
         if !roots.is_empty() {
@@ -858,10 +912,20 @@ impl OperationPack {
                                 ),
                             ))
                         })?;
-                    requiring.issuer_classes.insert(
-                        document_type.clone(),
-                        node["node"]["issuer_class"].as_str().map(str::to_owned),
-                    );
+                    let issuer_class = match node["node"].get("issuer_class") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(value)) if !value.trim().is_empty() => {
+                            Some(value.clone())
+                        }
+                        _ => {
+                            return Err(RuntimeError::Internal(format!(
+                                "document type {document_type} has a malformed issuer class"
+                            )))
+                        }
+                    };
+                    requiring
+                        .issuer_classes
+                        .insert(document_type.clone(), issuer_class);
                     type_nodes.insert(document_type.clone(), node);
                 }
                 lines.push(RequiringLine {
@@ -880,6 +944,7 @@ impl OperationPack {
             let mut local = Requiring::default();
             local.lines.insert(form_id.clone(), lines.clone());
             local.issuer_classes = requiring.issuer_classes.clone();
+            local.issuer_roles = requiring.issuer_roles.clone();
             local.checks.push(check.clone());
             let local_view =
                 crate::frontier::untyped::evaluate_untyped(&local, &records, GroupBy::Supplier)
@@ -1243,5 +1308,18 @@ mod tests {
         ] {
             assert!(checked_terms(&bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn malformed_issuer_classes_are_not_treated_as_unmapped() {
+        let role = |classes: Value| json!({"terms":{"roles":[{"name":"agency", "aliases":[], "issuer_classes":classes}]}});
+        assert!(checked_issuer_roles(&role(json!(["Registry"]))).is_ok());
+        for classes in [json!(null), json!("Registry"), json!([42]), json!([""])] {
+            assert!(checked_issuer_roles(&role(classes)).is_err());
+        }
+        assert!(checked_issuer_roles(
+            &json!({"terms":{"roles":[{"name":"agency", "aliases":[]}]}})
+        )
+        .is_err());
     }
 }

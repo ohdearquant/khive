@@ -77,7 +77,14 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("operation.export_records", &["operations"]),
     (
         "operation.frontier",
-        &["form_revisions", "graph", "groups", "items", "steps"],
+        &[
+            "form_revisions",
+            "graph",
+            "groups",
+            "issuer_unmapped",
+            "items",
+            "steps",
+        ],
     ),
     ("operation.get", &["goals"]),
     ("operation.list", &["headers"]),
