@@ -5912,23 +5912,23 @@ call's, under A21.1.
 
 Each writes nothing.
 
-| Code | Call | When |
-| --- | --- | --- |
-| `type_not_published` | 2, 3 | No published version of `type` in the write namespace. |
-| `base_version_stale` | 2, 3, `approve` | The base version is not the newest published one, at `propose` or inside `approve`'s transaction. |
-| `invalid_version` | 2 | `change` gives a version other than `base_version + 1`. |
-| `no_change` | 2 | The compiled change differs from the base version in `version` alone. |
-| `population_empty` | 2, 3 | The population holds no readable operation. |
-| `label_in_predicate` | 2, 3 | A predicate of either version reads the label kind. |
-| `proposal_repeated` | 2, 3 | A37.3, as A23.1. |
-| `trace_unknown` | 3 | A key under which no operation is found. |
-| `variants_already_present` | 3 | The base version has variants. |
-| `fork_population_too_small` | 3 | A group holds fewer than 3 operations. |
-| `no_branch_divergence` | 3 | Every group holds the same steps in the same order. |
-| `divergence_order_only` | 3 | The same steps in different orders, or a cycle in the joined order. |
-| `no_common_structure` | 3 | The groups share no step. |
-| `no_selector_found` | 3 | No candidate of any kind. |
-| `selector_ambiguous` | 3 | Two or more candidates of the kind used, each named. |
+| Code                        | Call            | When                                                                                              |
+| --------------------------- | --------------- | ------------------------------------------------------------------------------------------------- |
+| `type_not_published`        | 2, 3            | No published version of `type` in the write namespace.                                            |
+| `base_version_stale`        | 2, 3, `approve` | The base version is not the newest published one, at `propose` or inside `approve`'s transaction. |
+| `invalid_version`           | 2               | `change` gives a version other than `base_version + 1`.                                           |
+| `no_change`                 | 2               | The compiled change differs from the base version in `version` alone.                             |
+| `population_empty`          | 2, 3            | The population holds no readable operation.                                                       |
+| `label_in_predicate`        | 2, 3            | A predicate of either version reads the label kind.                                               |
+| `proposal_repeated`         | 2, 3            | A37.3, as A23.1.                                                                                  |
+| `trace_unknown`             | 3               | A key under which no operation is found.                                                          |
+| `variants_already_present`  | 3               | The base version has variants.                                                                    |
+| `fork_population_too_small` | 3               | A group holds fewer than 3 operations.                                                            |
+| `no_branch_divergence`      | 3               | Every group holds the same steps in the same order.                                               |
+| `divergence_order_only`     | 3               | The same steps in different orders, or a cycle in the joined order.                               |
+| `no_common_structure`       | 3               | The groups share no step.                                                                         |
+| `no_selector_found`         | 3               | No candidate of any kind.                                                                         |
+| `selector_ambiguous`        | 3               | Two or more candidates of the kind used, each named.                                              |
 
 Calls 2 and 3 also give the refusals of A15.6, A21.1 and A23.7 that apply, and those `define` gives
 the proposed version; `define` refuses a slot term naming no slot with `unknown_slot`.

@@ -1085,9 +1085,16 @@ A line gains the relation `computes`, beside `asks`, `states` and `requires`, an
 `computed_from`:
 
 ```json
-{"label": "Age band", "page": 1, "order": 5, "item_kind": "choice", "about": "applicant",
- "field": "Age band", "relation": "computes",
- "computed_from": [{"subject": "applicant", "field": "Date of birth"}]}
+{
+  "label": "Age band",
+  "page": 1,
+  "order": 5,
+  "item_kind": "choice",
+  "about": "applicant",
+  "field": "Age band",
+  "relation": "computes",
+  "computed_from": [{ "subject": "applicant", "field": "Date of birth" }]
+}
 ```
 
 - `computed_from` is a list of 1 to 16 objects, each with exactly two non-empty string members:
@@ -1242,10 +1249,19 @@ A premise leaf may be `{"channel": "<term>"}`, in `depends_on` and in `when.any[
 beside A2.4's field leaves:
 
 ```json
-{"when": {"any": [{"all": [{"channel": "paper"}]},
-                  {"all": [{"channel": "electronic signature"},
-                           {"field": "Applicant is under 18", "value": "Yes",
-                            "subject": "applicant"}]}]}}
+{
+  "when": {
+    "any": [
+      { "all": [{ "channel": "paper" }] },
+      {
+        "all": [
+          { "channel": "electronic signature" },
+          { "field": "Applicant is under 18", "value": "Yes", "subject": "applicant" }
+        ]
+      }
+    ]
+  }
+}
 ```
 
 - A leaf names a channel or a field, never both; a channel leaf takes no `value` and no `subject`,
