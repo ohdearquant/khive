@@ -1204,3 +1204,115 @@ On a revision declaring subject `applicant`, an asking line `Date of birth` and 
   as `khive.forms/5` with content keys and no local ids, replays into an empty namespace with the
   same reads and the same `forms.check` reply, and the same document marked `khive.forms/4` is
   refused before any write.
+
+## Amendment 13 (2026-12-10): channel premises
+
+**Status**: Proposed 2026-12-10. It does not change the status of the base ADR or of any accepted
+amendment.
+
+### A13.1 Context
+
+#6892 section 2.2 point 17: "The same form's requirements differ on paper, by electronic signature
+and through a portal. A rule's premise can name the channel, as it can name a field value." This
+amendment lets a rule premise name a submission channel, lets `forms.check` say which channel a
+check is for, and says what a rule with a channel premise does when the call names none. It is a
+forms pack change only; the operation pack does not read channels under it.
+
+### A13.2 The channel list
+
+`channels` is a term list the caller loads, as `purposes` is (A1.1): `forms.load` takes it beside
+`kinds`, `roles`, `relations`, `counting_qualifiers` and `purposes`, and each channel is stored as a
+form term of list `channel`. The list is open: a deployment loads `paper`, `electronic signature`,
+`portal` or any other channel it needs, with no code change. Channel names are compared after the
+folding every term list uses.
+
+### A13.3 The channel leaf
+
+A premise leaf may be `{"channel": "<term>"}`, in `depends_on` and in `when.any[].all[]` alike,
+beside A2.4's field leaves:
+
+```json
+{"when": {"any": [{"all": [{"channel": "paper"}]},
+                  {"all": [{"channel": "electronic signature"},
+                           {"field": "Age band", "value": "Minor", "subject": "applicant"}]}]}}
+```
+
+- A leaf names a channel or a field, never both; a channel leaf takes no `value` and no `subject`,
+  because the channel belongs to the submission and not to a subject.
+- The channel must be a term of the `channel` list, stored or loaded in the same call. An unknown
+  channel refuses the load; it never waits as a pending wording does.
+- A rule with a channel leaf is stored as grouped premises under A2.5's bounds (at most 16 groups
+  and 128 leaves, channel and field leaves counted together). The leaf is stored in the rule's
+  `premise_groups` and adds no edge: no `depends_on` edge points at a term.
+- Two different channels in one `all` group are accepted as written. Such a group never holds,
+  and `forms.check` reads it that way.
+- A learned rule (A2.6) may carry channel leaves and stays advisory in `learned_rules`.
+- Reads of a rule give each channel leaf as `{"channel": "<term>"}` in its group.
+
+### A13.4 The channel of a check
+
+`forms.check` takes an optional `channel`. Absent or null, the call names no channel. Given, it must
+be a term of the `channel` list in the call's read set, or the call is refused as invalid input.
+The channel is a parameter of the call only: no form, document type or rule stores a default, the
+check never guesses one, and nothing writes it. It is not an answer key, and an answer that carries
+`channel` is refused as any unknown answer key is. When given, the reply names it.
+
+With a channel given, a channel leaf holds when it names that channel, and rules are evaluated as
+A2.5 evaluates them.
+
+### A13.5 A rule with a channel premise and no channel
+
+When the call names no channel, a rule in force with at least one channel leaf is neither met nor
+failed, whatever its other groups hold, as A2.5 treats a rule with an unresolved wording: it fires
+nothing, asks nothing through its targets, gives no finding and does not make `consistent` false.
+It is listed under `rules_unchecked` with the entry shape that list has, `{rule, form, page,
+pending, message, when?, pending_groups?}`, plus `reason: "channel_not_given"` and `channels`, the
+channels its leaves name in order of first appearance. `pending` keeps any wordings the rule also
+waits on. Rules without a channel leaf are evaluated as before. A learned rule stays in
+`learned_rules` whether or not a channel is given.
+
+### A13.6 Revisions loaded before this amendment
+
+No migration. A rule loaded before this amendment has no channel leaf, so it applies on every
+channel. A check of such a revision gives the reply it gives today, with or without a channel.
+
+### A13.7 Refusals
+
+Each refusal writes nothing.
+
+- `forms.load` refuses a leaf with `channel` beside `field`, `value` or `subject`; a `channel` that
+  is not a non-empty string; a channel that is not a term of the `channel` list; and a rule over
+  A2.5's bounds.
+- `forms.check` refuses a `channel` that is not null or a non-empty string, or that is not a term
+  of the list.
+- `forms.replay` refuses a channel term or a channel leaf in a format before the one below, a
+  channel leaf that names no channel term of the document, and a rule whose `depends_on` edges do
+  not equal its bound field leaves (a rule with only channel leaves has none).
+
+### A13.8 Format and upgrade
+
+An export that holds a channel term or a channel leaf selects `khive.forms/6`, which carries
+everything the earlier formats carry, A12's `khive.forms/5` included. A document with neither keeps
+the format it selects today. Export and replay keep channel leaves as written; they name a term, not
+a node id. A stored premise leaf rejects unknown members, so a build that predates this amendment
+fails to read a rule with a channel leaf: every serving reader of a store is upgraded before the
+first channel leaf is loaded into it, and the release notes of the first release that carries
+channel premises say so.
+
+### A13.9 Acceptance
+
+- A load with `channels: ["paper", "electronic signature", "portal"]` and the rule of A13.3 stores
+  the terms and the rule; the rule's read gives both groups with the channel leaves, and the rule
+  has `depends_on` edges to its field leaves' targets only.
+- With `channel: "paper"`, the rule fires and its section is asked. With `channel: "portal"` and
+  the minor's answer, it does not fire. With `channel: "electronic signature"` and the minor's
+  answer, it fires.
+- With no channel, the rule is under `rules_unchecked` with `reason: "channel_not_given"` and
+  `channels: ["paper", "electronic signature"]`, its section is not asked, and `consistent` is
+  unaffected; a rule with no channel leaf on the same form is evaluated.
+- A group naming `paper` and `portal` loads, and never holds.
+- Each refusal of A13.7 is refused and writes nothing, among them an unknown channel at load, an
+  unknown channel at check and a channel inside an answer.
+- A revision with no channel leaf checks the same with and without a channel. The fixture exports
+  as `khive.forms/6`, replays into an empty namespace with the same `forms.check` replies, and the
+  same document marked `khive.forms/5` is refused before any write.
