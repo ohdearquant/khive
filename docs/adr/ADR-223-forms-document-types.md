@@ -927,8 +927,8 @@ unchanged. No Operation binding, document or history payload is changed.
 
 ## Amendment 11 (2026-12-10): which revision of a form is current
 
-**Status**: Proposed. It does not change the status of the base ADR. This amendment replaces the
-current-revision rule of ADR-222 A15.11 for every reader of that rule, and amends A10.2's format
+**Status**: Accepted 2026-12-10 (#7674). It does not change the status of the base ADR. This
+amendment replaces the current-revision rule of ADR-222 A15.11 for every reader of that rule, and amends A10.2's format
 rule. Serves #7649.
 
 ### A11.1 Context
