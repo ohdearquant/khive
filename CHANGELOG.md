@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- Operation reads and writes that need a pinned definition read it in the caller's read scope;
+  they refuse `definition_missing` without disclosing the namespace when it is outside that
+  scope. `operation.record` gives this refusal before `operation_not_in_write_namespace`, and
+  `operation.conform` before `type_not_found` and `proposal_unknown`. The newly declared verbs
+  select operations only in a named namespace (#7660).
+- `operation.conform` with a named namespace selects an operation only in that namespace;
+  its pinned and candidate definitions still use the caller's read scope (#7660).
+- `operation.resolve` searches the caller's read scope for a type even when a namespace is named;
+  if the same type appears in more than one readable namespace, name `type_namespace` (#7660).
 - **An operation opened with no type can be typed later.** `operation.record` takes a `typing`
   item `{type, version, type_namespace?}`, alone in its call, naming a published version approved
   in the operation's namespace. From it on the operation is read as an operation of that version,

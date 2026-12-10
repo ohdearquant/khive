@@ -268,7 +268,7 @@ impl OperationPack {
         };
         let mut rows: Vec<((i64, String), SqlRow)> = Vec::new();
         let mut reader = self.runtime.sql().reader().await?;
-        for namespace in token.visible_namespace_strs() {
+        for namespace in super::operation_namespaces(token) {
             let held = reader
                 .query_all(stmt(
                     include_str!("../sql/operations-to-list.sql"),

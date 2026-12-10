@@ -250,7 +250,7 @@ For a declared verb called with `namespace=X`:
 
 A token is what the runtime mints for one call: its write namespace and its read set. When a
 declared verb, while it runs, dispatches another verb with no namespace of its own (as
-`operation.open` reads the forms pack), the dispatched call is minted from the declared call's
+`operation.record` reads the forms pack), the dispatched call is minted from the declared call's
 token: it writes `X` alone and reads the same set. That is the declared call's own read, made
 through another verb, and it gains nothing the outer call did not have. The dispatched call passes
 the Gate as its own request, and the declared verb receives a refusal there as it receives any
@@ -283,8 +283,7 @@ The reads that load an operation together with the type it pins are declared as 
 `operation.list` (with `trace` named it loads each operation it lists) and `operation.resolve`
 (with `operation` named it loads that operation; with `type` named it finds the type in the read
 set as `operation.open` does). For these seven, what is read in the read set of point 2 is the
-type an operation pins, its step types (ADR-222 section 10), and what the verb reads through the
-verbs it dispatches, as the paragraph on dispatched verbs above has it; the named namespace keeps
+type an operation pins and its step types (ADR-222 section 10); the named namespace keeps
 its job of bounding which operations the call finds or lists. Each dispatches only reads of the
 forms pack: `operation.frontier` dispatches `forms.terms`, `forms.subjects`, `forms.neighbourhood`
 and `forms.check`, and `forms.resolve` as well for an operation opened with no type;
@@ -343,13 +342,14 @@ and the one it stated for `operation.frontier`, `operation.check` and `operation
 - A call parameter that widens the read. Rejected: a caller could turn it on for any verb.
 
 **Consequences.** No behaviour change for an undeclared verb that a caller calls. A declared verb
-called with a namespace named starts finding records it refused before, and so do the verbs it
-dispatches inside that call. For the seven reads that load an operation with its type, which
-operations a call finds does not change: an operation of the named namespace whose type is
-published in another namespace of the read set is read with its type, and the forms reads the verb
-dispatches read the read set as well, and a caller whose read set omits the type
-namespace is refused on reads of a typed operation, where before the type was read whatever the
-read set held.
+called with a namespace named starts finding records it refused before. For the seven reads that
+load an operation with its type, which operations a call finds does not change: an operation of
+the named namespace whose type is published in another namespace of the read set is read with its
+type, and a caller whose read set omits the type namespace is refused on reads of a typed operation,
+where before the type was read whatever the read set held. Of these seven, `operation.resolve`
+dispatches `forms.subjects` and `forms.terms` without a namespace, so they inherit its read set.
+Their other Forms dispatches name a namespace and read only that namespace, which must be in the
+call's read set.
 
 **Refs.** #7238, #7239.
 

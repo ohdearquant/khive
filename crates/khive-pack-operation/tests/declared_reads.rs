@@ -1410,8 +1410,9 @@ async fn a_named_conform_reads_the_office_operation_against_a_type_it_reads() {
 }
 
 // A26.1 with arm (i) for conform: a caller naming the office whose default read set does not hold
-// the types namespace is refused a version and a proposal kept there as not found, and neither
-// refusal shows anything of that namespace or of the type. Nothing is written. Control: the office,
+// the types namespace is refused a version and a proposal kept there as `definition_missing`,
+// because the operation's pinned definition is kept there too. Neither refusal shows anything of
+// that namespace or of the type. Nothing is written. Control: the office,
 // which reads the types namespace, reads the operation against the proposal.
 #[tokio::test]
 async fn a_named_conform_reads_no_type_outside_the_default_read_set() {
@@ -1434,7 +1435,7 @@ async fn a_named_conform_reads_no_type_outside_the_default_read_set() {
             json!({"operation": operation, "type": SIGN_OFF, "version": 1}),
         )
         .await;
-    assert!(refused.contains("type_not_found"), "{refused}");
+    assert!(refused.contains("definition_missing"), "{refused}");
     for hidden in [TYPES, "clerk", "outcome"] {
         assert!(!refused.contains(hidden), "{refused}");
     }
@@ -1445,7 +1446,7 @@ async fn a_named_conform_reads_no_type_outside_the_default_read_set() {
             json!({"operation": operation, "proposal": proposal}),
         )
         .await;
-    assert!(refused.contains("proposal_unknown"), "{refused}");
+    assert!(refused.contains("definition_missing"), "{refused}");
     for hidden in [TYPES, "permit-filing", "applicant"] {
         assert!(!refused.contains(hidden), "{refused}");
     }
