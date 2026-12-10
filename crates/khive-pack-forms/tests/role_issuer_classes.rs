@@ -274,12 +274,39 @@ async fn malformed_declarations_refuse_without_writes() {
         .find(|node| node["type"] == "form")
         .unwrap();
     node["properties"]["role_issuer_classes"][0]["role"] = json!("not-a-role");
-    target
-        .call("forms.replay", json!({"document": orphan}))
+    let error = target
+        .registry
+        .dispatch("forms.replay", json!({"document": orphan}))
+        .await
+        .expect_err("a declaration naming no role term of the document must be refused");
+    assert!(
+        error.to_string().contains("no role term of the document"),
+        "{error}"
+    );
+    assert_eq!(target.call("forms.export", json!({})).await, empty);
+
+    // A stored declaration naming no role term, written around replay, still fails the read
+    // closed.
+    let loaded = store
+        .call(
+            "forms.load",
+            json!({"document": form("STORED", "1", json!([{"name": "clerk", "issuer_classes": ["agency"]}]))}),
+        )
         .await;
-    target
+    let id = loaded["form"]["id"].clone();
+    store.call("forms.terms", json!({})).await;
+    let mut properties = store.call("get", json!({"id": id})).await["properties"].clone();
+    properties["role_issuer_classes"][0]["role"] = json!("not-a-role");
+    store
+        .call("update", json!({"id": id, "properties": properties}))
+        .await;
+    let error = store
         .registry
         .dispatch("forms.terms", json!({}))
         .await
         .expect_err("orphan issuer declarations must fail closed");
+    assert!(
+        error.to_string().contains("no readable role term"),
+        "{error}"
+    );
 }

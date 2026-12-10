@@ -17,7 +17,9 @@ use crate::store::{
     wording_key, Graph, Writes,
 };
 use crate::text::normalize;
-use crate::vocab::{self, DOCUMENT_TYPE, FIELD, FIELD_VALUE, FORM, FORM_ISSUER, FORM_ITEM};
+use crate::vocab::{
+    self, DOCUMENT_TYPE, FIELD, FIELD_VALUE, FORM, FORM_ISSUER, FORM_ITEM, FORM_TERM,
+};
 
 fn check_replay_key(
     name: &str,
@@ -73,6 +75,22 @@ pub(super) fn stage_replay(
         })
     };
 
+    // The role terms the document carries, by folded name: a role issuer declaration must
+    // name one of them, as forms.terms reads it, or nothing is written.
+    let mut role_terms: HashSet<String> = HashSet::new();
+    for node in nodes {
+        let node = params::entry(node, "node")?;
+        let is_role = node.get("type").and_then(Value::as_str) == Some(FORM_TERM)
+            && node
+                .get("properties")
+                .and_then(|properties| properties.get("list"))
+                .and_then(Value::as_str)
+                == Some("role");
+        if let Some(name) = node.get("name").and_then(Value::as_str).filter(|_| is_role) {
+            role_terms.insert(normalize(name));
+        }
+    }
+
     let own: HashSet<Uuid> = ids.values().copied().collect();
     let mut rows = Vec::new();
     let mut fields = HashMap::new();
@@ -104,7 +122,13 @@ pub(super) fn stage_replay(
                     "role_issuer_classes belongs only to a form revision",
                 ));
             }
-            crate::handlers::lines::role_issuer_classes(declarations)?;
+            for (role, _) in crate::handlers::lines::role_issuer_classes(declarations)? {
+                if !role_terms.contains(&normalize(&role)) {
+                    return Err(invalid(format!(
+                        "role issuer declaration names \"{role}\", which is no role term of the document; nothing was written"
+                    )));
+                }
+            }
         }
         if entity_type == FORM {
             params::validate_printed_identifiers(&properties)?;
