@@ -316,8 +316,9 @@ impl Pack for OperationPack {
     const REQUIRES: &'static [&'static str] = &["kg", "forms"];
     /// Called with a namespace named, open, record and import_records write that namespace and
     /// read the caller's default read set beside it (ADR-007, declared verbs): an operation opened
-    /// or imported in one namespace pins a type published in another. None dispatches a verb with
-    /// no namespace of its own; record reads a document type in the namespace that publishes the
+    /// or imported in one namespace pins a type published in another. Of these, record alone
+    /// dispatches a verb with no namespace of its own (forms.terms), and that read runs in the
+    /// verb's scope; record also reads a document type in the namespace that publishes the
     /// operation's type, naming it. import_records copies no field it reads into the namespace it
     /// writes: every value it writes is the document's. propose reads the operations of a goal in
     /// the default read set and writes a proposal of a type in the namespace named (ADR-222 A15.6).
@@ -328,7 +329,10 @@ impl Pack for OperationPack {
     /// reads an operation of the namespace named against a type or proposal of the default read set
     /// (A26.1). bind, check, frontier, list, resolve, trace and traces also read the caller's
     /// default set for pinned definitions, while an explicitly named namespace still selects
-    /// the operation or list entries read there.
+    /// the operation or list entries read there. resolve's forms.subjects and forms.terms reads
+    /// name no namespace and run in the verb's scope, as record's does, and so do the Forms reads
+    /// propose makes of the type it proposes and approve makes of a proposal's candidate and,
+    /// when that approval publishes, of the fields the type's graph links to.
     const DEFAULT_READ_VERBS: &'static [&'static str] = &[
         "operation.approve",
         "operation.bind",
