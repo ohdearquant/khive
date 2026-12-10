@@ -2385,6 +2385,113 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
                      "descriptions_are_written_for_callers"):
             self.assertTrue((REPO_ROOT / "crates/kkernel/tests" / f"{test}.rs").is_file(), test)
 
+    @staticmethod
+    def selected_target_feature_errors(job, manifest, inferred_targets):
+        """Check kkernel targets explicitly selected by each core-only cargo test command."""
+        features = manifest.get("features", {})
+        targets = {target["name"]: set(target.get("required-features", []))
+                   for target in manifest.get("test", [])}
+        for name in inferred_targets:
+            targets.setdefault(name, set())
+        errors = []
+        checked = 0
+        job = re.sub(r"\\\n\s*", " ", job)
+        for line in job.splitlines():
+            match = re.search(r"\bcargo\s+test\b", line)
+            if not match:
+                continue
+            args = shlex.split(line[match.start():])
+            if any(arg in {";", "&&", "||", "|"} for arg in args):
+                raise AssertionError(f"unsupported shell cargo test command: {line.strip()}")
+            packages, requested, selected = set(), set(), set()
+            all_features = False
+            no_defaults = False
+            i = 2
+            while i < len(args) and args[i] != "--":
+                arg = args[i]
+                value = None
+                if arg in {"-p", "--package", "-F", "--features", "--test"}:
+                    i += 1
+                    value = args[i]
+                elif arg.startswith(("--package=", "--features=", "--test=")):
+                    arg, value = arg.split("=", 1)
+                elif arg.startswith("-p") and len(arg) > 2:
+                    arg, value = "-p", arg[2:].removeprefix("=")
+                elif arg.startswith("-F") and len(arg) > 2:
+                    arg, value = "-F", arg[2:].removeprefix("=")
+                if arg in {"-p", "--package"}:
+                    packages.add(value.split("@", 1)[0])
+                elif arg in {"-F", "--features"}:
+                    requested.update(re.split(r"[,\s]+", value))
+                elif arg == "--test":
+                    selected.add(value)
+                elif arg == "--no-default-features":
+                    no_defaults = True
+                elif arg == "--all-features":
+                    all_features = True
+                i += 1
+            if not selected:
+                continue
+            if not packages and "--workspace" not in args:
+                raise AssertionError(f"cargo test with --test has no explicit package: {line.strip()}")
+            if "kkernel" not in packages and "--workspace" not in args:
+                continue
+            enabled = set(features) if all_features else set()
+            if all_features:
+                enabled.update(name for name, dep in manifest.get("dependencies", {}).items()
+                               if isinstance(dep, dict) and dep.get("optional"))
+            if not no_defaults:
+                enabled.add("default")
+            for feature in requested:
+                if "/" not in feature:
+                    enabled.add(feature)
+                elif feature.startswith("kkernel/"):
+                    enabled.add(feature.removeprefix("kkernel/"))
+            pending = list(enabled)
+            while pending:
+                for dependency in features.get(pending.pop(), []):
+                    if dependency.startswith("kkernel/"):
+                        dependency = dependency.removeprefix("kkernel/")
+                    if "/" not in dependency and not dependency.startswith("dep:") and dependency not in enabled:
+                        enabled.add(dependency)
+                        pending.append(dependency)
+            for target in selected:
+                if target not in targets:
+                    if packages == {"kkernel"}:
+                        errors.append(f"unknown kkernel test target {target}: {line.strip()}")
+                    continue
+                checked += 1
+                missing = targets[target] - enabled
+                if missing:
+                    errors.append(f"{target} requires {sorted(missing)}: {line.strip()}")
+        return errors, checked
+
+    def test_core_only_kkernel_test_targets_have_required_features(self):
+        import tomllib
+
+        job = indented_block(workflow_text("ci.yml"), "core-only", 2)
+        root = REPO_ROOT / "crates/kkernel"
+        manifest = tomllib.loads((root / "Cargo.toml").read_text())
+        tests_dir = root / "tests"
+        inferred = {path.stem for path in tests_dir.glob("*.rs")}
+        inferred.update(path.parent.name for path in tests_dir.glob("*/main.rs"))
+        errors, checked = self.selected_target_feature_errors(job, manifest, inferred)
+        self.assertGreater(checked, 0, "the workflow's kkernel test selections were read")
+        self.assertEqual(errors, [])
+
+    def test_core_only_target_contract_expands_features_for_multiple_packages(self):
+        manifest = {"features": {"default": [], "full": ["inner"], "inner": ["pack-agent"],
+                                 "pack-agent": []},
+                    "test": [{"name": "mounts", "required-features": ["pack-agent"]}]}
+        command = "run: cargo test -p other --package=kkernel --no-default-features --test=mounts"
+        errors, checked = self.selected_target_feature_errors(command + " --features=kkernel/full", manifest, set())
+        self.assertEqual((errors, checked), ([], 1))
+        errors, checked = self.selected_target_feature_errors(command, manifest, set())
+        self.assertEqual(checked, 1)
+        self.assertTrue(any("mounts requires ['pack-agent']" in error for error in errors), errors)
+        errors, checked = self.selected_target_feature_errors(command + " --all-features", manifest, set())
+        self.assertEqual((errors, checked), ([], 1))
+
     def test_core_only_job_is_required_by_the_gate(self):
         workflow = workflow_text("ci.yml")
         gate_needs = indented_block(indented_block(workflow, "ci-gate", 2), "needs", 4)
