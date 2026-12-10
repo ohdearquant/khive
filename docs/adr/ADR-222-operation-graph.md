@@ -5041,7 +5041,7 @@ Tests:
 
 ## Amendment 27 (2026-12-09): the typing record
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-09 (#7637). It does not change the status of the base ADR.
 
 Serves A15.12's order after step 6: the typing record of A15.9. A15.9 says what the record does.
 This amendment says what the item carries, what `record` checks, and how each read and each later
