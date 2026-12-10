@@ -855,7 +855,7 @@ reply past it. Published verb totals that count forms verbs grow by one.
 
 ## Amendment 10 (2026-12-10): issuer classes carried by a role
 
-**Status**: Accepted 2026-12-10 (#7641). It does not change the status of the base ADR. This amendment
+**Status**: Accepted 2026-12-10 (#7648). It does not change the status of the base ADR. This amendment
 adds issuer classes to Forms role declarations for ADR-222 Amendment 35.
 
 ### A10.1 The declaration

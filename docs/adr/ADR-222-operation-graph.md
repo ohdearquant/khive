@@ -5391,7 +5391,7 @@ verb and the counts. `enter` writes nothing, and the gate classifies it as a rea
 
 ## Amendment 35 (2026-12-10): the issuer of a document on untyped work
 
-**Status**: Accepted 2026-12-10 (#7641). It does not change the status of the base ADR. This amendment
+**Status**: Accepted 2026-12-10 (#7648). It does not change the status of the base ADR. This amendment
 replaces A32.3's issuer-unresolved rule for an operation opened without a type. ADR-223 Amendment 10
 declares which issuer classes a Forms role carries. No operation record or payload changes.
 
