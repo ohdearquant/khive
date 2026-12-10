@@ -4,11 +4,57 @@ use super::*;
 
 type FieldIdentity = (String, Option<(String, String)>);
 
+#[derive(Debug, Clone)]
+pub(crate) struct IssuerRole {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub classes: Vec<String>,
+}
+
+fn role_suppliers(
+    requiring: &Requiring,
+    records: &[Applied],
+    class: &str,
+) -> Vec<(String, Vec<Identity>)> {
+    let mut roles: Vec<_> = requiring
+        .issuer_roles
+        .iter()
+        .filter(|role| role.classes.iter().any(|value| value == class))
+        .collect();
+    roles.sort_by(|a, b| a.name.cmp(&b.name));
+    roles
+        .into_iter()
+        .map(|role| {
+            let mut identities = Vec::new();
+            for record in records {
+                if let Payload::Binding {
+                    role: Some(name),
+                    identity,
+                    ..
+                } = &record.payload
+                {
+                    let normalized = group_key(name);
+                    if (normalized == group_key(&role.name)
+                        || role
+                            .aliases
+                            .iter()
+                            .any(|alias| normalized == group_key(alias)))
+                        && !identities.iter().any(|held| same_identity(held, identity))
+                    {
+                        identities.push(identity.clone());
+                    }
+                }
+            }
+            (role.name.clone(), identities)
+        })
+        .collect()
+}
+
 fn same_identity(a: &Identity, b: &Identity) -> bool {
     a.kind == b.kind && a.key == b.key
 }
 
-/// Forms identifies one-of groups by lowercase alphanumeric words.
+/// Forms identifies group and term wording by lowercase alphanumeric words.
 fn group_key(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -101,8 +147,6 @@ struct Counts {
     row_unbound: u64,
     optional: u64,
     no_necessity: u64,
-    issuer_unresolved: Vec<Value>,
-    issuer_waiting: u64,
     seen: HashSet<(String, String, String)>,
 }
 
@@ -370,10 +414,6 @@ fn document_line(line: &RequiringLine) -> Value {
     view
 }
 
-fn document_supplier(requiring: &Requiring, document_type: &str) -> Value {
-    json!({"issuer_class": requiring.issuer_classes.get(document_type).cloned().flatten()})
-}
-
 /// Forms items and counters, independent of the typed operation's step graph.
 pub(crate) fn evaluate_untyped(
     requiring: &Requiring,
@@ -400,6 +440,7 @@ pub(crate) fn evaluate_untyped(
         .collect();
     let mut counts = Counts::default();
     let mut items = Vec::new();
+    let mut issuer_unmapped = Vec::new();
     let mut seen_lines: HashSet<(String, String, String)> = HashSet::new();
     for check in &requiring.checks {
         items.extend(value_items(check, &bound, &mut counts)?);
@@ -429,10 +470,28 @@ pub(crate) fn evaluate_untyped(
                 continue;
             }
             let subject = entry["about"].as_str();
+            if let Some(class) = requiring
+                .issuer_classes
+                .get(&line.document_type)
+                .and_then(Option::as_deref)
+            {
+                if !requiring
+                    .issuer_roles
+                    .iter()
+                    .any(|role| role.classes.iter().any(|carried| carried == class))
+                {
+                    let mut unmapped = json!({"issuer_class": class, "document_type": line.document_type, "form": line.form, "revision": line.revision, "line": line.line});
+                    if let Some(subject) = subject {
+                        unmapped["subject"] = json!(subject);
+                    }
+                    if let Some(group) = &line.group {
+                        unmapped["group"] = json!(group);
+                    }
+                    issuer_unmapped.push(unmapped);
+                }
+            }
             match line.necessity.as_deref() {
                 Some("optional") => {
-                    // An untyped issuer cannot be checked, so no present document is
-                    // known to meet even a line that owes no document.
                     counts.optional += 1;
                     continue;
                 }
@@ -498,8 +557,19 @@ pub(crate) fn evaluate_untyped(
                     .copied()
                     .unwrap_or(usize::MAX)
             });
-            let mut unclear = Vec::new();
+            let mut met = false;
+            let mut unattested = BTreeMap::new();
+            let mut candidate_suppliers = Vec::new();
             for candidate in &eligible {
+                let class = requiring
+                    .issuer_classes
+                    .get(&candidate.line.document_type)
+                    .cloned()
+                    .flatten();
+                let roles = class
+                    .as_deref()
+                    .map(|class| role_suppliers(requiring, records, class))
+                    .unwrap_or_default();
                 for record in &documents {
                     if let Payload::Document {
                         document_type,
@@ -508,14 +578,32 @@ pub(crate) fn evaluate_untyped(
                     } = &record.payload
                     {
                         if document_type == &candidate.line.document_type {
-                            unclear.push(json!({"sequence": record.sequence, "issued_by": issued_by, "recorded_by": record.recorded_by, "issuer_class": requiring.issuer_classes.get(document_type).cloned().flatten(), "document_type": document_type, "form": candidate.line.form, "revision": candidate.line.revision, "line": candidate.line.line, "subject": candidate.subject, "group": candidate.line.group}));
+                            if roles.is_empty()
+                                || issued_by.as_ref().is_some_and(|issuer| {
+                                    roles.iter().any(|(_, identities)| {
+                                        identities
+                                            .iter()
+                                            .any(|identity| same_identity(identity, issuer))
+                                    })
+                                })
+                            {
+                                met = true;
+                            } else {
+                                unattested.insert(record.sequence, json!({"sequence": record.sequence, "issued_by": issued_by, "recorded_by": record.recorded_by}));
+                            }
                         }
                     }
                 }
+                let mut supplier = json!({"issuer_class": class});
+                if !roles.is_empty() {
+                    supplier["roles"] = json!(roles
+                        .into_iter()
+                        .map(|(role, identities)| json!({"role": role, "identities": identities}))
+                        .collect::<Vec<_>>());
+                }
+                candidate_suppliers.push(supplier);
             }
-            if !unclear.is_empty() {
-                counts.issuer_waiting += 1;
-                counts.issuer_unresolved.extend(unclear);
+            if met {
                 continue;
             }
             let first = eligible[0].line;
@@ -524,9 +612,16 @@ pub(crate) fn evaluate_untyped(
                 if let Some(group) = printed_group {
                     line["group"] = json!(group);
                 }
-                line["members"] = json!(eligible.iter().map(|candidate| json!({"id": candidate.line.line, "item": candidate.line.item, "document_type": candidate.line.document_type, "supplier": document_supplier(requiring, &candidate.line.document_type)})).collect::<Vec<_>>());
+                line["members"] = json!(eligible.iter().zip(&candidate_suppliers).map(|(candidate, supplier)| {
+                    json!({"id": candidate.line.line, "item": candidate.line.item, "document_type": candidate.line.document_type, "supplier": supplier})
+                }).collect::<Vec<_>>());
             }
-            items.push(json!({"kind": "document_missing", "document_type": first.document_type, "line": line, "subject": eligible[0].subject, "steps": [], "supplier": document_supplier(requiring, &first.document_type), "depth": 0}));
+            let supplier = &candidate_suppliers[0];
+            let mut item = json!({"kind": "document_missing", "document_type": first.document_type, "line": line, "subject": eligible[0].subject, "steps": [], "supplier": supplier, "depth": 0});
+            if !unattested.is_empty() {
+                item["unattested"] = json!(unattested.into_values().collect::<Vec<_>>());
+            }
+            items.push(item);
         }
     }
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
@@ -544,10 +639,18 @@ pub(crate) fn evaluate_untyped(
                 .unwrap_or_else(|| vec![&item["supplier"]])
         };
         let mut seen = Vec::new();
+        let suppliers: Vec<Value> = suppliers.into_iter().flat_map(|supplier| {
+            if group_by == GroupBy::Supplier {
+                if let Some(roles) = supplier.get("roles").and_then(Value::as_array) {
+                    return roles.iter().map(|role| json!({"issuer_class":supplier["issuer_class"], "roles":[role]})).collect();
+                }
+            }
+            vec![supplier.clone()]
+        }).collect();
         for supplier in suppliers {
             let key = match group_by {
                 GroupBy::By if supplier.get("slot").is_some() => json!({"slot": supplier["slot"]}),
-                _ => supplier.clone(),
+                _ => supplier,
             };
             if seen.contains(&key) {
                 continue;
@@ -566,8 +669,8 @@ pub(crate) fn evaluate_untyped(
         "not_asked": {"count": 0, "steps": []},
         "lines_not_asked": {"rule": counts.rule, "optional_slot_unbound": 0},
         "lines_not_owed": {"optional": counts.optional, "no_necessity": counts.no_necessity},
-        "lines_waiting": {"slot_unbound": counts.slot_unbound, "subject_unresolved": counts.subject_unresolved, "line_without_field": counts.line_without_field, "row_unbound": counts.row_unbound, "issuer_unresolved": counts.issuer_waiting},
-        "issuer_unresolved": counts.issuer_unresolved,
+        "lines_waiting": {"slot_unbound": counts.slot_unbound, "subject_unresolved": counts.subject_unresolved, "line_without_field": counts.line_without_field, "row_unbound": counts.row_unbound, "issuer_unresolved": 0},
+        "issuer_unresolved": [], "issuer_unmapped": issuer_unmapped,
         "steps": [],
     }))
 }
@@ -626,6 +729,213 @@ mod tests {
         )
     }
 
+    fn identity(kind: &str, key: &str) -> Identity {
+        Identity {
+            kind: kind.into(),
+            key: key.into(),
+            label: None,
+            entity_id: None,
+        }
+    }
+
+    fn role_binding(sequence: i64, role: &str, identity: Identity) -> Applied {
+        applied(
+            sequence,
+            &format!("binding-{sequence}"),
+            Payload::Binding {
+                slot: format!("slot-{sequence}"),
+                identity,
+                role: Some(role.into()),
+                qualifier: None,
+            },
+        )
+    }
+
+    fn issued_document(sequence: i64, issued_by: Option<Identity>) -> Applied {
+        let mut doc = document();
+        doc.sequence = sequence;
+        doc.key = format!("doc-{sequence}");
+        if let Payload::Document {
+            issued_by: issuer, ..
+        } = &mut doc.payload
+        {
+            *issuer = issued_by;
+        }
+        doc
+    }
+
+    #[test]
+    fn mapped_roles_match_exact_identities_and_report_wrong_evidence() {
+        let mut requiring = requiring();
+        requiring.issuer_roles = vec![
+            IssuerRole {
+                name: "office".into(),
+                aliases: vec!["agency office".into()],
+                classes: vec!["agency".into()],
+            },
+            IssuerRole {
+                name: "registry".into(),
+                aliases: vec![],
+                classes: vec!["agency".into()],
+            },
+        ];
+        let bindings = vec![
+            role_binding(1, "agency office", identity("office:a", "b")),
+            role_binding(2, "registry", identity("office", "r")),
+        ];
+        let mut records = bindings;
+        records.push(issued_document(3, Some(identity("office", "a:b"))));
+        records.push(issued_document(4, None));
+        let missing = evaluate_untyped(&requiring, &records, GroupBy::Supplier).unwrap();
+        assert_eq!(missing["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            missing["items"][0]["unattested"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(missing["items"][0]["unattested"][0]["sequence"], 3);
+        assert_eq!(
+            missing["items"][0]["unattested"][1]["issued_by"],
+            Value::Null
+        );
+        assert_eq!(missing["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            missing["items"][0]["supplier"],
+            json!({"issuer_class":"agency", "roles":[
+                {"role":"office", "identities":[{"kind":"office:a", "key":"b"}]},
+                {"role":"registry", "identities":[{"kind":"office", "key":"r"}]}
+            ]})
+        );
+        assert_eq!(
+            missing["groups"][0]["supplier"],
+            json!({"issuer_class":"agency", "roles":[{"role":"office", "identities":[{"kind":"office:a", "key":"b"}]}]})
+        );
+        assert_eq!(
+            missing["groups"][1]["supplier"],
+            json!({"issuer_class":"agency", "roles":[{"role":"registry", "identities":[{"kind":"office", "key":"r"}]}]})
+        );
+        assert!(missing["items"][0].get("suppliers").is_none());
+        assert_eq!(missing["issuer_unmapped"], json!([]));
+        records.push(issued_document(5, Some(identity("office", "r"))));
+        let met = evaluate_untyped(&requiring, &records, GroupBy::Supplier).unwrap();
+        assert!(met["items"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn issuer_roles_use_forms_wording_for_names_and_aliases_only() {
+        let mut requiring = requiring();
+        requiring.issuer_roles = vec![IssuerRole {
+            name: "court-clerk".into(),
+            aliases: vec!["registry/officer".into()],
+            classes: vec!["agency".into()],
+        }];
+        let records = vec![
+            role_binding(1, "COURT clerk", identity("person", "name-match")),
+            role_binding(2, "Registry -- OFFICER", identity("person", "alias-match")),
+            role_binding(3, "court clerks", identity("person", "wrong-name")),
+            role_binding(4, "officer registry", identity("person", "wrong-order")),
+        ];
+        let suppliers = role_suppliers(&requiring, &records, "agency");
+        assert_eq!(suppliers.len(), 1);
+        assert_eq!(suppliers[0].0, "court-clerk");
+        assert_eq!(
+            suppliers[0].1,
+            vec![
+                identity("person", "name-match"),
+                identity("person", "alias-match")
+            ]
+        );
+        assert!(role_suppliers(&requiring, &records, "Agency").is_empty());
+        let missing = evaluate_untyped(
+            &requiring,
+            &[
+                role_binding(1, "court clerks", identity("person", "wrong-name")),
+                issued_document(2, Some(identity("person", "wrong-name"))),
+            ],
+            GroupBy::Supplier,
+        )
+        .unwrap();
+        assert_eq!(missing["items"][0]["unattested"][0]["sequence"], 2);
+    }
+
+    #[test]
+    fn mapped_role_without_binding_remains_a_supplier_and_class_is_exact() {
+        let mut requiring = requiring();
+        requiring.issuer_roles = vec![IssuerRole {
+            name: "office".into(),
+            aliases: vec![],
+            classes: vec!["agency".into()],
+        }];
+        let reply = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
+        assert_eq!(
+            reply["items"][0]["supplier"]["roles"][0]["identities"],
+            json!([])
+        );
+        assert_eq!(reply["items"][0]["unattested"][0]["sequence"], 1);
+        requiring.issuer_roles[0].classes = vec!["Agency".into()];
+        let fallback = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
+        assert_eq!(fallback["items"], json!([]));
+        assert_eq!(fallback["issuer_unmapped"][0]["issuer_class"], "agency");
+    }
+
+    #[test]
+    fn asked_optional_lines_report_unmapped_and_no_class_fallback_is_silent() {
+        let mut requiring = requiring();
+        requiring.lines.get_mut("form-a").unwrap()[0].necessity = Some("optional".into());
+        let optional = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
+        assert_eq!(optional["issuer_unmapped"][0]["line"], "line-1");
+        assert_eq!(optional["items"], json!([]));
+        requiring.lines.get_mut("form-a").unwrap()[0].necessity = Some("required".into());
+        requiring.issuer_classes.insert("proof".into(), None);
+        let fallback = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
+        assert_eq!(fallback["issuer_unmapped"], json!([]));
+        assert_eq!(fallback["items"], json!([]));
+    }
+
+    #[test]
+    fn unmapped_reports_each_asked_line_before_subject_and_necessity_gates() {
+        let mut requiring = requiring();
+        let template = requiring.lines["form-a"][0].clone();
+        let lines = requiring.lines.get_mut("form-a").unwrap();
+        for (id, necessity) in [
+            ("unbound", "required"),
+            ("optional", "optional"),
+            ("unstated", "not_stated"),
+            ("not-asked", "required"),
+        ] {
+            let mut line = template.clone();
+            line.line = id.into();
+            line.necessity = Some(necessity.into());
+            lines.push(line);
+        }
+        requiring.checks[0].requiring = vec![
+            json!({"line":"line-1", "asked":true, "about":"unresolved"}),
+            json!({"line":"unbound", "asked":true, "about":"person"}),
+            json!({"line":"optional", "asked":true}),
+            json!({"line":"unstated", "asked":true}),
+            json!({"line":"not-asked", "asked":false}),
+            json!({"line":"line-1", "asked":true, "about":"unresolved"}),
+        ];
+        requiring.checks[0].slots = vec![("person".into(), Some("person-slot".into()))];
+        let reply = evaluate_untyped(&requiring, &[], GroupBy::Supplier).unwrap();
+        let unmapped = reply["issuer_unmapped"].as_array().unwrap();
+        assert_eq!(unmapped.len(), 4, "{reply}");
+        assert_eq!(
+            unmapped
+                .iter()
+                .map(|value| value["line"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["line-1", "unbound", "optional", "unstated"]
+        );
+        assert_eq!(unmapped[0]["subject"], "unresolved");
+        assert_eq!(unmapped[1]["subject"], "person");
+        assert!(unmapped[2].get("subject").is_none());
+        assert_eq!(reply["lines_waiting"]["subject_unresolved"], 1);
+        assert_eq!(reply["lines_waiting"]["slot_unbound"], 1);
+        assert_eq!(reply["lines_not_owed"]["optional"], 1);
+        assert_eq!(reply["lines_not_owed"]["no_necessity"], 1);
+        assert_eq!(reply["items"], json!([]));
+    }
+
     #[test]
     fn absent_present_and_sent_back_documents_are_distinct() {
         let requiring = requiring();
@@ -634,8 +944,8 @@ mod tests {
         assert_eq!(absent["items"][0]["supplier"]["issuer_class"], "agency");
         let present = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
         assert_eq!(present["items"].as_array().unwrap().len(), 0);
-        assert_eq!(present["issuer_unresolved"][0]["sequence"], 1);
-        assert_eq!(present["issuer_unresolved"][0]["line"], "line-1");
+        assert_eq!(present["issuer_unmapped"][0]["line"], "line-1");
+        assert_eq!(present["issuer_unresolved"], json!([]));
         let sent_back = applied(
             2,
             "obs-1",
@@ -726,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn issuer_evidence_counts_lines_not_documents() {
+    fn unmapped_classes_count_lines_not_documents() {
         let mut requiring = requiring();
         let mut second_document = document();
         second_document.sequence = 2;
@@ -737,16 +1047,11 @@ mod tests {
             GroupBy::Supplier,
         )
         .unwrap();
-        assert_eq!(two_documents["lines_waiting"]["issuer_unresolved"], 1);
+        assert_eq!(two_documents["lines_waiting"]["issuer_unresolved"], 0);
         assert_eq!(
-            two_documents["issuer_unresolved"].as_array().unwrap().len(),
-            2
+            two_documents["issuer_unmapped"].as_array().unwrap().len(),
+            1
         );
-        assert_eq!(
-            two_documents["issuer_unresolved"][0]["recorded_by"],
-            "recorder"
-        );
-        assert!(two_documents["issuer_unresolved"][0]["issued_by"].is_null());
         let lines = requiring.lines.get_mut("form-a").unwrap();
         let mut second_line = lines[0].clone();
         second_line.line = "line-2".to_owned();
@@ -756,14 +1061,14 @@ mod tests {
             .requiring
             .push(json!({"line": "line-2", "asked": true}));
         let two_lines = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
-        assert_eq!(two_lines["lines_waiting"]["issuer_unresolved"], 2);
-        assert_eq!(two_lines["issuer_unresolved"].as_array().unwrap().len(), 2);
-        assert_eq!(two_lines["issuer_unresolved"][0]["line"], "line-1");
-        assert_eq!(two_lines["issuer_unresolved"][1]["line"], "line-2");
+        assert_eq!(two_lines["lines_waiting"]["issuer_unresolved"], 0);
+        assert_eq!(two_lines["issuer_unmapped"].as_array().unwrap().len(), 2);
+        assert_eq!(two_lines["issuer_unmapped"][0]["line"], "line-1");
+        assert_eq!(two_lines["issuer_unmapped"][1]["line"], "line-2");
     }
 
     #[test]
-    fn one_of_is_one_missing_item_and_a_present_member_waits() {
+    fn one_of_is_one_missing_item_and_a_present_member_satisfies_it() {
         let mut requiring = requiring();
         let lines = requiring.lines.get_mut("form-a").unwrap();
         lines[0].necessity = Some("one_of".to_owned());
@@ -792,7 +1097,60 @@ mod tests {
         );
         let present = evaluate_untyped(&requiring, &[document()], GroupBy::Supplier).unwrap();
         assert!(present["items"].as_array().unwrap().is_empty());
-        assert_eq!(present["issuer_unresolved"][0]["sequence"], 1);
+        assert_eq!(present["issuer_unresolved"], json!([]));
+        assert_eq!(present["issuer_unmapped"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn one_of_unmapped_member_meets_while_mapped_wrong_issuer_does_not() {
+        let mut requiring = requiring();
+        let lines = requiring.lines.get_mut("form-a").unwrap();
+        lines[0].necessity = Some("one_of".into());
+        lines[0].group = Some("proof".into());
+        let mut other = lines[0].clone();
+        other.line = "line-2".into();
+        other.document_type = "letter".into();
+        lines.push(other);
+        requiring.checks[0]
+            .requiring
+            .push(json!({"line":"line-2", "asked":true}));
+        requiring.checks[0].printed = HashMap::from([("line-1".into(), 0), ("line-2".into(), 1)]);
+        requiring
+            .issuer_classes
+            .insert("letter".into(), Some("foreign".into()));
+        requiring.issuer_roles.push(IssuerRole {
+            name: "office".into(),
+            aliases: vec![],
+            classes: vec!["agency".into()],
+        });
+        let wrong = document();
+        let missing = evaluate_untyped(&requiring, &[wrong], GroupBy::Supplier).unwrap();
+        assert_eq!(missing["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            missing["items"][0]["line"]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            missing["items"][0]["line"]["members"][0]["supplier"],
+            json!({"issuer_class":"agency", "roles":[{"role":"office", "identities":[]}]})
+        );
+        assert_eq!(
+            missing["items"][0]["line"]["members"][1]["supplier"],
+            json!({"issuer_class":"foreign"})
+        );
+        assert_eq!(missing["items"][0]["unattested"][0]["sequence"], 1);
+        assert_eq!(missing["issuer_unmapped"][0]["document_type"], "letter");
+        let mut letter = document();
+        letter.sequence = 2;
+        if let Payload::Document { document_type, .. } = &mut letter.payload {
+            *document_type = "letter".into();
+        }
+        let met = evaluate_untyped(&requiring, &[document(), letter], GroupBy::Supplier).unwrap();
+        assert_eq!(met["items"], json!([]));
+        assert_eq!(met["issuer_unmapped"][0]["document_type"], "letter");
     }
 
     #[test]

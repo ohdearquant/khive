@@ -296,6 +296,7 @@ pub(crate) struct RequiringLine {
 pub(crate) struct Requiring {
     pub lines: HashMap<String, Vec<RequiringLine>>,
     pub issuer_classes: HashMap<String, Option<String>>,
+    pub issuer_roles: Vec<untyped::IssuerRole>,
     /// One `forms.check` reply per form revision of those document types (ADR-222 A12.1).
     pub checks: Vec<FormCheck>,
     /// The place of each requiring line in its revision's outline, keyed by form, revision and

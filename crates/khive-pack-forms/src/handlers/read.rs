@@ -1,6 +1,6 @@
 //! The forms read verbs. Each reads one snapshot of the namespace's forms graph.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use khive_runtime::{EdgeListFilter, RuntimeError};
 use khive_storage::Entity;
@@ -1135,12 +1135,61 @@ fn term_view(term: &Entity) -> Value {
 pub(crate) async fn terms(ctx: &Ctx<'_>, _params: Value) -> Result<Value, RuntimeError> {
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
     let all = graph.of_type(FORM_TERM);
+    let readable_roles: HashSet<(String, String)> = all
+        .iter()
+        .filter(|term| prop_text(term, "list").as_deref() == Some("role"))
+        .map(|term| (term.namespace.clone(), normalize(&term.name)))
+        .collect();
+    let mut current: HashMap<(String, String), &Entity> = HashMap::new();
+    for form in graph.of_type(FORM) {
+        let Some(form_id) = prop_text(form, "form_id") else {
+            return Err(invalid(
+                "a form has no form_id while reading role issuer classes",
+            ));
+        };
+        let key = (form.namespace.clone(), form_id);
+        match current.get(&key) {
+            Some(held)
+                if (held.created_at, prop_text(held, "revision"))
+                    >= (form.created_at, prop_text(form, "revision")) => {}
+            _ => {
+                current.insert(key, form);
+            }
+        }
+    }
+    let mut classes: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for form in current.values() {
+        if let Some(declarations) = prop(form, "role_issuer_classes") {
+            for (role, issuer_classes) in super::lines::role_issuer_classes(declarations)? {
+                if !readable_roles.contains(&(form.namespace.clone(), normalize(&role))) {
+                    return Err(invalid(
+                        "a role issuer declaration has no readable role term",
+                    ));
+                }
+                classes
+                    .entry((form.namespace.clone(), normalize(&role)))
+                    .or_default()
+                    .extend(issuer_classes);
+            }
+        }
+    }
     let mut lists = Map::new();
     for (key, list) in TERM_LISTS {
         let terms: Vec<Value> = all
             .iter()
             .filter(|t| prop_text(t, "list").as_deref() == Some(list))
-            .map(|t| term_view(t))
+            .map(|t| {
+                let mut view = term_view(t);
+                if list == "role" {
+                    let issuer_classes: Vec<&String> = classes
+                        .get(&(t.namespace.clone(), normalize(&t.name)))
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    view["issuer_classes"] = json!(issuer_classes);
+                }
+                view
+            })
             .collect();
         lists.insert(key.to_owned(), Value::Array(terms));
     }

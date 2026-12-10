@@ -728,6 +728,7 @@ pub(super) fn asked_requiring(
     Requiring {
         lines,
         issuer_classes: requiring.issuer_classes.clone(),
+        issuer_roles: requiring.issuer_roles.clone(),
         checks: Vec::new(),
         printed,
     }

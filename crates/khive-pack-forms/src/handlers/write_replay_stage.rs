@@ -98,6 +98,14 @@ pub(super) fn stage_replay(
             .cloned()
             .unwrap_or_default();
         proposed::validate_replay(&entity_type, &properties)?;
+        if let Some(declarations) = properties.get("role_issuer_classes") {
+            if entity_type != FORM {
+                return Err(invalid(
+                    "role_issuer_classes belongs only to a form revision",
+                ));
+            }
+            crate::handlers::lines::role_issuer_classes(declarations)?;
+        }
         if entity_type == FORM {
             params::validate_printed_identifiers(&properties)?;
             if let Some(pending) = properties.get("relations_pending") {

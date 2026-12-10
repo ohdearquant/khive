@@ -26,6 +26,24 @@ fn document(node: Value, format: &str) -> Value {
     ],"edges":[]})
 }
 
+#[test]
+fn role_issuer_format_includes_earlier_value_types_and_rejects_downgrades() {
+    let node = json!({"type": FORM, "properties": {"role_issuer_classes": []}});
+    assert_eq!(
+        document_format::export_format(std::slice::from_ref(&node)),
+        "khive.forms/4"
+    );
+    for format in ["khive.forms/1", "khive.forms/2", "khive.forms/3"] {
+        let error = document_format::check_node(format, &node).expect_err("must refuse downgrade");
+        assert!(error
+            .to_string()
+            .contains("require document format khive.forms/4"));
+    }
+    let boolean_field = json!({"type": FIELD, "properties": {"value_type": "boolean"}});
+    assert!(document_format::check_node("khive.forms/4", &boolean_field).is_ok());
+    assert!(document_format::check_node("khive.forms/4", &node).is_ok());
+}
+
 fn guards(doc: &Value) -> [(&'static str, Result<(), khive_runtime::RuntimeError>); 3] {
     let args = params::args(doc.clone()).unwrap();
     [
