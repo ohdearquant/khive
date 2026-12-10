@@ -5691,3 +5691,118 @@ read.
 - Canonical and default Agent replies carry the array, empty when no line qualifies, and
   `operation.check` replies are unchanged.
 - Removing the member from the typed read must make the acceptance assertions fail.
+
+## Amendment 38 (2026-12-10): item 8, what replay compares and what conform counts
+
+**Status**: Proposed 2026-12-10. It does not change the status of the base ADR.
+
+Build order item 8 is `replay`, its scoreboard row and `conform` over a population, for #6893 rows
+10, 11 and 16. Sections 10 and 12 say what they return and where the row lands. They leave open what
+a label is, what the frontier is compared with, which terms read the label, what the row holds, and
+the shape of `conform` over a population. This amendment asks each and gives the answer it
+recommends. The answers signed with it bind the build; an answer changed before acceptance replaces
+the recommendation in this text. A38.6 states how `conform` reports an act recorded before a step
+it comes after, which the code already does and no text said.
+
+### A38.1 What a label is
+
+#6893 section 3.1 calls a label "an observation kind a deployment chooses to trust as ground truth,
+for example 'the desk said it was waiting on X'", and the trial it reports scored "moments where it
+named the party really being waited on". So a label's value names a party, and the replay compares
+it with the party the frontier says is owed.
+
+Recommended: `label` names a check the replayed version declares (A3.1). Each of its results is a
+status word that names a slot of that version, or the word `none`, meaning nothing is owed. `replay`
+refuses a `label` the version does not declare as a check (`label_not_check`) and a result that
+names neither a slot nor `none` (`label_result_not_slot`, naming the word). A moment is one result
+of that check about the operation, in section 9's order; a result about an identity is not a moment.
+The value stays a word of a declared list, so no count carries instance content.
+
+Rejected: an observation whose `identity` names the party. Grouping by label value would then have
+to turn an identity into a slot through the bindings at that moment, and an identity bound in two
+slots, or in none, gives no single value.
+
+### A38.2 What the frontier is compared with
+
+Recommended: at each moment, the frontier of the replayed version as of the moment's observed time
+(section 9), read as `conform` reads an operation against a version it may not pin (A15.8, A26.2).
+Forms are read at their current revision, as A15.11 and A17.1 read them; the replay states this
+limit in its help. The owed set is the `by` slot of every `act_owed` item. The moment:
+
+- agrees when the label names a slot in the owed set or the `via` slot of an `act_owed` item, or is
+  `none` and the owed set is empty;
+- agrees exactly when the owed set is exactly the label's slot, or is empty for `none`;
+- otherwise misses, and is counted under the pair (label word, owed set as sorted slot names).
+
+Counts per label value are its moments, agreed and agreed exactly. `via` counts for agreement and
+not for agreement exactly, because #6893 section 1.4 reports both descriptions of one wait as true:
+the signer owes the act, and the people chasing it say the institution carrying it is waited on.
+
+### A38.3 Which terms read the label
+
+Section 12 refuses "a definition any of whose predicates reads the label kind, naming the term".
+
+Recommended: `replay` refuses with `label_in_predicate`, naming the term and where it is (a step's
+`activated_by` or `unless`, a rule's `when` or `unless`, a requirement's `holds`, a variant's
+`when`, a named condition), a check term naming the label check and an observation term whose word
+is a result of the label check. The observation term matches observations by word alone and does not
+tell a check result from a plain observation, so without the second refusal a type could read the
+label through it.
+
+Rejected: refusing only the check term. It leaves the observation term as a way round the rule.
+
+### A38.4 The scoreboard row
+
+Section 10 has `replay` write one row to the type namespace: counts, the population digest, the
+definition digest and the date.
+
+Recommended: an append-only pack table, `operation_scoreboards`, with no update or delete, holding
+the type, the version, the definition digest, the label, the population digest, the counts as their
+canonical form with its digest, the observed time of the call and `recorded_by` (A11.1). The
+population digest is the digest of the sorted (operation id, highest record sequence) pairs, so a
+record added to any operation changes it. `replay` returns the row it wrote. No verb lists rows in
+this item; the first reader is item 9's `propose`, whose rows section 12 attaches to the proposal.
+
+### A38.5 The population, and `conform` over it
+
+Section 12 gives `replay` a list of operations and `conform` over a population; A26.4 left the
+second to this item.
+
+Recommended:
+
+- `replay` takes `operations`, a list of 1 to 10,000 operation ids without repeats, and refuses a
+  longer list with `replay_too_large`, naming the bound. An id the call cannot read is refused as
+  not found, and nothing is written: a count never covers fewer operations than were named.
+- `conform` takes `operations` in place of `operation`, with `type` and `version` (or `proposal`) as
+  A15.8 has them, under the same bound and the same refusal. It returns each departure kind with its
+  count, largest first, then by kind; for each kind its counts by step; the number of operations
+  read; and no operation id, identity or value. It writes nothing, as `conform` never does. `replay`
+  gives the same departure counts beside its label counts, so its row carries them.
+- An operation with more records than one conform read takes is counted under `not_measured` with
+  the reason, never left out of the total. The build states the bound it reads.
+
+Both are declared verbs under ADR-007, as section 10 says of `replay`: the call writes the type
+namespace (for `replay`, its row) and reads the operation namespaces of its read set.
+
+### A38.6 An act before the step it needs
+
+Section 12's departure kinds are `unplaced_act`, `before_precondition`, `done_while_held`,
+`requirement_unmet_when_done` and `required_step_missing`. An act recorded before a step it comes
+after is one departure, `before_precondition`, naming that step. That step then counts as done,
+inferred from the act (A3.5), so it is not also `required_step_missing`.
+
+### A38.7 Acceptance
+
+- #6893 row 10: replay over ten operations with label results gives counts only, the same on a
+  second run, and writes one row each time with the same population and counts digests.
+- #6893 row 11: a type with a check term on the label, and one with an observation term on a label
+  result word, are each refused with `label_in_predicate` naming the term, and nothing is written.
+- #6893 row 16: `conform` over a population gives departures with counts, largest first, and no
+  operation id, identity or value.
+- A label naming a `via` slot agrees and does not agree exactly; `none` with an empty owed set
+  agrees exactly.
+- A label that is no declared check, and a result naming no slot, are refused with their codes.
+- An unreadable operation id refuses the call, and no row is written.
+- A record added to one operation of the population changes the population digest.
+- An act recorded before the step it comes after gives one `before_precondition` and no
+  `required_step_missing` for that step.
