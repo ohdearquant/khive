@@ -5255,7 +5255,9 @@ namespaces the caller reads:
   system revision.
 
 A name that is not a loaded system is refused as the forms pack refuses an unknown form. The read
-writes nothing, and the wording asked for is held in no row, log line or event payload.
+writes nothing: it adds no row, log line or event payload that holds the wording asked for. A
+mapped wording stays where A33.1 put it, in the declaration's own row, and the read makes no other
+copy of it.
 
 ### A33.6 Who applies it
 
@@ -5276,7 +5278,9 @@ declaration. After the mapping, an act is placed by A3.6 as written.
 - A later revision that maps the wording to another act type: the read names the new revision and
   the new target, and an act recorded before it keeps its `placed`, its steps and the frontier it
   gave.
-- After the read, no row, log line or event payload holds the wording asked for.
+- For a mapped wording and for one not declared, the rows, log lines and event payloads that hold
+  the wording asked for are the same after the read as before it: for the mapped wording, the
+  declaration's row and nothing else.
 
 ## Amendment 34 (2026-12-09): entry by text
 
@@ -5358,8 +5362,10 @@ An empty candidate list, with what the text resolved to (`purposes` and `forms`,
 empty), is a successful reply. Only a malformed call is an error, so "nothing fits" and "the read
 failed" cannot be confused.
 
-`limit` defaults to 20. The reply gives the total number of candidates before the limit. A tie group
-is never cut: the group that crosses the limit is returned whole.
+`limit` defaults to 20, and the reply never holds more than `limit` candidates. The reply gives the
+total number of candidates before the limit. When a tie group crosses the limit, the reply returns
+the first members of that group in canonical name order up to the limit, and says so: the rank of
+the cut group, its size, and how many of it were returned.
 
 ### A34.9 Nothing stored
 
@@ -5379,5 +5385,6 @@ verb and the counts. `enter` writes nothing, and the gate classifies it as a rea
   `purpose` is refused.
 - A type that only requires a field a form states, and names no document type, is not a candidate
   for text that resolves to that form.
-- A tie group that crosses the limit is returned whole, and the total counts every candidate.
+- A tie group that crosses the limit is cut at the limit, the reply names the group's rank and size
+  and how many of it were returned, and the total counts every candidate.
 - After the call, a search of the event plane for the text finds nothing.
