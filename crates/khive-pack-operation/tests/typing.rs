@@ -734,13 +734,19 @@ fn typing_record<'a>(document: &'a mut Value, operation: &str) -> &'a mut Value 
         .expect("the typing record")
 }
 
-/// Gives the typing record of `operation` another version digest, its record digest restated so
-/// the document is otherwise sound.
-fn alter_digest(document: &mut Value, operation: &str) {
+/// Sets `key` of the typing record payload of `operation` to `value`, its record digest restated
+/// so the document is otherwise sound.
+fn alter_typing(document: &mut Value, operation: &str, key: &str, value: Value) {
     let record = typing_record(document, operation);
-    record["payload"]["digest"] = json!(format!("blake3:{}", "0".repeat(64)));
+    record["payload"][key] = value;
     let restated = payload_digest(&record["payload"], &record["observed_at_us"]);
     record["payload_digest"] = json!(restated);
+}
+
+/// Gives the typing record of `operation` another version digest.
+fn alter_digest(document: &mut Value, operation: &str) {
+    let zeros = json!(format!("blake3:{}", "0".repeat(64)));
+    alter_typing(document, operation, "digest", zeros);
 }
 
 // An operation typed by a typing record is exported with that record. import_records checks it as
@@ -782,14 +788,15 @@ async fn an_imported_typing_record_is_checked_against_the_namespace_it_is_writte
                 "bindings": {"office": {"kind": "person", "key": "c1"}}}),
         )
         .await;
-    let pinned = source
+    let opened_entry = source
         .call(
             clerk(),
             "operation.export_records",
             json!({"ids": [opened_typed["operation_id"]]}),
         )
-        .await["operations"][0]["definition"]
+        .await["operations"][0]
         .clone();
+    let pinned = opened_entry["definition"].clone();
     assert!(pinned.is_object(), "{pinned}");
 
     // The same version published in another store, not yet approved in its office.
@@ -816,13 +823,57 @@ async fn an_imported_typing_record_is_checked_against_the_namespace_it_is_writte
     again["sequence"] = json!(records.len() + 1);
     again["caller_key"] = json!("type-again");
     records.push(again);
-    let two = import(twice).await;
+    let two = import(twice.clone()).await;
     assert!(two.contains("operation_typed"), "{two}");
 
     let mut both = exported.clone();
     both["operations"][0]["definition"] = pinned;
     let opened = import(both).await;
     assert!(opened.contains("operation_typed"), "{opened}");
+
+    // Into the types namespace, which publishes review: two typing records are still
+    // operation_typed, checked before the namespace is, and one is refused for the namespace.
+    let publishing = |document: Value| async move {
+        held.dispatch(
+            author(),
+            "operation.import_records",
+            json!({"document": document}),
+        )
+        .await
+        .expect_err("an import into the types namespace is refused")
+    };
+    let typed_there = publishing(twice).await;
+    assert!(typed_there.contains("operation_typed"), "{typed_there}");
+    let there = publishing(exported.clone()).await;
+    assert!(there.contains("instance_in_type_namespace"), "{there}");
+
+    // Pins are checked in document order: a typing record naming a type nobody publishes, ahead of
+    // an operation opened with a type at another digest, is definition_missing, and behind it
+    // definition_mismatch.
+    let mut absent = exported.clone();
+    alter_typing(&mut absent, &operation, "type", json!("absent"));
+    let mut mismatched = opened_entry;
+    mismatched["definition"]["digest"] = json!(format!("blake3:{}", "0".repeat(64)));
+    let mut ahead = absent.clone();
+    ahead["operations"]
+        .as_array_mut()
+        .expect("operations")
+        .push(mismatched.clone());
+    let missing_first = import(ahead).await;
+    assert!(
+        missing_first.contains("definition_missing"),
+        "{missing_first}"
+    );
+    let mut behind = absent;
+    behind["operations"]
+        .as_array_mut()
+        .expect("operations")
+        .insert(0, mismatched);
+    let mismatch_first = import(behind).await;
+    assert!(
+        mismatch_first.contains("definition_mismatch"),
+        "{mismatch_first}"
+    );
 
     // Approved in the office the import writes: a document holding a sound operation and one
     // refused writes neither.

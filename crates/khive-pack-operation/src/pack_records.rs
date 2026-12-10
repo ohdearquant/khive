@@ -729,30 +729,10 @@ impl OperationPack {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut reader = self.runtime.sql().reader().await?;
-        // A namespace that publishes types holds no operation, typed or not (ADR-222 A10.5,
-        // Amendment 19).
-        let publishes = reader
-            .query_row(stmt(
-                include_str!("../sql/definition-any.sql"),
-                vec![text(&namespace)],
-            ))
-            .await?
-            .is_some();
-        if publishes {
-            if let Some(untyped) = operations
-                .iter()
-                .find(|operation| operation.definition.is_none())
-            {
-                return Err(instance_in_type_namespace(
-                    &params,
-                    format!("operation {} has no type, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", untyped.operation_id),
-                ));
-            }
-        }
         // A typing record pins the version it names as an operation opened with a type pins its
         // type, and is checked as operation.record checks the item, against the namespace this
-        // call writes (ADR-222 A27.5): it is the only typing of an operation opened with no type.
+        // call writes (ADR-222 A27.5, A27.6): it is the only typing of an operation opened with no
+        // type, which is checked before anything else of the document.
         let mut typed: Vec<(&str, PinnedDefinition)> = Vec::new();
         for operation in &operations {
             let mut typings = operation
@@ -807,19 +787,38 @@ impl OperationPack {
                 },
             ));
         }
+        let mut reader = self.runtime.sql().reader().await?;
+        // A namespace that publishes types holds no operation, typed or not (ADR-222 A10.5,
+        // Amendment 19).
+        let publishes = reader
+            .query_row(stmt(
+                include_str!("../sql/definition-any.sql"),
+                vec![text(&namespace)],
+            ))
+            .await?
+            .is_some();
+        if publishes {
+            if let Some(untyped) = operations
+                .iter()
+                .find(|operation| operation.definition.is_none())
+            {
+                return Err(instance_in_type_namespace(
+                    &params,
+                    format!("operation {} has no type, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", untyped.operation_id),
+                ));
+            }
+        }
+        // Each operation pins at most one version, its opened type or its typing record, and the
+        // pins are checked in document order (ADR-222 A27.6).
+        let mut typings = typed.iter().peekable();
         let pins = operations
             .iter()
-            .filter_map(|operation| {
-                operation
-                    .definition
-                    .as_ref()
-                    .map(|pinned| (operation.operation_id.as_str(), pinned))
-            })
-            .chain(
-                typed
-                    .iter()
+            .filter_map(|operation| match &operation.definition {
+                Some(pinned) => Some((operation.operation_id.as_str(), pinned)),
+                None => typings
+                    .next_if(|(operation_id, _)| *operation_id == operation.operation_id)
                     .map(|(operation_id, pinned)| (*operation_id, pinned)),
-            );
+            });
         for (operation_id, pinned) in pins {
             let name = format!("{} v{}", pinned.id, pinned.version);
             if pinned.namespace == namespace {
