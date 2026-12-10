@@ -1,6 +1,6 @@
 # ADR-227: Python Distribution
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-09
 - **Date:** 2026-12-09
 - **Supersedes:** [ADR-026](ADR-026-rust-binary-packaging.md)
 

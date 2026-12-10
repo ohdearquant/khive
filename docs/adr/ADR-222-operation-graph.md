@@ -3354,9 +3354,12 @@ widens `conform`, lets a first version be proposed without replay, and changes t
 `operation.open` takes `type` optionally. With no type the operation is untyped: its definition
 columns are null (section 9), and `version` and `type_namespace` are refused beside an absent
 `type`. `open` takes `observed_at`, the time the operation was opened as the caller states it, which
-applies to the operation and to every binding given with it. Without it, the recorded time is used,
+applies to the operation and to the goals given with it. Without it, the recorded time is used,
 as for every record. The operation also keeps `recorded_at`, the time the store wrote it, which
 `open` and `frontier` return; an operation an earlier build opened reads null there.
+
+An untyped `open` takes no bindings. A binding on an untyped operation names its role (A15.3) and
+`open`'s bindings name none, so `open` refuses them as `kind_not_available` and `record` binds.
 
 An open with no type is refused with `instance_in_type_namespace`, writing nothing, when the
 namespace it writes publishes any operation definition, as a typed open is refused in the namespace
@@ -3431,7 +3434,7 @@ Every such slot repeats, because an untyped slot holds any number of identities,
 may reach one slot. No binding defines its slot by a relation, so the relation rung places nothing;
 the carried rung runs as A1.3 states. Decisions are not read: the reply gives `decisions_read` 0
 and an empty `lapsed`, and names the operation in place of the type. A subject it cannot place is
-`undecided`, and its lines are counted under `lines_waiting.subject_unresolved` (A12.4). `decide`
+`no_slot`, and its lines are counted under `lines_waiting.subject_unresolved` (A12.4). `decide`
 stays keyed by type.
 
 ### A15.4 The trace
@@ -5153,40 +5156,6 @@ Tests:
   name replays, and its key naming another version is `caller_key_conflict`.
 - `conform` reads 4096 records and the typing record; one record more is refused.
 
-## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
-
-**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
-
-An `operation.approve` that finds a version already published from its proposal must pass the
-checks in A21.3 and A25.2 before it may return the published version, derive the working graph
-again, or send the settling review.
-
-Tests: on a proposal already published, an `approve` by its proposer, by an actor the newest list
-does not give the role, and in a role the part does not allow is refused as before publication,
-with no row written, no working graph write and no settling review; an `approve` by a listed actor
-in an allowed role still returns the published version.
-
-## Amendment 29 (2026-12-09): trace element bound
-
-**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
-
-A trace orders at most 1024 elements; a larger trace is refused as `trace_too_many_elements`, naming the count and the bound.
-The trace element bound is the one exception to A20.6's statement that an operation the token reads gives `trace` no other reason to refuse.
-The bound is on the elements a trace would hold, counted before any is built. The records of the
-operation are still read to count them. The bound limits the ordering work and the number of
-elements in the reply, not the read of a long history of facts, nor the field names beside each
-element or the left_out list.
-
-## Amendment 30 (2026-12-09): boolean and list fields
-
-**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
-
-The requirement type equality in A2.2 includes the `boolean` and `list` form field types. A
-step can require a boolean field as `boolean` and a list field as `list`. A declared fact for
-those fields can take JSON types `boolean` and `array` respectively. As in A4.1, the declared
-JSON type is checked against the recorded value and is not checked against the form field type
-at definition time. The behavior of the five earlier field types is unchanged.
-
 ## Amendment 28 (2026-12-09): the identity that produced a rule's observation
 
 **Status**: Proposed. It does not change the status of the base ADR.
@@ -5217,6 +5186,40 @@ uses of an observation term.
 An observation recorded before a typing record keeps its `by`: reading the operation as typed drops only
 what the observation is about (A27.2). A release recorded while the operation was untyped with `by`
 asserting the owner therefore lifts a hold restricted to the owner's slot once the operation is typed.
+
+## Amendment 29 (2026-12-09): trace element bound
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+A trace orders at most 1024 elements; a larger trace is refused as `trace_too_many_elements`, naming the count and the bound.
+The trace element bound is the one exception to A20.6's statement that an operation the token reads gives `trace` no other reason to refuse.
+The bound is on the elements a trace would hold, counted before any is built. The records of the
+operation are still read to count them. The bound limits the ordering work and the number of
+elements in the reply, not the read of a long history of facts, nor the field names beside each
+element or the left_out list.
+
+## Amendment 30 (2026-12-09): boolean and list fields
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+The requirement type equality in A2.2 includes the `boolean` and `list` form field types. A
+step can require a boolean field as `boolean` and a list field as `list`. A declared fact for
+those fields can take JSON types `boolean` and `array` respectively. As in A4.1, the declared
+JSON type is checked against the recorded value and is not checked against the form field type
+at definition time. The behavior of the five earlier field types is unchanged.
+
+## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
+
+**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
+
+An `operation.approve` that finds a version already published from its proposal must pass the
+checks in A21.3 and A25.2 before it may return the published version, derive the working graph
+again, or send the settling review.
+
+Tests: on a proposal already published, an `approve` by its proposer, by an actor the newest list
+does not give the role, and in a role the part does not allow is refused as before publication,
+with no row written, no working graph write and no settling review; an `approve` by a listed actor
+in an allowed role still returns the published version.
 
 ## Amendment 32 (2026-12-09): a frontier and check without a type
 
@@ -5302,3 +5305,193 @@ Acceptance covers:
 - Observed and recorded cutoff boundaries, including a future-observed record already recorded before the recorded cutoff; an in-cut sent-back document that neither satisfies nor waits, gives a missing item when no other eligible document exists, and still contributes its form root, and an out-of-cut return that has no effect.
 - A three-or-more-hop chain, a late diamond reaching an already-expanded type, a cycle, multiple paths to one item, distinct subject and line provenance, a `one_of` group for each subject, a met or issuer-unresolved document, and one-of alternatives; mutation controls that remove the visited guard or require every alternative fail.
 - Unknown and loaded fields, including a same-name form and field; denied and malformed Forms replies; incomplete Forms checks; absent versus hidden operations; typed regressions; and each whole-read limit at and over its boundary.
+
+## Amendment 33 (2026-12-09): an outside system's history words
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+Serves #6904. A1.5 ends by saying that an outside system's declaration maps its own
+wording to an act type and a party class, or to a status word, and to nothing else. It does not say
+how that mapping is declared, read or changed. This amendment says so. It adds no node kind and no
+table, and it adds no rule to how `record` places an act.
+
+### A33.1 The declaration
+
+A system's declaration (A1.4 point 2: a `forms.load` document whose `document_type` is marked
+`system: true`) may give `history_words`, a list of rows. Each row has `wording`, the text the
+system prints in its history, and exactly one target:
+
+- an act: `act_type` and `role`, where `role` is a role of the namespace's role list (A1.1), by
+  name or alias. The role is the party class.
+- a status word: `status_word`.
+
+Two wordings are the same when they are equal after folding case and collapsing each run of white
+space to one space, the folding A1.1 uses for qualifiers. Matching is that equality and nothing
+looser.
+
+### A33.2 What `forms.load` refuses
+
+The load is refused whole, nothing of the declaration is written, and the refusal names every row
+at fault:
+
+- `history_words` on a document not marked as a system;
+- a wording given twice, after folding;
+- a row with both targets or with neither, and an act target that gives `act_type` without `role`
+  or `role` without `act_type`;
+- a role that is not in the role list.
+
+The forms pack does not hold act types or status words: the operation pack loads those lists
+(section 8). The forms pack keeps them as given. An act type or a status word the operation pack
+does not know is refused where it is used, by `record`, as `record` refuses one today.
+
+### A33.3 One wording, one target
+
+A wording has one target. A system that prints one word for two different acts is not declared
+with two rows: the caller tells the two apart before it records, and names the step. A wording the
+declaration does not hold reads `unmapped`. The read never guesses and never returns the nearest
+wording.
+
+### A33.4 Revisions
+
+The history words are part of the system's revision, as lines are part of a form's. A new revision
+replaces the whole list for every later read, and the read names the revision it answered from.
+Records already written do not move. An act recorded by act type keeps `placed: {act_type, by |
+role}` as submitted (A3.6) and never held the wording, so a changed mapping changes no record and no
+replay count.
+
+### A33.5 The read
+
+`forms.history_words(system, wording?)` reads the current revision of a system's declaration in the
+namespaces the caller reads:
+
+- with `wording`: the target and the system revision, or `unmapped` and the system revision;
+- without `wording`: every row of the current revision in the order of its folded wording, and the
+  system revision.
+
+A name that is not a loaded system is refused as the forms pack refuses an unknown form. The read
+writes nothing, and the wording asked for is held in no row, log line or event payload.
+
+### A33.6 Who applies it
+
+The caller reads the target, then submits the act to `record` by `act_type` and `role` (A3.6), or
+records an observation with the status word (A3.1). `record` takes no wording and does not read the
+declaration. After the mapping, an act is placed by A3.6 as written.
+
+### A33.7 Tests
+
+- A1.5's arm, entered through the mapping. The portal's declaration maps "signed, by the applicant
+  side" to (sign, applicant). The read returns that target, and `record` with it places the act on
+  the unconditional one of the two signing steps for that side and reports the choice.
+- The same wording in other letter case and with doubled spaces returns the same target. A wording
+  not declared returns `unmapped`. A declaration that gives one wording twice is refused, and
+  nothing of it loads.
+- A row with both targets, a row with neither, a role not in the role list, and `history_words` on
+  a document not marked as a system are each refused, naming the row.
+- A later revision that maps the wording to another act type: the read names the new revision and
+  the new target, and an act recorded before it keeps its `placed`, its steps and the frontier it
+  gave.
+- After the read, no row, log line or event payload holds the wording asked for.
+
+## Amendment 34 (2026-12-09): entry by text
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+Serves section 15 of this record and is build order item 13: `enter` is still built last. It adds no
+node kind, no table and no member to an operation type's published bytes.
+
+It corrects two statements of section 15. Section 15 says a purpose leads to the operation types and
+the forms that declare it. Operation types declare no purpose: purposes are a term list of the forms
+pack (A1.1), and a form names the purposes it serves. So a purpose leads to the forms that name it,
+and an operation type is reached through the forms it touches. Section 15 also says text resolves
+to a purpose through its names in vocabularies. A purpose is a term, and a term's other names are
+its aliases (A1.1): text resolves to a purpose through its name and its aliases.
+
+### A34.1 What a type touches
+
+A type touches a form when a step type that the type's current published version holds names the
+form's document type, in `document_type` or `documents_required`, read at the form's current
+revision. A step that requires or produces a field a form states does not make its type touch that
+form: a form that states a common field would make every type a candidate, and the rank would mean
+nothing. A type whose steps name no document type touches no form, and `enter` does not return it.
+
+### A34.2 The call
+
+`operation.enter(text?, purpose?, limit?)` takes `text`, `purpose`, or both. A call with neither is
+refused as `invalid_input`.
+
+### A34.3 How a type becomes a candidate
+
+Two ways, and no third:
+
+- By purpose. The matched purposes are the one `purpose` names and any purpose whose name or alias
+  (A1.1) equals `text`, compared after the folding of A33.1. A type is a candidate when it touches a
+  form that names a matched purpose.
+- By form. `text` is passed to `forms.resolve`. A type is a candidate when it touches a form that
+  `forms.resolve` returns.
+
+Text is not matched against type names, step names or descriptions, and this verb runs no embedding
+search of its own.
+
+### A34.4 Order
+
+Candidates come in three groups, and each candidate is placed in the first group it meets:
+
+1. reached through a form that names a matched purpose and that `forms.resolve` also returned for
+   the text;
+2. reached through a form that names a matched purpose;
+3. reached through a form that `forms.resolve` returned.
+
+Inside the first and third groups a candidate is ordered by the best position `forms.resolve` gave
+any form that places it in its group. Inside the second group there is nothing to order by.
+
+### A34.5 Ties
+
+Each candidate carries a `rank`. Candidates the rules above cannot separate share one rank and are
+listed in canonical name order, and the next candidate takes the next number. The reply never
+presents a tie as an order: a caller that sees two candidates at rank 1 knows the graph did not
+decide between them.
+
+### A34.6 Why
+
+Each candidate gives the type and the version read, its rank, and how it matched: each matched
+purpose, and whether it was named by `purpose` or matched the text by its name or by an alias; and
+each form `forms.resolve` returned that the type touches, with the position `forms.resolve` gave it.
+It also gives every form the type touches, with the form's current revision and the document type
+through which the type touches it.
+
+### A34.7 Visibility
+
+`enter` reads the type level only: operation types, purposes and forms in the namespaces the
+caller's token reads, and the current published version of each type. `forms.resolve` is called as
+the caller. `enter` never reads an operation, a record or a fact, so nothing private can rank or
+appear. A type or form the caller cannot see is not counted, not hinted at and not in any total.
+
+### A34.8 No match, and the limit
+
+An empty candidate list, with what the text resolved to (`purposes` and `forms`, each possibly
+empty), is a successful reply. Only a malformed call is an error, so "nothing fits" and "the read
+failed" cannot be confused.
+
+`limit` defaults to 20. The reply gives the total number of candidates before the limit. A tie group
+is never cut: the group that crosses the limit is returned whole.
+
+### A34.9 Nothing stored
+
+The text is held in no row, log line or event payload. The audit event for the call carries the
+verb and the counts. `enter` writes nothing, and the gate classifies it as a read.
+
+### A34.10 Tests
+
+- A purpose two types reach, each through a form that names it, with text equal to the purpose's
+  alias: both are returned at rank 1 in name order, and each says the purpose matched by its alias.
+- Text that `forms.resolve` answers with form A first and form B second, one type touching each:
+  A's type is at rank 1 and B's type at rank 2.
+- A type reached through a form that names the purpose and was also returned by `forms.resolve`
+  ranks above a type reached through a form that names the purpose only.
+- A type in a namespace the token cannot read is absent, and the total does not count it.
+- Text that resolves to nothing gives an empty list and no error. A call with neither `text` nor
+  `purpose` is refused.
+- A type that only requires a field a form states, and names no document type, is not a candidate
+  for text that resolves to that form.
+- A tie group that crosses the limit is returned whole, and the total counts every candidate.
+- After the call, a search of the event plane for the text finds nothing.
