@@ -629,68 +629,11 @@ fn boxed(value: Value) -> Box<dyn Any + Send> {
     Box::new(value)
 }
 
-fn visible_namespaces_json(token: &NamespaceToken) -> String {
-    json!(token.visible_namespace_strs()).to_string()
-}
-
-/// An explicitly named operation namespace selects operations there only; definitions still
-/// resolve through the token's complete read set. Proposal population deliberately reads all.
-fn operation_namespaces(token: &NamespaceToken) -> Vec<&str> {
-    match token.gate_explicit_namespace() {
-        Some(namespace) if token.visible_namespace_strs().contains(&namespace) => vec![namespace],
-        Some(_) => Vec::new(),
-        None => token.visible_namespace_strs(),
-    }
-}
-
-/// What a call that names a namespace reads, and the way across two namespaces (ADR-222 section
-/// 10, ADR-007 declared verbs). Both refusals of an operation type lookup end with it.
-const ACROSS_NAMESPACES: &str = "operation.open and operation.resolve read types from the caller's read set, including a named namespace. When a verb accepts type_namespace, use it to select a publisher if the type appears in more than one readable namespace.";
-
-/// Refuses a `type_namespace` the call does not read before anything is read, so the reply says
-/// nothing about what that namespace holds.
-fn check_type_namespace_readable(
-    params: &Params,
-    token: &NamespaceToken,
-    type_namespace: Option<&str>,
-) -> Result<(), RuntimeError> {
-    let Some(type_namespace) = type_namespace else {
-        return Ok(());
-    };
-    let visible = token.visible_namespace_strs();
-    if visible.contains(&type_namespace) {
-        return Ok(());
-    }
-    Err(params.refused(Refusal::new(
-        "type_namespace_not_visible",
-        format!(
-            "{type_namespace} is not a namespace this call reads ({}), so no type is looked up there. {ACROSS_NAMESPACES}",
-            visible.join(", ")
-        ),
-    )))
-}
-
-/// An operation type found in none of the namespaces searched. It names only those namespaces,
-/// all of which the call reads.
-fn type_not_found(
-    params: &Params,
-    token: &NamespaceToken,
-    type_id: &str,
-    version: Option<i64>,
-    type_namespace: Option<&str>,
-) -> RuntimeError {
-    let searched = match type_namespace {
-        Some(type_namespace) => type_namespace.to_owned(),
-        None => token.visible_namespace_strs().join(", "),
-    };
-    let version = version.map(|v| format!(" version {v}")).unwrap_or_default();
-    params.refused(Refusal::new(
-        "type_not_found",
-        format!(
-            "no operation type {type_id}{version} is published in {searched}; a type in a namespace this call does not read is not found either. {ACROSS_NAMESPACES}"
-        ),
-    ))
-}
+#[path = "pack_read_scope.rs"]
+mod read_scope;
+use read_scope::{
+    check_type_namespace_readable, operation_namespaces, type_not_found, visible_namespaces_json,
+};
 
 fn validate_identity_kind(
     params: &Params,
