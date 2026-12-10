@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use super::conformance::measured_type;
 use super::proposing::{as_caller, digest_of, proposal_statuses};
+use super::record_items::{prepare, Prepared};
 use super::{
     boxed, check_type_namespace_readable, col_i64, col_opt_text, col_text, compile_document,
     format_time, held_same, insert_definition, newest_approver_list, now_us, refuse,
     step_type_refs, stmt, text, unit_value, visible_namespaces_json, ApproverList, AtomicUnitOp,
     Available, BTreeMap, BTreeSet, Document, HashMap, NamespaceToken, OperationPack, OperationType,
-    Params, Publisher, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value,
-    VerbRegistry,
+    Params, Payload, Publisher, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult,
+    Target, Value, VerbRegistry,
 };
 
 /// Where a version 1 proposal sits in kg's `ProposalCreated` payload (A23.1): the note its change
@@ -367,7 +368,7 @@ impl OperationPack {
 
     /// A published version's contract with the approvals of `approvals_namespace`: the namespace
     /// the call writes for a type, the one a proposal is kept in for a proposal (A25.5).
-    async fn published_contract(
+    pub(super) async fn published_contract(
         &self,
         params: &Params,
         token: &NamespaceToken,
@@ -402,6 +403,76 @@ impl OperationPack {
             view["proposal"] = json!({ "id": id });
         }
         Ok(view)
+    }
+
+    /// A typing item of `operation.record` with the version it names resolved (A15.9): the
+    /// namespace that publishes it and its digest. Refused unless the version is approved in the
+    /// namespace the operation is written in, and refused when it is published there.
+    pub(super) async fn resolve_typing(
+        &self,
+        params: &Params,
+        target: &Target,
+        item: Prepared,
+        token: &NamespaceToken,
+    ) -> Result<Prepared, RuntimeError> {
+        let Payload::Typing {
+            namespace: named,
+            type_id,
+            version,
+            ..
+        } = &item.payload
+        else {
+            return Err(RuntimeError::Internal(format!(
+                "{}: a typing item was expected",
+                item.key
+            )));
+        };
+        let (type_id, version) = (type_id.clone(), *version);
+        let named = (!named.is_empty()).then(|| named.clone());
+        let contract = self
+            .published_contract(
+                params,
+                token,
+                &type_id,
+                version,
+                named.as_deref(),
+                target.namespace(),
+            )
+            .await?;
+        let field = |name: &str| {
+            contract[name].as_str().map(str::to_owned).ok_or_else(|| {
+                RuntimeError::Internal(format!(
+                    "the contract of {type_id} v{version} gives no {name}"
+                ))
+            })
+        };
+        let publishing = field("namespace")?;
+        let digest = field("digest")?;
+        if publishing == target.namespace() {
+            return Err(params.refused(Refusal::new(
+                "instance_in_type_namespace",
+                format!(
+                    "{type_id} is published in {publishing}, where operation {} is written; an operation is typed from another namespace",
+                    target.operation_id()
+                ),
+            )));
+        }
+        if contract["approved"] != json!(true) {
+            return Err(params.refused(Refusal::new(
+                "type_not_approved",
+                format!(
+                    "{type_id} v{version} of {publishing} is not approved in {}: each of its parts needs an approval that counts there (operation.contract)",
+                    target.namespace()
+                ),
+            )));
+        }
+        let payload = Payload::Typing {
+            namespace: publishing,
+            type_id,
+            version,
+            digest,
+        };
+        prepare(params, payload, item.key, item.observed_at_us, item.change)
     }
 
     pub(super) async fn approve(

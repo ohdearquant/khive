@@ -99,13 +99,7 @@ pub(super) fn stage_replay(
             .unwrap_or_default();
         proposed::validate_replay(&entity_type, &properties)?;
         if entity_type == FORM {
-            for member in ["printed_number", "printed_edition"] {
-                if let Some(value) = properties.get(member) {
-                    if !value.is_null() && !value.is_string() {
-                        return Err(invalid(format!("{member} must be a string")));
-                    }
-                }
-            }
+            params::validate_printed_identifiers(&properties)?;
             if let Some(pending) = properties.get("relations_pending") {
                 check_replay_pending(key.trim(), pending)?;
             }

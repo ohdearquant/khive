@@ -275,13 +275,14 @@ async fn fifty_acts_on_a_thousand_records_read_and_replay_once_like_fifty_single
         without_header_times_and_id(store.frontier(&singles).await)
     );
 
-    // Already held keys bypass selection, retaining the first placement and record sequence.
+    // Already held keys bypass placement, retaining the first placement and record sequence: a
+    // call whose keys are all held reads no records to place.
     let (replay, work) = measured(store.record(&batch, &acts)).await;
     let replay = replay.unwrap();
     assert_eq!(
         work,
         Work {
-            reads: 1,
+            reads: 0,
             replays: 0
         }
     );

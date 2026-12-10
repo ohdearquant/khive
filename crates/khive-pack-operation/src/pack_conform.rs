@@ -6,7 +6,8 @@
 use serde_json::json;
 
 use super::conformance::{measure_applied, measure_pinned_applied};
-use super::proposing::{in_change_order, read_names};
+use super::proposing::in_change_order;
+use super::typing::conform_names;
 use super::{
     BTreeMap, HashMap, NamespaceToken, OperationPack, Params, RuntimeError, Target, Value,
     VerbRegistry,
@@ -79,11 +80,11 @@ impl OperationPack {
             .await?;
         let records = self.trace_records(&operation_id).await?;
         let applied = in_change_order(&records, applied);
-        let applied = if pinned {
-            applied
-        } else {
-            read_names(&target, &definition, applied)
-        };
+        // An operation typed by a typing record reads its earlier records in the names of the
+        // version (A15.9, A27.2).
+        let applied = conform_names(&target, &definition, applied, pinned).map_err(|message| {
+            RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+        })?;
         let mut measure = if pinned {
             measure_pinned_applied(&params, &definition, &step_types, &applied)?
         } else {

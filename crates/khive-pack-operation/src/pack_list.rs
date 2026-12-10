@@ -88,7 +88,7 @@ impl OperationPack {
     ) -> Result<Value, RuntimeError> {
         let operation_id = col_text(row, "operation_id")?;
         let namespace = col_text(row, "namespace")?;
-        let type_view = match (
+        let mut type_view = match (
             col_opt_text(row, "definition_namespace")?,
             col_opt_text(row, "definition_id")?,
             col_opt_i64(row, "definition_version")?,
@@ -123,6 +123,22 @@ impl OperationPack {
                 })?;
             match payload {
                 Payload::Goal { goal } if !goals.contains(&goal) => goals.push(goal),
+                // An operation opened with no type is typed by its typing record (A27.2), which
+                // leaves the operation row as opened; `typed_by` names that record.
+                Payload::Typing {
+                    namespace: type_namespace,
+                    type_id,
+                    version,
+                    digest,
+                } if type_view.is_none() => {
+                    type_view = Some(json!({
+                        "namespace": type_namespace,
+                        "id": type_id,
+                        "version": version,
+                        "digest": digest,
+                        "typed_by": col_i64(record, "sequence")?,
+                    }));
+                }
                 Payload::Observation { word, by, .. } => {
                     let at = (
                         col_i64(record, "observed_at_us")?,
