@@ -348,7 +348,7 @@ the named namespace whose type is published in another namespace of the read set
 type, and a caller whose read set omits the type namespace is refused on reads of a typed operation,
 where before the type was read whatever the read set held. Of these seven, `operation.resolve`
 dispatches `forms.subjects` and `forms.terms` without a namespace, so they inherit its read set.
-Their other Forms dispatches name a namespace and read only that namespace, which must be in the
+Their other Forms dispatches name a namespace and query only that namespace, which must be in the
 call's read set.
 
 **Refs.** #7238, #7239.

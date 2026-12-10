@@ -368,7 +368,7 @@ namespace for an operation found in another namespace of the read set is refused
 types are read in the call's read set, the default read set for a caller with no host-named set
 and the host-named set for a scoped one, and the gate request carries that set and says the verb
 is declared. `resolve` dispatches `forms.subjects` and `forms.terms` without a namespace, so they
-inherit that read set. The other Forms calls these seven dispatch name a namespace and read only
+inherit that read set. The other Forms calls these seven dispatch name a namespace and query only
 that namespace, which must be in the call's read set. The namespace a call names still bounds which
 operations these seven find or list: an operation held in another namespace of the read set is
 refused as not found, and nothing is written. So a caller that names the type namespace reads no
