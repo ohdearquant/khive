@@ -470,6 +470,10 @@ async fn an_earlier_act_is_placed_on_the_records_written_before_it() {
     let frontier = store.read("operation.frontier", &operation).await;
     assert_eq!(step_status(&frontier, "prepare"), "done", "{frontier}");
     assert_ne!(step_status(&frontier, "local"), "done", "{frontier}");
+    // conform on the bound version leaves the earlier act unplaced, as the frontier does.
+    let conform = store.read("operation.conform", &operation).await;
+    assert_eq!(conform["pinned"], true, "{conform}");
+    assert_eq!(departures(&conform, "unplaced_act").len(), 1, "{conform}");
 }
 
 /// Two slots of different roles: `office` (clerk) prepares and issues, `desk` (reviewer) checks.

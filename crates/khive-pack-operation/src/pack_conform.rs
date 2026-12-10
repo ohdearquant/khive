@@ -82,7 +82,9 @@ impl OperationPack {
         let applied = in_change_order(&records, applied);
         // An operation typed by a typing record reads its earlier records in the names of the
         // version (A15.9, A27.2).
-        let applied = conform_names(&target, &definition, applied, pinned);
+        let applied = conform_names(&target, &definition, applied, pinned).map_err(|message| {
+            RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+        })?;
         let mut measure = if pinned {
             measure_pinned_applied(&params, &definition, &step_types, &applied)?
         } else {
