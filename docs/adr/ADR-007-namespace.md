@@ -209,7 +209,7 @@ changes nothing for any other verb. Points 2 and 3 and arm (iv) amended, accepte
 read set chosen for a request is named by a verified host and seen by the gate, as the
 qualification on a read set chosen per request by a verified host has it (points 7 and 8); no gate
 chooses a read set. The declared list extended to the reads that load an operation with the type
-it pins, proposed 2026-12-10.
+it pins, accepted 2026-12-10 (#7661).
 
 **Context.** Under Rule 3, a call that names `namespace=X` reads and writes exactly `[X]`. A verb
 that writes one namespace and must read records published in another cannot be called that way.
