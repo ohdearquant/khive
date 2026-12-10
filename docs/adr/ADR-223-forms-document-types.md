@@ -679,6 +679,8 @@ the necessity and its behavior.
 
 ## Amendment 7 (2026-12-09): the words printed at an item
 
+**Status**: Accepted 2026-12-09 (#7608). It does not change the status of the base ADR.
+
 An item may carry an optional `description` containing the exact text the form prints at it.
 `forms.load` and `forms.add_item` accept it on the item. Store it on the `form_item` entity,
 show it in item views when present, and preserve it through export and replay. An item without
@@ -691,7 +693,7 @@ they cannot preserve every item description written under this amendment.
 
 ## Amendment 8 (2026-12-09): boolean and list fields
 
-**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-09 (#7609, #7622). It does not change the status of the base ADR.
 
 Fields also accept `value_type` of `boolean` and `list`, in addition to the five types in
 A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
