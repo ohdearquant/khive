@@ -26,7 +26,7 @@ pub(super) fn typed_view(loaded: &Loaded, records: Vec<Applied>) -> Result<Vec<A
         return Ok(records);
     };
     let from = typed_by.sequence;
-    let records = earlier_named(loaded, &loaded.definition, from, without_typing(records));
+    let records = earlier_named_in_order(loaded, from, without_typing(records));
     let mut slots: Vec<Option<Applied>> = records.into_iter().map(Some).collect();
     let mut earlier: Vec<(i64, usize)> = slots
         .iter()
@@ -251,6 +251,56 @@ fn earlier_named(
         |record| record.sequence < from,
         |earlier| read_names(&untyped, version, earlier),
     )
+}
+
+/// `records` with each record before the typing record at `from` in the names of the bound version,
+/// as `earlier_named` gives them, except that an act takes its slot from the bindings written
+/// before it alone (A27.2): a binding written after an act does not change where the act fits.
+fn earlier_named_in_order(loaded: &Loaded, from: i64, records: Vec<Applied>) -> Vec<Applied> {
+    let untyped = Target::Untyped {
+        operation_id: loaded.operation_id.clone(),
+        namespace: loaded.namespace.clone(),
+    };
+    let version = &loaded.definition;
+    rename_where(
+        records,
+        |record| record.sequence < from,
+        |earlier| {
+            let bindings: Vec<Applied> = earlier
+                .iter()
+                .filter(|record| matches!(record.payload, Payload::Binding { .. }))
+                .map(copy)
+                .collect();
+            earlier
+                .into_iter()
+                .filter_map(|record| {
+                    let sequence = record.sequence;
+                    let mut read: Vec<Applied> = match &record.payload {
+                        Payload::Act { .. } => bindings
+                            .iter()
+                            .filter(|binding| binding.sequence < sequence)
+                            .map(copy)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    read.push(record);
+                    read_names(&untyped, version, read)
+                        .into_iter()
+                        .find(|named| named.sequence == sequence)
+                })
+                .collect()
+        },
+    )
+}
+
+fn copy(record: &Applied) -> Applied {
+    Applied {
+        sequence: record.sequence,
+        observed_us: record.observed_us,
+        key: record.key.clone(),
+        recorded_by: record.recorded_by.clone(),
+        payload: record.payload.clone(),
+    }
 }
 
 /// `records` with the ones `pick` selects replaced by what `rename` makes of them, read together

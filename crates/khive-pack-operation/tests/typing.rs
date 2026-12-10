@@ -472,6 +472,80 @@ async fn an_earlier_act_is_placed_on_the_records_written_before_it() {
     assert_ne!(step_status(&frontier, "local"), "done", "{frontier}");
 }
 
+/// Two slots of different roles: `office` (clerk) prepares and issues, `desk` (reviewer) checks.
+fn split() -> Value {
+    json!({"id": "split", "version": 1,
+        "slots": [{"name": "office", "kind": "person", "role": "clerk"},
+            {"name": "desk", "kind": "person", "role": "reviewer"}],
+        "steps": [{"name": "prepare", "by": "office"},
+            {"name": "check", "by": "desk", "after": ["prepare"]},
+            {"name": "issue", "by": "office", "after": ["check"], "outcome": true}],
+        "approvers": {"slot:office": ["auditor"], "slot:desk": ["auditor"],
+            "outcome": ["auditor"]}})
+}
+
+// An act written before the typing record takes its slot from the bindings written before it: a
+// binding of another role in the same untyped slot, written after the act, does not change where
+// the act fits. Written before the act, the same binding leaves the slot's choice undecided and
+// the act fits no step.
+#[tokio::test]
+async fn a_binding_written_after_an_earlier_act_does_not_move_it() {
+    let mut prepared = Vec::new();
+    for after in [true, false] {
+        let store = Store::new().await;
+        for who in [author(), clerk()] {
+            store
+                .call(
+                    who,
+                    "forms.load",
+                    json!({"document": {
+                        "form_id": "TYPING-ROLES", "revision": "r1", "title": "Typing roles",
+                        "source": {"url": "https://forms.example/roles.pdf",
+                            "sha256": "4".repeat(64)},
+                        "terms": {"kinds": ["person"], "roles": ["reviewer"]},
+                        "fields": [], "items": []}}),
+                )
+                .await;
+        }
+        store
+            .call(
+                author(),
+                "operation.define",
+                json!({"document": {"operation_types": [split()]}}),
+            )
+            .await;
+        store
+            .call(
+                clerk(),
+                "operation.define",
+                json!({"document": {"approver_list": {"version": 1,
+                    "approvers": [{"actor": AUDITOR, "roles": ["auditor"]}]}}}),
+            )
+            .await;
+        store.approve("split").await;
+        let other = json!({"kind": "binding", "key": "bind-other", "slot": "me",
+            "identity": {"kind": "person", "key": "r1"}, "role": "reviewer", "observed_at": D0});
+        let prepare = act("act-prepare", "prepare", D1);
+        let items = if after {
+            [prepare, other]
+        } else {
+            [other, prepare]
+        };
+        let operation = store.untyped(&items).await;
+        store
+            .record(
+                &operation,
+                json!([{"kind": "typing", "key": "type-it", "type": "split", "version": 1,
+                    "type_namespace": TYPES, "observed_at": D2}]),
+            )
+            .await
+            .expect("typing recorded");
+        let frontier = store.read("operation.frontier", &operation).await;
+        prepared.push(step_status(&frontier, "prepare") == "done");
+    }
+    assert_eq!(prepared, [true, false]);
+}
+
 // On a typed operation a typing item under another key is refused as operation_typed before the
 // version it names is looked up, whether that version is unpublished or no type of the name is.
 #[tokio::test]
