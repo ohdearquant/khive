@@ -92,7 +92,9 @@ impl OperationPack {
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
         // Authorize the record read before inspecting a candidate or its referenced fields.
-        let target = self.load_target_with_scope(operation, token, false).await?;
+        let target = self
+            .load_target_with_scope(operation, token, super::OperationSelection::ReadSet)
+            .await?;
         let params = Params::new("operation.measure_conformance", json!({}))?;
         let (document, held) = self
             .compile_for_read(&params, document.clone(), registry, token)

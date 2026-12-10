@@ -637,6 +637,7 @@ fn boxed(value: Value) -> Box<dyn Any + Send> {
 mod read_scope;
 use read_scope::{
     check_type_namespace_readable, operation_namespaces, type_not_found, visible_namespaces_json,
+    OperationSelection,
 };
 
 fn validate_identity_kind(
@@ -1461,7 +1462,7 @@ impl OperationPack {
             )));
         }
         let target = self
-            .load_target_with_scope(&operation_id, token, false)
+            .load_target_with_scope(&operation_id, token, OperationSelection::ReadSet)
             .await?;
         // The forms pack and the lists are read in the caller's namespace, so the operation must
         // be written there before anything is read for it.
@@ -1972,14 +1973,15 @@ impl OperationPack {
         operation_id: &str,
         token: &NamespaceToken,
     ) -> Result<Target, RuntimeError> {
-        self.load_target_with_scope(operation_id, token, true).await
+        self.load_target_with_scope(operation_id, token, OperationSelection::Named)
+            .await
     }
 
     async fn load_target_with_scope(
         &self,
         operation_id: &str,
         token: &NamespaceToken,
-        restrict_named: bool,
+        selection: OperationSelection,
     ) -> Result<Target, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
         let not_found = || RuntimeError::NotFound(format!("operation {operation_id}"));
@@ -1993,11 +1995,7 @@ impl OperationPack {
             return Err(not_found());
         };
         let namespace = col_text(&row, "namespace")?;
-        let visible = if restrict_named {
-            operation_namespaces(token)
-        } else {
-            token.visible_namespace_strs()
-        };
+        let visible = selection.namespaces(token);
         if !visible.contains(&namespace.as_str()) {
             return Err(not_found());
         }
