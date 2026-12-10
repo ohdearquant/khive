@@ -6206,10 +6206,27 @@ threshold, and `optional` otherwise. A superseded observed source, a declared so
 necessity and a statement without one are listed with the line and take no part in the comparison.
 A line with one kind only is not a disagreement.
 
-### A39.6 Acceptance
+### A39.6 The contract carries the sources
 
-- #6893 row 7: a type defined with a source on every line gives no `unsourced` line, and its
-  `contract` gives the same bytes and part digests as before the sources were written.
+Section 11 has `contract` return the sources of every line, and #6893 row 7 asks that every line
+carry a source. Decided: `contract`'s reply gains `sources`, every address the version holds in
+the order of A39.2, each with its sources read where `check` reads them (A39.5): from the table, or
+from the proposal for a version 1 not yet copied (A39.1), named by `sources_from` as `check` names
+it, a superseded observed source marked with the digest that supersedes it. A `contract` given a
+proposal reads that proposal's sources. The `sources` member is outside the digest of the whole and
+every part digest (A21.2), so appending a source moves no digest and no approval.
+
+Section 11's "It is computed from the published bytes, so one version always yields the same
+bytes" is amended to: the digested structure is computed from the published bytes; the `sources`
+member is read from the table and changes only when a source is appended. A15.7's parts and
+digests are computed as before.
+
+### A39.7 Acceptance
+
+- #6893 row 7: a type defined with a source on every line gives no `unsourced` line;
+  `contract(T, 1)` called twice gives identical bytes and one digest per part, and every line
+  carries its sources; one source then appended to a line changes that line's sources in the
+  `contract` reply and no digest.
 - #6894 row 10: a line declared `required` whose observed share is under the threshold is listed
   under `disagreements` with the declared necessity and the observed `n`, `of`, `share` and band.
 - #6894 row 11: a replay-backed observed source that supersedes a traces-backed one leaves both
