@@ -23,7 +23,8 @@ mod gap_codes;
 mod unit_view;
 mod via;
 use forms::{
-    asked_requiring, document_holds, document_items, owed_suppliers, value_items, LeftOut,
+    asked_requiring, document_holds, document_items, issuer_unmapped, owed_suppliers, value_items,
+    LeftOut,
 };
 pub(crate) use forms::{
     check_findings, document_types_sought, form_answers, read_check_reply, subjects_revision,
@@ -1487,6 +1488,7 @@ pub(crate) fn evaluate(
         rules_by_step,
         selection,
     } = evaluate_steps(definition, step_types, records)?;
+    let issuer_unmapped = issuer_unmapped(definition, step_types, &evals, requiring);
     // A requiring line that A12.4 leaves out is neither met nor missing (A12.5): every read of
     // requiring lines below sees only the lines asked.
     let mut left_out = LeftOut::default();
@@ -1817,6 +1819,7 @@ pub(crate) fn evaluate(
         "complete": complete,
         "outcome_step": outcome,
         "items": items,
+        "issuer_unmapped": issuer_unmapped,
         "groups": groups
             .into_iter()
             .map(|(supplier, items)| json!({"supplier": supplier, "items": items}))

@@ -190,6 +190,81 @@ async fn an_unmapped_issuer_is_visible_when_the_document_meets_the_line() {
 }
 
 #[tokio::test]
+async fn typed_frontier_keeps_unmapped_issuers_in_default_and_canonical_replies() {
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        packs: ["kg", "forms", "operation"]
+            .iter()
+            .map(|pack| pack.to_string())
+            .collect(),
+        visible_namespaces: vec![khive_runtime::Namespace::parse("types").unwrap()],
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let server = KhiveMcpServer::new(runtime).unwrap();
+    for document in [
+        json!({"form_id":"LICENSE", "revision":"1", "title":"License",
+            "source":{"url":"https://forms.example/license.pdf", "sha256":"a".repeat(64)},
+            "document_type":{"id":"license", "name":"License", "origin":"third_party", "issuer_class":"agency"}}),
+        json!({"form_id":"APPLICATION", "revision":"1", "title":"Application",
+            "source":{"url":"https://forms.example/application.pdf", "sha256":"b".repeat(64)},
+            "document_type":{"id":"application", "name":"Application", "origin":"applicant"},
+            "items":[{"label":"License", "page":1, "order":1, "item_kind":"attachment",
+                "relation":"requires", "filled_by":"applicant", "document_type":"license", "necessity":"required"}]}),
+    ] {
+        result(
+            &server,
+            &format!(r#"forms.load(document={document}, namespace="types")"#),
+            "verbose",
+        )
+        .await;
+    }
+    let document = json!({"operation_types":[
+        {"id":"plain", "version":1, "slots":[{"name":"office"}],
+            "steps":[{"name":"issue", "by":"office", "outcome":true}]},
+        {"id":"permit", "version":1, "slots":[{"name":"office"}],
+            "steps":[{"name":"submit", "by":"office", "document_type":"application", "documents_required":true, "outcome":true}]}
+    ]});
+    result(
+        &server,
+        &format!(r#"operation.define(document={document}, namespace="types")"#),
+        "verbose",
+    )
+    .await;
+
+    for (type_id, expected) in [("plain", 0), ("permit", 1)] {
+        let opened = result(
+            &server,
+            &format!(r#"operation.open(type="{type_id}", type_namespace="types", bindings={{"office":{{"kind":"person","key":"clerk"}}}})"#),
+            "verbose",
+        )
+        .await;
+        let operation = opened["operation_id"].as_str().expect("operation id");
+        let ops = format!(r#"operation.frontier(operation="{operation}")"#);
+        for reply in [
+            result(&server, &ops, "verbose").await,
+            default_result(&server, &ops).await,
+        ] {
+            let entries = reply["issuer_unmapped"]
+                .as_array()
+                .expect("issuer_unmapped retained");
+            assert_eq!(entries.len(), expected, "{reply}");
+            if expected == 1 {
+                assert_eq!(entries[0]["issuer_class"], "agency", "{reply}");
+                assert_eq!(entries[0]["document_type"], "license", "{reply}");
+            }
+        }
+        let check = format!(r#"operation.check(operation="{operation}")"#);
+        for reply in [
+            result(&server, &check, "verbose").await,
+            default_result(&server, &check).await,
+        ] {
+            assert!(reply.get("issuer_unmapped").is_none(), "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_unbound_issuer_role_keeps_its_empty_identities_in_default_presentation() {
     let server = server();
     for document in [
