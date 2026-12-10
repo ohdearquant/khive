@@ -365,6 +365,11 @@ impl HandlerDef {
             "git.issue_list" => VerbPresentationPolicy::StructuralRootArrays(&["issues"]),
             "exec.runs" | "charter.runs" => VerbPresentationPolicy::StructuralRootArrays(&["runs"]),
             "exec.tree_diff" => VerbPresentationPolicy::StructuralRootArrays(&["changed"]),
+            "forms.check" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "findings",
+                "learned_rules",
+                "requiring",
+            ]),
             "forms.resolve" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["general", "hits", "near"])
             }
@@ -395,13 +400,22 @@ impl HandlerDef {
             "forms.export" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["edges", "log", "nodes"])
             }
+            "operation.check" => VerbPresentationPolicy::StructuralRootArrays(&["findings"]),
             "operation.conform" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["counts", "departures"])
             }
             "operation.contract" => VerbPresentationPolicy::StructuralRootArrays(&["parts"]),
-            "operation.frontier" => {
-                VerbPresentationPolicy::StructuralRootArrays(&["groups", "items"])
+            "operation.export_records" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["operations"])
             }
+            "operation.frontier" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "form_revisions",
+                "graph",
+                "groups",
+                "items",
+                "steps",
+            ]),
+            "operation.get" => VerbPresentationPolicy::StructuralRootArrays(&["goals"]),
             "operation.resolve" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["lapsed", "subjects"])
             }

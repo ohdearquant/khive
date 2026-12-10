@@ -118,6 +118,15 @@ One more read handler followed:
   `type_namespace` name a published version and `proposal` names a candidate in its place. It writes
   nothing.
 
+One parameter was then added to a read handler:
+
+- `operation.frontier` (`forms`): on an operation opened without a type,
+  `pack_untyped.rs::frontier_untyped` adds the named forms to the roots it assesses. It reads the
+  operation's records through the SQL reader and the forms pack through `forms.neighbourhood`,
+  `forms.resolve`, `forms.subjects`, `forms.terms` and `forms.check`, each a read; the only
+  `forms.load` calls in `pack_untyped.rs` and `pack_untyped_places.rs` are in their test modules. A
+  typed operation refuses `forms`. It writes nothing.
+
 `blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
 from verified bytes after hydration. These parameters do not write an object.
 

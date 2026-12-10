@@ -253,12 +253,35 @@ pub(super) fn outline_items(
 /// holds no node of means null, so a field it cannot read is never taken as one no line states;
 /// a reply that is not a field node is an error, and any other refusal of the read (a malformed
 /// namespace, a namespace the caller may not read) is returned as an error naming the field and
-/// the namespace.
+/// the namespace. An id the forms pack holds no node with is such a refusal: trace and the typed
+/// reads keep it (ADR-222 A32.7).
 pub(super) async fn field_lines(
     registry: &VerbRegistry,
     token: &NamespaceToken,
     namespace: &str,
     field: &str,
+) -> Result<Value, RuntimeError> {
+    read_field(registry, token, namespace, field, false).await
+}
+
+/// [`field_lines`] for the check of an operation opened with no type (ADR-222 A32.6): an id the
+/// forms pack holds no node with is also a field it does not hold, and reads as null, as an
+/// absent name does.
+pub(super) async fn untyped_field_lines(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    field: &str,
+) -> Result<Value, RuntimeError> {
+    read_field(registry, token, namespace, field, true).await
+}
+
+async fn read_field(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    field: &str,
+    absent_id_is_unheld: bool,
 ) -> Result<Value, RuntimeError> {
     match forms_read(
         registry,
@@ -273,7 +296,10 @@ pub(super) async fn field_lines(
             "forms.neighbourhood on field \"{field}\" in {namespace} answered a node of type {}",
             reply["node"]["type"]
         ))),
-        Err(RuntimeError::InvalidInput(message)) if message == not_named(field.trim()) => {
+        Err(RuntimeError::InvalidInput(message))
+            if message == not_named(field.trim())
+                || (absent_id_is_unheld && message == no_node_with_id(field.trim())) =>
+        {
             Ok(Value::Null)
         }
         Err(RuntimeError::InvalidInput(message)) => Err(RuntimeError::Internal(format!(
@@ -287,6 +313,12 @@ pub(super) async fn field_lines(
 /// the namespace read (khive-pack-forms `find_node`).
 pub(super) fn not_named(name: &str) -> String {
     format!("no form, field or term is named \"{name}\"")
+}
+
+/// The refusal `forms.neighbourhood` gives when it holds no node with the id `id` in the
+/// namespace read (khive-pack-forms `find_node`).
+fn no_node_with_id(id: &str) -> String {
+    format!("no forms node has id {id}")
 }
 
 /// The lines a field reply says state the field (ADR-222 A2.8).

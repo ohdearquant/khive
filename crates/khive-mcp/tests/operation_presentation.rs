@@ -46,6 +46,21 @@ async fn assert_empty(server: &KhiveMcpServer, ops: &str, members: &[&str]) {
     }
 }
 
+/// The reply under the default presentation: no presentation named on the request.
+async fn default_result(server: &KhiveMcpServer, ops: &str) -> Value {
+    let response = server
+        .dispatch_request_local(RequestParams {
+            ops: ops.to_owned(),
+            format: Some("json".into()),
+            ..RequestParams::default()
+        })
+        .await
+        .unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["results"][0]["ok"], true, "{response}");
+    response["results"][0]["result"].clone()
+}
+
 #[tokio::test]
 async fn empty_operation_read_arrays_survive_every_presentation() {
     let server = server();
@@ -74,6 +89,160 @@ async fn empty_operation_read_arrays_survive_every_presentation() {
         &["elements", "left_out"],
     )
     .await;
+
+    // Its frontier, opened with no type and reading no form: no item, group or graph edge,
+    // no step assessed and no form revision read (ADR-222 A32.5).
+    assert_empty(
+        &server,
+        &format!(r#"operation.frontier(operation="{operation}")"#),
+        &["form_revisions", "graph", "groups", "items", "steps"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn check_findings_stay_listed_empty_and_not() {
+    let server = server();
+    let opened = result(&server, "operation.open()", "verbose").await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let check = format!(r#"operation.check(operation="{operation}")"#);
+    assert_empty(&server, &check, &["findings"]).await;
+    let reply = default_result(&server, &check).await;
+    assert_eq!(reply.get("findings"), Some(&json!([])), "{reply}");
+
+    let items = json!([{"kind": "fact", "key": "one", "field": "unknown", "value": 1,
+        "observed_at": "2020-01-01T00:00:00Z"}]);
+    result(
+        &server,
+        &format!(r#"operation.record(operation="{operation}", items={items})"#),
+        "verbose",
+    )
+    .await;
+    for presentation in ["agent", "verbose"] {
+        let reply = result(&server, &check, presentation).await;
+        assert_eq!(
+            reply["findings"].as_array().map(Vec::len),
+            Some(1),
+            "{reply}"
+        );
+        assert_eq!(reply["findings"][0]["kind"], "field_not_loaded", "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn exported_operations_stay_listed_empty_and_not() {
+    let server = server();
+    assert_empty(&server, "operation.export_records()", &["operations"]).await;
+    let reply = default_result(&server, "operation.export_records()").await;
+    assert_eq!(reply.get("operations"), Some(&json!([])), "{reply}");
+
+    result(&server, "operation.open()", "verbose").await;
+    for presentation in ["agent", "verbose"] {
+        let reply = result(&server, "operation.export_records()", presentation).await;
+        assert_eq!(
+            reply["operations"].as_array().map(Vec::len),
+            Some(1),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn operation_goals_stay_listed_empty_and_not() {
+    let server = server();
+    let opened = result(&server, "operation.open()", "verbose").await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let get = format!(r#"operation.get(id="{operation}")"#);
+    assert_empty(&server, &get, &["goals"]).await;
+    let reply = default_result(&server, &get).await;
+    assert_eq!(reply.get("goals"), Some(&json!([])), "{reply}");
+
+    let document = json!({"goal_list": {"version": 1, "goals": [{"term": "zoning permit"}]}});
+    result(
+        &server,
+        &format!("operation.define(document={document})"),
+        "verbose",
+    )
+    .await;
+    let opened = result(
+        &server,
+        r#"operation.open(goals=["zoning permit"])"#,
+        "verbose",
+    )
+    .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let get = format!(r#"operation.get(id="{operation}")"#);
+    for presentation in ["agent", "verbose"] {
+        let reply = result(&server, &get, presentation).await;
+        assert_eq!(reply["goals"], json!(["zoning permit"]), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn forms_check_lists_stay_listed_empty_and_not() {
+    let server = server();
+    let empty = json!({
+        "form_id": "EMPTY", "revision": "1", "title": "Empty form",
+        "source": {"url": "https://example.invalid/empty.pdf", "sha256": "1".repeat(64)}
+    });
+    result(&server, &format!("forms.load(document={empty})"), "verbose").await;
+    let ops = r#"forms.check(forms=["EMPTY"])"#;
+    let lists = ["findings", "learned_rules", "requiring"];
+    assert_empty(&server, ops, &lists).await;
+    let reply = default_result(&server, ops).await;
+    for list in lists {
+        assert_eq!(reply.get(list), Some(&json!([])), "{list}: {reply}");
+    }
+
+    let support = json!({
+        "form_id": "SUPPORT", "revision": "1", "title": "Supporting form",
+        "source": {"url": "https://example.invalid/support.pdf", "sha256": "2".repeat(64)},
+        "document_type": {"id": "supporting", "name": "Supporting document", "origin": "applicant"},
+        "terms": {"kinds": ["party"], "roles": ["applicant"]}
+    });
+    result(
+        &server,
+        &format!("forms.load(document={support})"),
+        "verbose",
+    )
+    .await;
+    let populated = json!({
+        "form_id": "ASK", "revision": "1", "title": "Application",
+        "source": {"url": "https://example.invalid/ask.pdf", "sha256": "3".repeat(64)},
+        "fields": [
+            {"name": "Name", "definition": "The applicant's name", "value_type": "text"},
+            {"name": "Trigger", "definition": "The triggering fact", "value_type": "text"},
+            {"name": "Support", "definition": "The supporting evidence", "value_type": "text"}
+        ],
+        "items": [
+            {"label": "Name", "page": 1, "order": 1, "item_kind": "text",
+                "filled_by": "applicant", "field": "Name", "necessity": "required"},
+            {"label": "Supporting copy", "page": 1, "order": 2, "item_kind": "attachment",
+                "relation": "requires", "filled_by": "applicant", "document_type": "supporting"},
+            {"label": "Trigger", "page": 1, "order": 3, "item_kind": "text",
+                "filled_by": "applicant", "field": "Trigger", "necessity": "optional"},
+            {"label": "Support", "page": 1, "order": 4, "item_kind": "text",
+                "filled_by": "applicant", "field": "Support", "necessity": "optional"}
+        ],
+        "rules": [{"text": "Support may be needed", "origin": "learned",
+            "evidence": ["operation-record:example"], "depends_on": [{"field": "Trigger"}],
+            "enables": [{"item": "Support"}]}]
+    });
+    result(
+        &server,
+        &format!("forms.load(document={populated})"),
+        "verbose",
+    )
+    .await;
+    for presentation in ["agent", "verbose"] {
+        let reply = result(&server, r#"forms.check(forms=["ASK"])"#, presentation).await;
+        for list in lists {
+            assert!(
+                !reply[list].as_array().expect(list).is_empty(),
+                "{list}: {reply}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
