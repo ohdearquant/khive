@@ -5691,3 +5691,276 @@ read.
 - Canonical and default Agent replies carry the array, empty when no line qualifies, and
   `operation.check` replies are unchanged.
 - Removing the member from the typed read must make the acceptance assertions fail.
+
+## Amendment 37 (2026-12-10): a later version, its measure, and a fork read from traces
+
+**Status**: Proposed 2026-12-10. It does not change the status of the base ADR.
+
+This amendment serves two points of #7237 that Amendments 15 and 23 leave open. Point 4:
+
+> A first version has no fork. A fork enters by a later proposal with its measure: first on a
+> choice field's option, then on a fact being present or a slot being bound.
+
+Point 8, of every version after the first:
+
+> Every later version replays the current and the changed version as section 12 says.
+
+Section 12 gives `operation.propose(type, change, population?)`, A15.6 builds a version 1 from one
+trace group, and A23.7 refuses every later version (`type_published`). This amendment says what a
+later proposal takes, what it stores, how its measure is read, how a fork is written as A5.2's
+variants, and when `propose` reads a fork from two or more trace groups. It changes no published
+type, no part or digest of A21, and no version 1 proposal.
+
+### A37.1 Three calls
+
+`propose` takes one of three sets of arguments, told apart by which are given. A call that mixes
+members of two sets is refused as invalid input, naming them.
+
+1. A version 1 from one trace group: `type`, `goal`, `trace`, `voided`, `approvers` (A15.6, A23).
+   Unchanged.
+2. A later version from a change: `type`, `change`, `base_version?`, `population?`, `label?`.
+3. A later version with a fork read from traces: `type`, `goal`, `traces` (two or more keys from
+   `operation.traces` under that goal), `voided`, `approvers`, `base_version?`, `population?`,
+   `label?`.
+
+Calls 2 and 3 are refused with `type_not_published` when the write namespace holds no published
+version of `type`. `base_version` defaults to the newest published version there, and one that is
+not the newest is refused with `base_version_stale`. The proposed version is `base_version + 1`.
+
+### A37.2 The change is the whole type
+
+In call 2, `change` is the whole operation type in `define`'s grammar, `approvers` included, with
+`id` equal to `type`. Its `version` is left out or is `base_version + 1`, and any other is refused
+with `invalid_version`. A change whose compiled type differs from the base version in nothing but
+`version` is refused with `no_change`.
+
+A patch is not taken. Slots, steps and the names in `after`, `requires` and `produces` are sets, in
+which a position means nothing, and every reader of a proposal (`contract`, `conform`, `approve`)
+would have to apply the patch to the base again before it could read the type.
+
+`approvers` follows A21.1 unchanged. The member names every part of the proposed version; a part
+the base version has is approved by the roles the base version allows for it, and an added part by
+the roles the member gives. Part digests are A21.2's, computed from the compiled proposed version,
+so a part whose content does not change keeps its digest and its approvals (section 11). A21.2
+already carries, in a slot part, the variants that decide whether its steps are asked, so adding or
+changing a variant asks again for every slot part whose steps it reaches and for no other. This
+amendment adds no part and changes what no digest covers.
+
+### A37.3 What a later proposal stores
+
+The proposal is A23.1's: one kg proposal whose change set is one `add_note` step, read from the
+change set as A23.1 reads it, and the `operation_proposals` row that names it, until #6592 lets a
+change set over the working graph apply in one unit. Besides what A23.1 lists, its note holds:
+
+- `base_version`, and `base_digest`, the digest of the base version's definition;
+- `diff`: each part of the base or the proposed version marked `unchanged`, `changed`, `added` or
+  `removed` by comparing the two part digests, with the slots, steps, rules, requirements and
+  variants added, removed or changed under it named;
+- the measure of A37.5, in place of A15.6's count.
+
+In call 3 every line the fork adds carries an `observed` source naming its trace key and n of N, and
+a `declared` source where the form graph states it (A23.2). Lines of the base version keep theirs.
+
+`operation_proposals` gains `base_version` and `base_digest`, null for a version 1. Section 12's
+"the same change against the same base" is, for a later version, a proposal for the same type in
+the same namespace with the same base version and the same candidate digest. Its evidence is the
+evidence digest of A37.5, and `propose` refuses `proposal_repeated` as A23.1 refuses it for a
+version 1.
+
+`approve` checks, inside its transaction, that the base version is still the newest published
+version of the type in the write namespace, and refuses `base_version_stale`, writing no row, when it
+is not. So of two later proposals from one base, the first to complete publishes and the other
+refuses. Publishing, the working graph write and the settling review are as A23.1 has them.
+
+### A37.4 A fork written as variants
+
+A fork is A5.2's `variants`, and nothing is added to the type. A step on every branch is named by no
+variant. A branch's own steps are named by its variant, and a branch with no step of its own names
+none. A step after the fork names in `after` each branch step it follows, and A5.2 satisfies an
+`after` that names a step outside the selected variant. A slot bound on some branches only is
+`required: false`.
+
+The three selectors of point 4 are terms of a variant's `when`:
+
+1. A choice field's option is section 4's fact term with `equals`:
+   `{"fact": {"field", "slot"?, "equals": <option>}}`. It is missing while the field has no value,
+   so selection stops at `variant_undecided`, and a value no variant names gives `variant_none`
+   (A5.2).
+2. A fact being present is the fact term with `present`:
+   `{"fact": {"field", "slot"?, "present": true | false}}`. It exists and needs nothing new. A3.2
+   makes a `present` term never missing, so it holds or fails at every as-of time, and on a slot
+   with nothing bound the fact is absent, so `present: false` holds there.
+3. A slot being bound is a new term, `{"slot": {"name": <slot>, "bound": true | false}}`. With
+   `bound: true` it holds when the slot has at least one binding at the as-of time, and with
+   `bound: false` when it has none; otherwise it fails. Like `present` it is never missing. A
+   history holds the bindings made and no record that one was not made, so a term that stayed
+   missing until a binding arrived would hold a `bound: false` branch at `variant_undecided` for
+   good.
+
+A term on a repeating slot stays refused in `when` (`fact_term_outside_expansion`, A5.2), with one
+exception: the slot term may name a repeating slot. Whether a repeating slot has any binding is one
+answer for the operation, which is what A5.2's rule protects. The slot term joins section 4's list
+and is read wherever a term is read. When it holds by absence it cites no record, as section 4 says
+of every term that holds by absence. A selecting `when` made only of terms that cite no record gives
+`since: null` (A5.2).
+
+### A37.5 The measure
+
+`propose` compiles the base version and the proposed version without publishing either and reads
+both over one population:
+
+- `population`, when given, a list of operation ids, read in the namespaces the caller may already
+  read (section 10; `propose` is a declared verb as A15.6 says);
+- otherwise every readable operation typed to `type`, and in call 3 every readable operation of
+  `goal` as well.
+
+An empty population is refused with `population_empty`. The evidence digest is the digest of the
+population's (operation id, highest record sequence) pairs, sorted, with `label` and, in call 3, the
+sorted trace keys and the mode, so a record added to any operation of the population changes it.
+
+Each operation is read against each version by `conform` (A15.8). It conforms to a version when
+`conform` gives no departure and, for a version with variants, a variant is selected. When `label` is
+given, section 12's replay also runs against each version, and a version any of whose predicates
+reads the label kind is refused with `label_in_predicate`, naming the term. Many populations record
+acts, documents and status words and no label, so the conform reading always runs and the label
+reading runs only when a label is named.
+
+The measure gives counts only, as section 12 has it:
+
+- for each version: the operations that conform and those that depart, and the departures by kind
+  and step, largest first; for a version with variants, per variant the operations that select it
+  and how many of them conform, and the counts left undecided and with none selected; and, with
+  `label`, section 12's counts;
+- the comparison: operations that conform to both versions, to the proposed one only, to the base
+  one only, and to neither, four counts that add up to the population;
+- for those that conform to neither: counts by trace key, largest first, and for a proposed version
+  with variants, counts by `variant_none`, `variant_undecided` and a selected variant that departs.
+
+No operation is left out, and none stops the proposal. The two readings are the two scoreboard rows
+section 12 attaches to a proposal: `propose` carries them in the note (A37.3) and writes no
+scoreboard row of its own (section 10's row is `replay`'s). Reading writes nothing else: no record,
+variant record, typing record, definition, graph node or approval. A refusal at any point writes
+nothing.
+
+The measure reads `conform` over a population, which section 12 defines and A26.4 leaves to item 8.
+So the code for this amendment lands after that read.
+
+### A37.6 Reading a fork from traces
+
+In call 3, `propose` reads the operations of each given trace key under `goal` and `voided` (A15.4)
+as A15.6 reads one group, and names steps by A23.3 over all the groups together, so one element has
+one step name in every group. A key under which no operation is found is refused with
+`trace_unknown`.
+
+The groups fork when all of the following hold, and the call is refused with the code named when
+one does not:
+
+- at least two groups hold different sets of steps; when every group holds the same set, the call
+  is refused with `divergence_order_only` if their orders differ and with `no_branch_divergence` if
+  they do not;
+- every group holds at least one step in common (`no_common_structure`);
+- the `after` order of all groups taken together has no cycle (`divergence_order_only`);
+- slots and the outcome meet A15.6 over all groups taken together (`slot_kind_mixed`,
+  `slot_unresolved`, `no_outcome`, `outcome_mixed`), and a step found in several groups is done by
+  one slot (`slot_unresolved`);
+- the base version has no variants (`variants_already_present`): a type with variants changes
+  through call 2;
+- each group holds at least 3 operations (`fork_population_too_small`, naming the key and its
+  count).
+
+An operation's fork point is its first element on a step that not every group holds. For an
+operation of a group that holds only the shared steps, it is the first element on a shared step that
+another group orders after one of its own steps, or the end of the history when there is none. A
+selector is read only from what was recorded before the fork point, so no branch is selected by a
+fact its own steps produce. The label kind, when named, is never a selector.
+
+Candidates are tried in this order, and the first kind that gives any candidate is used:
+
+1. A choice field, one whose values the form graph lists (A17.1): every operation of a group gives
+   it one value before its fork point, every operation of the group gives the same value, and no two
+   groups give the same value. This serves two or more groups, one variant per group.
+2. A fact being present, for two groups only: every operation of one group has the fact before its
+   fork point, and no operation of the other has it at any time.
+3. A slot being bound, for two groups only: every operation of one group binds the slot before its
+   fork point, and no operation of the other binds it at any time.
+
+"At any time" in 2 and 3 covers the whole history, so the selected variant does not change part way
+through an operation of the other group. A kind that gives no candidate passes to the next. When
+none gives one, the call is refused with `no_selector_found`. When the kind used gives two or more,
+it is refused with `selector_ambiguous`, naming each, and the caller writes the type it means
+through call 2. No share below every-and-none is taken, and no tie is broken by order.
+
+Variants are named from their selector: `<field>:<value>`, `with_<field>` and `without_<field>`, or
+`with_<slot>` and `without_<slot>`, with `<slot>:` before a field about a slot. A name that A23.3
+refuses is refused with `invalid_name`. The proposed version is the base version with each group's
+new slots and steps added as A15.6 builds them (A23.4 and A23.5 read within each group), the slots
+that not every group binds made `required: false`, and the variants added. Its `approvers` are the
+call's, under A21.1.
+
+### A37.7 What stays out
+
+- A fork read onto a type that already has variants, two forks at once, a branch over more than one
+  value of a choice field, a selector made of several terms, and alternatives in `when` (A5.2).
+- A requirement asked under one variant only (A5.2), computed fields (A23.4), and rules that
+  activate or skip, which a fork does not become.
+- Publishing or typing without an approval (A15.7, A15.9).
+
+### A37.8 Refusals
+
+Each writes nothing.
+
+| Code | Call | When |
+| --- | --- | --- |
+| `type_not_published` | 2, 3 | No published version of `type` in the write namespace. |
+| `base_version_stale` | 2, 3, `approve` | The base version is not the newest published one, at `propose` or inside `approve`'s transaction. |
+| `invalid_version` | 2 | `change` gives a version other than `base_version + 1`. |
+| `no_change` | 2 | The compiled change differs from the base version in `version` alone. |
+| `population_empty` | 2, 3 | The population holds no readable operation. |
+| `label_in_predicate` | 2, 3 | A predicate of either version reads the label kind. |
+| `proposal_repeated` | 2, 3 | A37.3, as A23.1. |
+| `trace_unknown` | 3 | A key under which no operation is found. |
+| `variants_already_present` | 3 | The base version has variants. |
+| `fork_population_too_small` | 3 | A group holds fewer than 3 operations. |
+| `no_branch_divergence` | 3 | Every group holds the same steps in the same order. |
+| `divergence_order_only` | 3 | The same steps in different orders, or a cycle in the joined order. |
+| `no_common_structure` | 3 | The groups share no step. |
+| `no_selector_found` | 3 | No candidate of any kind. |
+| `selector_ambiguous` | 3 | Two or more candidates of the kind used, each named. |
+
+Calls 2 and 3 also give the refusals of A15.6, A21.1 and A23.7 that apply, and those `define` gives
+the proposed version; `define` refuses a slot term naming no slot with `unknown_slot`.
+
+### A37.9 Acceptance
+
+- Call 2 with a whole type stores the base version and digest, the diff by part and the measure,
+  and its part digests equal those `define` gives the same type.
+- Approving only the changed parts publishes the proposed version: unchanged parts count the base
+  version's approvals.
+- A variant added under one slot's steps moves that slot's part digest and no other.
+- A second proposal from the same base is refused `base_version_stale` inside `approve` once the
+  first publishes, and writes no row; a stale `base_version` at `propose` is refused the same way.
+- `no_change`, `type_not_published` and `invalid_version` write nothing.
+- The same call twice is `proposal_repeated` while the first is open, and is taken again after a
+  record is added to an operation of the population.
+- An `equals` selector gives `variant_undecided` before the field has a value, selects on each
+  option, and gives `variant_none` on a value no variant names.
+- A `present: false` and a `bound: false` variant are selected with `since: null` before the fact
+  or binding exists, and the other variant is selected once it does.
+- A slot term on a repeating slot is accepted; a fact term on one in `when` stays
+  `fact_term_outside_expansion`.
+- A step after the fork that names both branch steps in `after` waits on the selected branch's
+  step only.
+- With a choice field, a present fact and a bound slot all separating two groups, the choice field
+  is used; without the choice field, the fact; with neither, the slot.
+- Three groups with three values of one choice field give three variants; three groups without one
+  are `no_selector_found`.
+- A fact recorded at or after the fork point is not a candidate.
+- Two candidates of the kind used are `selector_ambiguous`, both named, and nothing is written.
+- A group of 2 operations, a split short of every-and-none, groups in different orders only,
+  groups with no shared step and a base with variants are each refused with their code.
+- The measure's four comparison counts add up to the population, those conforming to neither are
+  counted by trace key, and no operation id or value appears in it.
+- With `label`, section 12's counts are given for each version, and a version reading the label
+  kind is refused.
+- The same measure twice gives the same counts, and a refused call writes no row in any table.
+- An operation in a namespace the caller cannot read is not in the population.
