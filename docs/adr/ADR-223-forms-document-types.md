@@ -1067,7 +1067,7 @@ it on export.
 
 ## Amendment 12 (2026-12-10): computed lines
 
-**Status**: Accepted 2026-12-10. It does not change the status of the base ADR or of any accepted
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR or of any accepted
 amendment.
 
 ### A12.1 Context
@@ -1212,7 +1212,7 @@ On a revision declaring subject `applicant`, an asking line `Date of birth` and 
 
 ## Amendment 13 (2026-12-10): channel premises
 
-**Status**: Accepted 2026-12-10. It does not change the status of the base ADR or of any accepted
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR or of any accepted
 amendment.
 
 ### A13.1 Context

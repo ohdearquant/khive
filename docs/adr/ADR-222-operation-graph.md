@@ -5441,7 +5441,7 @@ declaration. After the mapping, an act is placed by A3.6 as written.
 
 ## Amendment 34 (2026-12-09): entry by text
 
-**Status**: Accepted 2026-12-10. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR.
 
 Serves section 15 of this record and is build order item 13: `enter` is still built last. It adds no
 node kind, no table and no member to an operation type's published bytes.
@@ -5696,7 +5696,7 @@ read.
 
 ## Amendment 37 (2026-12-10): a later version, its measure, and a fork read from traces
 
-**Status**: Accepted 2026-12-10. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR.
 
 This amendment serves two points of #7237 that Amendments 15 and 23 leave open. Point 4:
 
@@ -5970,7 +5970,7 @@ the proposed version; `define` refuses a slot term naming no slot with `unknown_
 
 ## Amendment 38 (2026-12-10): item 8, what replay compares and what conform counts
 
-**Status**: Accepted 2026-12-10. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR.
 
 Build order item 8 is `replay`, its scoreboard row and `conform` over a population, for #6893 rows
 10, 11 and 16. Sections 10 and 12 say what they return and where the row lands. They leave open what
@@ -6095,7 +6095,7 @@ inferred from the act (A3.5), so it is not also `required_step_missing`.
 
 ## Amendment 39 (2026-12-10): item 6, sources of three kinds and the disagreement list
 
-**Status**: Accepted 2026-12-10. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR.
 
 Build order item 6, as A15.12 leaves it, is sources of three kinds, the disagreement list and
 `check(mode="sources")`, for #6893 row 7 and #6894 rows 10 and 11. Section 8 says what a source
