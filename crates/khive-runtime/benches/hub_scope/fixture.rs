@@ -42,7 +42,7 @@ impl Hub {
             .map(|index| {
                 let runtime = KhiveRuntime::new(RuntimeConfig {
                     db_path: None,
-                    backend_id: BackendId::parse(&format!("hub-{index}")).unwrap(),
+                    backend_id: BackendId::parse(format!("hub-{index}")).unwrap(),
                     packs: Vec::new(),
                     actor_id: Some("hub-benchmark".into()),
                     ..RuntimeConfig::no_embeddings()
