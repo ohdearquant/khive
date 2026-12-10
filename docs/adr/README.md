@@ -418,6 +418,7 @@ Amendments whose own status reads accepted, independently of the record's header
 
 Amendments whose own status reads Proposed. Each needs the sign-off described under [ADR lifecycle](#adr-lifecycle) before it binds. Where this list and an amendment's own status line disagree, the status line is authoritative.
 
+- [ADR-223 Amendment 11](ADR-223-forms-document-types.md#amendment-11-2026-12-10-which-revision-of-a-form-is-current) (2026-12-10): Proposed, refs #7649; each stored form revision carries `load_order`, the current revision is the one with the greatest `load_order` then the revision-string tie rule, a migration keeps every form's current revision, and export and replay carry the order in `khive.forms/4`, a document without it replaying in ascending revision-string order.
 - [ADR-223 A2.9](ADR-223-forms-document-types.md#a29-rule-only-answer-placement) (2026-12-04): Proposed; the narrow rule-only answer-placement exception and its acceptance cases return with the real form that needs them. Accepted A2.4 subject scope does not authorize this exception.
 
 Amendments to accepted records:
