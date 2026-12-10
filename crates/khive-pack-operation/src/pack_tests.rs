@@ -321,8 +321,11 @@ async fn an_act_placed_before_a_record_landed_is_refused_and_written_once_placed
     let pack = OperationPack::new(store.runtime.clone());
     let token = store
         .runtime
-        .authorize(Namespace::parse("local").expect("namespace"))
-        .expect("token for the operation's namespace");
+        .authorize_with_visibility(
+            Namespace::parse("local").expect("namespace"),
+            vec![Namespace::parse(TYPES).expect("types namespace")],
+        )
+        .expect("token for the operation's namespace and its types");
     let loaded = pack
         .load(&operation, &token)
         .await

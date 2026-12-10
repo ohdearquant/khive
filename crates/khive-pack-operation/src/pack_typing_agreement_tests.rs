@@ -216,8 +216,11 @@ impl Store {
         let pack = OperationPack::new(self.runtime.clone());
         let token = self
             .runtime
-            .authorize(Namespace::parse(OFFICE).expect("namespace"))
-            .expect("token for the office");
+            .authorize_with_visibility(
+                Namespace::parse(OFFICE).expect("namespace"),
+                vec![Namespace::parse(TYPES).expect("types namespace")],
+            )
+            .expect("token for the office and its types");
         let target = pack
             .load_target(&operation, &token)
             .await

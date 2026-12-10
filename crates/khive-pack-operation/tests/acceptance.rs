@@ -1750,9 +1750,8 @@ async fn a_token_for_the_type_namespace_alone_reads_no_operation() {
     assert_eq!(frontier["records_applied"], 4, "{frontier}");
 }
 
-/// The office again, calling with a second namespace it owns named. An undeclared verb called so
-/// reads that namespace alone: owning the type's namespace too does not make it read (#7238).
-/// operation.open is declared (ADR-007) and reads the office's default read set beside it.
+/// The office again, calling with a second namespace it owns named. Declared reads include the
+/// caller's default read set beside the named namespace (ADR-007).
 fn office_in(namespace: &'static str) -> Caller {
     let mut caller = who(PREPARER, Some(namespace), &[TYPES]);
     caller.identity.owned_namespaces = vec![namespace.to_owned(), TYPES.to_owned()];
@@ -1760,35 +1759,62 @@ fn office_in(namespace: &'static str) -> Caller {
 }
 
 #[tokio::test]
-async fn a_type_namespace_the_call_does_not_read_is_refused_with_the_way_across() {
+async fn named_resolve_reads_visible_types_and_refuses_an_unreadable_type_namespace() {
     let store = Store::new();
     store.defined().await;
+    store
+        .call(
+            author(),
+            "forms.load",
+            json!({"document": {
+                "form_id": "scope-form", "revision": "1", "title": "Scope fixture",
+                "source": {"url": "https://example.invalid/scope.pdf", "sha256": "1".repeat(64)},
+                "items": []
+            }}),
+        )
+        .await;
+    let hidden_document: Value =
+        serde_json::from_str(include_str!("fixtures/joint-filing.json")).expect("fixture");
+    store
+        .call(
+            who("hidden-author", Some("unreadable-types"), &[]),
+            "operation.define",
+            json!({"document": hidden_document}),
+        )
+        .await;
+
+    // The named office retains TYPES in its default read set. Both explicit and implicit
+    // type-namespace selection find the published type and resolve the visible form.
+    for params in [
+        json!({"type": "joint-filing", "type_namespace": TYPES, "form": "scope-form"}),
+        json!({"type": "joint-filing", "form": "scope-form"}),
+    ] {
+        let resolved = store
+            .call(office_in("office-2"), "operation.resolve", params)
+            .await;
+        assert_eq!(resolved["type"]["namespace"], TYPES, "{resolved}");
+        assert_eq!(resolved["type"]["id"], "joint-filing", "{resolved}");
+        assert_eq!(resolved["form"]["form_id"], "scope-form", "{resolved}");
+    }
+
+    // Naming a namespace outside that same caller's read set does not widen it or disclose
+    // the requested type or form. The refusal includes the current cross-namespace guidance.
     let refused = store
         .refused(
             office_in("office-2"),
             "operation.resolve",
-            json!({"type": "joint-filing", "type_namespace": TYPES, "form": "any-form"}),
+            json!({"type": "joint-filing", "type_namespace": "unreadable-types", "form": "scope-form"}),
         )
         .await;
     assert!(refused.contains("type_namespace_not_visible"), "{refused}");
     assert!(
-        refused
-            .contains("operation.resolve called with a namespace named reads that namespace alone"),
+        refused.contains("operation.open and operation.resolve read types from the caller's read set, including a named namespace."),
         "{refused}"
     );
+    assert!(refused.contains("no type is looked up there"), "{refused}");
+    assert!(!refused.contains("joint-filing"), "{refused}");
+    assert!(!refused.contains("scope-form"), "{refused}");
     assert!(!refused.contains("not found"), "{refused}");
-
-    // Without type_namespace resolve searched office-2 alone and names no other namespace.
-    let refused = store
-        .refused(
-            office_in("office-2"),
-            "operation.resolve",
-            json!({"type": "joint-filing", "form": "any-form"}),
-        )
-        .await;
-    assert!(refused.contains("type_not_found"), "{refused}");
-    assert!(refused.contains("is published in office-2;"), "{refused}");
-    assert!(!refused.contains(TYPES), "{refused}");
 
     // The declared open reads the type's namespace beside office-2, with type_namespace named
     // and without, and opens its operation in office-2.

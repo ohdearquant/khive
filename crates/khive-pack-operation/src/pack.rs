@@ -326,15 +326,24 @@ impl Pack for OperationPack {
     /// way, reads a type of the default read set and lists the approvals of the namespace named,
     /// or for a proposal those of the namespace it is kept in (A25.5). conform writes nothing and
     /// reads an operation of the namespace named against a type or proposal of the default read set
-    /// (A26.1).
+    /// (A26.1). bind, check, frontier, list, resolve, trace and traces also read the caller's
+    /// default set for pinned definitions, while an explicitly named namespace still selects
+    /// the operation or list entries read there.
     const DEFAULT_READ_VERBS: &'static [&'static str] = &[
         "operation.approve",
+        "operation.bind",
+        "operation.check",
         "operation.conform",
         "operation.contract",
+        "operation.frontier",
         "operation.import_records",
+        "operation.list",
         "operation.open",
         "operation.propose",
         "operation.record",
+        "operation.resolve",
+        "operation.trace",
+        "operation.traces",
     ];
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
@@ -620,58 +629,11 @@ fn boxed(value: Value) -> Box<dyn Any + Send> {
     Box::new(value)
 }
 
-fn visible_namespaces_json(token: &NamespaceToken) -> String {
-    json!(token.visible_namespace_strs()).to_string()
-}
-
-/// What a call that names a namespace reads, and the way across two namespaces (ADR-222 section
-/// 10, ADR-007 declared verbs). Both refusals of an operation type lookup end with it.
-const ACROSS_NAMESPACES: &str = "operation.open reads the namespaces the caller reads with no namespace named, and with a namespace named that one too, writing only there; operation.resolve called with a namespace named reads that namespace alone. So publish the type with its namespace named, and open its operations as an actor whose visible namespaces include the type's namespace.";
-
-/// Refuses a `type_namespace` the call does not read before anything is read, so the reply says
-/// nothing about what that namespace holds.
-fn check_type_namespace_readable(
-    params: &Params,
-    token: &NamespaceToken,
-    type_namespace: Option<&str>,
-) -> Result<(), RuntimeError> {
-    let Some(type_namespace) = type_namespace else {
-        return Ok(());
-    };
-    let visible = token.visible_namespace_strs();
-    if visible.contains(&type_namespace) {
-        return Ok(());
-    }
-    Err(params.refused(Refusal::new(
-        "type_namespace_not_visible",
-        format!(
-            "{type_namespace} is not a namespace this call reads ({}), so no type is looked up there. {ACROSS_NAMESPACES}",
-            visible.join(", ")
-        ),
-    )))
-}
-
-/// An operation type found in none of the namespaces searched. It names only those namespaces,
-/// all of which the call reads.
-fn type_not_found(
-    params: &Params,
-    token: &NamespaceToken,
-    type_id: &str,
-    version: Option<i64>,
-    type_namespace: Option<&str>,
-) -> RuntimeError {
-    let searched = match type_namespace {
-        Some(type_namespace) => type_namespace.to_owned(),
-        None => token.visible_namespace_strs().join(", "),
-    };
-    let version = version.map(|v| format!(" version {v}")).unwrap_or_default();
-    params.refused(Refusal::new(
-        "type_not_found",
-        format!(
-            "no operation type {type_id}{version} is published in {searched}; a type in a namespace this call does not read is not found either. {ACROSS_NAMESPACES}"
-        ),
-    ))
-}
+#[path = "pack_read_scope.rs"]
+mod read_scope;
+use read_scope::{
+    check_type_namespace_readable, operation_namespaces, type_not_found, visible_namespaces_json,
+};
 
 fn validate_identity_kind(
     params: &Params,
@@ -1494,7 +1456,9 @@ impl OperationPack {
                 "a typing item is recorded alone, in a call of its own",
             )));
         }
-        let target = self.load_target(&operation_id, token).await?;
+        let target = self
+            .load_target_with_scope(&operation_id, token, false)
+            .await?;
         // The forms pack and the lists are read in the caller's namespace, so the operation must
         // be written there before anything is read for it.
         check_write_namespace(&params, &target, token)?;
@@ -2004,6 +1968,15 @@ impl OperationPack {
         operation_id: &str,
         token: &NamespaceToken,
     ) -> Result<Target, RuntimeError> {
+        self.load_target_with_scope(operation_id, token, true).await
+    }
+
+    async fn load_target_with_scope(
+        &self,
+        operation_id: &str,
+        token: &NamespaceToken,
+        restrict_named: bool,
+    ) -> Result<Target, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
         let not_found = || RuntimeError::NotFound(format!("operation {operation_id}"));
         let Some(row) = reader
@@ -2016,7 +1989,12 @@ impl OperationPack {
             return Err(not_found());
         };
         let namespace = col_text(&row, "namespace")?;
-        if !token.visible_namespace_strs().contains(&namespace.as_str()) {
+        let visible = if restrict_named {
+            operation_namespaces(token)
+        } else {
+            token.visible_namespace_strs()
+        };
+        if !visible.contains(&namespace.as_str()) {
             return Err(not_found());
         }
         let (type_namespace, type_id, type_version, type_digest, typed_by) = match (
@@ -2071,6 +2049,20 @@ impl OperationPack {
                 (type_namespace, type_id, version, digest, Some(typed_by))
             }
         };
+        if !token
+            .visible_namespace_strs()
+            .contains(&type_namespace.as_str())
+        {
+            return Err(RuntimeError::InvalidInput(
+                Refusal::new(
+                    "definition_missing",
+                    format!(
+                        "operation {operation_id}: pinned definition is not available in the namespaces this call reads"
+                    ),
+                )
+                .to_string(),
+            ));
+        }
         let get = |id: &str, version: i64| {
             stmt(
                 include_str!("../sql/definition-get.sql"),

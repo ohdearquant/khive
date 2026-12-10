@@ -240,7 +240,7 @@ impl NamespaceToken {
 
     /// The exact submitted namespace argument, if the caller supplied one.
     /// Pack handlers normally receive params after dispatch strips this key.
-    pub(crate) fn gate_explicit_namespace(&self) -> Option<&str> {
+    pub fn gate_explicit_namespace(&self) -> Option<&str> {
         self.gate_explicit_namespace.as_deref()
     }
 

@@ -364,14 +364,16 @@ named, and opens and records operations by a caller whose read set includes the 
 with no namespace named or with the operation's own namespace named. A `record` that names one
 namespace for an operation found in another namespace of the read set is refused as
 `operation_not_in_write_namespace`, and nothing is written. `frontier`, `check`, `bind`, `trace`,
-`traces`, `list` and `resolve` are declared (ADR-007): the type an operation pins, its step types
-and what these verbs read through the forms reads they dispatch are read in the call's read set, the default read set for a caller with no host-named
-set and the host-named set for a scoped one, and the gate request carries that set and says the
-verb is declared. The namespace a call names still bounds which operations these seven find or
-list: an operation held in another namespace of the read set is refused as not found, and nothing
-is written. So a caller that names the type namespace reads no operation through them, which is
-how #6892 section 4.9 row 13 is tested. The replaying token
-above, which writes the type namespace and reads operation namespaces, is the same shape, so
+`traces`, `list` and `resolve` are declared (ADR-007): the type an operation pins and its step
+types are read in the call's read set, the default read set for a caller with no host-named set
+and the host-named set for a scoped one, and the gate request carries that set and says the verb
+is declared. `resolve` dispatches `forms.subjects` and `forms.terms` without a namespace, so they
+inherit that read set. The other Forms calls these seven dispatch name a namespace and query only
+that namespace, which must be in the call's read set. The namespace a call names still bounds which
+operations these seven find or list: an operation held in another namespace of the read set is
+refused as not found, and nothing is written. So a caller that names the type namespace reads no
+operation through them, which is how #6892 section 4.9 row 13 is tested. The replaying token above,
+which writes the type namespace and reads operation namespaces, is the same shape, so
 `operation.replay` is declared under ADR-007 in its own pull request.
 
 ### 11. Contract projection and approval by part

@@ -571,7 +571,13 @@ impl OperationPack {
         // on a typed operation, after the operations are read (A20.6).
         let mut operations: Vec<(i64, String)> = Vec::new();
         let mut reader = self.runtime.sql().reader().await?;
-        for namespace in token.visible_namespace_strs() {
+        let restrict_named = params.verb != "operation.propose";
+        let namespaces = if restrict_named {
+            super::operation_namespaces(token)
+        } else {
+            token.visible_namespace_strs()
+        };
+        for namespace in namespaces {
             let rows = reader
                 .query_all(stmt(
                     include_str!("../sql/operations-to-trace.sql"),
@@ -607,7 +613,9 @@ impl OperationPack {
         for chunk in operations.chunks(TRACE_RECORD_BATCH_SIZE) {
             let mut record_rows = self.trace_record_rows(chunk).await?;
             for (_, operation) in chunk {
-                let target = self.load_target(operation, token).await?;
+                let target = self
+                    .load_target_with_scope(operation, token, restrict_named)
+                    .await?;
                 let rows = record_rows.remove(operation).unwrap_or_default();
                 let records = Self::decode_trace_records(operation, &rows)?;
                 if !trace::matches(filter, &records, typed_steps(&target).as_ref(), voided) {
