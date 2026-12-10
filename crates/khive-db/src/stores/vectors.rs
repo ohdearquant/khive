@@ -1,5 +1,6 @@
 //! sqlite-vec backed `VectorStore`: one vec0 table per embedding model, scoped to namespace.
 
+mod entity_filter;
 #[path = "vectors/provenance.rs"]
 mod provenance;
 mod sync_snapshot;
@@ -210,6 +211,8 @@ fn validate_model_key(model_key: &str) -> Result<(), SqliteError> {
 /// is a default for trait methods that lack a per-call namespace parameter
 /// (count, delete, info). Access control is enforced at the runtime layer.
 pub struct SqliteVecStore {
+    // Only the owning backend may bind authoritative entities in this pool.
+    entity_source_bound: bool,
     pool: Arc<ConnectionPool>,
     model_key: String,
     embedding_model: String,
@@ -220,6 +223,13 @@ pub struct SqliteVecStore {
 }
 
 impl SqliteVecStore {
+    /// Trusted backend construction names its own same-pool entity source.
+    /// Schema initialization remains with the backend's existing lifecycle.
+    pub(crate) fn bind_entity_source(mut self) -> Self {
+        self.entity_source_bound = true;
+        self
+    }
+
     /// Create a new store scoped to the given namespace.
     ///
     /// Returns an error if `model_key` contains characters unsafe for table name interpolation.
@@ -239,6 +249,7 @@ impl SqliteVecStore {
         // write re-resolves it and applies strict/compatibility policy then.
         let writer_task = pool.writer_task_handle().ok().flatten();
         Ok(Self {
+            entity_source_bound: false,
             pool,
             model_key,
             embedding_model,
@@ -569,6 +580,9 @@ mod batch_exists_tests;
 
 #[cfg(all(test, feature = "vectors"))]
 mod search_batch_tests;
+
+#[cfg(all(test, feature = "vectors"))]
+mod entity_filter_tests;
 
 /// Tests for `first_error` surfacing in `insert_batch`.
 ///

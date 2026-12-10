@@ -61,6 +61,26 @@ compiles without overriding anything: `get_edges` loops `get_edge` per ID and
 `IN (...)` queries or filter pushdown override the corresponding method and
 the trait's `capabilities()` accessor to advertise it.
 
+`VectorStore` distinguishes generic metadata filtering (`supports_filter`) from
+authoritative live-entity filtering (`supports_entity_filter`). Both default to
+false; neither implies the other. Entity filters carry exact canonical
+`entity_kinds` and exact non-null `entity_types`, with no name normalization or
+property fallback. The entity route additionally needs the backend's trusted
+same-pool entity-source binding. These contracts do not advertise support for an
+unimplemented backend.
+
+The inherited `search_with_filter` refuses when either the request filter or the
+explicit filter is nonempty. Its default batch calls that guard sequentially,
+retaining input order and per-query failures; it does not promise a transaction.
+An override must combine both sources conjunctively and validate their original
+predicates. Required `search` implementations must honor supported request
+predicates or return typed `Unsupported`, never silently ignore them.
+
+The new fields have serde defaults for older valid JSON. Adding public fields
+still requires exhaustive Rust literals to be updated. See
+[ADR-044 Amendment 7](../../docs/adr/ADR-044-vector-store-extensions.md#amendment-7-entity-filter-pushdown-for-exact-vector-search-3687)
+for backend, runtime and operator acceptance beyond these storage contracts.
+
 `EntityStore::upsert_entity_with_attachments` also has a conservative
 `Unsupported` default, so adding the atomic publication seam does not force an
 immediate implementation in third-party entity stores. `AttachmentStore`
