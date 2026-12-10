@@ -879,7 +879,10 @@ can read the mapping as the caller. It does not expose which hidden form declare
 `forms.load` retains the role's classes with the form revision that gives them; an export and replay
 preserve those declarations and their form-revision association. An export holding any role with
 `issuer_classes` uses `khive.forms/4`, as Amendment 8 selects `khive.forms/3` for the field types
-it adds; an export holding none keeps the format it selects today. `forms.replay` reads
+it adds; an export holding none keeps the format it selects today. `khive.forms/4` carries
+everything `khive.forms/3` and `khive.forms/2` carry, and an export uses the highest format that any
+feature it holds requires, as it does today between versions 2 and 3: an export holding both a
+boolean or list field and a role with `issuer_classes` is `khive.forms/4`. `forms.replay` reads
 `khive.forms/4` and refuses `issuer_classes` in versions 1 to 3, so no reader of an older format
 loads a document carrying the declarations and drops them. A later current revision that no
 longer declares a class no longer contributes it, without rewriting the earlier revision. A role

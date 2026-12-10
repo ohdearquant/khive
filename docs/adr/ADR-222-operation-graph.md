@@ -5451,8 +5451,10 @@ For the cases in A35.2 there is no remaining `issuer_unresolved` wait: a documen
 line gives `document_missing`. The canonical reply retains `issuer_unresolved: []` and
 `lines_waiting.issuer_unresolved: 0` for those cases; Agent presentation may compact the empty
 `issuer_unresolved` array under A32.5. A denied, failed or malformed Forms read is an error rather
-than an unresolved entry. `issuer_unmapped` is added only to the untyped frontier; typed A11.3 is
-unchanged.
+than an unresolved entry. `issuer_unmapped` is added only to the untyped frontier. Untyped
+`operation.check` assesses no document line: under A32 its findings are `field_not_loaded` alone,
+with `type_checks: "not_assessed"`, so it has no issuer to report and its reply is unchanged. Typed
+A11.3 is unchanged.
 
 ### A35.4 Groups, traversal and time
 
