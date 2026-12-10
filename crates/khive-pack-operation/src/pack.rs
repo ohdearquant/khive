@@ -114,7 +114,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 18] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, a fact's value at most 8192 bytes as JSON, and an observation's about at most 64 record keys of at most 512 bytes each (about_too_large); a call over any limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. The caller recording an observation may assert its producing identity in by as {kind, key}; it is compared with the slot binding and is not derived from the recording actor. It is independent of identity, the identity the observation is about, and producer, free text. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. An act there gives act_type and one of by, a slot bound on the operation (act_slot_unbound), and role, a loaded role, and may name the document it was done on by document, the key of a document record of the operation (unknown_record), or by document_type, a loaded type; it is placed on no step, and step there is invalid input, as are variants and checks. A binding on a typed operation takes no role or qualifier, and an observation there no about. On a typed operation an act gives step, or act_type with one of by and role: it is placed on every step of the type, and of its resolved variant or of no variant while that is undecided, whose step type's act is act_type and whose by is that slot or a slot carrying that role, leaving out any step an active activate rule conditions; when every such step has one it is refused as act_ambiguous, when none fits as act_unplaced, and each placed step must take the act as an act naming it would be taken. The act's entry in recorded names the steps it was placed on; a replay names those of the first write and places nothing again. Placement reads the records the operation holds before the write; when a record is written to the operation between that read and the write, the call is refused as act_placement_stale and writes nothing, and the same call made again places on what the operation then holds. On a type that declares variants, a call carrying an act given by act type carries no other new record but goals, since a record of the same call could select the variant the act is placed by (act_placement_mixed): record those first. An act naming its step can share a call with facts; only an act given by act type is refused as act_placement_mixed. Items that carry change carry the same one in one call, and it is kept on each record.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, a fact's value at most 8192 bytes as JSON, and an observation's about at most 64 record keys of at most 512 bytes each (about_too_large); a call over any limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. The caller recording an observation may assert its producing identity in by as {kind, key}; it is compared with the slot binding and is not derived from the recording actor. It is independent of identity, the identity the observation is about, and producer, free text. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. An act there gives act_type and one of by, a slot bound on the operation (act_slot_unbound), and role, a loaded role, and may name the document it was done on by document, the key of a document record of the operation (unknown_record), or by document_type, a loaded type; it is placed on no step, and step there is invalid input, as are variants and checks. A binding on a typed operation takes no role or qualifier, and an observation there no about. On a typed operation an act gives step, or act_type with one of by and role: it is placed on every step of the type, and of its resolved variant or of no variant while that is undecided, whose step type's act is act_type and whose by is that slot or a slot carrying that role, leaving out any step an active activate rule conditions; when every such step has one it is refused as act_ambiguous, when none fits as act_unplaced, and each placed step must take the act as an act naming it would be taken. The act's entry in recorded names the steps it was placed on; a replay names those of the first write and places nothing again. Placement reads the records the operation holds before the write; when a record is written to the operation between that read and the write, the call is refused as act_placement_stale and writes nothing, and the same call made again places on what the operation then holds. On a type that declares variants, a call carrying an act given by act type carries no other new record but goals, since a record of the same call could select the variant the act is placed by (act_placement_mixed): record those first. An act naming its step can share a call with facts; only an act given by act type is refused as act_placement_mixed. Items that carry change carry the same one in one call, and it is kept on each record. A typing item, alone in its call, binds an operation opened with no type to a published version approved in the namespace written: from it on the operation takes a typed operation's items and is read against that version, the records before it placed on the version at each read and never rewritten, an earlier act that fits no step left as history that conform lists. A version not approved there is refused as type_not_approved, a typing item beside any other item as typing_not_alone, and a second typing record, or one on an operation opened with a type, as operation_typed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -123,7 +123,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 18] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?} or {act_type, by | role, identity?, document?, document_type?}, the second placed on the fitting steps of a typed operation and naming its document only on an operation opened with no type, where identity is required when a step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, by?: {kind, key}, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (at most 64 record keys, each at most 512 bytes) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?, form?, revision?}, the document of that type the operation holds, with the identity that issued it, the day it was issued, and the form of its type it was made on with that form's revision, a revision given only with its form and both refused when the type holds no such form (form_not_in_type); goal {goal}, a term of the goal list. Any item may carry change, a key naming the change it belongs to, the same in every item of the call that gives one.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?} or {act_type, by | role, identity?, document?, document_type?}, the second placed on the fitting steps of a typed operation and naming its document only on an operation opened with no type, where identity is required when a step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, by?: {kind, key}, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (at most 64 record keys, each at most 512 bytes) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?, form?, revision?}, the document of that type the operation holds, with the identity that issued it, the day it was issued, and the form of its type it was made on with that form's revision, a revision given only with its form and both refused when the type holds no such form (form_not_in_type); goal {goal}, a term of the goal list; typing {type, version, type_namespace?}, the published version an operation opened with no type is read against from then on, alone in its call. Any item may carry change, a key naming the change it belongs to, the same in every item of the call that gives one.",
             ),
         ],
     },
@@ -746,6 +746,15 @@ struct Loaded {
     type_digest: String,
     definition: OperationType,
     step_types: HashMap<String, StepType>,
+    /// The typing record an operation opened with no type took its type from (A15.9); none for
+    /// an operation opened with a type.
+    typed_by: Option<TypedBy>,
+}
+
+/// The record that typed an operation opened with no type: its sequence and its caller key.
+struct TypedBy {
+    sequence: i64,
+    key: String,
 }
 
 /// An operation as a write reads it: one of a published type, or one opened with no type
@@ -853,6 +862,10 @@ mod approving;
 
 #[path = "pack_conform.rs"]
 mod conforming;
+
+#[path = "pack_typing.rs"]
+mod typing;
+use typing::{typed_view, EarlierBindings};
 
 impl OperationPack {
     async fn define(
@@ -1431,10 +1444,25 @@ impl OperationPack {
                 )));
             }
         }
+        // A typing item is recorded in a call of its own (A15.9): an item beside it would be read
+        // against the operation with no type or with the type, by which side of it it fell.
+        let typing = prepared
+            .iter()
+            .any(|item| matches!(item.payload, Payload::Typing { .. }));
+        if typing && prepared.len() > 1 {
+            return Err(params.refused(Refusal::new(
+                "typing_not_alone",
+                "a typing item is recorded alone, in a call of its own",
+            )));
+        }
         let target = self.load_target(&operation_id, token).await?;
         // The forms pack and the lists are read in the caller's namespace, so the operation must
         // be written there before anything is read for it.
         check_write_namespace(&params, &target, token)?;
+        if typing {
+            let item = prepared.remove(0);
+            prepared.push(self.resolve_typing(&params, &target, item, token).await?);
+        }
         for item in &prepared {
             match &target {
                 Target::Typed(loaded) => check_item(&params, loaded, item)?,
@@ -1902,16 +1930,57 @@ impl OperationPack {
         if !token.visible_namespace_strs().contains(&namespace.as_str()) {
             return Err(not_found());
         }
-        let (Some(type_namespace), Some(type_id), Some(type_version), Some(type_digest)) = (
+        let (type_namespace, type_id, type_version, type_digest, typed_by) = match (
             col_opt_text(&row, "definition_namespace")?,
             col_opt_text(&row, "definition_id")?,
             col_opt_i64(&row, "definition_version")?,
             col_opt_text(&row, "definition_digest")?,
-        ) else {
-            return Ok(Target::Untyped {
-                operation_id: col_text(&row, "operation_id")?,
-                namespace,
-            });
+        ) {
+            (Some(type_namespace), Some(type_id), Some(type_version), Some(type_digest)) => {
+                (type_namespace, type_id, type_version, type_digest, None)
+            }
+            // An operation opened with no type takes the version its typing record names, from
+            // that record on (A15.9). The operation row is never changed.
+            _ => {
+                let typing = reader
+                    .query_all(stmt(
+                        include_str!("../sql/typing-for-operation.sql"),
+                        vec![text(operation_id)],
+                    ))
+                    .await?;
+                let Some(held) = typing.first() else {
+                    return Ok(Target::Untyped {
+                        operation_id: col_text(&row, "operation_id")?,
+                        namespace,
+                    });
+                };
+                if typing.len() > 1 {
+                    return Err(RuntimeError::Internal(format!(
+                        "operation {operation_id} holds more than one typing record"
+                    )));
+                }
+                let payload: Payload = serde_json::from_slice(&col_bytes(held, "payload_bytes")?)
+                    .map_err(|e| {
+                    RuntimeError::Internal(format!("operation {operation_id}: typing record: {e}"))
+                })?;
+                let Payload::Typing {
+                    namespace: type_namespace,
+                    type_id,
+                    version,
+                    digest,
+                } = payload
+                else {
+                    return Err(RuntimeError::Internal(format!(
+                        "operation {operation_id}: a typing record holds a {} payload",
+                        payload.kind()
+                    )));
+                };
+                let typed_by = TypedBy {
+                    sequence: col_i64(held, "sequence")?,
+                    key: col_text(held, "caller_key")?,
+                };
+                (type_namespace, type_id, version, digest, Some(typed_by))
+            }
         };
         let get = |id: &str, version: i64| {
             stmt(
@@ -1952,6 +2021,7 @@ impl OperationPack {
             type_digest,
             definition,
             step_types,
+            typed_by,
         })))
     }
 
@@ -2018,6 +2088,9 @@ impl OperationPack {
         let unit_id = target.operation_id().to_owned();
         let recorded_by = token.actor().id.clone();
         let now = now_us();
+        // On an operation typed by a typing record, a binding written before it is read on the
+        // version's slot that carries its role (A15.9).
+        let retyped = EarlierBindings::of(&target);
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 let rows = writer
@@ -2027,10 +2100,32 @@ impl OperationPack {
                     ))
                     .await?;
                 let mut bound: HashMap<String, Vec<String>> = HashMap::new();
+                let mut earlier = Vec::new();
+                let mut later = Vec::new();
                 for row in rows {
                     let payload: Payload =
                         serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
                             .map_err(|e| corrupt(format!("record payload: {e}")))?;
+                    let sequence = col_i64(&row, "sequence")?;
+                    match &retyped {
+                        Some(retyped) if retyped.before(sequence) => earlier.push(Applied {
+                            sequence,
+                            observed_us: 0,
+                            key: String::new(),
+                            recorded_by: None,
+                            payload,
+                        }),
+                        _ => later.push(payload),
+                    }
+                }
+                let earlier = retyped
+                    .as_ref()
+                    .map(|retyped| retyped.slots(earlier))
+                    .unwrap_or_default();
+                for (slot, reference) in earlier {
+                    bound.entry(slot).or_default().push(reference);
+                }
+                for payload in later {
                     if let Payload::Binding { slot, identity, .. } = payload {
                         bound.entry(slot).or_default().push(identity.reference());
                     }
@@ -2288,6 +2383,25 @@ impl OperationPack {
                                 }
                             }
                         }
+                        // An operation holds one typing record (A15.9); one written since this
+                        // call read the operation refuses this one.
+                        Payload::Typing { .. } => {
+                            let held = writer
+                                .query_all(stmt(
+                                    include_str!("../sql/typing-for-operation.sql"),
+                                    vec![text(&unit_id)],
+                                ))
+                                .await?;
+                            if !held.is_empty() {
+                                return Err(refuse(
+                                    &unit_verb,
+                                    Refusal::new(
+                                        "operation_typed",
+                                        format!("operation {unit_id} is already typed by another typing record, so {} was not written", item.key),
+                                    ),
+                                ));
+                            }
+                        }
                         Payload::Fact { .. }
                         | Payload::Variant { .. }
                         | Payload::Observation { .. }
@@ -2526,7 +2640,12 @@ impl OperationPack {
                 (*time, record.sequence)
             }
         });
-        Ok(records.into_iter().map(|(_, record)| record).collect())
+        let records = records.into_iter().map(|(_, record)| record).collect();
+        // An operation typed by a typing record reads its earlier records on the bound version
+        // (A15.9).
+        typed_view(loaded, records).map_err(|message| {
+            RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+        })
     }
 
     /// One `forms.check` per form of the document types the frontier reads (ADR-222 A12.1): the

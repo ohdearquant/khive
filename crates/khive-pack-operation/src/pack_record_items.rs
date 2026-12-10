@@ -67,7 +67,14 @@ const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "revision",
 ];
 const ITEM_FIELDS_GOAL: &[&str] = &["kind", "key", "observed_at", "goal"];
-const LATER_KINDS: &[&str] = &["typing"];
+const ITEM_FIELDS_TYPING: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "type",
+    "version",
+    "type_namespace",
+];
 
 /// Encode an item: its payload bytes and the digest a retry of the same item matches. A
 /// `change` key is written into the payload's bytes beside its fields, and left out when
@@ -140,15 +147,10 @@ pub(super) fn parse_item(
         "observation" => ITEM_FIELDS_OBSERVATION,
         "document" => ITEM_FIELDS_DOCUMENT,
         "goal" => ITEM_FIELDS_GOAL,
-        later if LATER_KINDS.contains(&later) => {
-            return Err(params.refused(Refusal::new(
-                "kind_not_available",
-                format!("items[{index}]: {later} records are not taken yet"),
-            )))
-        }
+        "typing" => ITEM_FIELDS_TYPING,
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact, act, observation, document, variant or goal, got {other:?}"
+                "items[{index}].kind must be binding, fact, act, observation, document, variant, goal or typing, got {other:?}"
             )))
         }
     };
@@ -204,6 +206,26 @@ pub(super) fn parse_item(
         },
         "goal" => Payload::Goal {
             goal: name("goal")?,
+        },
+        // The namespace and digest are resolved in `record`, against the published version and
+        // its approvals, before the item is prepared again (A15.9).
+        "typing" => Payload::Typing {
+            namespace: optional_name("type_namespace")?.unwrap_or_default(),
+            type_id: name("type")?,
+            version: match object.get("version") {
+                Some(Value::Number(number)) => number
+                    .as_i64()
+                    .filter(|version| *version >= 1)
+                    .ok_or_else(|| {
+                        params.invalid(format!("items[{index}].version must be 1 or more"))
+                    })?,
+                _ => {
+                    return Err(params.invalid(format!(
+                        "items[{index}]: a typing needs version, an integer of 1 or more"
+                    )))
+                }
+            },
+            digest: String::new(),
         },
         "fact" => {
             let field = name("field")?;
@@ -581,6 +603,22 @@ pub(super) fn check_item(
         // A goal is read against the goal list of the operation's namespace in `record`,
         // before the unit opens, as `open` reads its goals.
         Payload::Goal { .. } => {}
+        // An operation of a type is not typed again; the typing record that typed it replays
+        // (A15.9).
+        Payload::Typing { .. } => {
+            if loaded.typed_by.as_ref().map(|typed| typed.key.as_str()) != Some(item.key.as_str()) {
+                return Err(params.refused(Refusal::new(
+                    "operation_typed",
+                    format!(
+                        "{}: operation {} is already of type {} v{}",
+                        item.key,
+                        loaded.operation_id,
+                        loaded.definition.id,
+                        loaded.definition.version
+                    ),
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -612,6 +650,7 @@ pub(super) fn check_untyped_item(params: &Params, item: &Prepared) -> Result<(),
         | Payload::Fact { .. }
         | Payload::Observation { .. }
         | Payload::Document { .. }
-        | Payload::Goal { .. } => Ok(()),
+        | Payload::Goal { .. }
+        | Payload::Typing { .. } => Ok(()),
     }
 }

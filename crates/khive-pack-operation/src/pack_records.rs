@@ -252,6 +252,7 @@ fn known_payload_keys(
             "revision",
         ],
         Payload::Goal { .. } => &["goal"],
+        Payload::Typing { .. } => &["namespace", "type", "version", "digest"],
     };
     let object = object_of(params, what, payload)?;
     match object
@@ -352,7 +353,9 @@ fn parse_record(
         | Payload::Act { identity, .. }
         | Payload::Observation { identity, .. } => (identity.as_ref(), "identity"),
         Payload::Document { issued_by, .. } => (issued_by.as_ref(), "issued_by"),
-        Payload::Variant { .. } | Payload::Goal { .. } => (None, "identity"),
+        Payload::Variant { .. } | Payload::Goal { .. } | Payload::Typing { .. } => {
+            (None, "identity")
+        }
     };
     if let Some(identity) = identity {
         validate_identity_kind(params, &format!("{what}.payload.{member}"), identity)?;

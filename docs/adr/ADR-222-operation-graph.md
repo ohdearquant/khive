@@ -5039,6 +5039,95 @@ Tests:
   Gate refusing declared requests refuses the call; a type that two namespaces of the read set
   publish is `ambiguous_type`.
 
+## Amendment 27 (2026-12-09): the typing record
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+Serves A15.12's order after step 6: the typing record of A15.9. A15.9 says what the record does.
+This amendment says what the item carries, what `record` checks, and how each read and each later
+write takes the records written before it.
+
+### A27.1 The item
+
+`{kind: typing, key, observed_at?, type, version, type_namespace?}`, alone in its call: a typing
+item beside any other item is refused `typing_not_alone`, so no other record shares its change
+group. `record` resolves the version as `contract` does, `type_namespace` narrowing the lookup to
+one namespace the call reads, and stores `{namespace, type, version, digest}` of the version it
+found. The version must be approved in the namespace the operation is written in, every part
+counting as A21.3 and A25 count it there (`type_not_approved`). A version published in that
+namespace is refused `instance_in_type_namespace`, as `open` refuses one.
+
+An operation holds at most one typing record. A second, under another key, is refused
+`operation_typed`, as is one on an operation opened with a type; the same key with the same item is
+a replay, as for any item. The write checks, inside its unit, that the operation holds no typing
+record, so of two calls racing to type one operation one writes and the other is refused.
+
+The kind check of the records table has admitted `typing` since 0.25.0, so no table is rebuilt.
+
+### A27.2 Reads
+
+An operation with a typing record is typed for every read: `frontier`, `check`, `trace`,
+`conform`, the `typed` filter of `list` and `traces`, and `resolve`, which refuses it
+`operation_typed`. The typing record itself is in none of them. The operation is typed whatever
+`as_of` and `basis` a read takes: a read as of a time before the typing record reads it on the bound
+version too, so the record's `observed_at` changes no read's type. Before and after are the order
+records were written in. The records after it are read as a typed operation's are.
+The records before it are read on the bound version as A26.2 reads an operation opened with no type
+against a version:
+
+- A binding is read in the slot of the version that carries its role and qualifier, the bound
+  identity's kind choosing between two. A binding no slot carries is left out of `frontier` and
+  `check`.
+- An observation is kept when its word is a status word of the version, without its `about`.
+  Any other observation is left out of `frontier` and `check`.
+- An act is placed by A3.6's fit rule on the records read before it. One that fits no step, or
+  whose every fitting step has an activating condition, is left out of `frontier` and `check`, and
+  `conform` lists it as `unplaced_act` (A26.3).
+- Facts, documents and goals are read as recorded.
+
+`trace` reads an act before the typing record as an act of an operation opened with no type (its
+`act_type` and role) and an act after it from its steps' step types.
+
+`conform` with no version named reads the bound version, and that version is pinned: the records
+after the typing record keep the steps they were recorded on.
+
+### A27.3 Writes after it
+
+From the typing record on, `record` takes a typed operation's items: an act names its step or is
+placed by act type, a binding names a slot of the version and gives no role. A binding written
+before the typing record counts as bound to the slot it is read in, so an act of a step asked of
+that slot is not refused `act_slot_unbound`.
+
+### A27.4 `conform` with a proposal
+
+`type` and `version` given beside `proposal` are invalid input, as `type_namespace` is (A26.1): a
+proposal names its version, and a call that names two versions is refused rather than read against
+one of them.
+
+### A27.5 Not covered
+
+- `get` and `list` give a header's `type` from the operation row, which a typing record does not
+  change, so the header of an operation typed by one gives `type` null.
+- `export_records` with `type` selects the operations that pin the type when opened. An operation
+  typed by a typing record is exported by `ids`, its typing record among its records, and
+  `import_records` does not check that record against the namespace that publishes the version, as
+  it checks no record against a type.
+
+Tests:
+
+- An operation opened with no type, holding a clerk's binding and an act, takes a typing record of
+  an approved version; the same item again is a replay. `frontier` gives the earlier act's step
+  done; `list` gives the operation as typed and no longer as opened with no type.
+- After it, an act naming its step is recorded with no new binding, and a binding giving a role is
+  refused; `conform` with no version named reads the bound version, pinned, with no
+  `unplaced_act`; `trace` gives both acts.
+- An earlier act of an act type no step of the version has is `unplaced_act` in `conform`, and the
+  other earlier act's step is done.
+- A version not approved in the operation's namespace is `type_not_approved`; a typing item beside
+  an act is `typing_not_alone`; a second typing record under another key, and one on an operation
+  opened with a type, are `operation_typed`.
+- `conform` with `proposal` and `type`, or `proposal` and `version`, is invalid input.
+
 ## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
 
 **Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
