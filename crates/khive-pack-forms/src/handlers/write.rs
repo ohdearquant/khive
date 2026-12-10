@@ -1086,13 +1086,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     let form_id = params::text(doc, "form_id")?;
     let revision = params::text(doc, "revision")?;
     let title = params::text(doc, "title")?;
-    for key in ["printed_number", "printed_edition"] {
-        if let Some(value) = doc.get(key) {
-            if !value.is_null() && !value.is_string() {
-                return Err(invalid(format!("{key} must be a string")));
-            }
-        }
-    }
+    params::validate_printed_identifiers(doc)?;
     let source = params::object(doc, "source")?
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;

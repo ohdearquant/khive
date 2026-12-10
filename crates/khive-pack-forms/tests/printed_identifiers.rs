@@ -221,3 +221,82 @@ async fn non_string_identifiers_are_refused_without_writes() {
     );
     assert_eq!(target.call("forms.export", json!({})).await, before);
 }
+
+#[tokio::test]
+async fn load_and_replay_apply_the_same_printed_identifier_rules() {
+    for key in ["printed_number", "printed_edition"] {
+        for value in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("  Édition 1  ")),
+        ] {
+            let source = Store::new();
+            let mut form = document();
+            if let Some(value) = &value {
+                form[key] = value.clone();
+            }
+            source.call("forms.load", json!({"document": form})).await;
+            let mut export = source.call("forms.export", json!({})).await;
+            // Load omits null, so explicitly exercise null in the replay document too.
+            let node = export["nodes"]
+                .as_array_mut()
+                .expect("nodes")
+                .iter_mut()
+                .find(|node| node["type"] == "form")
+                .expect("form");
+            if let Some(value) = &value {
+                node["properties"][key] = value.clone();
+            }
+            let target = Store::new();
+            target
+                .call("forms.replay", json!({"document": export}))
+                .await;
+            if let Some(Value::String(text)) = &value {
+                assert_eq!(form_views(&source).await.0[key], text.as_str());
+                assert_eq!(form_views(&target).await.0[key], text.as_str());
+            }
+        }
+
+        let source = Store::new();
+        let before_load = source.call("forms.export", json!({})).await;
+        let template = Store::new();
+        template
+            .call("forms.load", json!({"document": document()}))
+            .await;
+        let template = template.call("forms.export", json!({})).await;
+        let target = Store::new();
+        let before_replay = target.call("forms.export", json!({})).await;
+        for value in [json!(123), json!(false), json!([]), json!({})] {
+            let mut form = document();
+            form[key] = value.clone();
+            let load_error = source
+                .registry
+                .dispatch("forms.load", json!({"document": form}))
+                .await
+                .expect_err("non-string identifier must be refused")
+                .to_string();
+            let mut export = template.clone();
+            let node = export["nodes"]
+                .as_array_mut()
+                .expect("nodes")
+                .iter_mut()
+                .find(|node| node["type"] == "form")
+                .expect("form");
+            node["properties"][key] = value;
+            let replay_error = target
+                .registry
+                .dispatch("forms.replay", json!({"document": export}))
+                .await
+                .expect_err("non-string identifier must be refused")
+                .to_string();
+            assert!(
+                load_error.contains(&format!("{key} must be a string")),
+                "{load_error}"
+            );
+            assert_eq!(replay_error, load_error);
+            assert_eq!(source.call("forms.export", json!({})).await, before_load);
+            assert_eq!(target.call("forms.export", json!({})).await, before_replay);
+        }
+    }
+}
