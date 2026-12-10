@@ -3619,7 +3619,9 @@ is current, and a revision with no stored revision string ranks below one that h
 the revision `forms.subjects(form)` returns when no revision is named. It is not the greatest
 revision label or the newest revision among only the lines that state the field. An idempotent
 reload of an existing revision leaves its stored creation time, and so the current revision,
-unchanged.
+unchanged. ADR-223 Amendment 11 replaces this rule: the current revision is the one with the
+greatest stored load order, then the same revision-string tie rule, and a reload leaves the
+revision's load order, and so the current revision, unchanged.
 
 Apply the same filter to `stated_in_part`, at every broader-field depth. If the current revision
 omits a field or broader-field stating line, no older line substitutes for it. Other forms'
