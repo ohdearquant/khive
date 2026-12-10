@@ -717,3 +717,108 @@ accepting the new semantics. Version 3 also carries the version 2 features descr
 documents without these field types or proposals of them retain the existing version selection.
 An export with a proposed field of either new type also uses version 3. All readers of a
 shared store must support the new types before they are loaded.
+
+## Amendment 9 (2026-12-10): complete exact lookup of fields by name
+
+**Status**: Accepted 2026-12-10. Refs #7632. It does not change the status of the base ADR or
+earlier amendments.
+
+`forms.resolve` mixes field hits with labels and other kinds, returns at most 100 hits with no way
+to read the rest, and treats a `form` context as ranking rather than as a limit. It refuses text
+with no letter or digit, although `forms.load` accepts a field named only with punctuation. A
+caller that needs every field a wording names has no read that gives the whole set.
+
+### A9.1 The verb
+
+`forms.fields` is a read verb of the forms pack. It takes `text`, and at most one of `form` and
+`without_form`, and returns fields only. `forms.resolve`, `forms.check`, `forms.neighbourhood` and
+the field lookup of ADR-222 Amendment 32 are unchanged; moving any of them onto this verb is a
+separate decision.
+
+### A9.2 What matches
+
+A field matches when `text` names it by its canonical name or by one of its `aliases`, compared
+the way field wordings are compared today: lowercase letters and digits, words joined by single
+spaces (`normalize` in `crates/khive-pack-forms/src/text.rs`). A field appears once however many
+of its wordings match. Each hit carries:
+
+- `full_id`, the field's full UUID, present under every presentation beside any shortened `id`;
+- `name`, its canonical name;
+- `matched_by`, `name` when the canonical name matches and `alias` otherwise;
+- `matched`, every stored spelling of the field that matched, exactly as stored, the name first
+  and then aliases in stored order. The name stored again as an alias is one spelling.
+
+Text that parses as a UUID is read as wording, never as an id. Text that is empty after trimming
+whitespace, or not a string, is refused. A general field is returned as itself, without the
+fields it contains. Item labels, choice value names and near matches are not candidates.
+
+### A9.3 Wordings with no letter or digit
+
+Text with no letter or digit, and not blank, matches every field with a nonblank name or alias that
+also has no letter or digit. This is one equivalence, the comparison forms already applies when it
+finds one field by its canonical name (`find_field` in `crates/khive-pack-forms/src/store.rs`), here
+extended to aliases, so `"..."` finds a field named `"---"`. Because each hit lists the spellings it matched, a
+caller that wants one exact spelling filters the reply itself. A stored alias that is blank never
+matches.
+
+### A9.4 Scope
+
+`form` takes a full form UUID, a `form_id` or `form_id@revision`, resolved by the rule forms
+already uses (`find_form`): a `form_id` loaded at several revisions is refused, naming them. A form
+the caller cannot read is refused exactly as a form that is not loaded.
+
+With `form`, a field is in scope when an item reached from that form's UUID by `contains` edges,
+through its sections, binds it by `variant_of`, or binds one of its choice values. Asking and
+stating items both count; a field a printed rule names but no item binds does not. Only the named
+form's own graph counts: another form with the same `form_id@revision` in another namespace adds
+nothing.
+
+With `without_form: true`, a field is in scope when no item of any form the caller reads binds it
+or one of its choice values. Such a field can exist for a caller: what ties a field to a form is
+an item's `variant_of` edge, and the field and that item can sit in namespaces the caller does not
+read alike. This record does not depend on whether the forms verbs alone ever write a field with
+no item at all.
+
+### A9.5 Completeness
+
+The reply holds `count`, the number of matching fields in scope, and `fields`, all of them,
+ordered by the compared form of the canonical name and then by `full_id`. `count` is the signal
+for an empty reply, so an empty `fields` left out by a presentation loses nothing.
+
+- A call with `form` or `without_form` always returns the complete set, with no bound.
+- A call with neither returns the complete set when it holds at most 1000 fields. Past 1000 it is
+  refused. The refusal carries `total`, and one row per readable form holding a matching field in
+  scope under A9.4 (its full UUID, its `form_id@revision` and the count in that form), and one row
+  counting the matching fields that are in scope with `without_form`. A field on several forms
+  appears in each of their rows. The caller reads the rest by the scoped calls those rows name;
+  there is no cursor.
+
+Counts, rows and refusals cover only what the caller reads: a form or field outside the read set
+is never named or counted, and a field the caller reads whose binding items it does not read
+counts in the `without_form` row.
+
+### A9.6 Registration
+
+The verb is registered as a read of the forms pack, with help that states the bound and the
+refusal. Published verb totals that count forms verbs grow by one.
+
+### A9.7 Acceptance
+
+1. A field whose name is also stored as its first alias gives one hit, `matched_by: name`, one
+   spelling. A field found by an alias gives `matched_by: alias`. Two fields sharing a wording
+   both appear. A field matched by its name and an alias lists both spellings.
+2. Fields named `"..."` and `"---"` both answer `"..."`, each with its own spelling, and a field
+   whose only punctuation wording is a Unicode mark answers too. Empty and whitespace-only text is
+   refused. A blank stored alias never matches.
+3. A form loaded at two revisions: the `form_id` alone is refused naming both, and each
+   `form_id@revision` returns only its own fields. Two forms with the same `form_id@revision` in
+   two namespaces: each UUID returns only its own fields. A field bound only through a choice
+   value is in scope. A missing form and an unreadable form are refused with the same text.
+4. 1000 matches without scope return all of them. 1001 are refused with `total` and the rows;
+   the scoped calls the rows name, together with the `without_form` call, return fields whose
+   `full_id`s, taken as a set, number `total`.
+5. Text shaped like a UUID is read as wording. Two fields whose UUIDs share their first eight
+   characters keep distinct `full_id`s under the default presentation, and a reply with no match
+   reads as `count: 0` under it.
+6. `forms.resolve`, `forms.check`, `forms.neighbourhood` and the ADR-222 frontier keep their
+   current behavior, their existing tests passing unchanged.
