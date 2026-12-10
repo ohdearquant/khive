@@ -330,7 +330,9 @@ impl Pack for OperationPack {
     /// (A26.1). bind, check, frontier, list, resolve, trace and traces also read the caller's
     /// default set for pinned definitions, while an explicitly named namespace still selects
     /// the operation or list entries read there. resolve's forms.subjects and forms.terms reads
-    /// name no namespace and run in the verb's scope, as record's does.
+    /// name no namespace and run in the verb's scope, as record's does, and so do the Forms reads
+    /// propose makes of the type it proposes and approve makes of a proposal's candidate and,
+    /// when that approval publishes, of the fields the type's graph links to.
     const DEFAULT_READ_VERBS: &'static [&'static str] = &[
         "operation.approve",
         "operation.bind",
