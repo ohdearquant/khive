@@ -773,34 +773,56 @@ stating items both count; a field a printed rule names but no item binds does no
 form's own graph counts: another form with the same `form_id@revision` in another namespace adds
 nothing.
 
-With `without_form: true`, a field is in scope when no item of any form the caller reads binds it
-or one of its choice values. Such a field can exist for a caller: what ties a field to a form is
+Every step of that path is one the caller reads: each section, the binding item, each `contains`
+and `variant_of` edge, and the choice value. A field the caller reads that is bound only through a
+section, item, edge or choice value the caller does not read is not in that form's scope, is not
+counted in that form's row under A9.5, and nothing in any reply shows that the binding exists.
+
+With `without_form: true`, a field is in scope when it is in scope, under the two paragraphs above,
+for no form the caller reads. Such a field can exist for a caller: what ties a field to a form is
 an item's `variant_of` edge, and the field can sit in a namespace the caller reads while the item
-that binds it sits in one the caller does not read. This record does not depend on whether the forms verbs alone ever write a field with
-no item at all.
+that binds it sits in one the caller does not read. This record does not depend on whether the
+forms verbs alone ever write a field with no item at all. So every matching field the caller reads
+is in scope for at least one readable form or for `without_form`, and never for neither.
 
 ### A9.5 Completeness
 
-The reply holds `count`, the number of matching fields in scope, and `fields`, all of them,
-ordered by the compared form of the canonical name and then by `full_id`. `count` is the signal
-for an empty reply, so an empty `fields` left out by a presentation loses nothing.
+Every reply holds `complete`, a boolean.
 
-- A call with `form` or `without_form` always returns the complete set, with no bound.
-- A call with neither returns the complete set when it holds at most 1000 fields. Past 1000 it is
-  refused. The refusal carries `total`, and one row per readable form holding a matching field in
-  scope under A9.4 (its full UUID, its `form_id@revision` and the count in that form), and one row
-  counting the matching fields that are in scope with `without_form`. A field on several forms
-  appears in each of their rows. The caller reads the rest by the scoped calls those rows name;
+A complete reply (`complete: true`) holds `count`, the number of matching fields in scope, and
+`fields`, all of them, ordered by the compared form of the canonical name and then by `full_id`.
+`count` is the signal for an empty reply, so an empty `fields` left out by a presentation loses
+nothing.
+
+- A call with `form` or `without_form` always returns a complete reply. A form's reply is bounded
+  by the fields that form's items bind; a `without_form` reply is bounded only by the matching
+  fields themselves.
+- A call with neither returns a complete reply when it holds at most 1000 fields. Past 1000 it
+  returns no fields. That reply holds `complete: false`, `total`, an integer, the number of
+  matching fields the call would have returned, and `scopes`, an array of objects:
+  - one for each readable form with at least one matching field in scope under A9.4:
+    `{"form": <full form UUID, string>, "form_key": <"form_id@revision", string>, "count":
+    <integer, at least 1>}`, ordered by `form_key` and then by `form`;
+  - last, exactly one `{"without_form": true, "count": <integer>}`, present when its count is 0.
+
+  It holds no `fields` and no `count`. A field on several forms is counted in each of their rows,
+  so the counts can sum past `total`. The caller reads the rest by the scoped calls the rows name;
   there is no cursor.
 
-Counts, rows and refusals cover only what the caller reads: a form or field outside the read set
-is never named or counted, and a field the caller reads whose binding items it does not read
-counts in the `without_form` row.
+The reply past 1000 is an answered read, not an error. A runtime error carries at most eight
+string pairs of detail (`Details` in `crates/khive-types/src/khive_error.rs`), which cannot hold
+the rows; an answered reply carries them through the MCP request surface like any read result,
+the way a search answered by some of its backends returns `status: "partial"` rather than
+failing. A caller that reads `fields` without checking `complete` finds neither `fields` nor
+`count`, never a set that looks empty.
+
+Counts, rows and replies cover only what the caller reads, under A9.4: a form, section, item,
+edge or field outside the read set is never named or counted.
 
 ### A9.6 Registration
 
 The verb is registered as a read of the forms pack, with help that states the bound and the
-refusal. Published verb totals that count forms verbs grow by one.
+reply past it. Published verb totals that count forms verbs grow by one.
 
 ### A9.7 Acceptance
 
@@ -814,9 +836,17 @@ refusal. Published verb totals that count forms verbs grow by one.
    `form_id@revision` returns only its own fields. Two forms with the same `form_id@revision` in
    two namespaces: each UUID returns only its own fields. A field bound only through a choice
    value is in scope. A missing form and an unreadable form are refused with the same text.
-4. 1000 matches without scope return all of them. 1001 are refused with `total` and the rows;
-   the scoped calls the rows name, together with the `without_form` call, return fields whose
-   `full_id`s, taken as a set, number `total`.
+   In a readable form, a field bound only by an item the caller does not read, and a field bound
+   by a readable item reached only through a section or `contains` edge the caller does not
+   read, is not in that form's scope or row; when the caller reads the field, it answers
+   `without_form: true`.
+4. Through the MCP request surface, under the default presentation: 1000 matches without scope
+   return `complete: true` and all of them. 1001 matches spread over at least two forms and over
+   fields no readable form holds return `complete: false`, `total: 1001`, no `fields`, and in
+   `scopes` one row per form with its full UUID, `form_key` and count, then the `without_form`
+   row; the scoped calls those rows name, together with the `without_form` call, return fields
+   whose `full_id`s, taken as a set, number `total`. When every matching field is on a readable
+   form, the `without_form` row is present with `count: 0`.
 5. Text shaped like a UUID is read as wording. Two fields whose UUIDs share their first eight
    characters keep distinct `full_id`s under the default presentation, and a reply with no match
    reads as `count: 0` under it.
