@@ -1064,3 +1064,143 @@ it on export.
   that form (`load_order` 1 and 2) stores them with 2 and 3, and `3` is current. The same with a
   document carrying no `load_order`: the assigned 1 and 2 are raised to 2 and 3. Both hold as well
   when the namespace holds a field and the document carries none.
+
+## Amendment 12 (2026-12-10): computed lines
+
+**Status**: Proposed 2026-12-10. It does not change the status of the base ADR or of any accepted
+amendment.
+
+### A12.1 Context
+
+#6892 section 2.2 point 16 asks for a computed line: "its value follows from another (subject,
+field). An age band from a date of birth." The pack records what a form prints and checks answers
+against it; it evaluates nothing (#6892 section 0). This amendment declares which lines a computed
+line follows from, what `forms.load` and `forms.add_item` check and refuse, and what `forms.check`,
+`forms.lint`, the read verbs, export and replay do with it. How a value is computed is left out:
+there is no expression and no evaluation.
+
+### A12.2 The declaration
+
+A line gains the relation `computes`, beside `asks`, `states` and `requires`, and the member
+`computed_from`:
+
+```json
+{"label": "Age band", "page": 1, "order": 5, "item_kind": "choice", "about": "applicant",
+ "field": "Age band", "relation": "computes",
+ "computed_from": [{"subject": "applicant", "field": "Date of birth"}]}
+```
+
+- `computed_from` is a list of 1 to 16 objects, each with exactly two non-empty string members:
+  `subject`, a subject the same revision declares, and `field`, a field wording or name resolved as
+  a line's own `field` is. There is no `state` and no `row` member: a source names a subject and a
+  field, as a rule premise does (A2.4).
+- A computing line names its `about` subject and binds one field, as every line with a field does,
+  and `refuse_role` checks the subject's role against the field's roles. Its `item_kind` is `text`
+  or `choice`.
+- Like a stating line, a computing line is never asked: it takes no `filled_by`, `necessity`,
+  `group`, `known_to`, `document_type` or `selects`.
+- `computed_from` is stored as a property of the item, in declared order, each `field` as the bound
+  field's id. The item keeps its `variant_of` edge to its own field. No entity type, edge relation or
+  edge rule is added.
+
+### A12.3 What load and add_item check
+
+`forms.load` and `forms.add_item` run one validator over a computing line, before the write
+transaction; a refusal writes nothing. It refuses:
+
+- `relation: "computes"` without `computed_from`, with an empty list or with more than 16 entries;
+  `computed_from` on a line of any other relation; an entry that is not an object, has a missing,
+  blank or unknown member, or repeats a (subject, field) of the same list after the subject is
+  folded and the field resolved;
+- a computing line on a revision that declares no subjects, or on a form of a `system` document
+  type, whose lines only state;
+- a computing line with `item_kind` `signature` or `attachment`, a field that resolves to a field
+  value, or any member a stating line refuses (above);
+- a computing line whose own field or any source field does not resolve now to one field: an
+  unresolved or pending wording is refused, not deferred;
+- a source (subject, field) that no `asks`, `states` or `computes` line of the same revision carries
+  for that subject and field, including one carried only on another revision or only by a
+  `requires` line; for `forms.add_item` the source line must already be on the revision;
+- a (subject, field) carried by a computing line and by any other line of the same revision, so a
+  computed value is never also asked;
+- a cycle among the revision's computing lines, a line computed from itself included, naming the
+  lines of the cycle. Two lines computed from one shared source are not a cycle.
+
+### A12.4 What check reports
+
+- A computing line is never asked: it gives no `missing` finding and does not make `consistent`
+  false.
+- An answer keyed to a computing line's (subject, field) is not placed. It comes back unplaced with
+  the reason that the line is computed from its sources, as an answer keyed to a stating line does,
+  and it satisfies no rule premise.
+- The reply gains `computed_lines`, empty when no checked form has a computing line in force. Each
+  entry is `{item, form, label, about, field, computed_from, evaluated, missing_sources}`, with
+  `computed_from` in declared order and field names in place of ids. `evaluated` is always `false`:
+  `forms.check` gives no value for a computed line. `missing_sources` lists the entries of
+  `computed_from` that have no value in this call: an asking source without an accepted answer, or a
+  computing source that is itself out of force or has a missing source. A stating source always has
+  a value. A computing line that rule gating takes out of force is not listed.
+- A computing line never makes a source line required. A source that is required and unanswered is
+  reported missing by its own line.
+- A printed rule with a premise on a computed (subject, field) loads, and `forms.check` does not
+  evaluate it: it is listed under `rules_unchecked` with the entry shape that list has, `{rule,
+  form, page, pending, message, when?, pending_groups?}`, where `pending` is empty, plus `reason:
+  "computed_premise"` and `computed`, the premises' (subject, field) pairs. The message says the rule
+  waits on a computed line no call evaluates. A constraint that names a computed line gives no
+  finding and is listed under `constraints_unchecked` with its reason.
+
+### A12.5 Reads, lint and the operation pack
+
+- Item and form reads give `relation: "computes"` and `computed_from` with field names, and none of
+  the members a computing line refuses. `forms.fields` lists a computed line's field as it lists any
+  line's.
+- `forms.lint` does not ask a computing line for `filled_by`. It reports a stored `computed_from`
+  that is malformed, names a missing subject, field or source line, collides with another line or
+  closes a cycle, and sets `clean` to false.
+- `khive-pack-operation` reads a computing line as neither asking nor requiring.
+
+### A12.6 Stored revisions, upgrade and format
+
+- No migration. A revision loaded before this amendment has no computing line and reads, checks,
+  lints and exports as before, with `computed_lines` empty. `forms.add_item` may add a computing
+  line to such a revision under A12.3.
+- An export format marks a document, not a live store: a build that predates this amendment reads a
+  computing line as an asking line. Every serving forms and operation reader of a store is upgraded
+  before the first computing line is loaded into it, and the release notes of the first release that
+  carries computed lines say so.
+- An export that holds a computing line selects `khive.forms/5`, which carries everything
+  `khive.forms/1` to `khive.forms/4` carry. A document with no computing line keeps the format it
+  selects today. Export writes each `computed_from` field as its content key and replay maps it to
+  the replayed field's id, as premises are mapped. Replay reads `khive.forms/5`, refuses a computing
+  line or a `computed_from` in any earlier format, and runs A12.3's validator on every revision
+  before it writes, refusing the whole document on the first failure.
+
+### A12.7 What stays out
+
+No expression, no evaluation and no computed value on any reply. No source on another form or
+another revision: that is form-to-form mapping, #6892 section 6 point 5. No `state` or `row` in a
+source. No computed fact on an operation, which ADR-222 keeps out of its record.
+
+### A12.8 Acceptance
+
+On a revision declaring subject `applicant`, an asking line `Date of birth` and a computing line
+`Age band` from (applicant, Date of birth):
+
+- It loads; the item read gives `relation: "computes"` and `computed_from` with the field name, and
+  no `filled_by` or `necessity`.
+- A revision with `A` asked, `B` and `C` computed from `A` and `D` computed from `B` and `C` loads,
+  and so does a computing line whose source is a stating line.
+- Each refusal of A12.3 is refused and writes nothing, through `forms.load` and through
+  `forms.add_item`, among them a self-cycle, a two-line cycle and a three-line cycle.
+- With no answers, `Date of birth` is missing, `Age band` is not, and `computed_lines` lists `Age
+  band` with `evaluated: false` and `missing_sources` naming (applicant, Date of birth). Answering
+  it empties `missing_sources`, through the chain in the four-line revision as well.
+- An answer for (applicant, Age band) comes back unplaced with its reason and satisfies no premise.
+- A rule with a premise on `Age band` is listed under `rules_unchecked` with `reason:
+  "computed_premise"`, not evaluated as false.
+- A computing line in a section rule gating removes is absent from `computed_lines`.
+- `forms.lint` reads the revision clean, and flags a stored `computed_from` naming a missing field.
+- A revision with no computing line exports in the format it exports in today. The fixture exports
+  as `khive.forms/5` with content keys and no local ids, replays into an empty namespace with the
+  same reads and the same `forms.check` reply, and the same document marked `khive.forms/4` is
+  refused before any write.
