@@ -1222,6 +1222,69 @@ async fn untyped_frontier_limits_answer_at_the_boundary_and_refuse_over_it() {
     );
 }
 
+#[tokio::test]
+async fn untyped_frontier_matches_padded_and_unpadded_field_ids() {
+    let store = Store::new().await;
+    store.call(clerk(), "forms.load", json!({"document": {
+        "form_id":"padded-field", "revision":"1", "title":"Padded field",
+        "source":{"url":"https://forms.example/padded.pdf", "sha256":"a".repeat(64)},
+        "terms":{"kinds":["person"], "roles":["applicant"]},
+        "subjects":[{"id":"applicant", "kind":"person", "role":"applicant"}],
+        "fields":[{"name":"applicant name", "definition":"Name of applicant", "value_type":"text"}],
+        "items":[{"label":"Name", "page":1, "order":1, "item_kind":"text", "about":"applicant", "filled_by":"applicant", "field":"applicant name", "necessity":"required"}]
+    }})).await.expect("load form");
+    let fields = store
+        .call(
+            clerk(),
+            "forms.resolve",
+            json!({
+                "text":"applicant name", "types":["field"], "min_rung":"exact"
+            }),
+        )
+        .await
+        .expect("resolve field");
+    let field_id = fields["hits"][0]["id"].as_str().expect("field id");
+    let padded = format!(" \t{field_id}\n ");
+    let mut missing_counts = Vec::new();
+    for field in [None, Some(field_id), Some(padded.as_str())] {
+        let operation = id(&store.open(json!({})).await.expect("open untyped"));
+        let mut items = vec![
+            json!({"kind":"binding", "key":"bind", "slot":"applicant", "role":"applicant", "identity":person("a")}),
+        ];
+        if let Some(field) = field {
+            items.push(json!({"kind":"fact", "key":"name", "field":field, "value":"Ada", "identity":person("a")}));
+        }
+        store
+            .call(
+                clerk(),
+                "operation.record",
+                json!({"operation":operation, "items":items}),
+            )
+            .await
+            .expect("record binding and optional fact");
+        let reply = store
+            .call(
+                clerk(),
+                "operation.frontier",
+                json!({
+                    "operation":operation, "forms":["padded-field"], "as_of":AS_OF
+                }),
+            )
+            .await
+            .expect("frontier");
+        missing_counts.push(
+            reply["items"]
+                .as_array()
+                .expect("frontier items")
+                .iter()
+                .filter(|item| item["kind"] == "value_missing" && item["field"] == "applicant name")
+                .count(),
+        );
+    }
+    // No fact is the control: either spelling of the field ID supplies the required line.
+    assert_eq!(missing_counts, [1, 0, 0]);
+}
+
 /// A current form checks facts for each identity in applying-binding order.
 #[tokio::test]
 async fn untyped_frontier_checks_the_selected_binding_rows_and_facts() {
