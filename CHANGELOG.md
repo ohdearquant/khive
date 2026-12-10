@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   earlier act that fits no step is left out of the frontier and listed by `conform`. Later items
   are a typed operation's, and an earlier binding counts as bound to the slot it is read in. A
   version not approved there, a typing item beside other items, and a second typing record are
-  refused. `operation.conform` now refuses `type` or `version` given beside `proposal` (#7237).
+  refused. The header `operation.get` and `operation.list` give names the bound version as `type`,
+  with `typed_by`, the sequence of the typing record. `operation.conform` now refuses `type` or
+  `version` given beside `proposal` (#7237).
 
 ## [0.28.0] - 2026-12-09
 

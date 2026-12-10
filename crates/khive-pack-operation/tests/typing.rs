@@ -265,6 +265,18 @@ async fn a_typing_record_reads_an_untyped_operation_against_the_approved_version
     assert_ne!(step_status(&frontier, "issue"), "done", "{frontier}");
     assert_eq!(store.listed(true).await, vec![json!(operation)]);
     assert!(store.listed(false).await.is_empty());
+    // The header gives the bound type, naming the typing record it came from.
+    let header = store
+        .call(clerk(), "operation.get", json!({"id": operation}))
+        .await;
+    assert_eq!(header["type"]["id"], "review", "{header}");
+    assert_eq!(header["type"]["version"], 1, "{header}");
+    assert_eq!(header["type"]["namespace"], TYPES, "{header}");
+    assert!(header["type"]["typed_by"].is_i64(), "{header}");
+    let listed = store
+        .call(clerk(), "operation.list", json!({"typed": true}))
+        .await;
+    assert_eq!(listed["headers"][0]["type"], header["type"], "{listed}");
 
     // From the typing record on, an act names its step and a binding gives no role.
     store

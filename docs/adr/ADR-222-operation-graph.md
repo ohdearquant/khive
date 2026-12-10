@@ -5068,7 +5068,9 @@ The kind check of the records table has admitted `typing` since 0.25.0, so no ta
 
 An operation with a typing record is typed for every read: `frontier`, `check`, `trace`,
 `conform`, the `typed` filter of `list` and `traces`, and `resolve`, which refuses it
-`operation_typed`. The typing record itself is in none of them. The operation is typed whatever
+`operation_typed`. The typing record itself is in none of them. The header `get` and `list` give
+names the bound version as `type`, with `typed_by`, the sequence of the typing record: the
+operation row keeps the operation as opened, and the header says where its type came from. The operation is typed whatever
 `as_of` and `basis` a read takes: a read as of a time before the typing record reads it on the bound
 version too, so the record's `observed_at` changes no read's type. Before and after are the order
 records were written in. The records after it are read as a typed operation's are.
@@ -5106,8 +5108,6 @@ one of them.
 
 ### A27.5 Not covered
 
-- `get` and `list` give a header's `type` from the operation row, which a typing record does not
-  change, so the header of an operation typed by one gives `type` null.
 - `export_records` with `type` selects the operations that pin the type when opened. An operation
   typed by a typing record is exported by `ids`, its typing record among its records, and
   `import_records` does not check that record against the namespace that publishes the version, as
@@ -5117,7 +5117,8 @@ Tests:
 
 - An operation opened with no type, holding a clerk's binding and an act, takes a typing record of
   an approved version; the same item again is a replay. `frontier` gives the earlier act's step
-  done; `list` gives the operation as typed and no longer as opened with no type.
+  done; `list` gives the operation as typed and no longer as opened with no type, and the header
+  `get` and `list` give names the bound version with `typed_by`.
 - After it, an act naming its step is recorded with no new binding, and a binding giving a role is
   refused; `conform` with no version named reads the bound version, pinned, with no
   `unplaced_act`; `trace` gives both acts.
