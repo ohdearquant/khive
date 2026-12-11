@@ -1252,4 +1252,457 @@ mod vector_live {
             .expect("admin");
         drop_schema(&mut admin).await;
     }
+
+    fn deterministic_unit_vector(seed: u64, dims: usize) -> Vec<f32> {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut vec = Vec::with_capacity(dims);
+        let mut norm_sq = 0.0_f64;
+        for _ in 0..dims {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (state >> 40) as f64 / ((1u64 << 24) as f64);
+            let val = (bits * 2.0 - 1.0) as f32;
+            norm_sq += f64::from(val) * f64::from(val);
+            vec.push(val);
+        }
+        let norm = norm_sq.sqrt();
+        if norm == 0.0 {
+            vec[0] = 1.0;
+            return vec;
+        }
+        for v in &mut vec {
+            *v = (f64::from(*v) / norm) as f32;
+        }
+        vec
+    }
+
+    #[tokio::test]
+    async fn exact_default_search_over_selective_2000_vector_corpus_and_approximate_hnsw_opt_in() {
+        let Some(url) = live_url() else { return };
+        let schema = fresh_schema("vec_exact_2k");
+        let store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write");
+        let stores = PostgresStores::new(store);
+        let vec_store = stores
+            .vector_store("corpus_8d", "embed-8d", 8, "ns_bulk")
+            .expect("vector store");
+
+        let total_rows = 2_000_usize;
+        let top_k = 10_u32;
+        let query = deterministic_unit_vector(99_999, 8);
+        let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+
+        let mut records = Vec::with_capacity(total_rows);
+        let mut target_rows: Vec<(Uuid, Vec<f32>)> = Vec::with_capacity(20);
+        let mut target_ids = std::collections::HashSet::with_capacity(20);
+
+        for i in 0..total_rows {
+            let id = Uuid::from_u128((i as u128) + 1);
+            let embedding = deterministic_unit_vector((i as u64) + 1, 8);
+            // 1% selective filter: 20 rows in ns_target, 1980 rows in ns_bulk.
+            let namespace = if i % 100 == 0 {
+                target_ids.insert(id);
+                target_rows.push((id, embedding.clone()));
+                "ns_target"
+            } else {
+                "ns_bulk"
+            };
+            records.push(VectorRecord {
+                subject_id: id,
+                kind: SubstrateKind::Note,
+                namespace: namespace.to_owned(),
+                field: "body".into(),
+                embedding_model: None,
+                vectors: vec![embedding],
+                text_fingerprint: None,
+                updated_at: ts,
+            });
+        }
+        assert_eq!(target_rows.len(), 20);
+
+        let summary = vec_store.insert_batch(records).await.expect("insert 2000");
+        assert_eq!(summary.attempted, total_rows as u64);
+        assert_eq!(summary.affected, total_rows as u64);
+        assert_eq!(summary.failed, 0);
+
+        // Update table statistics so the planner sees all 2,000 rows and the HNSW index.
+        let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("admin");
+        {
+            let tx = admin.write_transaction("analyze_vec").await.expect("tx");
+            tx.batch_execute(&format!(
+                "ANALYZE \"{schema}\".\"{}\"",
+                vec_store.table_name()
+            ))
+            .await
+            .expect("analyze");
+            tx.commit().await.expect("commit analyze");
+        }
+
+        // Brute-force expected top-10 among the 1% matching rows.
+        let mut brute: Vec<(Uuid, f64)> = target_rows
+            .iter()
+            .map(|(id, v)| (*id, cosine_similarity(&query, v)))
+            .collect();
+        brute.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+        });
+        let expected_top_k = &brute[..top_k as usize];
+
+        let filtered_req = search_request(query.clone(), top_k, Some("ns_target"), None);
+
+        // Default exact search returns the exact 10 nearest matching rows.
+        let exact_hits = vec_store
+            .search(filtered_req.clone())
+            .await
+            .expect("exact selective search");
+        assert_eq!(exact_hits.len(), top_k as usize);
+        for (idx, (hit, (exp_id, exp_score))) in
+            exact_hits.iter().zip(expected_top_k.iter()).enumerate()
+        {
+            assert_eq!(
+                hit.subject_id,
+                *exp_id,
+                "exact mismatch at rank {}",
+                idx + 1
+            );
+            assert_eq!(hit.rank, (idx + 1) as u32);
+            assert!(
+                (hit.score.to_f64() - exp_score).abs() < 1e-5,
+                "score mismatch at rank {}: got {}, expected {}",
+                idx + 1,
+                hit.score.to_f64(),
+                exp_score
+            );
+        }
+
+        // Opt-in approximate HNSW path may differ in recall, and returns at most k rows in ns_target.
+        let approx_hits = vec_store
+            .search_approximate_hnsw(filtered_req.clone())
+            .await
+            .expect("approximate HNSW search");
+        assert!(approx_hits.len() <= top_k as usize);
+        for hit in &approx_hits {
+            assert!(
+                target_ids.contains(&hit.subject_id),
+                "approximate hit {} was outside ns_target",
+                hit.subject_id
+            );
+        }
+
+        // EXPLAIN for the default exact search must not use the HNSW index (neither on the
+        // selective query nor on the bulk namespace where HNSW would otherwise be chosen).
+        let empty_filter = VectorMetadataFilter::default();
+        let bulk_req = search_request(query, top_k, Some("ns_bulk"), None);
+        for (label, req) in [("selective", &filtered_req), ("bulk", &bulk_req)] {
+            let plan = vec_store
+                .explain_search(req, &empty_filter)
+                .await
+                .expect("explain exact search");
+            assert!(
+                !plan.is_empty(),
+                "{label} EXPLAIN output should be non-empty"
+            );
+            assert!(
+                !plan.contains(vec_store.hnsw_index_name()),
+                "{label} default search plan unexpectedly used HNSW index {}:\n{plan}",
+                vec_store.hnsw_index_name()
+            );
+            assert!(
+                !plan.contains("Index Scan")
+                    && !plan.contains("Bitmap Index Scan")
+                    && !plan.contains("Index Only Scan"),
+                "{label} default search plan unexpectedly used an index scan:\n{plan}"
+            );
+        }
+
+        // Confirm the opt-in approximate path can still plan an HNSW index scan on the bulk query.
+        let approx_plan = vec_store
+            .explain_approximate_hnsw_search(&bulk_req, &empty_filter)
+            .await
+            .expect("explain approximate search");
+        assert!(
+            approx_plan.contains(vec_store.hnsw_index_name()),
+            "approximate HNSW search plan did not use HNSW index {}:\n{approx_plan}",
+            vec_store.hnsw_index_name()
+        );
+
+        drop(vec_store);
+        drop(stores);
+        drop_schema(&mut admin).await;
+    }
+
+    #[tokio::test]
+    async fn exact_search_transaction_local_scan_settings_do_not_leak_on_same_connection() {
+        let Some(url) = live_url() else { return };
+        let schema = fresh_schema("vec_noleak");
+        let store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write");
+        let stores = PostgresStores::new(store);
+        let vec_store = stores
+            .vector_store("noleak_3d", "embed-3d", 3, "local")
+            .expect("vector store");
+
+        vec_store
+            .insert(
+                Uuid::from_u128(1),
+                SubstrateKind::Note,
+                "local",
+                "body",
+                vec![vec![1.0, 0.0, 0.0]],
+            )
+            .await
+            .expect("insert");
+
+        let expected_defaults = khive_db_postgres::PlannerScanSettings {
+            enable_indexscan: true,
+            enable_bitmapscan: true,
+            enable_indexonlyscan: true,
+        };
+        assert_eq!(
+            vec_store
+                .planner_scan_settings()
+                .await
+                .expect("settings before search"),
+            expected_defaults
+        );
+
+        // Run a committed exact search that sets all three planner flags off with SET LOCAL.
+        let hits = vec_store
+            .search(search_request(vec![1.0, 0.0, 0.0], 5, None, None))
+            .await
+            .expect("exact search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            vec_store
+                .planner_scan_settings()
+                .await
+                .expect("settings after committed search"),
+            expected_defaults,
+            "SET LOCAL planner settings must not leak after commit"
+        );
+
+        // Run a committed exact search_batch and verify settings do not leak.
+        let batch = vec_store
+            .search_batch(&[search_request(vec![1.0, 0.0, 0.0], 5, None, None)])
+            .await
+            .expect("exact search_batch");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].as_ref().expect("batch hit").len(), 1);
+        assert_eq!(
+            vec_store
+                .planner_scan_settings()
+                .await
+                .expect("settings after search_batch"),
+            expected_defaults,
+            "SET LOCAL planner settings must not leak after search_batch"
+        );
+
+        // Run a failing exact search (zero query vector aborts the transaction) and verify
+        // settings still do not leak on rollback.
+        let err = vec_store
+            .search(search_request(vec![0.0, 0.0, 0.0], 5, None, None))
+            .await;
+        assert!(err.is_err(), "zero query vector must fail");
+        assert_eq!(
+            vec_store
+                .planner_scan_settings()
+                .await
+                .expect("settings after rolled-back search"),
+            expected_defaults,
+            "SET LOCAL planner settings must not leak after rollback"
+        );
+
+        drop(vec_store);
+        drop(stores);
+        let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("admin");
+        drop_schema(&mut admin).await;
+    }
+
+    #[tokio::test]
+    async fn exact_search_breaks_equal_distance_ties_deterministically_by_ascending_id() {
+        let Some(url) = live_url() else { return };
+        let schema = fresh_schema("vec_ties");
+        let store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write");
+        let stores = PostgresStores::new(store);
+        let vec_store = stores
+            .vector_store("ties_3d", "embed-ties", 3, "local")
+            .expect("vector store");
+
+        let query = vec![1.0_f32, 0.0, 0.0];
+        let closer_id = Uuid::from_u128(999);
+        let farther_id = Uuid::from_u128(1);
+
+        // Insert 15 tied vectors in non-sorted UUID order using power-of-two multiples of
+        // [1, 1, 0] so every tied vector has bit-for-bit identical cosine distance to [1, 0, 0].
+        let tied_raw: Vec<u128> = vec![
+            150, 20, 90, 10, 140, 50, 110, 30, 80, 130, 40, 120, 60, 100, 70,
+        ];
+        let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+        let mut records = Vec::with_capacity(tied_raw.len() + 2);
+        records.push(VectorRecord {
+            subject_id: farther_id,
+            kind: SubstrateKind::Note,
+            namespace: "local".into(),
+            field: "body".into(),
+            embedding_model: None,
+            vectors: vec![vec![0.0, 1.0, 0.0]],
+            text_fingerprint: None,
+            updated_at: ts,
+        });
+        for (idx, &raw_id) in tied_raw.iter().enumerate() {
+            let scale = (1u32 << (idx % 4)) as f32;
+            records.push(VectorRecord {
+                subject_id: Uuid::from_u128(raw_id),
+                kind: SubstrateKind::Note,
+                namespace: "local".into(),
+                field: "body".into(),
+                embedding_model: None,
+                vectors: vec![vec![scale, scale, 0.0]],
+                text_fingerprint: None,
+                updated_at: ts,
+            });
+        }
+        records.push(VectorRecord {
+            subject_id: closer_id,
+            kind: SubstrateKind::Note,
+            namespace: "local".into(),
+            field: "body".into(),
+            embedding_model: None,
+            vectors: vec![vec![1.0, 0.0, 0.0]],
+            text_fingerprint: None,
+            updated_at: ts,
+        });
+        let summary = vec_store.insert_batch(records).await.expect("insert ties");
+        assert_eq!(summary.affected, 17);
+
+        let mut expected_tied_ids: Vec<Uuid> = tied_raw.into_iter().map(Uuid::from_u128).collect();
+        expected_tied_ids.sort_by_key(Uuid::to_string);
+
+        // Truncated top_k = 10 must return closer_id followed by the 9 smallest tied UUIDs.
+        let top10 = vec_store
+            .search(search_request(query.clone(), 10, None, None))
+            .await
+            .expect("top 10 ties");
+        assert_eq!(top10.len(), 10);
+        assert_eq!(top10[0].subject_id, closer_id);
+        assert_eq!(top10[0].rank, 1);
+        let tied_slice: Vec<Uuid> = top10[1..].iter().map(|h| h.subject_id).collect();
+        assert_eq!(tied_slice, expected_tied_ids[..9]);
+        let tied_score = top10[1].score;
+        for (offset, hit) in top10[1..].iter().enumerate() {
+            assert_eq!(hit.score, tied_score);
+            assert_eq!(hit.rank, (offset + 2) as u32);
+        }
+
+        // Full top_k = 20 returns closer_id, all 15 tied IDs in ascending order, then farther_id.
+        let all = vec_store
+            .search(search_request(query, 20, None, None))
+            .await
+            .expect("all ties");
+        assert_eq!(all.len(), 17);
+        assert_eq!(all[0].subject_id, closer_id);
+        assert_eq!(
+            all[1..16].iter().map(|h| h.subject_id).collect::<Vec<_>>(),
+            expected_tied_ids
+        );
+        assert_eq!(all[16].subject_id, farther_id);
+
+        drop(vec_store);
+        drop(stores);
+        let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("admin");
+        drop_schema(&mut admin).await;
+    }
+
+    #[tokio::test]
+    async fn vector_dimensions_above_2000_refuse_by_name_with_limit_and_requested_dimension() {
+        let Some(url) = live_url() else { return };
+        let schema = fresh_schema("vec_dim_limit");
+        let store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write");
+        let stores = PostgresStores::new(store);
+
+        for requested in [2001_usize, 3072] {
+            match stores.vector_store("oversized_model", "embed-large", requested, "ns") {
+                Err(StorageError::Unsupported {
+                    capability: StorageCapability::Vectors,
+                    operation,
+                    message,
+                }) => {
+                    assert_eq!(operation, "vectors_for_namespace");
+                    assert!(message.contains("oversized_model"), "{message}");
+                    assert!(message.contains(&requested.to_string()), "{message}");
+                    assert!(message.contains("2000"), "{message}");
+                }
+                other => {
+                    panic!("expected named Unsupported refusal for {requested}, got {other:?}")
+                }
+            }
+            match VectorStoreFactory::open(
+                &stores,
+                "oversized_model",
+                "embed-large",
+                requested,
+                "ns",
+            ) {
+                Err(StorageError::Unsupported {
+                    capability: StorageCapability::Vectors,
+                    operation,
+                    message,
+                }) => {
+                    assert_eq!(operation, "vectors_for_namespace");
+                    assert!(message.contains("oversized_model"), "{message}");
+                    assert!(message.contains(&requested.to_string()), "{message}");
+                    assert!(message.contains("2000"), "{message}");
+                }
+                other => panic!(
+                    "expected named Unsupported refusal via factory for {requested}, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+        }
+
+        // The 2000-dimension boundary itself succeeds end-to-end.
+        let at_limit = stores
+            .vector_store("limit_2000", "embed-2000", 2000, "ns")
+            .expect("2000 dimensions should be accepted");
+        let id = Uuid::from_u128(2000);
+        let mut vec_2000 = vec![0.0_f32; 2000];
+        vec_2000[0] = 1.0;
+        at_limit
+            .insert(
+                id,
+                SubstrateKind::Note,
+                "ns",
+                "body",
+                vec![vec_2000.clone()],
+            )
+            .await
+            .expect("insert 2000-dim vector");
+        let hits = at_limit
+            .search(search_request(vec_2000, 1, None, None))
+            .await
+            .expect("search 2000-dim vector");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].subject_id, id);
+
+        drop(at_limit);
+        drop(stores);
+        let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("admin");
+        drop_schema(&mut admin).await;
+    }
 }

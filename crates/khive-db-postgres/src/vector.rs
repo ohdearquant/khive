@@ -6,6 +6,14 @@
 //! several embedding models of different widths coexist inside one logical Postgres schema while
 //! keeping the fixed dimension pgvector requires for HNSW indexing.
 //!
+//! Default searches through [`VectorStore::search`], [`VectorStore::search_with_filter`], and
+//! [`VectorStore::search_batch`] are exact: inside the read transaction they disable index scans
+//! (`SET LOCAL enable_indexscan = off`, `enable_bitmapscan = off`, `enable_indexonlyscan = off`)
+//! so the planner scans all matching rows and ranks deterministically by `(distance ASC,
+//! subject_id ASC)`. The HNSW index remains maintained and is available through the explicit
+//! opt-in approximate methods [`PostgresVectorStore::search_approximate_hnsw`] and
+//! [`PostgresVectorStore::search_approximate_hnsw_with_filter`].
+//!
 //! Cosine distance (`<=>`, range `[0.0, 2.0]`) is converted through
 //! [`khive_score::try_cosine_score_with_f32_tolerance`] into a [`DeterministicScore`] in
 //! `[-1.0, 1.0]` where higher is closer (`1.0` identical, `0.0` orthogonal, `-1.0` opposite),
@@ -120,12 +128,19 @@ fn validate_embedding_model(embedding_model: &str) -> StorageResult<()> {
     Ok(())
 }
 
-fn validate_dimensions(dimensions: usize) -> StorageResult<()> {
-    if dimensions == 0 || dimensions > MAX_HNSW_DIMENSIONS {
+fn validate_dimensions(model_key: &str, dimensions: usize) -> StorageResult<()> {
+    if dimensions == 0 {
         return Err(invalid_input(
             "vectors_for_namespace",
+            format!("model '{model_key}' has invalid vector dimensions 0: must be at least 1"),
+        ));
+    }
+    if dimensions > MAX_HNSW_DIMENSIONS {
+        return Err(unsupported(
+            "vectors_for_namespace",
             format!(
-                "invalid vector dimensions {dimensions}: pgvector HNSW requires 1..={MAX_HNSW_DIMENSIONS}"
+                "model '{model_key}' requested {dimensions} dimensions, which exceeds the \
+                 pgvector HNSW limit of {MAX_HNSW_DIMENSIONS}"
             ),
         ));
     }
@@ -202,6 +217,20 @@ pub(crate) fn pg_cosine_score(
     })
 }
 
+/// Planner index-scan settings observed on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannerScanSettings {
+    pub enable_indexscan: bool,
+    pub enable_bitmapscan: bool,
+    pub enable_indexonlyscan: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchExecutionMode {
+    Exact,
+    ApproximateHnsw,
+}
+
 /// A pgvector-backed [`VectorStore`] bound to one `(model_key, embedding_model, dimensions, namespace)`.
 #[derive(Clone)]
 pub struct PostgresVectorStore {
@@ -241,7 +270,7 @@ impl PostgresStores {
     ) -> StorageResult<PostgresVectorStore> {
         validate_model_key(model_key)?;
         validate_embedding_model(embedding_model)?;
-        validate_dimensions(dimensions)?;
+        validate_dimensions(model_key, dimensions)?;
         let namespace = validate_namespace(namespace)?;
         let table_name = vector_table_name(model_key, dimensions);
         let meta_index_name = vector_index_name(&table_name, "meta");
@@ -413,8 +442,25 @@ async fn table_exists(
     }
 }
 
+/// Disable index-scan planner paths for the current transaction only so vector search executes
+/// an exact scan over all matching rows without leaking session state across transactions.
+async fn disable_index_scans_in_tx(
+    transaction: &Transaction<'_>,
+    operation: &'static str,
+) -> StorageResult<()> {
+    transaction
+        .batch_execute(
+            "SET LOCAL enable_indexscan = off; \
+             SET LOCAL enable_bitmapscan = off; \
+             SET LOCAL enable_indexonlyscan = off;",
+        )
+        .await
+        .map_err(failed(operation))
+}
+
 /// Enable transaction-local strict iterative scanning when pgvector 0.8+ is installed so
-/// filtered HNSW queries continue expanding past filtered-out rows without leaving session state.
+/// opt-in filtered HNSW queries continue expanding past filtered-out rows without leaving
+/// session state.
 async fn enable_strict_iterative_scan(
     transaction: &Transaction<'_>,
     operation: &'static str,
@@ -429,6 +475,35 @@ async fn enable_strict_iterative_scan(
         .await
         .map_err(failed(operation))?;
     Ok(())
+}
+
+async fn configure_search_tx(
+    transaction: &Transaction<'_>,
+    mode: SearchExecutionMode,
+    operation: &'static str,
+) -> StorageResult<()> {
+    match mode {
+        SearchExecutionMode::Exact => disable_index_scans_in_tx(transaction, operation).await,
+        SearchExecutionMode::ApproximateHnsw => {
+            enable_strict_iterative_scan(transaction, operation).await
+        }
+    }
+}
+
+fn parse_pg_bool_setting(
+    operation: &'static str,
+    setting: &str,
+    value: &str,
+) -> StorageResult<bool> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(undecodable(
+            operation,
+            setting,
+            format!("unexpected boolean setting value '{other}'"),
+        )),
+    }
 }
 
 fn classify_batch_pg_error(
@@ -795,23 +870,27 @@ impl PostgresVectorStore {
         })
     }
 
-    async fn execute_prepared_search(
-        &self,
-        transaction: &Transaction<'_>,
-        prepared: &PreparedSearch,
-        vec_schema: &str,
-    ) -> StorageResult<Vec<VectorSearchHit>> {
+    fn is_trivially_empty(prepared: &PreparedSearch) -> bool {
         if prepared.top_k == 0 || !prepared.namespace_allowed {
-            return Ok(Vec::new());
+            return true;
         }
         if let Some(ef) = &prepared.entity_filter {
             if ef.entity_kinds.as_ref().is_some_and(Vec::is_empty)
                 || ef.entity_types.as_ref().is_some_and(Vec::is_empty)
             {
-                return Ok(Vec::new());
+                return true;
             }
         }
+        false
+    }
 
+    fn build_search_query<'a>(
+        &self,
+        prepared: &'a PreparedSearch,
+        query_slice: &'a &'a [f32],
+        limit: &'a i64,
+        vec_schema: &str,
+    ) -> (String, Vec<(&'a (dyn ToSql + Sync), Type)>) {
         let qualified = self.qualified_table();
         let dist_expr =
             format!("(v.embedding OPERATOR({vec_schema}.<=>) ($1::real[]::{vec_schema}.vector))");
@@ -827,10 +906,8 @@ impl PostgresVectorStore {
             ));
         }
 
-        let query_slice: &[f32] = &prepared.query_embedding;
-        let limit = i64::from(prepared.top_k);
-        let mut params: Vec<(&(dyn ToSql + Sync), Type)> = vec![
-            (&query_slice, Type::FLOAT4_ARRAY),
+        let mut params: Vec<(&'a (dyn ToSql + Sync), Type)> = vec![
+            (query_slice, Type::FLOAT4_ARRAY),
             (&prepared.namespace, Type::TEXT),
             (&prepared.embedding_model, Type::TEXT),
         ];
@@ -854,23 +931,40 @@ impl PostgresVectorStore {
             }
         }
 
-        params.push((&limit, Type::INT8));
+        params.push((limit, Type::INT8));
         sql.push_str(&format!(
             " ORDER BY {dist_expr} ASC, v.subject_id ASC LIMIT ${}",
             params.len()
         ));
+        (sql, params)
+    }
+
+    async fn execute_prepared_search(
+        &self,
+        transaction: &Transaction<'_>,
+        prepared: &PreparedSearch,
+        vec_schema: &str,
+        operation: &'static str,
+    ) -> StorageResult<Vec<VectorSearchHit>> {
+        if Self::is_trivially_empty(prepared) {
+            return Ok(Vec::new());
+        }
+
+        let query_slice: &[f32] = &prepared.query_embedding;
+        let limit = i64::from(prepared.top_k);
+        let (sql, params) = self.build_search_query(prepared, &query_slice, &limit, vec_schema);
 
         let rows = transaction
             .query_typed(&sql, &params)
             .await
-            .map_err(failed("vec_search"))?;
+            .map_err(failed(operation))?;
 
         let mut hits = Vec::with_capacity(rows.len());
         for row in rows {
-            let id_str: String = row.try_get(0).map_err(failed("vec_search"))?;
-            let distance: f64 = row.try_get(1).map_err(failed("vec_search"))?;
-            let subject_id = parse_uuid("vec_search", "subject_id", &id_str)?;
-            let score = pg_cosine_score(distance, "vec_search")?;
+            let id_str: String = row.try_get(0).map_err(failed(operation))?;
+            let distance: f64 = row.try_get(1).map_err(failed(operation))?;
+            let subject_id = parse_uuid(operation, "subject_id", &id_str)?;
+            let score = pg_cosine_score(distance, operation)?;
             hits.push(VectorSearchHit {
                 subject_id,
                 score,
@@ -882,6 +976,167 @@ impl PostgresVectorStore {
             hit.rank = (i + 1) as u32;
         }
         Ok(hits)
+    }
+
+    async fn run_search(
+        &self,
+        request: &VectorSearchRequest,
+        filter: &VectorMetadataFilter,
+        mode: SearchExecutionMode,
+        operation: &'static str,
+    ) -> StorageResult<Vec<VectorSearchHit>> {
+        let prepared = self.prepare_search(request, filter)?;
+        let qualified = self.qualified_table();
+
+        let mut store = self.stores.store().await;
+        let transaction = store.read_transaction().await?;
+        if !table_exists(&transaction, &qualified, operation).await? {
+            transaction.commit().await.map_err(failed(operation))?;
+            return Ok(Vec::new());
+        }
+        let vec_schema = vector_extension_schema(&transaction, operation).await?;
+        configure_search_tx(&transaction, mode, operation).await?;
+        let hits = self
+            .execute_prepared_search(&transaction, &prepared, &vec_schema, operation)
+            .await?;
+        transaction.commit().await.map_err(failed(operation))?;
+        Ok(hits)
+    }
+
+    async fn explain_search_with_mode(
+        &self,
+        request: &VectorSearchRequest,
+        filter: &VectorMetadataFilter,
+        mode: SearchExecutionMode,
+        operation: &'static str,
+    ) -> StorageResult<String> {
+        let prepared = self.prepare_search(request, filter)?;
+        let qualified = self.qualified_table();
+
+        let mut store = self.stores.store().await;
+        let transaction = store.read_transaction().await?;
+        if !table_exists(&transaction, &qualified, operation).await? {
+            transaction.commit().await.map_err(failed(operation))?;
+            return Ok(String::new());
+        }
+        if Self::is_trivially_empty(&prepared) {
+            transaction.commit().await.map_err(failed(operation))?;
+            return Ok(String::new());
+        }
+        let vec_schema = vector_extension_schema(&transaction, operation).await?;
+        configure_search_tx(&transaction, mode, operation).await?;
+
+        let query_slice: &[f32] = &prepared.query_embedding;
+        let limit = i64::from(prepared.top_k);
+        let (sql, params) = self.build_search_query(&prepared, &query_slice, &limit, &vec_schema);
+        let explain_sql = format!("EXPLAIN (FORMAT TEXT) {sql}");
+        let rows = transaction
+            .query_typed(&explain_sql, &params)
+            .await
+            .map_err(failed(operation))?;
+        let mut lines = Vec::with_capacity(rows.len());
+        for row in rows {
+            let line: String = row.try_get(0).map_err(failed(operation))?;
+            lines.push(line);
+        }
+        transaction.commit().await.map_err(failed(operation))?;
+        Ok(lines.join("\n"))
+    }
+
+    /// Run an explicit, opt-in approximate nearest-neighbour search using the table's HNSW index.
+    ///
+    /// Unlike [`VectorStore::search`], which disables index scans inside its read transaction to
+    /// guarantee exact top-k recall, this method allows the planner to use the HNSW cosine index.
+    /// Recall is approximate and filtered queries may miss true nearest neighbours or return fewer
+    /// than `top_k` hits.
+    pub async fn search_approximate_hnsw(
+        &self,
+        request: VectorSearchRequest,
+    ) -> StorageResult<Vec<VectorSearchHit>> {
+        self.search_approximate_hnsw_with_filter(&request, &VectorMetadataFilter::default())
+            .await
+    }
+
+    /// Run an explicit, opt-in approximate nearest-neighbour search with metadata filtering using
+    /// the table's HNSW index.
+    pub async fn search_approximate_hnsw_with_filter(
+        &self,
+        request: &VectorSearchRequest,
+        filter: &VectorMetadataFilter,
+    ) -> StorageResult<Vec<VectorSearchHit>> {
+        self.run_search(
+            request,
+            filter,
+            SearchExecutionMode::ApproximateHnsw,
+            "vec_search_approximate_hnsw",
+        )
+        .await
+    }
+
+    /// Return the Postgres `EXPLAIN (FORMAT TEXT)` plan for the default exact search query,
+    /// executed inside the same transaction-local planner configuration as [`VectorStore::search`].
+    pub async fn explain_search(
+        &self,
+        request: &VectorSearchRequest,
+        filter: &VectorMetadataFilter,
+    ) -> StorageResult<String> {
+        self.explain_search_with_mode(
+            request,
+            filter,
+            SearchExecutionMode::Exact,
+            "vec_explain_search",
+        )
+        .await
+    }
+
+    /// Return the Postgres `EXPLAIN (FORMAT TEXT)` plan for the opt-in approximate HNSW search
+    /// query, executed inside the same transaction-local configuration as
+    /// [`Self::search_approximate_hnsw`].
+    pub async fn explain_approximate_hnsw_search(
+        &self,
+        request: &VectorSearchRequest,
+        filter: &VectorMetadataFilter,
+    ) -> StorageResult<String> {
+        self.explain_search_with_mode(
+            request,
+            filter,
+            SearchExecutionMode::ApproximateHnsw,
+            "vec_explain_approximate_hnsw",
+        )
+        .await
+    }
+
+    /// Read the planner index-scan settings on a fresh read transaction over this store's
+    /// connection.
+    pub async fn planner_scan_settings(&self) -> StorageResult<PlannerScanSettings> {
+        let operation = "vec_planner_scan_settings";
+        let mut store = self.stores.store().await;
+        let transaction = store.read_transaction().await?;
+        let rows = transaction
+            .query_typed(
+                "SELECT current_setting('enable_indexscan'), \
+                        current_setting('enable_bitmapscan'), \
+                        current_setting('enable_indexonlyscan')",
+                &[],
+            )
+            .await
+            .map_err(failed(operation))?;
+        let row = rows
+            .first()
+            .ok_or_else(|| undecodable(operation, "settings", "missing planner settings row"))?;
+        let indexscan: String = row.try_get(0).map_err(failed(operation))?;
+        let bitmapscan: String = row.try_get(1).map_err(failed(operation))?;
+        let indexonlyscan: String = row.try_get(2).map_err(failed(operation))?;
+        transaction.commit().await.map_err(failed(operation))?;
+        Ok(PlannerScanSettings {
+            enable_indexscan: parse_pg_bool_setting(operation, "enable_indexscan", &indexscan)?,
+            enable_bitmapscan: parse_pg_bool_setting(operation, "enable_bitmapscan", &bitmapscan)?,
+            enable_indexonlyscan: parse_pg_bool_setting(
+                operation,
+                "enable_indexonlyscan",
+                &indexonlyscan,
+            )?,
+        })
     }
 }
 
@@ -1260,22 +1515,8 @@ impl VectorStore for PostgresVectorStore {
         request: &VectorSearchRequest,
         filter: &VectorMetadataFilter,
     ) -> StorageResult<Vec<VectorSearchHit>> {
-        let prepared = self.prepare_search(request, filter)?;
-        let qualified = self.qualified_table();
-
-        let mut store = self.stores.store().await;
-        let transaction = store.read_transaction().await?;
-        if !table_exists(&transaction, &qualified, "vec_search").await? {
-            transaction.commit().await.map_err(failed("vec_search"))?;
-            return Ok(Vec::new());
-        }
-        let vec_schema = vector_extension_schema(&transaction, "vec_search").await?;
-        enable_strict_iterative_scan(&transaction, "vec_search").await?;
-        let hits = self
-            .execute_prepared_search(&transaction, &prepared, &vec_schema)
-            .await?;
-        transaction.commit().await.map_err(failed("vec_search"))?;
-        Ok(hits)
+        self.run_search(request, filter, SearchExecutionMode::Exact, "vec_search")
+            .await
     }
 
     async fn search_batch(
@@ -1307,7 +1548,7 @@ impl VectorStore for PostgresVectorStore {
         }
 
         let vec_schema = vector_extension_schema(&transaction, "vec_search_batch").await?;
-        enable_strict_iterative_scan(&transaction, "vec_search_batch").await?;
+        configure_search_tx(&transaction, SearchExecutionMode::Exact, "vec_search_batch").await?;
 
         let mut results = Vec::with_capacity(prepared.len());
         for item in prepared {
@@ -1319,7 +1560,12 @@ impl VectorStore for PostgresVectorStore {
                         .await
                         .map_err(failed("vec_search_batch"))?;
                     match self
-                        .execute_prepared_search(&transaction, &query, &vec_schema)
+                        .execute_prepared_search(
+                            &transaction,
+                            &query,
+                            &vec_schema,
+                            "vec_search_batch",
+                        )
                         .await
                     {
                         Ok(hits) => {
@@ -1724,10 +1970,29 @@ mod tests {
         }
         assert!(validate_embedding_model("bge-small").is_ok());
         assert!(validate_embedding_model("").is_err());
-        assert!(validate_dimensions(1).is_ok());
-        assert!(validate_dimensions(MAX_HNSW_DIMENSIONS).is_ok());
-        assert!(validate_dimensions(0).is_err());
-        assert!(validate_dimensions(MAX_HNSW_DIMENSIONS + 1).is_err());
+        assert!(validate_dimensions("m_ok", 1).is_ok());
+        assert!(validate_dimensions("m_ok", MAX_HNSW_DIMENSIONS).is_ok());
+        assert!(matches!(
+            validate_dimensions("m_zero", 0),
+            Err(StorageError::InvalidInput {
+                capability: StorageCapability::Vectors,
+                operation,
+                message,
+            }) if operation == "vectors_for_namespace" && message.contains('0')
+        ));
+        match validate_dimensions("m_large", MAX_HNSW_DIMENSIONS + 1) {
+            Err(StorageError::Unsupported {
+                capability: StorageCapability::Vectors,
+                operation,
+                message,
+            }) => {
+                assert_eq!(operation, "vectors_for_namespace");
+                assert!(message.contains("m_large"), "{message}");
+                assert!(message.contains("2001"), "{message}");
+                assert!(message.contains("2000"), "{message}");
+            }
+            other => panic!("expected Unsupported refusal for dims > 2000, got {other:?}"),
+        }
         assert_eq!(validate_namespace("  ns_a  ").unwrap(), "ns_a");
         assert!(validate_namespace("   ").is_err());
     }

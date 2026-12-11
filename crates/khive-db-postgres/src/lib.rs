@@ -34,4 +34,6 @@ pub use store::{Maintenance, OpenMode, PostgresStore};
 #[cfg(feature = "postgres")]
 pub use stores::PostgresStores;
 #[cfg(feature = "postgres")]
+pub use vector::PlannerScanSettings;
+#[cfg(feature = "postgres")]
 pub use vector::PostgresVectorStore;
