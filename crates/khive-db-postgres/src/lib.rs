@@ -19,6 +19,8 @@ mod event;
 #[cfg(feature = "postgres")]
 mod graph;
 #[cfg(feature = "postgres")]
+mod identity;
+#[cfg(feature = "postgres")]
 mod note;
 #[cfg(feature = "postgres")]
 mod note_query;
@@ -33,6 +35,8 @@ mod store;
 #[cfg(feature = "postgres")]
 mod stores;
 
+#[cfg(feature = "postgres")]
+pub use identity::IdRecord;
 #[cfg(feature = "postgres")]
 pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, SCHEMA_VERSION};
 #[cfg(feature = "postgres")]

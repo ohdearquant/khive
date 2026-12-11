@@ -3176,6 +3176,7 @@ dependencies = [
  "khive-changeset",
  "khive-channel",
  "khive-db",
+ "khive-db-postgres",
  "khive-fold",
  "khive-fs",
  "khive-fusion",

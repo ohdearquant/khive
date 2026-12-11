@@ -122,6 +122,12 @@ pub use outbound_email_policy::{
 };
 pub mod pack;
 pub mod pack_metadata;
+#[cfg(feature = "postgres")]
+mod postgres_project;
+#[cfg(feature = "postgres")]
+pub use khive_db_postgres::OpenMode as PostgresOpenMode;
+#[cfg(feature = "postgres")]
+pub use postgres_project::PostgresProject;
 mod params;
 pub mod phase_events;
 pub mod portability;
@@ -182,7 +188,7 @@ pub use config::{
     ann_fresh_tail_enabled_from_env, client_cwd_from_process, process_ref_from_env,
     WalCeilingSource,
 };
-pub use core_stores::{CoreStoreBinding, CoreStores};
+pub use core_stores::{CoreStoreBinding, CoreStores, RecordRow};
 pub use cost_unit::{base_resource_payload, cost_unit_for_dispatch, resource_payload};
 pub use curation::{
     entity_embedding_text, entity_fts_document, entity_merge_guard_compared_values,

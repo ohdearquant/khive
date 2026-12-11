@@ -484,12 +484,11 @@ async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serv
         .expect("read")
         .is_none());
 
-    match stores.get_event(Uuid::new_v4()).await {
-        Err(StorageError::Unsupported { operation, .. }) => {
-            assert_eq!(operation, "get_event")
-        }
-        other => panic!("expected a named refusal, got {other:?}"),
-    }
+    assert!(stores
+        .get_event(Uuid::new_v4())
+        .await
+        .expect("event read")
+        .is_none());
     drop(stores);
     drop_schema(&mut writer).await;
 }

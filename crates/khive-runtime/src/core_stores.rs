@@ -26,7 +26,13 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use khive_storage::{EntityStore, EventStore, GraphStore, NoteStore, SqlAccess, StorageResult};
+use async_trait::async_trait;
+use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::{
+    EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit, NoteStore, SqlAccess,
+    StorageError, StorageResult,
+};
+use uuid::Uuid;
 
 tokio::task_local! {
     /// Touches of the runtime's own SQLite backend made inside the bound dispatch running on
@@ -34,7 +40,22 @@ tokio::task_local! {
     static DISPATCH_TOUCHES: Cell<u64>;
 }
 
+/// One entity or note row read by its id alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordRow {
+    pub id: Uuid,
+    /// The entity's kind; `None` for a note.
+    pub entity_kind: Option<String>,
+    pub namespace: String,
+    pub deleted: bool,
+}
+
 /// The core stores of one backend, each scoped to a namespace on request.
+///
+/// A read by id (`get_entity`, `get_edge`, `get_note`, `get_event` and their batch and
+/// including-deleted forms) answers for a record in any namespace, whatever namespace the store
+/// was taken for: the runtime routes an id-only read through any one of them.
+#[async_trait]
 pub trait CoreStores: Send + Sync + 'static {
     fn entities(&self, namespace: &str) -> StorageResult<Arc<dyn EntityStore>>;
     fn graph(&self, namespace: &str) -> StorageResult<Arc<dyn GraphStore>>;
@@ -44,6 +65,226 @@ pub trait CoreStores: Send + Sync + 'static {
     /// Whether these stores refuse every write. A runtime bound to them reports this as its
     /// read-only state.
     fn read_only(&self) -> bool;
+
+    /// The entity and note rows `ids` name, live or deleted, in any namespace. An id with no
+    /// row is left out. The default reads them over [`Self::sql`] in the SQLite dialect.
+    async fn records_by_id(&self, ids: &[Uuid]) -> StorageResult<Vec<RecordRow>> {
+        records_by_id_over_sql(self.sql().as_ref(), ids).await
+    }
+
+    /// Ids of entities, notes, events and edges in the text range `[lower, upper)`, without
+    /// repeats, enough of them to tell none, one and several apart: an implementation may stop
+    /// after two. `namespaces` limits the read when given; deleted entities and notes count only
+    /// with `include_deleted`. With `tables_required` false a table the store lacks reads as
+    /// holding no id. A short id prefix resolves through this read. The default reads over
+    /// [`Self::sql`] in the SQLite dialect.
+    async fn ids_in_range(
+        &self,
+        namespaces: Option<&[String]>,
+        lower: &str,
+        upper: &str,
+        include_deleted: bool,
+        tables_required: bool,
+    ) -> StorageResult<Vec<String>> {
+        ids_in_range_over_sql(
+            self.sql().as_ref(),
+            namespaces,
+            lower,
+            upper,
+            include_deleted,
+            tables_required,
+        )
+        .await
+    }
+
+    /// The live `annotates` edges whose target is `target_id`, from any namespace, as hits on
+    /// their source, ordered by weight descending, then source id. The default reads them over
+    /// [`Self::sql`] in the SQLite dialect.
+    async fn annotating_edges(&self, target_id: Uuid) -> StorageResult<Vec<NeighborHit>> {
+        annotating_edges_over_sql(self.sql().as_ref(), target_id).await
+    }
+}
+
+/// [`CoreStores::annotating_edges`] over SQLite-dialect SQL.
+pub(crate) async fn annotating_edges_over_sql(
+    sql: &dyn SqlAccess,
+    target_id: Uuid,
+) -> StorageResult<Vec<NeighborHit>> {
+    let mut reader = sql.reader().await?;
+    let rows = reader
+        .query_all(SqlStatement {
+            sql: "SELECT source_id, id, weight FROM graph_edges \
+                  WHERE target_id = ?1 AND relation = ?2 AND deleted_at IS NULL \
+                  ORDER BY weight DESC, source_id ASC"
+                .to_string(),
+            params: vec![
+                SqlValue::Text(target_id.to_string()),
+                SqlValue::Text(EdgeRelation::Annotates.to_string()),
+            ],
+            label: Some("annotations.by_target_id_unfiltered".into()),
+        })
+        .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            let parse_uuid = |name: &str| match row.get(name) {
+                Some(SqlValue::Text(value)) => Uuid::parse_str(value).map_err(|error| {
+                    StorageError::Internal(format!("graph_edges.{name} is not a UUID: {error}"))
+                }),
+                Some(value) => Err(StorageError::Internal(format!(
+                    "graph_edges.{name} has unexpected SQL value {value:?}"
+                ))),
+                None => Err(StorageError::Internal(format!(
+                    "graph_edges row missing {name}"
+                ))),
+            };
+            let weight = match row.get("weight") {
+                Some(SqlValue::Float(value)) => Ok(*value),
+                Some(value) => Err(StorageError::Internal(format!(
+                    "graph_edges.weight has unexpected SQL value {value:?}"
+                ))),
+                None => Err(StorageError::Internal(
+                    "graph_edges row missing weight".into(),
+                )),
+            }?;
+            Ok(NeighborHit {
+                node_id: parse_uuid("source_id")?,
+                edge_id: parse_uuid("id")?,
+                relation: EdgeRelation::Annotates,
+                weight,
+                name: None,
+                kind: None,
+                entity_type: None,
+            })
+        })
+        .collect()
+}
+
+/// [`CoreStores::records_by_id`] over SQLite-dialect SQL.
+pub(crate) async fn records_by_id_over_sql(
+    sql: &dyn SqlAccess,
+    ids: &[Uuid],
+) -> StorageResult<Vec<RecordRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = ids.len();
+    // Each UNION half gets its own numbered-placeholder block (?1..?n for entities,
+    // ?(n+1)..?(2n) for notes): numbered SQLite params bind by index, so reusing the same
+    // numbers across halves would collapse to one shared block instead of binding the full
+    // list twice.
+    let entities_placeholders = (0..n)
+        .map(|i| format!("?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let notes_placeholders = (0..n)
+        .map(|i| format!("?{}", n + i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let params: Vec<SqlValue> = ids
+        .iter()
+        .chain(ids.iter())
+        .map(|id| SqlValue::Text(id.to_string()))
+        .collect();
+    let statement = SqlStatement {
+        sql: format!(
+            "SELECT id, kind, namespace, deleted_at IS NOT NULL AS is_deleted \
+             FROM entities WHERE id IN ({entities_placeholders}) \
+             UNION ALL \
+             SELECT id, NULL, namespace, deleted_at IS NOT NULL AS is_deleted \
+             FROM notes WHERE id IN ({notes_placeholders})"
+        ),
+        params,
+        label: Some("deleted_entity_ids".into()),
+    };
+    let mut reader = sql.reader().await?;
+    let rows = reader.query_all(statement).await?;
+    let mut records = Vec::with_capacity(rows.len());
+    for row in rows {
+        let column = |index: usize| row.columns.get(index).map(|col| &col.value);
+        let Some(SqlValue::Text(id)) = column(0) else {
+            continue;
+        };
+        let Ok(id) = id.parse::<Uuid>() else {
+            continue;
+        };
+        let deleted = match column(3) {
+            Some(SqlValue::Integer(1)) => true,
+            Some(SqlValue::Integer(0)) => false,
+            _ => continue,
+        };
+        let namespace = match column(2) {
+            Some(SqlValue::Text(namespace)) => namespace.clone(),
+            // A namespace that does not read as text is in no read scope.
+            _ => String::new(),
+        };
+        let entity_kind = match column(1) {
+            Some(SqlValue::Text(kind)) => Some(kind.clone()),
+            _ => None,
+        };
+        records.push(RecordRow {
+            id,
+            entity_kind,
+            namespace,
+            deleted,
+        });
+    }
+    Ok(records)
+}
+
+/// [`CoreStores::ids_in_range`] over SQLite-dialect SQL.
+pub(crate) async fn ids_in_range_over_sql(
+    sql: &dyn SqlAccess,
+    namespaces: Option<&[String]>,
+    lower: &str,
+    upper: &str,
+    include_deleted: bool,
+    tables_required: bool,
+) -> StorageResult<Vec<String>> {
+    let tables = [
+        ("entities", true),
+        ("notes", true),
+        ("events", false),
+        ("graph_edges", false),
+    ];
+
+    // A UUID can legitimately exist in more than one scanned table (the lookup is a
+    // text-prefix range across independent tables, not a substrate-exclusive lookup), so ids
+    // already taken are skipped: one record hit twice must not read as two matches.
+    let mut matches: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut reader = sql.reader().await?;
+    for (table, has_deleted_at) in tables {
+        let statement = crate::operations::resolve_prefix_statement(
+            table,
+            has_deleted_at,
+            include_deleted,
+            namespaces,
+            lower,
+            upper,
+        );
+        match reader.query_all(statement).await {
+            Ok(rows) => {
+                for row in rows {
+                    if let Some(SqlValue::Text(id)) = row.columns.first().map(|col| &col.value) {
+                        if seen.insert(id.clone()) {
+                            matches.push(id.clone());
+                        }
+                    }
+                }
+            }
+            Err(error) if !tables_required && is_missing_table(&error) => continue,
+            Err(error) => return Err(error),
+        }
+        if matches.len() > 1 {
+            break;
+        }
+    }
+    Ok(matches)
+}
+
+fn is_missing_table(error: &StorageError) -> bool {
+    error.to_string().contains("no such table")
 }
 
 /// A backend's core stores and the verbs whose every storage path they serve. Clones share all

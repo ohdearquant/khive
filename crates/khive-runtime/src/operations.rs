@@ -4,7 +4,6 @@
 //! Fault-injection arming uses scoped guards only — see docs/operations.md#fault-injection-arm-migration.
 
 use std::collections::HashMap;
-use std::str::FromStr;
 
 use chrono::Utc;
 use serde::Serialize;
@@ -409,9 +408,10 @@ mod read_helpers;
 mod record_ops;
 mod traversal;
 
+pub(crate) use read_helpers::resolve_prefix_statement;
 use read_helpers::{
     direction_sort_rank, drain_embed_join_set, normalize_symmetric_direction, note_snippet,
-    note_title, resolve_prefix_statement, salience_weighted_rank,
+    note_title, salience_weighted_rank,
 };
 pub use read_helpers::{
     hex_prefix_to_uuid_pattern, uuid_prefix_bounds, NoteSearchHit, NoteSearchOutcome, Resolved,

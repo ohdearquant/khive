@@ -1,0 +1,222 @@
+//! A runtime bound to one Postgres project (ADR-228): the core stores of the packs it serves are
+//! one schema of one Postgres database. Compiled only with the `postgres` feature.
+//!
+//! [`KhiveRuntime::bind_postgres_project`] opens the schema and returns a runtime whose typed
+//! accessors read it. Only the verbs each bound pack serves on Postgres dispatch; a registry
+//! built for the bound runtime takes the same binding for each of those packs
+//! ([`crate::VerbRegistryBuilder::with_pack_core_stores`]), so every other verb refuses by
+//! name before its handler runs.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores};
+use khive_storage::{
+    AtomicUnitOp, Direction, EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit,
+    NeighborQuery, NoteStore, PostgresUrl, SqlAccess, SqlDialect, SqlReader, SqlWriter,
+    StorageCapability, StorageError, StorageResult,
+};
+use uuid::Uuid;
+
+use crate::core_stores::{CoreStoreBinding, CoreStores, RecordRow};
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::runtime::KhiveRuntime;
+
+/// The name refusals give a Postgres project's binding.
+const BACKEND: &str = "postgres";
+
+/// The verbs each pack serves from a Postgres project. A pack not listed is not served there.
+const SERVED_VERBS: &[(&str, &[&str])] = &[("kg", &["get", "neighbors", "context"])];
+
+/// One Postgres project: the database `url` names, the `schema` that holds the project, and
+/// whether this runtime may write it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PostgresProject {
+    pub url: PostgresUrl,
+    pub schema: String,
+    pub access: OpenMode,
+}
+
+impl PostgresProject {
+    pub fn new(url: PostgresUrl, schema: impl Into<String>, access: OpenMode) -> Self {
+        Self {
+            url,
+            schema: schema.into(),
+            access,
+        }
+    }
+}
+
+/// The verbs `packs` serve from a Postgres project, or the refusal naming the first pack that
+/// is not served there.
+fn served_verbs(packs: &[&str]) -> RuntimeResult<Vec<&'static str>> {
+    if packs.is_empty() {
+        return Err(RuntimeError::InvalidInput(
+            "a Postgres project binding names at least one pack".into(),
+        ));
+    }
+    let mut verbs = Vec::new();
+    for pack in packs {
+        let Some((_, served)) = SERVED_VERBS.iter().find(|(name, _)| name == pack) else {
+            return Err(RuntimeError::InvalidInput(format!(
+                "pack `{pack}` is not served from a Postgres project"
+            )));
+        };
+        verbs.extend_from_slice(served);
+    }
+    Ok(verbs)
+}
+
+impl KhiveRuntime {
+    /// Open `project` and return a runtime whose core stores are that schema, serving the
+    /// verbs of `packs` there. A read-write open applies the migrations the schema lacks; a
+    /// read-only open runs no DDL. The returned runtime's binding
+    /// ([`Self::core_store_binding`]) is the one a registry built over it gives each of
+    /// `packs`. Register only `packs` on the returned runtime: every typed accessor of it
+    /// reads the project.
+    pub async fn bind_postgres_project(
+        &self,
+        packs: &[&str],
+        project: PostgresProject,
+    ) -> RuntimeResult<KhiveRuntime> {
+        let verbs = served_verbs(packs)?;
+        let store = PostgresStore::open(&project.url, &project.schema, project.access).await?;
+        let stores = PostgresCoreStores {
+            stores: PostgresStores::new(store),
+        };
+        let binding = CoreStoreBinding::new(BACKEND, Arc::new(stores), verbs);
+        Ok(self.clone().with_core_stores(binding))
+    }
+}
+
+/// The core stores of a Postgres project, each scoped to a namespace on request.
+struct PostgresCoreStores {
+    /// Unscoped: id-only reads answer for every namespace.
+    stores: PostgresStores,
+}
+
+#[async_trait]
+impl CoreStores for PostgresCoreStores {
+    fn entities(&self, namespace: &str) -> StorageResult<Arc<dyn EntityStore>> {
+        Ok(Arc::new(self.stores.scoped(namespace)))
+    }
+
+    fn graph(&self, namespace: &str) -> StorageResult<Arc<dyn GraphStore>> {
+        Ok(Arc::new(self.stores.scoped(namespace)))
+    }
+
+    fn notes(&self, namespace: &str) -> StorageResult<Arc<dyn NoteStore>> {
+        Ok(Arc::new(self.stores.scoped(namespace)))
+    }
+
+    fn events(&self, namespace: &str) -> StorageResult<Arc<dyn EventStore>> {
+        Ok(Arc::new(self.stores.scoped(namespace)))
+    }
+
+    fn sql(&self) -> Arc<dyn SqlAccess> {
+        Arc::new(NoSqlAccess)
+    }
+
+    fn read_only(&self) -> bool {
+        self.stores.mode() == OpenMode::ReadOnly
+    }
+
+    async fn records_by_id(&self, ids: &[Uuid]) -> StorageResult<Vec<RecordRow>> {
+        Ok(self
+            .stores
+            .records_by_id(ids)
+            .await?
+            .into_iter()
+            .map(|record| RecordRow {
+                id: record.id,
+                entity_kind: record.entity_kind,
+                namespace: record.namespace,
+                deleted: record.deleted,
+            })
+            .collect())
+    }
+
+    async fn ids_in_range(
+        &self,
+        namespaces: Option<&[String]>,
+        lower: &str,
+        upper: &str,
+        include_deleted: bool,
+        _tables_required: bool,
+    ) -> StorageResult<Vec<String>> {
+        // Every table the read names is part of the migrated core schema, so none is missing.
+        self.stores
+            .ids_in_range(namespaces, lower, upper, include_deleted)
+            .await
+    }
+
+    async fn annotating_edges(&self, target_id: Uuid) -> StorageResult<Vec<NeighborHit>> {
+        GraphStore::neighbors(
+            &self.stores,
+            target_id,
+            NeighborQuery {
+                direction: Direction::In,
+                relations: Some(vec![EdgeRelation::Annotates]),
+                limit: None,
+                min_weight: None,
+            },
+        )
+        .await
+    }
+}
+
+/// The SQL access of a Postgres project: none. A path that would run SQLite-dialect SQL against
+/// it refuses by name instead.
+struct NoSqlAccess;
+
+fn no_sql(operation: &'static str) -> StorageError {
+    StorageError::Unsupported {
+        capability: StorageCapability::Sql,
+        operation: operation.into(),
+        message: "a Postgres project serves no SQL access".into(),
+    }
+}
+
+#[async_trait]
+impl SqlAccess for NoSqlAccess {
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
+    }
+
+    async fn reader(&self) -> StorageResult<Box<dyn SqlReader>> {
+        Err(no_sql("reader"))
+    }
+
+    async fn writer(&self) -> StorageResult<Box<dyn SqlWriter>> {
+        Err(no_sql("writer"))
+    }
+
+    async fn atomic_unit(&self, _op: AtomicUnitOp) -> StorageResult<Box<dyn std::any::Any + Send>> {
+        Err(no_sql("atomic_unit"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kg_serves_its_three_reads() {
+        assert_eq!(
+            served_verbs(&["kg"]).expect("kg is served"),
+            ["get", "neighbors", "context"]
+        );
+    }
+
+    #[test]
+    fn a_pack_not_served_on_postgres_is_refused_by_name() {
+        let error = served_verbs(&["kg", "memory"]).expect_err("memory is not served");
+        assert!(error.to_string().contains("`memory`"), "{error}");
+    }
+
+    #[test]
+    fn a_binding_names_at_least_one_pack() {
+        assert!(served_verbs(&[]).is_err());
+    }
+}
