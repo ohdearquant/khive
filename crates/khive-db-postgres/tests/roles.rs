@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
 use khive_db_postgres::{
     grant_schema_roles, report_role_grants, report_schema_role_grants, OpenMode, PostgresStore,
-    PostgresStores, LEDGER_TABLE,
+    PostgresStores, RoleGrantReport, LEDGER_TABLE,
 };
 use khive_storage::{
     DeleteMode, Edge, EdgeRelation, Entity, EntityStore, Event, EventStore, GraphStore, LinkId,
@@ -116,6 +116,97 @@ async fn revoke_public_if_present(admin: &mut PostgresStore, sql: &str) {
             let _ = tx.commit().await;
         }
     }
+}
+
+/// `report` without the definer routines it lists from outside its own schema.
+///
+/// The tests share one database and run at once. A routine another test leaves executable by
+/// PUBLIC in its own schema counts in this test's report while this test grants a write privilege
+/// to PUBLIC, because the routine's owner then holds that privilege too; the report is right to
+/// list it. Two reads of one test compare on this view, so the comparison depends only on the
+/// objects the test made. A routine outside the schema is written `schema.name(argument types)`.
+fn without_outside_definer_routines(mut report: RoleGrantReport) -> RoleGrantReport {
+    let outside = |routine: &String| {
+        routine
+            .split_once('(')
+            .is_some_and(|(name, _)| name.contains('.'))
+    };
+    report
+        .effective_executable_definer_routines
+        .retain(|routine| !outside(routine));
+    for privileges in report.effective_write_roles.values_mut() {
+        privileges
+            .executable_definer_routines
+            .retain(|routine| !outside(routine));
+    }
+    report
+        .effective_write_roles
+        .retain(|_, privileges| !privileges.is_empty());
+    report
+}
+
+#[test]
+fn outside_definer_routines_leave_the_comparison_view_and_in_schema_ones_stay() {
+    let set = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let in_schema = "purge_entities(integer)";
+    let outside = "\"roles_def_ext_1\".public_purge(integer)";
+    let report = RoleGrantReport {
+        schema: "roles_pub_1".to_owned(),
+        role: "ro".to_owned(),
+        schema_owner: "owner".to_owned(),
+        schema_privileges: set(&["USAGE"]),
+        table_privileges: Default::default(),
+        sequence_privileges: Default::default(),
+        default_table_privileges: BTreeSet::new(),
+        default_sequence_privileges: BTreeSet::new(),
+        effective_schema_usage: true,
+        effective_schema_create: false,
+        effective_readable_tables: BTreeSet::new(),
+        effective_writable_tables: set(&["entities"]),
+        effective_writable_column_tables: BTreeSet::new(),
+        effective_writable_sequences: BTreeSet::new(),
+        effective_executable_definer_routines: set(&[in_schema, outside]),
+        trusted_definer_routines: BTreeSet::new(),
+        effective_write_roles: [
+            (
+                "ro".to_owned(),
+                khive_db_postgres::RoleWritePrivileges {
+                    executable_definer_routines: set(&[in_schema, outside]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "PUBLIC".to_owned(),
+                khive_db_postgres::RoleWritePrivileges {
+                    executable_definer_routines: set(&[outside]),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    let view = without_outside_definer_routines(report.clone());
+
+    assert_eq!(
+        view.effective_executable_definer_routines,
+        set(&[in_schema])
+    );
+    assert_eq!(view.effective_write_roles.len(), 1, "{view:?}");
+    assert_eq!(
+        view.effective_write_roles["ro"].executable_definer_routines,
+        set(&[in_schema])
+    );
+    assert_eq!(
+        view.effective_writable_tables,
+        report.effective_writable_tables
+    );
 }
 
 #[tokio::test]
@@ -967,9 +1058,11 @@ async fn read_only_verdict_fails_on_public_table_insert_grant() {
         let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
-        if ro_report != report {
+        let ro_view = without_outside_definer_routines(ro_report);
+        let owner_view = without_outside_definer_routines(report);
+        if ro_view != owner_view {
             return Err(format!(
-                "report mismatch on ro connection: {ro_report:?} vs {report:?}"
+                "report mismatch on ro connection: {ro_view:?} vs {owner_view:?}"
             ));
         }
         drop(ro_store);
