@@ -323,6 +323,18 @@ const LEXICAL_FALSE_POSITIVES: &[(&str, &str, &str, &str, usize)] = &[
     ),
 ];
 
+// DML inside modules compiled only for tests that the scan still reads, because their
+// files carry no test-only name. `entity_filter_tests` is declared
+// `#[cfg(all(test, feature = "vectors"))]` in stores/vectors.rs; its `seed` writes the
+// fixture rows the entity-filter tests search, and no build without `test` contains it.
+const TEST_MODULE_FIXTURES: &[(&str, &str, &str, &str, usize)] = &[(
+    "khive-db/src/stores/vectors/entity_filter_tests/support.rs",
+    "seed",
+    "INSERT",
+    "vec_entity_filter",
+    1,
+)];
+
 const TEST_SUPPORT: &[(&str, &str, &str, &str, usize)] = &[
     (
         "khive-db/src/namespace_move_fixture.rs",
@@ -613,6 +625,7 @@ fn raw_vec0_writer_census_includes_note_vectors_apply() {
         .iter()
         .chain(NON_VEC0)
         .chain(LEXICAL_FALSE_POSITIVES)
+        .chain(TEST_MODULE_FIXTURES)
         .map(|(path, function, operation, table, count)| {
             (format!("{path}::{function}::{operation}::{table}"), *count)
         })

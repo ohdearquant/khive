@@ -14,6 +14,7 @@ members = [
     "khive-text",
     "khive-fs",
     "khive-db",
+    "khive-db-postgres",
     "khive-query",
     "khive-gate",
     "khive-gate-rego",
@@ -185,6 +186,12 @@ image = { version = "=0.25.10", default-features = false, features = ["jpeg", "p
 # S3-compatible BlobStore backend (ADR-111 Amendment 2). aws-only: no fs/azure/gcs
 # backends, no multipart-upload surface we don't use.
 object_store = { version = "=0.14.1", default-features = false }
+# Postgres storage backend (ADR-228), used only by khive-db-postgres behind its
+# off-by-default `postgres` feature. No client pool crate: the transaction-mode
+# pooler is the pool.
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime", "with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
+postgres-types = { version = "0.2", default-features = false, features = ["derive", "with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
+tokio-postgres-rustls = "0.13"
 # Code pack L2 symbol tier (ADR-085 Amendment 2 B2): syn::parse_file +
 # syn::visit::Visit-based Rust declaration/call-graph scanner. quote is
 # direct (not transitive) — the scanner uses quote::ToTokens for stable

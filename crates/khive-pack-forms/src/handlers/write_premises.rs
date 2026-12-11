@@ -1,7 +1,7 @@
 //! Parse and resolve grouped premises without changing legacy unscoped lists.
 
 use super::*;
-use crate::handlers::lines::Declared;
+use crate::handlers::lines::{Declared, KnownTerms};
 use crate::handlers::premises::{self, Groups, Leaf, Pending, MAX_GROUPS, MAX_LEAVES};
 
 pub(super) struct Built {
@@ -25,6 +25,7 @@ pub(super) fn build(
     graph: &Graph,
     blocked: &HashMap<String, String>,
     declared: &Declared,
+    known: &KnownTerms,
     warnings: &mut Vec<String>,
 ) -> Result<Built, RuntimeError> {
     let when = obj.get("when");
@@ -32,9 +33,10 @@ pub(super) fn build(
         return Err(invalid("a rule takes depends_on or when, not both"));
     }
     let legacy = params::list(obj, "depends_on")?;
-    let scoped = legacy
-        .iter()
-        .any(|leaf| leaf.get("subject").is_some_and(|s| !s.is_null()));
+    // A subject or a channel (ADR-223 A13.3) needs the grouped representation.
+    let scoped = legacy.iter().any(|leaf| {
+        leaf.get("subject").is_some_and(|s| !s.is_null()) || leaf.get("channel").is_some()
+    });
     let grouped = when.is_some() || scoped;
     let raw: Vec<&[Value]> = if let Some(when) = when {
         let when = params::entry(when, "when")?;
@@ -75,7 +77,39 @@ pub(super) fn build(
         for raw_leaf in group {
             let input = params::entry(raw_leaf, "premise")?;
             if grouped {
-                only(input, &["field", "value", "subject"], "premise")?;
+                only(input, &["field", "value", "subject", "channel"], "premise")?;
+            }
+            if let Some(channel) = input.get("channel") {
+                if ["field", "value", "subject"]
+                    .iter()
+                    .any(|key| input.contains_key(*key))
+                {
+                    return Err(invalid(format!(
+                        "rule {text:?} has a premise that names a channel beside a field, value or subject; a channel leaf names the channel alone"
+                    )));
+                }
+                let name = channel
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "rule {text:?} names a channel that is not a non-empty string"
+                        ))
+                    })?;
+                let canonical = known
+                    .get(&("channel".to_owned(), normalize(name)))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "rule {text:?} names channel {name:?}, which is not a loaded channel; list it under terms.channels"
+                        ))
+                    })?;
+                leaves.push(Leaf {
+                    target: None,
+                    pending: None,
+                    subject: None,
+                    channel: Some(canonical.clone()),
+                });
+                continue;
             }
             let subject = match input.get("subject") {
                 None | Some(Value::Null) => None,
@@ -106,6 +140,7 @@ pub(super) fn build(
                     target: Some(target.to_string()),
                     pending: None,
                     subject,
+                    channel: None,
                 }
             } else {
                 let field = blocked
@@ -125,6 +160,7 @@ pub(super) fn build(
                         value: value_name,
                     }),
                     subject,
+                    channel: None,
                 }
             };
             leaves.push(leaf);

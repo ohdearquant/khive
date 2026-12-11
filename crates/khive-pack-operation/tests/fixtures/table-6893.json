@@ -1682,6 +1682,1337 @@
           }
         }
       ]
+    },
+    {
+      "row": "6893-8",
+      "setup": [
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 1,
+                  "approvers": {"requirement:R1": ["reviewer"], "slot:applicant": ["reviewer"], "slot:office": ["reviewer"], "slot:preparer": ["reviewer"], "outcome": ["reviewer"]},
+                  "slots": [
+                    {
+                      "name": "applicant",
+                      "repeats": true
+                    },
+                    {
+                      "name": "item",
+                      "repeats": true,
+                      "required": false
+                    },
+                    {
+                      "name": "office"
+                    },
+                    {
+                      "name": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "request",
+                      "by": "preparer"
+                    },
+                    {
+                      "name": "sign",
+                      "by": "applicant",
+                      "after": [
+                        "request"
+                      ]
+                    },
+                    {
+                      "name": "submit",
+                      "by": "preparer",
+                      "after": [
+                        "sign"
+                      ],
+                      "unless": [
+                        [
+                          {
+                            "fact": {
+                              "field": "channel",
+                              "equals": "online"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "issue",
+                      "by": "office",
+                      "after": [
+                        "submit"
+                      ],
+                      "outcome": true
+                    }
+                  ],
+                  "status_words": [
+                    "valid",
+                    "invalid"
+                  ],
+                  "checks": [
+                    {
+                      "name": "validity",
+                      "results": [
+                        "valid",
+                        "invalid"
+                      ]
+                    }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "R1",
+                      "level": "hard",
+                      "resolved_by": "applicant",
+                      "per": "item",
+                      "holds": [
+                        {
+                          "check": {
+                            "name": "validity",
+                            "slot": "item",
+                            "result": "valid"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.define",
+          "namespace": "local",
+          "args": {
+            "document": {
+              "approver_list": {
+                "version": 1,
+                "approvers": [
+                  {
+                    "actor": "preparer-1",
+                    "roles": [
+                      "reviewer"
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.contract",
+          "save": "v1",
+          "args": {
+            "type": "joint-filing",
+            "version": 1
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "slot:applicant",
+            "part_digest": "$saved.v1.parts[part=slot:applicant].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "slot:office",
+            "part_digest": "$saved.v1.parts[part=slot:office].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "slot:preparer",
+            "part_digest": "$saved.v1.parts[part=slot:preparer].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "requirement:R1",
+            "part_digest": "$saved.v1.parts[part=requirement:R1].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "outcome",
+            "part_digest": "$saved.v1.parts[part=outcome].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "verb": "operation.contract",
+          "args": {
+            "type": "joint-filing",
+            "version": 1
+          },
+          "expect": {
+            "ok": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 2,
+                  "approvers": {"requirement:R1": ["reviewer"], "slot:applicant": ["reviewer"], "slot:office": ["reviewer"], "slot:preparer": ["reviewer"], "outcome": ["reviewer"]},
+                  "slots": [
+                    {
+                      "name": "applicant",
+                      "repeats": true
+                    },
+                    {
+                      "name": "item",
+                      "repeats": true,
+                      "required": false
+                    },
+                    {
+                      "name": "office"
+                    },
+                    {
+                      "name": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "request",
+                      "by": "preparer"
+                    },
+                    {
+                      "name": "sign",
+                      "by": "applicant",
+                      "after": [
+                        "request"
+                      ]
+                    },
+                    {
+                      "name": "submit",
+                      "by": "preparer",
+                      "after": [
+                        "sign"
+                      ],
+                      "unless": [
+                        [
+                          {
+                            "fact": {
+                              "field": "channel",
+                              "equals": "online"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "issue",
+                      "by": "office",
+                      "after": [
+                        "submit"
+                      ],
+                      "outcome": true
+                    }
+                  ],
+                  "status_words": [
+                    "valid",
+                    "invalid"
+                  ],
+                  "checks": [
+                    {
+                      "name": "validity",
+                      "results": [
+                        "valid",
+                        "invalid"
+                      ]
+                    }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "R1",
+                      "level": "soft",
+                      "resolved_by": "applicant",
+                      "per": "item",
+                      "holds": [
+                        {
+                          "check": {
+                            "name": "validity",
+                            "slot": "item",
+                            "result": "valid"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.contract",
+          "args": {
+            "type": "joint-filing",
+            "version": 2
+          },
+          "checks": [
+            {
+              "path": "parts[part=requirement:R1].digest",
+              "not_equals": "$saved.v1.parts[part=requirement:R1].digest"
+            },
+            {
+              "path": "parts[part=requirement:R1].approvals",
+              "equals": []
+            },
+            {
+              "path": "parts[part=slot:applicant].digest",
+              "equals": "$saved.v1.parts[part=slot:applicant].digest"
+            },
+            {
+              "path": "parts[part=slot:applicant].approvals",
+              "equals": [
+                {
+                  "actor": "preparer-1",
+                  "role": "reviewer",
+                  "version": 1
+                }
+              ]
+            },
+            {
+              "path": "parts[part=slot:office].digest",
+              "equals": "$saved.v1.parts[part=slot:office].digest"
+            },
+            {
+              "path": "parts[part=slot:office].approvals",
+              "equals": [
+                {
+                  "actor": "preparer-1",
+                  "role": "reviewer",
+                  "version": 1
+                }
+              ]
+            },
+            {
+              "path": "parts[part=slot:preparer].digest",
+              "equals": "$saved.v1.parts[part=slot:preparer].digest"
+            },
+            {
+              "path": "parts[part=slot:preparer].approvals",
+              "equals": [
+                {
+                  "actor": "preparer-1",
+                  "role": "reviewer",
+                  "version": 1
+                }
+              ]
+            },
+            {
+              "path": "parts[part=outcome].digest",
+              "equals": "$saved.v1.parts[part=outcome].digest"
+            },
+            {
+              "path": "parts[part=outcome].approvals",
+              "equals": [
+                {
+                  "actor": "preparer-1",
+                  "role": "reviewer",
+                  "version": 1
+                }
+              ]
+            }
+          ],
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "row": "6893-14",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "namespace": "local",
+          "args": {
+            "document": {
+              "form_id": "filing-form",
+              "revision": "1",
+              "title": "Filing form",
+              "source": {
+                "url": "https://example.test/filing-form/1",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+              },
+              "document_type": {
+                "id": "filing-form",
+                "name": "Filing form",
+                "system": true
+              },
+              "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "person",
+                  "role": "applicant"
+                },
+                {
+                  "id": "preparer",
+                  "kind": "person",
+                  "role": "preparer"
+                }
+              ],
+              "fields": [],
+              "items": []
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "save": "op",
+          "args": {},
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.op.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-1",
+                "slot": "applicant",
+                "role": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.op.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "fact-channel",
+                "field": "channel",
+                "value": "secret-online-channel",
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-sign-1",
+                "act_type": "sign",
+                "by": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-audit-1",
+                "act_type": "audit",
+                "role": "preparer",
+                "observed_at": "2030-01-01T11:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.trace",
+          "save": "trace",
+          "args": {
+            "operation": "$saved.op.operation_id"
+          },
+          "checks": [
+            {
+              "path": "key",
+              "not_equals": ""
+            }
+          ],
+          "forbid_strings": [
+            "applicant-secret-1",
+            "secret-online-channel",
+            "preparer-1"
+          ],
+          "expect": {
+            "ok": {
+              "reordered": false,
+              "sent_back": [],
+              "elements": [
+                {
+                  "act_type": "sign",
+                  "document_type": null,
+                  "role": "applicant",
+                  "sequence": 3,
+                  "observed_at": "2030-01-01T10:00:00.000000Z",
+                  "directly_before": [],
+                  "fields_before": [
+                    "channel"
+                  ],
+                  "fields_after": [
+                    "channel"
+                  ],
+                  "act_type_key": "operation/act_type/sign",
+                  "document_type_key": null
+                },
+                {
+                  "act_type": "audit",
+                  "document_type": null,
+                  "role": "preparer",
+                  "sequence": 4,
+                  "observed_at": "2030-01-01T11:00:00.000000Z",
+                  "directly_before": [],
+                  "fields_before": [
+                    "channel"
+                  ],
+                  "fields_after": [
+                    "channel"
+                  ],
+                  "act_type_key": "operation/act_type/audit",
+                  "document_type_key": null
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.traces",
+          "args": {
+            "typed": false
+          },
+          "forbid_strings": [
+            "applicant-secret-1",
+            "secret-online-channel",
+            "preparer-1"
+          ],
+          "expect": {
+            "ok": {
+              "matched": 1,
+              "refused": [],
+              "groups": [
+                {
+                  "key": "$saved.trace.key",
+                  "n": 1,
+                  "reordered": 0,
+                  "sent_back": 0
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "row": "6893-15",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "namespace": "local",
+          "args": {
+            "document": {
+              "form_id": "filing-form",
+              "revision": "1",
+              "title": "Filing form",
+              "source": {
+                "url": "https://example.test/filing-form/1",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+              },
+              "document_type": {
+                "id": "filing-form",
+                "name": "Filing form",
+                "system": true
+              },
+              "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "person",
+                  "role": "applicant"
+                },
+                {
+                  "id": "preparer",
+                  "kind": "person",
+                  "role": "preparer"
+                }
+              ],
+              "fields": [],
+              "items": []
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "filing-form",
+              "revision": "1",
+              "title": "Filing form",
+              "source": {
+                "url": "https://example.test/filing-form/1",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+              },
+              "document_type": {
+                "id": "filing-form",
+                "name": "Filing form",
+                "system": true
+              },
+              "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "person",
+                  "role": "applicant"
+                },
+                {
+                  "id": "preparer",
+                  "kind": "person",
+                  "role": "preparer"
+                }
+              ],
+              "fields": [],
+              "items": []
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 1,
+                  "approvers": {"slot:applicant": ["reviewer"], "slot:office": ["reviewer"], "slot:preparer": ["reviewer"], "outcome": ["reviewer"]},
+                  "slots": [
+                    {
+                      "name": "applicant",
+                      "repeats": true,
+                      "kind": "person",
+                      "role": "applicant"
+                    },
+                    {
+                      "name": "item",
+                      "repeats": true,
+                      "required": false
+                    },
+                    {
+                      "name": "office"
+                    },
+                    {
+                      "name": "preparer",
+                      "kind": "person",
+                      "role": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "request",
+                      "by": "preparer"
+                    },
+                    {
+                      "name": "sign",
+                      "by": "applicant",
+                      "after": [
+                        "request"
+                      ]
+                    },
+                    {
+                      "name": "submit",
+                      "by": "preparer",
+                      "after": [
+                        "sign"
+                      ],
+                      "unless": [
+                        [
+                          {
+                            "fact": {
+                              "field": "channel",
+                              "equals": "online"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "issue",
+                      "by": "office",
+                      "after": [
+                        "submit"
+                      ],
+                      "outcome": true
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.define",
+          "namespace": "local",
+          "args": {
+            "document": {
+              "approver_list": {
+                "version": 1,
+                "approvers": [
+                  {
+                    "actor": "preparer-1",
+                    "roles": [
+                      "reviewer"
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "save": "op",
+          "args": {},
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.op.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-1",
+                "slot": "applicant",
+                "role": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.op.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "fact-channel",
+                "field": "channel",
+                "value": "offline",
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-sign-1",
+                "act_type": "sign",
+                "by": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-audit-1",
+                "act_type": "audit",
+                "role": "preparer",
+                "observed_at": "2030-01-01T11:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.export_records",
+          "save": "before",
+          "args": {
+            "ids": [
+              "$saved.op.operation_id"
+            ]
+          },
+          "expect": {
+            "ok": {
+              "format": "khive.operation.records.v1",
+              "operations": [
+                {
+                  "operation_id": "$saved.op.operation_id",
+                  "definition": null
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.contract",
+          "save": "v1",
+          "args": {
+            "type": "joint-filing",
+            "version": 1
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "slot:applicant",
+            "part_digest": "$saved.v1.parts[part=slot:applicant].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "slot:office",
+            "part_digest": "$saved.v1.parts[part=slot:office].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "slot:preparer",
+            "part_digest": "$saved.v1.parts[part=slot:preparer].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "verb": "operation.approve",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "part": "outcome",
+            "part_digest": "$saved.v1.parts[part=outcome].digest",
+            "role": "reviewer"
+          },
+          "expect": {
+            "ok": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.op.operation_id",
+            "items": [
+              {
+                "kind": "typing",
+                "key": "bind-joint-filing-v1",
+                "type": "joint-filing",
+                "version": 1,
+                "observed_at": "2030-01-01T12:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.get",
+          "save": "header",
+          "args": {
+            "id": "$saved.op.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "operation_id": "$saved.op.operation_id",
+              "type": {
+                "id": "joint-filing",
+                "version": 1,
+                "typed_by": 5
+              }
+            }
+          }
+        },
+        {
+          "verb": "operation.conform",
+          "args": {
+            "operation": "$saved.op.operation_id"
+          },
+          "checks": [
+            {
+              "path": "departures[sequence=3]",
+              "equals": {
+                "kind": "before_precondition",
+                "sequence": 3,
+                "after": [
+                  "request"
+                ]
+              }
+            },
+            {
+              "path": "departures[sequence=4]",
+              "equals": {
+                "kind": "unplaced_act",
+                "sequence": 4
+              }
+            },
+            {
+              "path": "departures[step=submit]",
+              "equals": {
+                "kind": "required_step_missing"
+              }
+            },
+            {
+              "path": "departures[step=issue]",
+              "equals": {
+                "kind": "required_step_missing"
+              }
+            }
+          ],
+          "expect": {
+            "ok": {
+              "pinned": true,
+              "type": {
+                "id": "joint-filing",
+                "version": 1,
+                "digest": "$saved.header.type.digest"
+              }
+            }
+          }
+        },
+        {
+          "verb": "operation.export_records",
+          "args": {
+            "ids": [
+              "$saved.op.operation_id"
+            ]
+          },
+          "expect": {
+            "ok": {
+              "format": "khive.operation.records.v1",
+              "operations": [
+                {
+                  "operation_id": "$saved.op.operation_id",
+                  "records": [
+                    "$saved.before.operations[0].records[0]",
+                    "$saved.before.operations[0].records[1]",
+                    "$saved.before.operations[0].records[2]",
+                    "$saved.before.operations[0].records[3]",
+                    {
+                      "sequence": 5,
+                      "kind": "typing",
+                      "caller_key": "bind-joint-filing-v1"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "row": "6893-16",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "namespace": "local",
+          "args": {
+            "document": {
+              "form_id": "filing-form",
+              "revision": "1",
+              "title": "Filing form",
+              "source": {
+                "url": "https://example.test/filing-form/1",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+              },
+              "document_type": {
+                "id": "filing-form",
+                "name": "Filing form",
+                "system": true
+              },
+              "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "person",
+                  "role": "applicant"
+                },
+                {
+                  "id": "preparer",
+                  "kind": "person",
+                  "role": "preparer"
+                }
+              ],
+              "fields": [],
+              "items": []
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "filing-form",
+              "revision": "1",
+              "title": "Filing form",
+              "source": {
+                "url": "https://example.test/filing-form/1",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+              },
+              "document_type": {
+                "id": "filing-form",
+                "name": "Filing form",
+                "system": true
+              },
+              "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "person",
+                  "role": "applicant"
+                },
+                {
+                  "id": "preparer",
+                  "kind": "person",
+                  "role": "preparer"
+                }
+              ],
+              "fields": [],
+              "items": []
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "applicant",
+                      "repeats": true,
+                      "kind": "person",
+                      "role": "applicant"
+                    },
+                    {
+                      "name": "office"
+                    },
+                    {
+                      "name": "preparer",
+                      "kind": "person",
+                      "role": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "request",
+                      "by": "preparer"
+                    },
+                    {
+                      "name": "sign",
+                      "by": "applicant",
+                      "after": [
+                        "request"
+                      ]
+                    },
+                    {
+                      "name": "submit",
+                      "by": "preparer",
+                      "after": [
+                        "sign"
+                      ]
+                    },
+                    {
+                      "name": "issue",
+                      "by": "office",
+                      "after": [
+                        "submit"
+                      ],
+                      "outcome": true
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "save": "first",
+          "args": {},
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.first.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-1",
+                "slot": "applicant",
+                "role": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-sign-1",
+                "act_type": "sign",
+                "by": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-audit-1",
+                "act_type": "audit",
+                "role": "preparer",
+                "observed_at": "2030-01-01T11:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "save": "second",
+          "args": {},
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.second.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-2",
+                "slot": "applicant",
+                "role": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-2"
+                },
+                "observed_at": "2030-01-02T08:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-sign-2",
+                "act_type": "sign",
+                "by": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-2"
+                },
+                "observed_at": "2030-01-02T10:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.conform",
+          "args": {
+            "operations": [
+              "$saved.first.operation_id",
+              "$saved.second.operation_id"
+            ],
+            "type": "joint-filing",
+            "version": 1
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "joint-filing",
+                "version": 1
+              },
+              "operations": 2,
+              "measured": 2,
+              "not_measured": [],
+              "counts": [
+                {
+                  "kind": "before_precondition",
+                  "count": 2,
+                  "steps": [
+                    {
+                      "step": "sign",
+                      "count": 2
+                    }
+                  ]
+                },
+                {
+                  "kind": "required_step_missing",
+                  "count": 2,
+                  "steps": [
+                    {
+                      "step": "issue",
+                      "count": 2
+                    },
+                    {
+                      "step": "submit",
+                      "count": 2
+                    }
+                  ]
+                },
+                {
+                  "kind": "unplaced_act",
+                  "count": 1,
+                  "steps": []
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ],
   "waiting": [
@@ -1689,11 +3020,6 @@
       "row": "6893-7",
       "item": 6,
       "reason": "Render the contract with stable bytes, a digest per part and a source for every line."
-    },
-    {
-      "row": "6893-8",
-      "item": 7,
-      "reason": "Carry approvals forward for unchanged parts when a revised requirement is published."
     },
     {
       "row": "6893-10",
@@ -1714,21 +3040,6 @@
       "row": "6893-13",
       "item": 9,
       "reason": "Publish the approved proposal, identify parts needing approval and retain the first scoreboard."
-    },
-    {
-      "row": "6893-14",
-      "item": 10,
-      "reason": "Trace the four records of an untyped operation without exposing identities or values."
-    },
-    {
-      "row": "6893-15",
-      "item": 10,
-      "reason": "Bind a previously untyped operation, report its departures and keep its earlier records."
-    },
-    {
-      "row": "6893-16",
-      "item": 8,
-      "reason": "Aggregate departures by descending count without instance content."
     }
   ]
 }

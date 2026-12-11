@@ -55,6 +55,7 @@ fn operation_is_linked_for_explicit_selection_and_exposes_its_verbs() {
             "operation.contract",
             "operation.approve",
             "operation.conform",
+            "operation.replay",
         ]
     );
 }

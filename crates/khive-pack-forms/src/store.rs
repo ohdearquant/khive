@@ -218,8 +218,8 @@ pub(crate) fn document_type_key(document_type_id: &str) -> String {
     format!("document_type:{document_type_id}")
 }
 
-/// What a line does with its field: `asks` (the default), `states` or
-/// `requires`.
+/// What a line does with its field: `asks` (the default), `states`,
+/// `requires` or `computes`.
 pub(crate) fn line_relation(item: &Entity) -> String {
     prop_text(item, "relation").unwrap_or_else(|| "asks".to_owned())
 }

@@ -32,6 +32,9 @@ pub(super) struct Leaf {
     pub pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// A submission channel term (ADR-223 A13.3), stored by its canonical name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 pub(super) fn parse(value: &Value) -> Result<Groups, RuntimeError> {
@@ -48,7 +51,14 @@ pub(super) fn parse(value: &Value) -> Result<Groups, RuntimeError> {
     }
     let text = |s: &str| !s.is_empty() && s.trim() == s;
     for leaf in groups.iter().flatten() {
-        if leaf.target.is_some() == leaf.pending.is_some()
+        let bound = [
+            leaf.target.is_some(),
+            leaf.pending.is_some(),
+            leaf.channel.is_some(),
+        ];
+        if bound.iter().filter(|b| **b).count() != 1
+            || (leaf.channel.is_some() && leaf.subject.is_some())
+            || leaf.channel.as_deref().is_some_and(|s| !text(s))
             || leaf.target.as_deref().is_some_and(|s| !text(s))
             || leaf
                 .subject
@@ -59,7 +69,7 @@ pub(super) fn parse(value: &Value) -> Result<Groups, RuntimeError> {
                 .as_ref()
                 .is_some_and(|p| !text(&p.field) || p.value.as_deref().is_some_and(|s| !text(s)))
         {
-            return Err(invalid("each premise leaf needs exactly target or pending, with canonical text and optional canonical subject"));
+            return Err(invalid("each premise leaf needs exactly one of target, pending or channel, with canonical text and an optional canonical subject that a channel leaf never takes"));
         }
     }
     // Option fields must be omitted, not null: there is only one stored/exported spelling.
@@ -71,6 +81,21 @@ pub(super) fn parse(value: &Value) -> Result<Groups, RuntimeError> {
 
 pub(super) fn of(rule: &Entity) -> Result<Option<Groups>, RuntimeError> {
     prop(rule, "premise_groups").map(parse).transpose()
+}
+
+/// The channels a rule's leaves name, in order of first appearance (ADR-223 A13.5).
+pub(super) fn channels(groups: &Groups) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for channel in groups
+        .iter()
+        .flatten()
+        .filter_map(|leaf| leaf.channel.as_ref())
+    {
+        if !out.iter().any(|seen| normalize(seen) == normalize(channel)) {
+            out.push(channel.clone());
+        }
+    }
+    out
 }
 
 pub(super) fn pending_summary(groups: &Groups) -> Vec<Value> {
@@ -105,7 +130,9 @@ pub(super) fn view(graph: &Graph, groups: &Groups) -> Result<Value, RuntimeError
     for group in groups {
         let mut leaves = Vec::new();
         for leaf in group {
-            let mut value = if let Some(pending) = &leaf.pending {
+            let mut value = if let Some(channel) = &leaf.channel {
+                json!({"channel": channel})
+            } else if let Some(pending) = &leaf.pending {
                 json!(pending)
             } else {
                 let target = leaf

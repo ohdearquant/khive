@@ -72,7 +72,10 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("memory.recall", &["results"]),
     ("moodboard.search", &["hits"]),
     ("operation.check", &["findings"]),
-    ("operation.conform", &["counts", "departures"]),
+    (
+        "operation.conform",
+        &["counts", "departures", "not_measured"],
+    ),
     ("operation.contract", &["parts"]),
     ("operation.export_records", &["operations"]),
     (

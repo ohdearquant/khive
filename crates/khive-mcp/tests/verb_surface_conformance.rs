@@ -398,7 +398,7 @@ async fn full_registry_exposes_nine_gtd_and_the_shipped_public_verbs() {
         .dispatch("verbs", serde_json::json!({}))
         .await
         .unwrap();
-    assert_eq!(baseline_verbs["total"], 190);
+    assert_eq!(baseline_verbs["total"], 193);
 
     let names: Vec<String> = PackRegistry::discovered_names()
         .into_iter()
@@ -423,7 +423,7 @@ async fn full_registry_exposes_nine_gtd_and_the_shipped_public_verbs() {
         .dispatch("verbs", serde_json::json!({}))
         .await
         .unwrap();
-    assert!(all["total"].as_u64().is_some_and(|total| total >= 190));
+    assert!(all["total"].as_u64().is_some_and(|total| total >= 193));
     let gtd = registry
         .dispatch("verbs", serde_json::json!({"pack":"gtd"}))
         .await

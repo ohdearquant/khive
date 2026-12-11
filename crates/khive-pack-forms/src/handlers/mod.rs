@@ -1,12 +1,16 @@
 //! The forms verbs.
 
+#[cfg(test)]
+mod channel_tests;
 mod check;
+mod computed;
 mod document_format;
 mod fields;
 mod lines;
 mod params;
 mod premises;
 mod read;
+mod replay_computed;
 mod replay_premises;
 mod resolve;
 mod rule_origin;

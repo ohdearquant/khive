@@ -623,6 +623,7 @@ pub(super) fn channel_error_class(err: &khive_channel::ChannelError) -> &'static
         }
         khive_channel::ChannelError::Transport(_)
         | khive_channel::ChannelError::RateLimited { .. }
+        | khive_channel::ChannelError::DeliveryUnknown(_)
         | khive_channel::ChannelError::PermanentTransport(_) => "transport",
         khive_channel::ChannelError::Config(_)
         | khive_channel::ChannelError::UnauthorizedSender(_)
@@ -824,6 +825,11 @@ pub(super) async fn record_outbound_send_failure(
     use khive_channel::DeliveryFailureClass;
 
     match error.delivery_failure_class() {
+        DeliveryFailureClass::Unknown => {
+            runtime
+                .hold_outbound_message_delivery_unknown(token, note_id)
+                .await
+        }
         DeliveryFailureClass::Transient => {
             let (base_delay, max_delay) = match error {
                 khive_channel::ChannelError::RateLimited { retry_after, .. } => (
@@ -954,11 +960,12 @@ pub(crate) async fn channel_outbox_loop_registered(
     let namespace = khive_runtime::Namespace::parse(&ingest_namespace)
         .map_err(|error| crate::components::ComponentError::Permanent(error.to_string()))?;
     let mut pause_until = None;
+    let mut unrecorded = outbox::UnrecordedUnknownHolds::default();
     loop {
         if !channel_cycle_wait(OUTBOUND_RETRY_BASE, ctx.cancellation()).await {
             return Ok(());
         }
-        outbox::outbox_once(
+        outbox::outbox_pass(
             outbox::OutboxChannels::Registered {
                 registry: &channels,
                 slug: &slug,
@@ -971,6 +978,7 @@ pub(crate) async fn channel_outbox_loop_registered(
             &namespace,
             ctx.cancellation(),
             &mut pause_until,
+            &mut unrecorded,
         )
         .await?;
         ctx.heartbeat();

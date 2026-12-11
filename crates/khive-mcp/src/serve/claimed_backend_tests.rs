@@ -27,6 +27,45 @@ fn declared(path: &std::path::Path, read_only: bool) -> BackendConfig {
 }
 
 #[test]
+fn a_postgres_backend_is_refused_by_name_before_anything_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = declared(&dir.path().join("main.db"), true);
+    cfg.kind = BackendKind::Postgres;
+    cfg.path = None;
+    cfg.wal_ceiling_bytes = None;
+    let not_served = |error: &anyhow::Error| {
+        matches!(
+            error.downcast_ref::<khive_runtime::ConfigError>(),
+            Some(khive_runtime::ConfigError::PostgresBackendNotServed { name }) if name == "main"
+        )
+    };
+
+    let error = open_backend(
+        &cfg,
+        Some(1),
+        khive_db::WalCeilingPolicy::default(),
+        None,
+        None,
+        None,
+    )
+    .err()
+    .expect("a Postgres backend is not opened");
+    assert!(not_served(&error), "{error:#}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // The declared main never reads as an in-memory store.
+    let stale = dir.path().join("stale.db");
+    let mut config = RuntimeConfig {
+        db_path: Some(stale.clone()),
+        ..RuntimeConfig::default()
+    };
+    let error = super::super::storage_topology::select_declared_main_db_path(&mut config, &[cfg])
+        .expect_err("a Postgres main has no database path");
+    assert!(not_served(&error), "{error:#}");
+    assert_eq!(config.db_path, Some(stale));
+}
+
+#[test]
 fn daemon_claim_blocks_foreign_pool_before_identity_or_wal_initialization() {
     if initialize_in_isolated_child() {
         return;

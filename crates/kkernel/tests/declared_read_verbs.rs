@@ -77,6 +77,7 @@ const DECLARED: &[&str] = &[
     "operation.open",
     "operation.propose",
     "operation.record",
+    "operation.replay",
     "operation.resolve",
     "operation.trace",
     "operation.traces",

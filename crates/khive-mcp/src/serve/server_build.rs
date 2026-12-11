@@ -589,7 +589,7 @@ pub fn maintenance_store_set(
                 .any(|backend| backend.name == BackendId::MAIN),
             "maintenance topology requires a declared main backend"
         );
-        select_declared_main_db_path(&mut normalized, &backends);
+        select_declared_main_db_path(&mut normalized, &backends)?;
         for backend in &backends {
             if backend.kind == BackendKind::Sqlite {
                 let path = backend.path.as_ref().ok_or_else(|| {

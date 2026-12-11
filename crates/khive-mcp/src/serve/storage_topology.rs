@@ -1014,13 +1014,19 @@ pub fn normalize_redundant_db_override_with_source(
         config.wal_ceiling_configured_bytes = 0;
         config.wal_ceiling_source = khive_runtime::WalCeilingSource::Default;
     } else {
-        select_declared_main_db_path(config, backends);
+        select_declared_main_db_path(config, backends)?;
     }
     Ok(force_memory)
 }
 
 /// Apply the declared main choice without re-reading CLI or environment inputs.
-pub(super) fn select_declared_main_db_path(config: &mut RuntimeConfig, backends: &[BackendConfig]) {
+///
+/// A Postgres main is refused by name: no database path describes it, and an
+/// absent path would read as an in-memory store.
+pub(super) fn select_declared_main_db_path(
+    config: &mut RuntimeConfig,
+    backends: &[BackendConfig],
+) -> anyhow::Result<()> {
     if let Some(main) = backends
         .iter()
         .find(|backend| backend.name == BackendId::MAIN)
@@ -1031,8 +1037,16 @@ pub(super) fn select_declared_main_db_path(config: &mut RuntimeConfig, backends:
                 .as_ref()
                 .map(|path| khive_runtime::expand_tilde(path)),
             BackendKind::Memory => None,
+            BackendKind::Postgres => {
+                return Err(anyhow::Error::new(
+                    khive_runtime::ConfigError::PostgresBackendNotServed {
+                        name: main.name.clone(),
+                    },
+                ))
+            }
         };
     }
+    Ok(())
 }
 
 fn override_matches_declared_main_backend(

@@ -1,0 +1,164 @@
+mod postgres_section {
+    use super::*;
+
+    // ── [postgres.<backend>] settings (ADR-228) ───────────────────────────────
+
+    const BACKEND: &str = "[[backends]]\nname = \"main\"\nkind = \"postgres\"\nread_only = true\n";
+    const SETTINGS: &str = "[postgres.main]\nurl_env = \"KHIVE_POSTGRES_URL\"\nschema = \"khive\"\n";
+
+    fn load_err(content: &str) -> ConfigError {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_toml(&dir, content);
+        KhiveConfig::load(Some(&path)).expect_err("a Postgres declaration is refused")
+    }
+
+    fn invalid_reason(err: &ConfigError, backend: &str) -> String {
+        match config_error_root(err) {
+            ConfigError::InvalidPostgresConfig { name, reason } if name == backend => {
+                reason.clone()
+            }
+            other => panic!("expected InvalidPostgresConfig for {backend}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn postgres_kind_and_settings_parse() {
+        let config: KhiveConfig = toml::from_str(&format!("{BACKEND}\n{SETTINGS}")).unwrap();
+        assert_eq!(config.backends.len(), 1);
+        assert_eq!(config.backends[0].kind, BackendKind::Postgres);
+        assert!(config.backends[0].read_only);
+        assert!(config.backends[0].path.is_none());
+        let settings = &config.postgres["main"];
+        assert_eq!(settings.url_env, "KHIVE_POSTGRES_URL");
+        assert_eq!(settings.schema, "khive");
+    }
+
+    #[test]
+    fn a_valid_postgres_backend_is_refused_by_name_at_load() {
+        let err = load_err(&format!("{BACKEND}\n{SETTINGS}"));
+        assert!(
+            matches!(config_error_root(&err), ConfigError::PostgresBackendNotServed { name } if name == "main"),
+            "{err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("\"main\""), "{message}");
+        assert!(message.contains("postgres"), "{message}");
+    }
+
+    #[test]
+    fn a_config_without_postgres_loads_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("main.db");
+        let path = write_toml(
+            &dir,
+            &format!(
+                "[[backends]]\nname = \"main\"\nkind = \"sqlite\"\npath = {:?}\n",
+                db.display().to_string()
+            ),
+        );
+        let config = KhiveConfig::load(Some(&path)).unwrap().unwrap();
+        assert_eq!(config.backends[0].kind, BackendKind::Sqlite);
+        assert!(config.postgres.is_empty());
+    }
+
+    #[test]
+    fn settings_must_name_a_postgres_backend() {
+        let err = load_err(&format!("{BACKEND}\n{SETTINGS}[postgres.archive]\nurl_env = \"A\"\nschema = \"a\"\n"));
+        assert!(invalid_reason(&err, "archive").contains("names no [[backends]] entry"));
+
+        let err = load_err("[[backends]]\nname = \"main\"\nkind = \"memory\"\n\n[postgres.main]\nurl_env = \"A\"\nschema = \"a\"\n");
+        assert!(invalid_reason(&err, "main").contains("names no [[backends]] entry"));
+
+        let err = load_err("[postgres.main]\nurl_env = \"A\"\nschema = \"a\"\n");
+        assert!(invalid_reason(&err, "main").contains("names no [[backends]] entry"));
+    }
+
+    #[test]
+    fn a_postgres_backend_needs_its_settings() {
+        let err = load_err(BACKEND);
+        assert!(invalid_reason(&err, "main").contains("no [postgres.<name>] table"));
+    }
+
+    #[test]
+    fn sqlite_only_fields_are_refused_on_a_postgres_backend() {
+        for (field, line) in [
+            ("path", "path = \"/var/lib/khive/main.db\""),
+            ("cache_mb", "cache_mb = 64"),
+            ("journal_mode", "journal_mode = \"wal\""),
+            ("wal_ceiling_bytes", "wal_ceiling_bytes = 1048576"),
+            ("disk_reserve_bytes", "disk_reserve_bytes = 1048576"),
+            ("disk_guard_deadline_ms", "disk_guard_deadline_ms = 500"),
+        ] {
+            let err = load_err(&format!("{BACKEND}{line}\n\n{SETTINGS}"));
+            let reason = invalid_reason(&err, "main");
+            assert!(reason.contains(&format!("`{field}`")), "{field}: {reason}");
+            assert!(reason.contains("SQLite backends only"), "{field}: {reason}");
+        }
+    }
+
+    #[test]
+    fn url_env_must_be_an_environment_variable_name() {
+        for (line, accepted) in [
+            ("url_env = \"DATABASE_URL\"", true),
+            ("url_env = \"_pg_url2\"", true),
+            ("url_env = \"\"", false),
+            ("url_env = \"2URL\"", false),
+            ("url_env = \"PG-URL\"", false),
+            ("url_env = \"PG URL\"", false),
+            ("", false),
+        ] {
+            let err = load_err(&format!("{BACKEND}\n[postgres.main]\n{line}\nschema = \"khive\"\n"));
+            if accepted {
+                assert!(
+                    matches!(config_error_root(&err), ConfigError::PostgresBackendNotServed { .. }),
+                    "{line}: {err:?}"
+                );
+            } else {
+                assert!(invalid_reason(&err, "main").contains("url_env"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn schema_must_be_a_plain_identifier() {
+        for schema in ["", "Khive", "2kg", "kg-private", "kg.private", "pg_kg"] {
+            let err = load_err(&format!(
+                "{BACKEND}\n[postgres.main]\nurl_env = \"KHIVE_POSTGRES_URL\"\nschema = {schema:?}\n"
+            ));
+            assert!(invalid_reason(&err, "main").starts_with("schema: "), "{schema:?}");
+        }
+        let err = load_err(&format!(
+            "{BACKEND}\n[postgres.main]\nurl_env = \"KHIVE_POSTGRES_URL\"\n"
+        ));
+        assert!(invalid_reason(&err, "main").starts_with("schema: "));
+    }
+
+    #[test]
+    fn a_url_written_in_the_file_is_refused_without_being_quoted() {
+        let marker = ["redact", "probe", "cfg"].join("-");
+        let userinfo = format!("app:{marker}");
+        let url = format!("postgres://{userinfo}@db.example.net/graph");
+        let err = load_err(&format!(
+            "{BACKEND}\n[postgres.main]\nurl = {url:?}\nurl_env = \"KHIVE_POSTGRES_URL\"\nschema = \"khive\"\n"
+        ));
+        let reason = invalid_reason(&err, "main");
+        assert!(reason.contains("never written in the config file"), "{reason}");
+        for shown in [err.to_string(), format!("{err:?}"), format!("{err:#?}")] {
+            assert!(!shown.contains(&marker), "{shown}");
+        }
+
+        let config: KhiveConfig = toml::from_str(&format!(
+            "{BACKEND}\n[postgres.main]\nurl = {url:?}\nurl_env = \"A\"\nschema = \"a\"\n"
+        ))
+        .unwrap();
+        for shown in [format!("{config:?}"), format!("{:?}", config.postgres)] {
+            assert!(!shown.contains(&marker), "{shown}");
+        }
+    }
+
+    #[test]
+    fn unknown_settings_keys_are_refused() {
+        let err = load_err(&format!("{BACKEND}\n{SETTINGS}search_path = \"public\"\n"));
+        assert!(err.to_string().contains("unknown field `search_path`"), "{err}");
+    }
+}

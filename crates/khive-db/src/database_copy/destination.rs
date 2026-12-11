@@ -65,12 +65,14 @@ impl Destination {
                 Err(error) => return Err(driver(error)),
             }
         }
-        let file = OpenOptions::new()
-            .write(true)
-            .read(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(driver)?;
+        let mut options = OpenOptions::new();
+        options.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(driver)?;
         let identity = match identify(&file) {
             Ok(identity) => identity,
             Err(error) => {

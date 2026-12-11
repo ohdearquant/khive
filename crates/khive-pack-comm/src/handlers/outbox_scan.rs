@@ -121,6 +121,9 @@ pub(super) fn update_properties(
                 json!(holds.as_ref().map(|counts| counts.external_id_unverifiable));
             outbox["held_delivery_unknown_rows"] =
                 json!(holds.as_ref().map(|counts| counts.delivery_unknown));
+            outbox["unrecorded_delivery_unknown_results"] = json!(holds
+                .as_ref()
+                .map(|counts| counts.unrecorded_delivery_unknown));
             outbox["undelivered_rows"] = json!(backlog.undelivered_rows);
             outbox["backoff_rows"] = json!(backlog.backoff_rows);
             outbox["oldest_undelivered_created_at"] = json!(backlog

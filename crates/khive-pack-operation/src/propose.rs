@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::{json, Value};
 
 use crate::definition::{canonical_json, fold, Refusal};
-use crate::frontier::{Identity, Payload};
+use crate::frontier::{Identity, IdentityKey, Payload};
 use crate::trace::{change_groups, Element, TraceElement, TraceRecord};
 
 /// What an act's `by` names: the role and qualifier of the binding of its slot, or a role given
@@ -330,7 +330,7 @@ fn given(
                     let held: BTreeSet<String> = member
                         .bindings
                         .iter()
-                        .filter(|bound| bound.identity.reference() == identity.reference())
+                        .filter(|bound| bound.identity.identity_key() == identity.identity_key())
                         .filter_map(|bound| {
                             let role = bound.role.clone()?;
                             slots.get(&(role, bound.qualifier.clone())).cloned()
@@ -424,7 +424,7 @@ pub(crate) fn build(key: &str, members: &[Member<'_>]) -> Result<Built, Refusal>
     let mut bound_in: BTreeMap<SlotKey, usize> = BTreeMap::new();
     let mut repeating: BTreeSet<SlotKey> = BTreeSet::new();
     for member in members {
-        let mut held: BTreeMap<SlotKey, BTreeSet<String>> = BTreeMap::new();
+        let mut held: BTreeMap<SlotKey, BTreeSet<IdentityKey>> = BTreeMap::new();
         for bound in &member.bindings {
             let Some(role) = bound.role.as_deref().filter(|role| roles.contains(role)) else {
                 continue;
@@ -436,7 +436,7 @@ pub(crate) fn build(key: &str, members: &[Member<'_>]) -> Result<Built, Refusal>
                 .insert(bound.identity.kind.clone());
             held.entry(slot)
                 .or_default()
-                .insert(bound.identity.reference());
+                .insert(bound.identity.identity_key());
         }
         for (slot, identities) in held {
             if identities.len() > 1 {

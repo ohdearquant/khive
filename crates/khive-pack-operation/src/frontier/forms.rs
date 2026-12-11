@@ -86,7 +86,7 @@ fn document_meets(
         Some(slot) => held
             .issued_by
             .as_ref()
-            .is_some_and(|issuer| state.is_bound(slot, &issuer.reference())),
+            .is_some_and(|issuer| state.is_bound(slot, &issuer.identity_key())),
     }
 }
 
@@ -429,8 +429,20 @@ pub(crate) fn form_answers(
     form: &str,
 ) -> Vec<Value> {
     let state = State::apply(records, &definition.reopens);
-    let mut facts: Vec<(&(String, Option<String>), &FactHeld)> = state.facts.iter().collect();
-    facts.sort_by_key(|(key, _)| *key);
+    let mut facts: Vec<(&(String, Option<IdentityKey>), &FactHeld)> = state.facts.iter().collect();
+    // Keep the previous presentation order; use the pair to break collisions in the old
+    // colon-joined rendering without using that rendering for identity.
+    facts.sort_by(|((field_a, identity_a), _), ((field_b, identity_b), _)| {
+        field_a
+            .cmp(field_b)
+            .then_with(|| {
+                identity_a
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .cmp(&identity_b.as_ref().map(ToString::to_string))
+            })
+            .then_with(|| identity_a.cmp(identity_b))
+    });
     let mut answers = Vec::new();
     for ((field, about), held) in facts {
         let Some(reference) = about else {
@@ -441,11 +453,11 @@ pub(crate) fn form_answers(
             let Some(slot) = slot else {
                 continue;
             };
-            let Some(place) = state
-                .bindings
-                .get(slot)
-                .and_then(|bound| bound.iter().position(|held| held.reference() == *reference))
-            else {
+            let Some(place) = state.bindings.get(slot).and_then(|bound| {
+                bound
+                    .iter()
+                    .position(|held| held.identity_key() == *reference)
+            }) else {
                 continue;
             };
             let repeats = definition

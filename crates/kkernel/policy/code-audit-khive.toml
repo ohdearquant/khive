@@ -34,6 +34,7 @@ denied_pairs = []
 
 [crate_ranks]
 khive-channel = 0
+khive-db-postgres = 0
 khive-fs = 0
 khive-lion-core = 0
 khive-quant = 0

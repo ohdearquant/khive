@@ -120,7 +120,7 @@ edge between returned nodes, including cross and back edges.
 
 ## Runtime surface
 
-The pack depends on `kg`, registers the finding hook and vocabulary, and contributes four verbs.
+The pack depends on `kg`, registers the finding hook and vocabulary, and contributes seven verbs.
 
 `code.ingest` is the L1 manifest + L1.5 import-scan source ingester targeting a dedicated map
 database, with an opt-in L2 Rust symbol tier. Its optional `tiers` array accepts `l1`, `l1.5`, and

@@ -247,6 +247,15 @@ nothing.
 Revision `domain-effects-v58` classifies `forms.fields` as `Read`: it reads
 matching fields and their form bindings and writes nothing.
 
+Revision `domain-effects-v59` classifies `operation.replay` as `Write`: it reads
+a published version of a type, the records of the operations it names and the
+forms pack's lines, and appends one scoreboard row in the namespace the call
+writes.
+
+Revision `domain-effects-v60` classifies `code.coupling`, `code.cycles` and
+`code.health` as `Read`: they open one caller-named dedicated code map through
+the guarded read-only path, refuse production databases, and write nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -299,7 +308,10 @@ matching fields and their form bindings and writes nothing.
 | `charter.start`                   | Write  | Verb       | [khive-pack-charter/src/pack.rs](../../../khive-pack-charter/src/pack.rs)                           |
 | `charter.vocabulary`              | Write  | Verb       | [khive-pack-charter/src/pack.rs](../../../khive-pack-charter/src/pack.rs)                           |
 | `charter.waiting`                 | Read   | Verb       | [khive-pack-charter/src/pack.rs](../../../khive-pack-charter/src/pack.rs)                           |
+| `code.coupling`                   | Read   | Verb       | [khive-pack-code/src/analysis_vocab.rs](../../../khive-pack-code/src/analysis_vocab.rs)             |
+| `code.cycles`                     | Read   | Verb       | [khive-pack-code/src/analysis_vocab.rs](../../../khive-pack-code/src/analysis_vocab.rs)             |
 | `code.deps`                       | Read   | Verb       | [khive-pack-code/src/read_vocab.rs](../../../khive-pack-code/src/read_vocab.rs)                     |
+| `code.health`                     | Read   | Verb       | [khive-pack-code/src/analysis_vocab.rs](../../../khive-pack-code/src/analysis_vocab.rs)             |
 | `code.ingest`                     | Write  | Verb       | [khive-pack-code/src/vocab.rs](../../../khive-pack-code/src/vocab.rs)                               |
 | `code.list`                       | Read   | Verb       | [khive-pack-code/src/read_vocab.rs](../../../khive-pack-code/src/read_vocab.rs)                     |
 | `code.search`                     | Read   | Verb       | [khive-pack-code/src/read_vocab.rs](../../../khive-pack-code/src/read_vocab.rs)                     |
@@ -460,6 +472,7 @@ matching fields and their form bindings and writes nothing.
 | `operation.open`                  | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.propose`               | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.record`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.replay`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.resolve`               | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.trace`                 | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.traces`                | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |

@@ -8,15 +8,25 @@ use super::{
     SqlRow, StepType, StorageResult, Terms, Value, VerbRegistry,
 };
 
-/// A read of the forms pack, made as the caller.
+/// A read of the forms pack, made as the caller. Inside a declared verb called with a namespace
+/// (ADR-007), a read that names no namespace runs in the verb's scope: it writes the namespace
+/// the verb writes, reads the set the verb reads, and is reported to the gate as declared.
 pub(crate) async fn forms_read(
     registry: &VerbRegistry,
     token: &NamespaceToken,
     verb: &str,
     args: Value,
 ) -> Result<Value, RuntimeError> {
-    Box::pin(registry.dispatch_with_identity(verb, args, Some(RequestIdentity::from_token(token))))
+    if token.declared_default_read() {
+        Box::pin(registry.dispatch_in_scope(verb, args, token)).await
+    } else {
+        Box::pin(registry.dispatch_with_identity(
+            verb,
+            args,
+            Some(RequestIdentity::from_token(token)),
+        ))
         .await
+    }
 }
 
 /// The most names one `forms.neighbourhood` call takes (ADR-222 A22.1).

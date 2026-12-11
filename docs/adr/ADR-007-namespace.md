@@ -276,7 +276,10 @@ A15.7), which writes an approval row in the named namespace and reads a type pub
 namespace of the default read set, and `operation.contract` (ADR-222 A25.5), which writes nothing
 and lists the named namespace's approvals of a type it reads in the default read set, and `operation.conform` (ADR-222 A26.1), which writes
 nothing and reads an operation of the named namespace against a type or proposal of the default
-read set.
+read set, and `operation.replay` (ADR-222 A38.4), which writes one scoreboard row in the named
+namespace, finds the type it replays published there alone, and reads the operations it names in
+the default read set together with the type each pins. The forms reads it dispatches are among
+those `operation.frontier` dispatches.
 
 The reads that load an operation together with the type it pins are declared as well:
 `operation.frontier`, `operation.check`, `operation.bind`, `operation.trace`, `operation.traces`,
@@ -332,8 +335,8 @@ Arms:
 
 This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`,
 and the one it stated for `operation.frontier`, `operation.check` and `operation.bind`.
-`operation.propose` writes the type namespace and reads operation namespaces under this declaration;
-`operation.replay`, which needs the same, takes it when it lands, in its own pull request.
+`operation.propose` and `operation.replay` write the type namespace and read operation namespaces
+under this declaration.
 
 **Alternatives considered.**
 

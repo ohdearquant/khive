@@ -55,6 +55,20 @@ impl TopLevelMaintenance {
     }
 }
 
+/// The SQL dialect a store reads and writes (ADR-228).
+///
+/// A statement builder that writes dialect-specific text is chosen by the
+/// dialect of the store it is given, so a store never receives text written
+/// for another dialect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SqlDialect {
+    /// SQLite, the dialect of every store khive-db opens.
+    #[default]
+    Sqlite,
+    /// Postgres.
+    Postgres,
+}
+
 /// A completed storage-layer copy (ADR-100, 2026-10-24 amendment).
 ///
 /// Only a successful return establishes completeness; an interrupted process
@@ -233,6 +247,11 @@ pub trait SqlWriter: SqlReader + Send + 'static {
 /// Base SQL access capability.
 #[async_trait]
 pub trait SqlAccess: Send + Sync + 'static {
+    /// The SQL dialect this store reads and writes. SQLite unless the backend says otherwise.
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Sqlite
+    }
+
     /// Canonical filesystem identity for this SQL database, when file-backed.
     ///
     /// Cross-resource operations use this only to derive advisory coordination

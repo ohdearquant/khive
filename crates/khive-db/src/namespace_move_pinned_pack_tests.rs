@@ -20,6 +20,7 @@ fn pinned_tables_declare_their_owning_pack() {
                 "operation_source_orders",
                 "operation_namespace_lists",
                 "operation_proposals",
+                "operation_scoreboards",
             ][..],
         ),
         (
