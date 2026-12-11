@@ -195,9 +195,17 @@ impl PostgresStores {
         &self.identity
     }
 
-    /// Check out a pooled connection, waiting at most this handle's checkout timeout.
+    /// Check out a pooled connection dressed in this handle's binding, waiting at most this
+    /// handle's checkout timeout.
     pub(crate) async fn store(&self) -> StorageResult<PooledStore> {
-        self.pool.checkout(self.checkout_timeout).await
+        self.pool
+            .checkout(
+                self.checkout_timeout,
+                &self.schema_name,
+                self.mode,
+                &self.identity,
+            )
+            .await
     }
 
     /// Acquire this handle's per-handle write gate, waiting at most `self.checkout_timeout`.

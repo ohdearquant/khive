@@ -169,13 +169,64 @@ impl Maintenance {
 /// A Postgres store: one client, one schema, one mode. The client keeps no session state, so
 /// the store works through a transaction-mode pooler.
 pub struct PostgresStore {
-    client: Client,
-    settings: Settings,
+    conn: PgConnection,
     schema: String,
     mode: OpenMode,
     identity: String,
-    /// Set when a write unit was dropped with its transaction still open.
+}
+
+/// One client, the settings it was opened with and its abandoned-transaction mark: what a pool
+/// keeps between checkouts. It holds no schema, mode, identity or writer claim. A checkout dresses
+/// it in the asking handle's binding as a [`PostgresStore`], and the pool takes the binding off
+/// again when the connection comes back, so a connection serves any binding of its pool.
+pub(crate) struct PgConnection {
+    client: Client,
+    settings: Settings,
+    /// Set when a transaction on this client may still be open or unresolved.
     abandoned_transaction: AtomicBool,
+}
+
+impl PgConnection {
+    /// Open a client with `settings`. Sends nothing after the connection's own startup.
+    pub(crate) async fn connect(settings: Settings) -> Result<Self, StorageError> {
+        let client = connect(&settings).await?;
+        Ok(Self {
+            client,
+            settings,
+            abandoned_transaction: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    pub(crate) fn has_abandoned_transaction(&self) -> bool {
+        self.abandoned_transaction.load(Ordering::Acquire)
+    }
+
+    /// Roll back a transaction left open or unresolved on this client, if marked.
+    ///
+    /// Keeps the mark set across the `ROLLBACK` await so dropping this future mid-await leaves
+    /// the connection marked for healing or discard. Clears the mark only after the server
+    /// answers `ROLLBACK` with `Ok(())`.
+    ///
+    /// Returns `true` when the connection is clean (either not marked or the rollback succeeded),
+    /// and `false` when rollback failed and the connection must be discarded.
+    pub(crate) async fn roll_back_abandoned_transaction(&self) -> bool {
+        if !self.has_abandoned_transaction() {
+            return true;
+        }
+        if self.client.batch_execute("ROLLBACK").await.is_err() {
+            return false;
+        }
+        self.abandoned_transaction.store(false, Ordering::Release);
+        true
+    }
 }
 
 impl fmt::Debug for PostgresStore {
@@ -716,14 +767,12 @@ impl PostgresStore {
             message: error.to_string(),
         })?;
         let settings = settings_with_options(url, options)?;
-        let client = connect(&settings).await?;
+        let conn = PgConnection::connect(settings).await?;
         let mut store = Self {
-            client,
-            settings,
+            conn,
             schema: schema.to_owned(),
             mode,
             identity: format!("postgres://{}#{schema}", url.server_identity()),
-            abandoned_transaction: AtomicBool::new(false),
         };
         if mode == OpenMode::ReadWrite {
             for migration in MIGRATIONS {
@@ -734,28 +783,25 @@ impl PostgresStore {
         Ok(store)
     }
 
-    /// Open an additional or replacement connection for a [`crate::PostgresStores`] pool.
-    ///
-    /// Uses the same connection settings, mode, schema and identity as the first connection, and
-    /// verifies the schema version without re-running migrations. The connection carries no
-    /// writer claim: a write takes the claim of the handle that checked the connection out.
-    pub(crate) async fn open_pooled(
-        settings: Settings,
+    /// Dress a pooled connection in a handle's binding for one checkout. Sends nothing: the
+    /// binding's schema was checked when the handle opened, once, not on every connection.
+    pub(crate) fn from_connection(
+        conn: PgConnection,
         schema: String,
         mode: OpenMode,
         identity: String,
-    ) -> Result<Self, StorageError> {
-        let client = connect(&settings).await?;
-        let mut store = Self {
-            client,
-            settings,
+    ) -> Self {
+        Self {
+            conn,
             schema,
             mode,
             identity,
-            abandoned_transaction: AtomicBool::new(false),
-        };
-        store.verify_schema().await?;
-        Ok(store)
+        }
+    }
+
+    /// Take the binding off this store and keep the bare connection, for its pool.
+    pub(crate) fn into_connection(self) -> PgConnection {
+        self.conn
     }
 
     /// The schema every table of this store is qualified with.
@@ -774,48 +820,31 @@ impl PostgresStore {
     }
 
     pub(crate) fn client(&self) -> &Client {
-        &self.client
-    }
-
-    pub(crate) fn settings(&self) -> &Settings {
-        &self.settings
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.client.is_closed()
+        &self.conn.client
     }
 
     /// Record that a transaction on this client may still be open or unresolved.
     pub(crate) fn mark_abandoned_transaction(&self) {
-        self.abandoned_transaction.store(true, Ordering::Release);
+        self.conn
+            .abandoned_transaction
+            .store(true, Ordering::Release);
     }
 
     /// Clear the abandoned-transaction mark once the server has confirmed the transaction ended.
     pub(crate) fn clear_abandoned_transaction(&self) {
-        self.abandoned_transaction.store(false, Ordering::Release);
+        self.conn
+            .abandoned_transaction
+            .store(false, Ordering::Release);
     }
 
     pub(crate) fn has_abandoned_transaction(&self) -> bool {
-        self.abandoned_transaction.load(Ordering::Acquire)
+        self.conn.has_abandoned_transaction()
     }
 
-    /// Roll back a transaction left open or unresolved on this client, if marked.
-    ///
-    /// Keeps the mark set across the `ROLLBACK` await so dropping this future mid-await leaves
-    /// the connection marked for healing or discard. Clears the mark only after the server
-    /// answers `ROLLBACK` with `Ok(())`.
-    ///
-    /// Returns `true` when the connection is clean (either not marked or the rollback succeeded),
-    /// and `false` when rollback failed and the connection must be discarded.
+    /// Roll back a transaction left open or unresolved on this client, if marked, as
+    /// [`PgConnection::roll_back_abandoned_transaction`] does.
     pub(crate) async fn roll_back_abandoned_transaction(&self) -> bool {
-        if !self.has_abandoned_transaction() {
-            return true;
-        }
-        if self.client.batch_execute("ROLLBACK").await.is_err() {
-            return false;
-        }
-        self.clear_abandoned_transaction();
-        true
+        self.conn.roll_back_abandoned_transaction().await
     }
 
     /// A `REPEATABLE READ`, `READ ONLY` transaction guarded by this store's abandoned-transaction
@@ -826,6 +855,7 @@ impl PostgresStore {
     ) -> Result<GuardedTransaction<'_>, StorageError> {
         self.mark_abandoned_transaction();
         let transaction = self
+            .conn
             .client
             .build_transaction()
             .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
@@ -835,7 +865,7 @@ impl PostgresStore {
             .map_err(driver("postgres_read"))?;
         Ok(GuardedTransaction {
             transaction: Some(transaction),
-            abandoned: &self.abandoned_transaction,
+            abandoned: &self.conn.abandoned_transaction,
         })
     }
 
@@ -845,8 +875,11 @@ impl PostgresStore {
     /// connection's transaction unseen by the pool.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn read_transaction(&mut self) -> Result<Transaction<'_>, StorageError> {
-        self.abandoned_transaction.store(true, Ordering::Release);
+        self.conn
+            .abandoned_transaction
+            .store(true, Ordering::Release);
         let transaction = self
+            .conn
             .client
             .build_transaction()
             .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
@@ -854,7 +887,9 @@ impl PostgresStore {
             .start()
             .await
             .map_err(driver("postgres_read"))?;
-        self.abandoned_transaction.store(false, Ordering::Release);
+        self.conn
+            .abandoned_transaction
+            .store(false, Ordering::Release);
         Ok(transaction)
     }
 
@@ -869,6 +904,7 @@ impl PostgresStore {
         check_writable(self.mode, operation)?;
         self.mark_abandoned_transaction();
         let transaction = self
+            .conn
             .client
             .build_transaction()
             .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
@@ -877,7 +913,7 @@ impl PostgresStore {
             .map_err(driver(operation))?;
         Ok(GuardedTransaction {
             transaction: Some(transaction),
-            abandoned: &self.abandoned_transaction,
+            abandoned: &self.conn.abandoned_transaction,
         })
     }
 
@@ -908,6 +944,7 @@ impl PostgresStore {
         let schema = self.schema.clone();
         self.mark_abandoned_transaction();
         let transaction = self
+            .conn
             .client
             .build_transaction()
             .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
@@ -916,7 +953,7 @@ impl PostgresStore {
             .map_err(driver(operation))?;
         let guarded = GuardedTransaction {
             transaction: Some(transaction),
-            abandoned: &self.abandoned_transaction,
+            abandoned: &self.conn.abandoned_transaction,
         };
         if let Some((project, holder, lease)) = active_claim {
             let quoted_schema = quote_ident(&schema);

@@ -1,10 +1,11 @@
 //! Lazy bounded connection pool behind [`crate::PostgresStores`].
 //!
-//! Each pool serves one schema of one database in one [`OpenMode`], holding at most `cap`
-//! connections open at once (minimum 1, default [`DEFAULT_POOL_CAP`]). The first connection is
-//! supplied already opened, migrated, and verified; additional and replacement connections open
-//! lazily using the same settings, mode, schema, and schema-version check without re-running
-//! migrations.
+//! A pool holds at most `cap` connections to one database with one set of connection settings
+//! open at once (minimum 1, default [`DEFAULT_POOL_CAP`]). An idle connection carries no schema,
+//! mode or claim: a checkout dresses it in the asking handle's binding, and its return takes the
+//! binding off again, so one pool can serve every binding opened with its settings. Additional
+//! and replacement connections open lazily with the pool's settings and send nothing past the
+//! connection startup; each binding checks its schema once, when it opens.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -14,7 +15,7 @@ use khive_storage::{StorageError, StorageResult};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::connect::Settings;
-use crate::store::{OpenMode, PostgresStore};
+use crate::store::{OpenMode, PgConnection, PostgresStore};
 
 /// Default maximum number of connections held by one [`crate::PostgresStores`] pool.
 pub(crate) const DEFAULT_POOL_CAP: usize = 4;
@@ -36,15 +37,12 @@ pub struct PoolStatus {
 }
 
 struct PoolState {
-    idle: Vec<PostgresStore>,
+    idle: Vec<PgConnection>,
     open: usize,
 }
 
 struct PoolInner {
     settings: Settings,
-    schema: String,
-    mode: OpenMode,
-    identity: String,
     cap: usize,
     semaphore: Arc<Semaphore>,
     state: StdMutex<PoolState>,
@@ -114,17 +112,18 @@ impl PooledStore {
 impl Drop for PooledStore {
     fn drop(&mut self) {
         if let Some(store) = self.store.take() {
+            let conn = store.into_connection();
             let mut state = self
                 .pool
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if store.is_closed() {
+            if conn.is_closed() {
                 state.open = state.open.saturating_sub(1);
                 drop(state);
-                drop(store);
+                drop(conn);
             } else {
-                state.idle.push(store);
+                state.idle.push(conn);
             }
         }
         // `_permit` drops after `Drop::drop`, so `state` is updated before any waiter wakes.
@@ -135,7 +134,7 @@ impl Drop for PooledStore {
 /// If the checkout future is cancelled mid-rollback or healing fails, dropping this guard
 /// decrements `open` and discards the connection.
 struct HealingSlot<'a> {
-    store: Option<PostgresStore>,
+    store: Option<PgConnection>,
     state: &'a StdMutex<PoolState>,
 }
 
@@ -172,22 +171,17 @@ pub(crate) fn pool_exhausted_error(cap: usize, wait: Duration) -> StorageError {
 }
 
 impl PostgresPool {
-    /// Build a pool seeded with one already-opened, migrated, and schema-verified `first`
-    /// connection. Caps below 1 are raised to 1. No connection carries a writer claim.
+    /// Build a pool seeded with the connection of one already-opened, migrated, and
+    /// schema-verified `first` store, whose binding is dropped. Caps below 1 are raised to 1.
     pub(crate) fn new(first: PostgresStore, cap: usize) -> Self {
         let cap = cap.max(1);
+        let first = first.into_connection();
         let settings = first.settings().clone();
-        let schema = first.schema().to_owned();
-        let mode = first.mode();
-        let identity = first.identity().to_owned();
         let mut idle = Vec::with_capacity(cap);
         idle.push(first);
         Self {
             inner: Arc::new(PoolInner {
                 settings,
-                schema,
-                mode,
-                identity,
                 cap,
                 semaphore: Arc::new(Semaphore::new(cap)),
                 state: StdMutex::new(PoolState { idle, open: 1 }),
@@ -214,14 +208,23 @@ impl PostgresPool {
         }
     }
 
-    /// Check out a connection from the pool, waiting at most `wait` when all `cap` connections are
-    /// in use.
+    /// Check out a connection from the pool dressed in the binding `schema`, `mode` and
+    /// `identity`, waiting at most `wait` when all `cap` connections are in use.
     ///
     /// Idle connections that are closed are discarded; idle connections marked with an abandoned
     /// transaction are rolled back before being handed out and discarded if rollback fails. When
     /// no healthy idle connection is available, a fresh connection is opened lazily using the
-    /// pool's settings and verified against the schema without re-running migrations.
-    pub(crate) async fn checkout(&self, wait: Duration) -> StorageResult<PooledStore> {
+    /// pool's settings; it sends nothing past its startup.
+    pub(crate) async fn checkout(
+        &self,
+        wait: Duration,
+        schema: &str,
+        mode: OpenMode,
+        identity: &str,
+    ) -> StorageResult<PooledStore> {
+        let dress = |conn: PgConnection| {
+            PostgresStore::from_connection(conn, schema.to_owned(), mode, identity.to_owned())
+        };
         let permit = match Arc::clone(&self.inner.semaphore).try_acquire_owned() {
             Ok(permit) => permit,
             Err(TryAcquireError::NoPermits) => {
@@ -285,25 +288,19 @@ impl PostgresPool {
                 }
                 let clean = slot.store.take().expect("healing slot holds a store");
                 return Ok(PooledStore {
-                    store: Some(clean),
+                    store: Some(dress(clean)),
                     pool: Arc::clone(&self.inner),
                     _permit: permit,
                 });
             }
             return Ok(PooledStore {
-                store: Some(store),
+                store: Some(dress(store)),
                 pool: Arc::clone(&self.inner),
                 _permit: permit,
             });
         }
 
-        let store = PostgresStore::open_pooled(
-            self.inner.settings.clone(),
-            self.inner.schema.clone(),
-            self.inner.mode,
-            self.inner.identity.clone(),
-        )
-        .await?;
+        let store = dress(PgConnection::connect(self.inner.settings.clone()).await?);
         {
             let mut state = self
                 .inner
