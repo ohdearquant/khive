@@ -922,6 +922,9 @@ fn computed_premises(
             .into_iter()
             .map(|target| (None, target))
             .collect(),
+        // Not reached from `check`: before any finding it runs `premises::of` on every rule of
+        // every form in the set and refuses the call on the first rule whose premises do not
+        // parse, and its rule loop walks the same rules.
         Err(_) => Vec::new(),
     };
     let mut out: Vec<Value> = Vec::new();
