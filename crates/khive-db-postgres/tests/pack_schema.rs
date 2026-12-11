@@ -537,3 +537,123 @@ async fn migration_function_body_substitutes_schema_and_inserts_into_its_own_sch
 
     drop_schema(&mut store).await;
 }
+
+/// Count the relations named `relation` in schema `namespace`.
+async fn relations_named(store: &mut PostgresStore, namespace: &str, relation: &str) -> i64 {
+    count(
+        store,
+        &format!(
+            "SELECT count(*) FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = '{namespace}' AND c.relname = '{relation}'"
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_migration_creating_an_object_in_another_schema_is_refused_and_rolled_back() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_cross");
+    let target = fresh_schema("pack_cross_target");
+    let mut other = PostgresStore::open(&url, &target, OpenMode::ReadWrite)
+        .await
+        .expect("open the other schema");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    // The view names its schema in full, so the `{schema}` check alone would pass it.
+    let text: &'static str = Box::leak(
+        format!(
+            "CREATE TABLE {{schema}}.private_data (id BIGINT PRIMARY KEY);\n\
+             CREATE VIEW \"{target}\".exposed AS SELECT * FROM {{schema}}.private_data;"
+        )
+        .into_boxed_str(),
+    );
+    let migrations = [PackPostgresMigration {
+        version: 1,
+        name: "cross_schema_view",
+        text,
+    }];
+    khive_storage::validate_pack_postgres_migrations(&migrations)
+        .expect("the text passes the static checks, so the refusal below is the catalog check's");
+
+    let error = store
+        .apply_pack_migrations("cross", &migrations)
+        .await
+        .expect_err("a view in another schema must be refused");
+    match &error {
+        StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            message,
+            ..
+        } => {
+            assert!(
+                message.contains(&format!("relation {target}.exposed")),
+                "{message}"
+            );
+            assert!(message.contains("cross_schema_view"), "{message}");
+        }
+        other => panic!("expected an invalid-input refusal, got {other:?}"),
+    }
+
+    assert_eq!(
+        relations_named(&mut store, &target, "exposed").await,
+        0,
+        "the view must not survive the refusal"
+    );
+    assert_eq!(
+        relations_named(&mut store, &schema, "private_data").await,
+        0,
+        "the whole migration rolls back"
+    );
+    assert!(store
+        .applied_pack_migrations("cross")
+        .await
+        .expect("ledger")
+        .is_empty());
+
+    drop_schema(&mut store).await;
+    drop_schema(&mut other).await;
+}
+
+const UNQUALIFIED_V1: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "unqualified_create",
+    text: "CREATE TABLE {schema}.kept (id BIGINT);\n\
+           CREATE TABLE khive_pack_unqualified_probe (id BIGINT);",
+}];
+
+#[tokio::test]
+async fn an_unqualified_table_in_a_migration_is_created_nowhere() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_unqualified");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    store
+        .apply_pack_migrations("unqualified", UNQUALIFIED_V1)
+        .await
+        .expect_err("an unqualified table must not be created");
+
+    let anywhere = count(
+        &mut store,
+        "SELECT count(*) FROM pg_catalog.pg_class WHERE relname = 'khive_pack_unqualified_probe'",
+    )
+    .await;
+    assert_eq!(anywhere, 0, "no schema holds the unqualified table");
+    assert_eq!(
+        relations_named(&mut store, &schema, "kept").await,
+        0,
+        "the whole migration rolls back"
+    );
+    assert!(store
+        .applied_pack_migrations("unqualified")
+        .await
+        .expect("ledger")
+        .is_empty());
+
+    drop_schema(&mut store).await;
+}
