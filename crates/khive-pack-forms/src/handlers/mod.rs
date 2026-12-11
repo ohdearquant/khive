@@ -1,5 +1,7 @@
 //! The forms verbs.
 
+#[cfg(test)]
+mod channel_tests;
 mod check;
 mod computed;
 mod document_format;

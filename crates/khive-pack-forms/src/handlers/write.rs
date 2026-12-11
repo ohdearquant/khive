@@ -2004,6 +2004,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             &graph,
             &blocked,
             &declared,
+            &known,
             &mut warnings,
         )?;
         let necessity = params::opt_text(obj, "necessity")?

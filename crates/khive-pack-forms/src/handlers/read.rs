@@ -849,7 +849,14 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     let rules = graph.of_type(FORM_RULE);
     let rules_without_premise: Vec<Value> = rules
         .iter()
-        .filter(|r| graph.out(r.id, EdgeRelation::DependsOn).is_empty())
+        // A rule whose premises are channel leaves alone has no premise edge (ADR-223 A13.3).
+        .filter(|r| {
+            graph.out(r.id, EdgeRelation::DependsOn).is_empty()
+                && premises::of(r)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|groups| premises::channels(&groups).is_empty())
+        })
         .map(|r| brief_of(r))
         .collect();
     let rules_without_conclusion: Vec<Value> = rules
