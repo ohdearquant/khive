@@ -22,7 +22,7 @@ use khive_storage::transfer::{
 };
 pub use khive_storage::transfer::{ParityReport, TableParity, TransferSummary, TransferTable};
 use khive_storage::{StorageCapability, StorageError, StorageResult};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 use crate::backend::StorageBackend;
 
@@ -119,6 +119,90 @@ fn sqlite_column_exists(
         }
     }
     Ok(false)
+}
+
+fn normalize_trigger_sql(sql: &str) -> String {
+    let mut collapsed = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut in_single_quote = false;
+    let mut pending_space = false;
+
+    while let Some(ch) = chars.next() {
+        if in_single_quote {
+            collapsed.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    collapsed.push(chars.next().unwrap_or('\''));
+                } else {
+                    in_single_quote = false;
+                }
+            }
+        } else if ch.is_whitespace() {
+            if !collapsed.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                collapsed.push(' ');
+                pending_space = false;
+            }
+            collapsed.push(ch);
+            if ch == '\'' {
+                in_single_quote = true;
+            }
+        }
+    }
+
+    if let Some(without_semi) = collapsed.strip_suffix(';') {
+        collapsed.truncate(without_semi.trim_end().len());
+    }
+
+    const CREATE_TRIGGER: &str = "CREATE TRIGGER ";
+    const IF_NOT_EXISTS: &str = "IF NOT EXISTS ";
+    if let Some(prefix) = collapsed.get(..CREATE_TRIGGER.len()) {
+        if prefix.eq_ignore_ascii_case(CREATE_TRIGGER) {
+            let rest = &collapsed[CREATE_TRIGGER.len()..];
+            if let Some(clause) = rest.get(..IF_NOT_EXISTS.len()) {
+                if clause.eq_ignore_ascii_case(IF_NOT_EXISTS) {
+                    return format!("{prefix}{}", &rest[IF_NOT_EXISTS.len()..]);
+                }
+            }
+        }
+    }
+
+    collapsed
+}
+
+fn verify_entities_version_insert_guard(
+    conn: &Connection,
+    trusted_ddl: &str,
+) -> StorageResult<bool> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT sql FROM sqlite_master \
+             WHERE type = 'trigger' AND name = 'entities_version_insert_guard' COLLATE NOCASE",
+        )
+        .map_err(failed(IMPORT_NDJSON_OP))?;
+    let mut rows = stmt.query([]).map_err(failed(IMPORT_NDJSON_OP))?;
+    let mut definitions: Vec<Option<String>> = Vec::new();
+    while let Some(row) = rows.next().map_err(failed(IMPORT_NDJSON_OP))? {
+        definitions.push(row.get(0).map_err(failed(IMPORT_NDJSON_OP))?);
+    }
+
+    match definitions.as_slice() {
+        [] => Ok(false),
+        [Some(catalog_sql)]
+            if normalize_trigger_sql(catalog_sql) == normalize_trigger_sql(trusted_ddl) =>
+        {
+            Ok(true)
+        }
+        _ => Err(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation: IMPORT_NDJSON_OP.into(),
+            message: "cannot import into SQLite store: entities_version_insert_guard trigger definition differs from the trusted schema"
+                .to_owned(),
+        }),
+    }
 }
 
 fn export_in_tx(conn: &Connection) -> StorageResult<String> {
@@ -415,24 +499,18 @@ fn import_in_tx(conn: &Connection, parsed: &ParsedTransfer) -> StorageResult<Tra
 
     let mut summary = TransferSummary::default();
 
-    // 1. Entities: temporarily drop the insert-version guard trigger inside this
+    // 1. Entities: verify any installed insert-version guard trigger against the
+    // crate's trusted definition before temporarily dropping it inside this
     // transaction so imported entities land at their recorded version (>= 1,
-    // already validated by parse_ndjson) in one INSERT, then restore the exact
-    // trigger definition before committing. Any failure rolls back both DDL and
-    // DML atomically.
+    // already validated by parse_ndjson) in one INSERT, then re-create it from
+    // the trusted definition before committing. Any failure rolls back both DDL
+    // and DML atomically.
     if !parsed.entities.is_empty() {
-        let version_guard_sql: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master \
-                 WHERE type = 'trigger' AND name = 'entities_version_insert_guard'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(failed(IMPORT_NDJSON_OP))?
-            .flatten();
-        if version_guard_sql.is_some() {
-            conn.execute_batch("DROP TRIGGER entities_version_insert_guard")
+        let trusted_version_guard_ddl = crate::migrations::entities_version_insert_guard_ddl();
+        let restore_version_guard =
+            verify_entities_version_insert_guard(conn, trusted_version_guard_ddl)?;
+        if restore_version_guard {
+            conn.execute("DROP TRIGGER entities_version_insert_guard", [])
                 .map_err(failed(IMPORT_NDJSON_OP))?;
         }
 
@@ -505,8 +583,8 @@ fn import_in_tx(conn: &Connection, parsed: &ParsedTransfer) -> StorageResult<Tra
             }
         }
 
-        if let Some(trigger_sql) = version_guard_sql {
-            conn.execute_batch(&trigger_sql)
+        if restore_version_guard {
+            conn.execute(trusted_version_guard_ddl, [])
                 .map_err(failed(IMPORT_NDJSON_OP))?;
         }
     }
@@ -1324,6 +1402,248 @@ mod tests {
                 )
                 .is_err(),
             "entities_version_insert_guard must survive a rolled-back import"
+        );
+    }
+
+    fn single_entity_ndjson(id: Uuid, version: i64) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "entity",
+                "id": id.to_string(),
+                "namespace": "ns",
+                "entity_kind": "concept",
+                "entity_type": null,
+                "name": "Entity",
+                "description": null,
+                "properties": null,
+                "tags": [],
+                "created_at": 10,
+                "updated_at": 20,
+                "version": version,
+                "deleted_at": null,
+                "merged_into": null,
+                "merge_event_id": null,
+                "content_ref": null
+            })
+        )
+    }
+
+    fn read_version_guard_catalog_sql(backend: &StorageBackend) -> Option<String> {
+        let reader = backend.pool().reader().expect("reader");
+        let mut stmt = reader
+            .conn()
+            .prepare(
+                "SELECT sql FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = 'entities_version_insert_guard'",
+            )
+            .expect("prepare trigger catalog read");
+        let mut rows = stmt.query([]).expect("query trigger catalog");
+        rows.next()
+            .expect("next trigger row")
+            .map(|row| row.get::<_, String>(0).expect("trigger sql text"))
+    }
+
+    #[tokio::test]
+    async fn sqlite_transfer_refuses_altered_version_guard_trigger() {
+        let stream = single_entity_ndjson(Uuid::new_v4(), 4);
+
+        // 1. Trigger SQL altered in sqlite_master via PRAGMA writable_schema with an extra statement.
+        let tampered = fresh_sqlite_memory();
+        {
+            let writer = tampered.pool().writer().expect("writer");
+            writer
+                .conn()
+                .execute_batch(
+                    "PRAGMA writable_schema = ON; \
+                     UPDATE sqlite_master \
+                     SET sql = sql || '; CREATE TABLE injected_marker (x INTEGER)' \
+                     WHERE type = 'trigger' AND name = 'entities_version_insert_guard'; \
+                     PRAGMA writable_schema = OFF;",
+                )
+                .expect("tamper sqlite_master");
+        }
+        let tampered_sql_before =
+            read_version_guard_catalog_sql(&tampered).expect("tampered trigger sql present");
+
+        match import_ndjson(&tampered, &stream).await {
+            Err(StorageError::Unsupported {
+                operation, message, ..
+            }) => {
+                assert_eq!(operation, IMPORT_NDJSON_OP);
+                assert!(
+                    message.contains("entities_version_insert_guard"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected Unsupported refusal for tampered trigger, got {other:?}"),
+        }
+
+        assert!(
+            export_ndjson(&tampered)
+                .await
+                .expect("export tampered")
+                .is_empty(),
+            "refused import must not import any row"
+        );
+        {
+            let reader = tampered.pool().reader().expect("reader");
+            assert!(
+                !sqlite_table_exists(reader.conn(), "injected_marker").expect("check marker table"),
+                "catalog SQL must never be executed"
+            );
+        }
+        assert_eq!(
+            read_version_guard_catalog_sql(&tampered).as_deref(),
+            Some(tampered_sql_before.as_str()),
+            "refused import must leave the store schema untouched"
+        );
+
+        // 2. Trigger dropped and re-created with a different body.
+        let weakened = fresh_sqlite_memory();
+        {
+            let writer = weakened.pool().writer().expect("writer");
+            writer
+                .conn()
+                .execute_batch(
+                    "DROP TRIGGER entities_version_insert_guard; \
+                     CREATE TRIGGER entities_version_insert_guard \
+                     BEFORE INSERT ON entities \
+                     WHEN NEW.version < 0 \
+                     BEGIN \
+                         SELECT RAISE(ABORT, 'weakened guard'); \
+                     END;",
+                )
+                .expect("replace trigger body");
+        }
+        let weakened_sql_before =
+            read_version_guard_catalog_sql(&weakened).expect("weakened trigger sql present");
+
+        match import_ndjson(&weakened, &stream).await {
+            Err(StorageError::Unsupported {
+                operation, message, ..
+            }) => {
+                assert_eq!(operation, IMPORT_NDJSON_OP);
+                assert!(
+                    message.contains("entities_version_insert_guard"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected Unsupported refusal for weakened trigger, got {other:?}"),
+        }
+
+        assert!(
+            export_ndjson(&weakened)
+                .await
+                .expect("export weakened")
+                .is_empty(),
+            "refused import must not import any row"
+        );
+        assert_eq!(
+            read_version_guard_catalog_sql(&weakened).as_deref(),
+            Some(weakened_sql_before.as_str()),
+            "refused import must leave the altered trigger untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_transfer_restores_trusted_version_guard_catalog_text() {
+        let trusted_ddl = crate::migrations::entities_version_insert_guard_ddl();
+        let expected_catalog_sql = trusted_ddl
+            .replacen("IF NOT EXISTS ", "", 1)
+            .trim_end_matches(';')
+            .to_owned();
+
+        // Standard store: catalog text after import equals the trusted definition.
+        let dst = fresh_sqlite_memory();
+        let summary = import_ndjson(&dst, &single_entity_ndjson(Uuid::new_v4(), 7))
+            .await
+            .expect("normal import");
+        assert_eq!(summary.entities, 1);
+
+        let catalog_after =
+            read_version_guard_catalog_sql(&dst).expect("trigger must exist after import");
+        assert_eq!(catalog_after, expected_catalog_sql);
+        assert_eq!(
+            normalize_trigger_sql(&catalog_after),
+            normalize_trigger_sql(trusted_ddl)
+        );
+
+        // Whitespace-equivalent trigger without IF NOT EXISTS is accepted and restored
+        // from the crate's trusted definition.
+        let reformatted = fresh_sqlite_memory();
+        {
+            let writer = reformatted.pool().writer().expect("writer");
+            writer
+                .conn()
+                .execute_batch(
+                    "DROP TRIGGER entities_version_insert_guard; \
+                     CREATE TRIGGER   entities_version_insert_guard   BEFORE INSERT ON entities \
+                     WHEN   typeof(NEW.version) != 'integer'   OR   NEW.version != 1 \
+                     BEGIN   SELECT RAISE(ABORT, 'entity insert version must be 1');   END;",
+                )
+                .expect("install whitespace-reformatted trigger");
+        }
+        let summary = import_ndjson(&reformatted, &single_entity_ndjson(Uuid::new_v4(), 3))
+            .await
+            .expect("import with normalized-equal trigger");
+        assert_eq!(summary.entities, 1);
+        assert_eq!(
+            read_version_guard_catalog_sql(&reformatted).as_deref(),
+            Some(expected_catalog_sql.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_transfer_absent_version_guard_and_entity_error_rollback() {
+        // Absent trigger: keep existing behaviour (import succeeds, trigger stays absent).
+        let absent = fresh_sqlite_memory();
+        {
+            let writer = absent.pool().writer().expect("writer");
+            writer
+                .conn()
+                .execute("DROP TRIGGER entities_version_insert_guard", [])
+                .expect("drop trigger");
+        }
+        let entity_id = Uuid::new_v4();
+        let summary = import_ndjson(&absent, &single_entity_ndjson(entity_id, 5))
+            .await
+            .expect("import without trigger");
+        assert_eq!(summary.entities, 1);
+        assert_eq!(read_version_guard_catalog_sql(&absent), None);
+
+        // Entity-insert row error (duplicate primary key) after dropping the trigger
+        // rolls back DDL and DML atomically, restoring the trigger.
+        let dup_store = fresh_sqlite_memory();
+        let dup_id = Uuid::new_v4();
+        let dup_stream = format!(
+            "{}{}",
+            single_entity_ndjson(dup_id, 2),
+            single_entity_ndjson(dup_id, 3)
+        );
+        assert!(import_ndjson(&dup_store, &dup_stream).await.is_err());
+        assert!(export_ndjson(&dup_store)
+            .await
+            .expect("export after entity error")
+            .is_empty());
+        let trusted_ddl = crate::migrations::entities_version_insert_guard_ddl();
+        let catalog_after_rb =
+            read_version_guard_catalog_sql(&dup_store).expect("trigger restored on rollback");
+        assert_eq!(
+            normalize_trigger_sql(&catalog_after_rb),
+            normalize_trigger_sql(trusted_ddl)
+        );
+        let writer = dup_store.pool().writer().expect("writer");
+        assert!(
+            writer
+                .conn()
+                .execute(
+                    "INSERT INTO entities (id, namespace, kind, name, created_at, updated_at, version) \
+                     VALUES (?1, 'ns', 'concept', 'Probe', 1, 1, 2)",
+                    [Uuid::new_v4().to_string()],
+                )
+                .is_err(),
+            "entities_version_insert_guard must remain active after entity-insert rollback"
         );
     }
 }
