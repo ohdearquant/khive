@@ -69,6 +69,48 @@ fn variants_refuse_duplicate_unknown_steps_bad_names_alternatives_and_repeating_
 }
 
 #[test]
+fn a_slot_term_may_name_a_repeating_slot_wherever_a_term_is_read() {
+    let mut source = source();
+    let joined = json!({"slot":{"name":"applicant","bound":true}});
+    source["conditions"] = json!([{"name":"joined","holds":[joined.clone()]}]);
+    source["variants"][0]["when"] = json!([{"condition":{"name":"joined"}}]);
+    source["variants"].as_array_mut().unwrap().push(
+        json!({"name":"alone","when":[{"slot":{"name":"applicant","bound":false}}],"steps":[]}),
+    );
+    source["rules"] = json!([{"step":"local","action":"activate","when":[[joined.clone()]]}]);
+    source["requirements"] =
+        json!([{"name":"someone","level":"hard","resolved_by":"municipality","holds":[joined]}]);
+    let compiled = compile(source).unwrap();
+    assert_eq!(
+        compiled.definition.variants[1].when,
+        vec![Term::Slot(SlotTerm {
+            name: "applicant".to_owned(),
+            bound: false
+        })]
+    );
+}
+
+#[test]
+fn a_slot_term_naming_no_slot_or_without_bound_is_refused() {
+    let cases = [
+        (
+            json!({"slot":{"name":"nobody","bound":true}}),
+            "unknown_slot",
+        ),
+        (json!({"slot":{"name":"applicant"}}), "invalid_term"),
+        (
+            json!({"slot":{"name":"applicant","bound":true,"identity":"x"}}),
+            "invalid_term",
+        ),
+    ];
+    for (term, code) in cases {
+        let mut source = source();
+        source["variants"][0]["when"] = json!([term]);
+        assert_eq!(compile(source).unwrap_err().code, code, "{term}");
+    }
+}
+
+#[test]
 fn a_variant_rejects_a_condition_reading_a_repeating_slot() {
     let mut source = source();
     source["conditions"] = json!([{"name":"local","holds":[{"fact":{"field":"town","slot":"applicant","equals":"A"}}]}]);

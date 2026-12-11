@@ -10,6 +10,9 @@ use super::{
     VerbRegistry,
 };
 
+/// The most applying records one conform read of an operation takes.
+pub(super) const CONFORM_RECORD_LIMIT: usize = 4096;
+
 /// The one operation type of a compiled candidate, with the step type of each of its steps read
 /// against its pin.
 pub(super) fn measured_type(
@@ -116,7 +119,22 @@ impl OperationPack {
         as_of_us: i64,
         params: &Params,
     ) -> Result<Vec<Applied>, RuntimeError> {
-        const MAX_RECORDS: usize = 4096;
+        self.bounded_measure_records(operation_id, as_of_us)
+            .await?
+            .ok_or_else(|| {
+                params.invalid(format!(
+                    "conformance record limit exceeded: at most {CONFORM_RECORD_LIMIT} applying records"
+                ))
+            })
+    }
+
+    /// The records `measure_records` reads, or none when there are more than
+    /// [`CONFORM_RECORD_LIMIT`]: a population read counts such an operation as not measured.
+    pub(super) async fn bounded_measure_records(
+        &self,
+        operation_id: &str,
+        as_of_us: i64,
+    ) -> Result<Option<Vec<Applied>>, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
         let rows = reader
             .query_all(stmt(
@@ -124,14 +142,12 @@ impl OperationPack {
                 vec![
                     text(operation_id),
                     SqlValue::Integer(as_of_us),
-                    SqlValue::Integer((MAX_RECORDS + 1) as i64),
+                    SqlValue::Integer((CONFORM_RECORD_LIMIT + 1) as i64),
                 ],
             ))
             .await?;
-        if rows.len() > MAX_RECORDS {
-            return Err(
-                params.invalid("conformance record limit exceeded: at most 4096 applying records")
-            );
+        if rows.len() > CONFORM_RECORD_LIMIT {
+            return Ok(None);
         }
         rows.iter()
             .map(|row| {
@@ -150,6 +166,7 @@ impl OperationPack {
                 })
             })
             .collect::<Result<Vec<Applied>, RuntimeError>>()
+            .map(Some)
     }
 
     /// The exact pre-publication checks shared with `define`. All external operations here are
