@@ -14,6 +14,8 @@ use crate::schema::{
 const MIGRATE: &str = "postgres_migrate";
 const SCHEMA_VERSION_CHECK: &str = "postgres_schema_version";
 const DROP_SCHEMA: &str = "drop_schema_checked";
+/// Bound on how long the drop waits for its table locks; local to the drop transaction.
+const DROP_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '10s'";
 
 /// Find any object outside schema `$1` that depends on an object inside schema `$1`,
 /// excluding Postgres's internal `pg_toast` tables owned by tables in `$1`.
@@ -481,6 +483,12 @@ impl PostgresStore {
     /// so any concurrent creator either commits before the lock is acquired (and is then seen by
     /// the `READ COMMITTED` dependency check) or waits until the drop commits and fails.
     ///
+    /// The table locks wait at most ten seconds (`SET LOCAL lock_timeout`), so a long reader on
+    /// one table cannot leave a queued `ACCESS EXCLUSIVE` request blocking that tenant's later
+    /// readers. When the wait times out, or when Postgres aborts this transaction to break a
+    /// deadlock with a writer that holds row locks in another order, the call returns a driver
+    /// error and nothing is dropped; calling it again is the remedy.
+    ///
     /// This does not close two narrow cases: an outside object that depends only on a function,
     /// type, or sequence in the schema can still be created between the dependency check and the
     /// drop, and an outside function whose string body names an object in this schema is never
@@ -540,6 +548,10 @@ impl PostgresStore {
             table_names.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
         }
         if let Some(lock_sql) = lock_tables_sql(&schema, &table_names) {
+            transaction
+                .batch_execute(DROP_LOCK_TIMEOUT_SQL)
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
             transaction
                 .batch_execute(&lock_sql)
                 .await
