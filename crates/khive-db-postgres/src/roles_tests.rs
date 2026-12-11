@@ -104,7 +104,7 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         effective_writable_column_tables: set(&["entities"]),
         effective_writable_sequences: set(&["entities_seq_seq_seq"]),
         effective_executable_definer_routines: set(&[]),
-        platform_definer_routines: set(&[]),
+        trusted_definer_routines: set(&[]),
         effective_write_roles: BTreeMap::from([(
             "khive_rw".to_owned(),
             RoleWritePrivileges {
@@ -137,7 +137,7 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         effective_writable_column_tables: set(&[]),
         effective_writable_sequences: set(&[]),
         effective_executable_definer_routines: set(&[]),
-        platform_definer_routines: set(&[]),
+        trusted_definer_routines: set(&[]),
         effective_write_roles: BTreeMap::new(),
     };
     assert!(ro.has_expected_read_only_grants());

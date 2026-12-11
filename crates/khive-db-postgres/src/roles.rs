@@ -54,11 +54,12 @@ pub struct RoleWritePrivileges {
     pub default_sequence_writes: BTreeSet<String>,
     /// `SECURITY DEFINER` functions and procedures this role can execute, as reported by
     /// `has_function_privilege`, that can change the inspected schema: every such routine in the
-    /// schema, and one in another schema whose owner is not a superuser and owns the schema, may
-    /// create in it, or holds a write privilege on one of its tables or sequences. Written as `name(argument types)`
-    /// for a routine in the schema and `schema.name(argument types)` for one outside it. Such a
-    /// routine runs with its owner's privileges, so calling it can change data this role cannot
-    /// write directly.
+    /// schema, and one in another schema whose owner owns the schema, may create in it, or holds
+    /// a write privilege on one of its tables or sequences (a superuser always can), unless the
+    /// caller trusted it (see [`RoleGrantReport::trusted_definer_routines`]). Written as
+    /// `name(argument types)` for a routine in the schema and `schema.name(argument types)` for
+    /// one outside it. Such a routine runs with its owner's privileges, so calling it can change
+    /// data this role cannot write directly.
     pub executable_definer_routines: BTreeSet<String>,
 }
 
@@ -125,17 +126,19 @@ pub struct RoleGrantReport {
     /// routine unless it is revoked), as reported by `has_function_privilege`, and that can
     /// change `schema`: every such routine in `schema`, and one in any other schema whose owner
     /// owns `schema` (or holds its owner's privileges), may create in it, or holds a write
-    /// privilege on one of its tables or sequences, and is not a superuser. Written as
-    /// `name(argument types)` for a routine in `schema` and `schema.name(argument types)`, the
-    /// schema name quoted where needed, for one outside it.
+    /// privilege on one of its tables or sequences; a superuser always can. A routine outside
+    /// `schema` that the caller passed as trusted is listed in [`Self::trusted_definer_routines`]
+    /// instead. Written as `name(argument types)` for a routine in `schema` and
+    /// `schema.name(argument types)`, the schema name quoted where needed, for one outside it;
+    /// the trusted list takes the same form.
     pub effective_executable_definer_routines: BTreeSet<String>,
-    /// `SECURITY DEFINER` functions and procedures outside `schema`, owned by a superuser, that
-    /// `role` or any role it holds `MEMBER` status in can execute, written as
-    /// `schema.name(argument types)`. Managed Postgres images ship such routines. A superuser can
-    /// write anywhere, so trusting the server's own superuser-owned code is the trust already
-    /// placed in the server; these routines are reported here and do not affect
-    /// [`RoleGrantReport::has_expected_read_only_grants`].
-    pub platform_definer_routines: BTreeSet<String>,
+    /// `SECURITY DEFINER` functions and procedures outside `schema` that `role` or any role it
+    /// holds `MEMBER` status in can execute, that can change `schema`, and that the caller passed
+    /// as trusted, written as `schema.name(argument types)`. They do not affect
+    /// [`Self::has_expected_read_only_grants`]. Nothing is trusted by ownership: a routine the
+    /// caller did not name counts against the verdict whoever owns it, because ownership says
+    /// who wrote a routine, not what it does. A routine in `schema` is never trusted.
+    pub trusted_definer_routines: BTreeSet<String>,
     /// Effective write privileges carried by each role `r` for which
     /// `pg_has_role(role, r.oid, 'MEMBER')` is true, keyed by role name. Only roles that carry
     /// at least one write privilege appear in this map; it is empty when neither `role` nor any
@@ -174,14 +177,17 @@ impl RoleGrantReport {
     /// `UPDATE`) on any table in the schema, no write privilege (`USAGE`, `UPDATE`) on any
     /// sequence in the schema, `SELECT`-only default privileges for future tables, and no `USAGE`
     /// or `UPDATE` default privileges for future sequences, and no `SECURITY DEFINER` function or
-    /// procedure it can execute that can change the schema (see
+    /// procedure it can execute that can change the schema and that the caller did not trust (see
     /// [`Self::effective_executable_definer_routines`]), since such a routine runs with its
-    /// owner's privileges. Superuser-owned routines outside the schema are listed in
-    /// [`Self::platform_definer_routines`] and do not count. `REFERENCES` is omitted from the
-    /// table write list because creating a referencing table already requires `CREATE` on a
-    /// schema, which is checked here. Member roles are matched with `MEMBER`, a superset of the
-    /// roles this role can actually use, so the verdict can be false for a membership that
-    /// grants no usable privilege and is never true for a role that can write.
+    /// owner's privileges. `REFERENCES` is omitted from the table write list because creating a
+    /// referencing table already requires `CREATE` on a schema, which is checked here. Member
+    /// roles are matched with `MEMBER`, a superset of the roles this role can actually use, so
+    /// the verdict can be false for a membership that grants no usable privilege.
+    ///
+    /// The proof covers the privileges this role and its member roles hold and the definer
+    /// routines they can execute directly. It does not follow calls made inside a routine: an
+    /// executable definer routine whose owner holds no write privilege on the schema, but which
+    /// calls a definer routine its owner can execute and this role cannot, is not counted.
     pub fn has_expected_read_only_grants(&self) -> bool {
         let select_only = |privs: &BTreeSet<String>| privs.len() == 1 && privs.contains("SELECT");
         let no_sequence_write =
@@ -337,9 +343,14 @@ pub async fn grant_schema_roles(
 
 /// Read `pg_catalog` in one `READ ONLY` transaction and report the grants held by `role` on
 /// `store.schema()`, together with the schema owner's default privileges for `role`.
+///
+/// `trusted_definer_routines` names `SECURITY DEFINER` routines outside the schema, written
+/// `schema.name(argument types)`, that the caller accepts (see
+/// [`RoleGrantReport::trusted_definer_routines`]); an empty set trusts none.
 pub async fn report_role_grants(
     store: &mut PostgresStore,
     role: &str,
+    trusted_definer_routines: &BTreeSet<String>,
 ) -> StorageResult<RoleGrantReport> {
     let schema = store.schema().to_owned();
     validate_postgres_schema_name(&schema).map_err(|error| StorageError::InvalidInput {
@@ -351,17 +362,20 @@ pub async fn report_role_grants(
 
     let tx = store.read_transaction().await?;
     let schema_owner = lookup_schema_owner(&tx, &schema).await?;
-    let report = read_role_grants_in_tx(&tx, &schema, &schema_owner, role).await?;
+    let report =
+        read_role_grants_in_tx(&tx, &schema, &schema_owner, role, trusted_definer_routines).await?;
     tx.commit().await.map_err(driver(REPORT_GRANTS_OP))?;
     Ok(report)
 }
 
 /// Read `pg_catalog` in one `READ ONLY` transaction and report the grants held by both
-/// `read_write_role` and `read_only_role` on `store.schema()`.
+/// `read_write_role` and `read_only_role` on `store.schema()`, with
+/// `trusted_definer_routines` as in [`report_role_grants`].
 pub async fn report_schema_role_grants(
     store: &mut PostgresStore,
     read_write_role: &str,
     read_only_role: &str,
+    trusted_definer_routines: &BTreeSet<String>,
 ) -> StorageResult<SchemaRolesReport> {
     let schema = store.schema().to_owned();
     validate_postgres_schema_name(&schema).map_err(|error| StorageError::InvalidInput {
@@ -374,8 +388,22 @@ pub async fn report_schema_role_grants(
 
     let tx = store.read_transaction().await?;
     let schema_owner = lookup_schema_owner(&tx, &schema).await?;
-    let read_write = read_role_grants_in_tx(&tx, &schema, &schema_owner, read_write_role).await?;
-    let read_only = read_role_grants_in_tx(&tx, &schema, &schema_owner, read_only_role).await?;
+    let read_write = read_role_grants_in_tx(
+        &tx,
+        &schema,
+        &schema_owner,
+        read_write_role,
+        trusted_definer_routines,
+    )
+    .await?;
+    let read_only = read_role_grants_in_tx(
+        &tx,
+        &schema,
+        &schema_owner,
+        read_only_role,
+        trusted_definer_routines,
+    )
+    .await?;
     tx.commit().await.map_err(driver(REPORT_GRANTS_OP))?;
     Ok(SchemaRolesReport {
         schema,
@@ -409,6 +437,7 @@ async fn read_role_grants_in_tx(
     schema: &str,
     schema_owner: &str,
     role: &str,
+    trusted: &BTreeSet<String>,
 ) -> StorageResult<RoleGrantReport> {
     let role_rows = tx
         .query_typed(
@@ -625,15 +654,15 @@ async fn read_role_grants_in_tx(
                  r.rolname::TEXT, \
                  CASE WHEN n.nspname = $1 THEN '' \
                    ELSE pg_catalog.quote_ident(n.nspname) || '.' END \
-                 || p.proname::TEXT || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' \
+                 || p.proname::TEXT || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')', \
+                 n.nspname <> $1 \
              FROM pg_catalog.pg_proc p \
              JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
              JOIN pg_catalog.pg_roles r \
                ON pg_catalog.pg_has_role($2, r.oid, 'MEMBER') \
-             JOIN pg_catalog.pg_roles o ON o.oid = p.proowner \
              WHERE p.prosecdef \
                AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE') \
-               AND (n.nspname = $1 OR (NOT o.rolsuper AND EXISTS ( \
+               AND (n.nspname = $1 OR EXISTS ( \
                  SELECT 1 FROM pg_catalog.pg_namespace s \
                  WHERE s.nspname = $1 \
                    AND (pg_catalog.pg_has_role(p.proowner, s.nspowner, 'USAGE') \
@@ -650,47 +679,28 @@ async fn read_role_grants_in_tx(
                            WHEN c.relkind = 'S' THEN \
                              pg_catalog.has_sequence_privilege(p.proowner, c.oid, 'UPDATE') \
                            ELSE false \
-                         END))))) \
+                         END)))) \
              ORDER BY 1, 2",
             &[(&schema, Type::TEXT), (&role_oid, Type::OID)],
         )
         .await
         .map_err(driver(REPORT_GRANTS_OP))?;
     let mut effective_executable_definer_routines = BTreeSet::new();
+    let mut trusted_definer_routines = BTreeSet::new();
     for row in definer_routine_rows {
         let member_role: String = row.try_get(0).map_err(driver(REPORT_GRANTS_OP))?;
         let routine: String = row.try_get(1).map_err(driver(REPORT_GRANTS_OP))?;
+        let trustable: bool = row.try_get(2).map_err(driver(REPORT_GRANTS_OP))?;
+        if trustable && trusted.contains(&routine) {
+            trusted_definer_routines.insert(routine);
+            continue;
+        }
         effective_executable_definer_routines.insert(routine.clone());
         effective_write_roles
             .entry(member_role)
             .or_default()
             .executable_definer_routines
             .insert(routine);
-    }
-
-    let platform_routine_rows = tx
-        .query_typed(
-            "SELECT DISTINCT \
-                 pg_catalog.quote_ident(n.nspname) || '.' || p.proname::TEXT \
-                 || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' \
-             FROM pg_catalog.pg_proc p \
-             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-             JOIN pg_catalog.pg_roles o ON o.oid = p.proowner \
-             JOIN pg_catalog.pg_roles r \
-               ON pg_catalog.pg_has_role($2, r.oid, 'MEMBER') \
-             WHERE p.prosecdef \
-               AND o.rolsuper \
-               AND n.nspname <> $1 \
-               AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE') \
-             ORDER BY 1",
-            &[(&schema, Type::TEXT), (&role_oid, Type::OID)],
-        )
-        .await
-        .map_err(driver(REPORT_GRANTS_OP))?;
-    let mut platform_definer_routines = BTreeSet::new();
-    for row in platform_routine_rows {
-        let routine: String = row.try_get(0).map_err(driver(REPORT_GRANTS_OP))?;
-        platform_definer_routines.insert(routine);
     }
 
     let default_rows = tx
@@ -764,7 +774,7 @@ async fn read_role_grants_in_tx(
         effective_writable_column_tables,
         effective_writable_sequences,
         effective_executable_definer_routines,
-        platform_definer_routines,
+        trusted_definer_routines,
         effective_write_roles,
     })
 }
