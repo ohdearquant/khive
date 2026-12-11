@@ -2,10 +2,10 @@
 --
 -- Every object is written {schema}.<name>; the migration runner puts the
 -- configured schema, quoted, in place of {schema} and never changes the
--- search path. Text that SQLite compares byte by byte is COLLATE "C" here,
--- so equality and order agree with SQLite's BINARY collation, and lower()
--- folds ASCII letters only, as SQLite's LOWER does. Integer columns are
--- BIGINT, REAL columns DOUBLE PRECISION and BLOB columns BYTEA.
+-- search path. Every text column carries COLLATE "C", so equality and order
+-- agree with SQLite's BINARY collation, and lower() folds ASCII letters only,
+-- as SQLite's LOWER does. Integer columns are BIGINT, REAL columns DOUBLE
+-- PRECISION and BLOB columns BYTEA.
 --
 -- Indexes on JSON paths inside properties and payload serve message, task
 -- and search plans that later slices bring; they are left out here.
@@ -16,9 +16,9 @@ CREATE TABLE IF NOT EXISTS {schema}.entities (
     kind           TEXT COLLATE "C" NOT NULL,
     entity_type    TEXT COLLATE "C",
     name           TEXT COLLATE "C" NOT NULL,
-    description    TEXT,
-    properties     TEXT,
-    tags           TEXT NOT NULL DEFAULT '[]',
+    description    TEXT COLLATE "C",
+    properties     TEXT COLLATE "C",
+    tags           TEXT COLLATE "C" NOT NULL DEFAULT '[]',
     created_at     BIGINT NOT NULL,
     updated_at     BIGINT NOT NULL,
     version        BIGINT NOT NULL DEFAULT 1,
@@ -148,7 +148,7 @@ CREATE TABLE IF NOT EXISTS {schema}.entity_aliases (
     namespace  TEXT COLLATE "C" NOT NULL,
     entity_id  TEXT COLLATE "C" NOT NULL,
     alias      TEXT COLLATE "C" NOT NULL,
-    origin     TEXT NOT NULL CHECK (origin IN ('caller', 'rename', 'merge')),
+    origin     TEXT COLLATE "C" NOT NULL CHECK (origin IN ('caller', 'rename', 'merge')),
     created_at BIGINT NOT NULL
 );
 
@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS {schema}.graph_edges (
     created_at     BIGINT NOT NULL,
     updated_at     BIGINT NOT NULL,
     deleted_at     BIGINT,
-    metadata       TEXT,
+    metadata       TEXT COLLATE "C",
     target_backend TEXT COLLATE "C",
     PRIMARY KEY (namespace, id)
 );
@@ -225,18 +225,18 @@ CREATE TABLE IF NOT EXISTS {schema}.notes (
     kind           TEXT COLLATE "C" NOT NULL,
     status         TEXT COLLATE "C" NOT NULL DEFAULT 'active',
     name           TEXT COLLATE "C",
-    content        TEXT NOT NULL DEFAULT '',
+    content        TEXT COLLATE "C" NOT NULL DEFAULT '',
     salience       DOUBLE PRECISION,
     decay_factor   DOUBLE PRECISION,
     expires_at     BIGINT,
-    properties     TEXT,
+    properties     TEXT COLLATE "C",
     created_at     BIGINT NOT NULL,
     updated_at     BIGINT NOT NULL,
     deleted_at     BIGINT,
     key            TEXT COLLATE "C",
     version        BIGINT NOT NULL DEFAULT 1,
     strict_due_key BYTEA,
-    due_source     TEXT
+    due_source     TEXT COLLATE "C"
 );
 
 CREATE INDEX IF NOT EXISTS idx_notes_namespace ON {schema}.notes (namespace);
@@ -294,7 +294,7 @@ CREATE TABLE IF NOT EXISTS {schema}.events (
     actor                  TEXT COLLATE "C" NOT NULL,
     kind                   TEXT COLLATE "C" NOT NULL DEFAULT 'audit',
     outcome                TEXT COLLATE "C" NOT NULL,
-    payload                TEXT NOT NULL DEFAULT '{}',
+    payload                TEXT COLLATE "C" NOT NULL DEFAULT '{}',
     payload_schema_version BIGINT NOT NULL DEFAULT 1,
     profile_state_version  BIGINT,
     duration_us            BIGINT NOT NULL DEFAULT 0,
@@ -304,7 +304,7 @@ CREATE TABLE IF NOT EXISTS {schema}.events (
     aggregate_id           TEXT COLLATE "C",
     created_at             BIGINT NOT NULL,
     op_index               BIGINT CHECK (op_index IS NULL OR op_index BETWEEN 0 AND 4294967295),
-    ref_resolution         TEXT CHECK (
+    ref_resolution         TEXT COLLATE "C" CHECK (
         (op_index IS NULL AND ref_resolution IS NULL) OR
         (op_index IS NOT NULL AND ref_resolution IS NOT NULL AND ref_resolution IN ('literal', 'resolved'))
     )

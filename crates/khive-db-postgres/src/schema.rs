@@ -55,8 +55,8 @@ pub(crate) fn ledger_ddl(schema: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {} (\
          version BIGINT PRIMARY KEY, \
-         name TEXT NOT NULL, \
-         checksum TEXT NOT NULL, \
+         name TEXT COLLATE \"C\" NOT NULL, \
+         checksum TEXT COLLATE \"C\" NOT NULL, \
          applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
         ledger_name(schema)
     )

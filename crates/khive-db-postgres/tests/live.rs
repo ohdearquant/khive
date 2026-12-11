@@ -276,3 +276,52 @@ async fn the_schema_keeps_the_entity_and_note_rules_sqlite_keeps() {
     }
     drop_schema(&mut store).await;
 }
+
+#[tokio::test]
+async fn every_text_column_in_the_core_schema_uses_c_collation() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("collation");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("migrate");
+    let rows = {
+        let transaction = store.read_transaction().await.expect("read");
+        let rows = transaction
+            .query_typed(
+                "SELECT table_name::text, column_name::text, data_type::text, collation_name::text \
+                 FROM information_schema.columns \
+                 WHERE table_schema = $1 \
+                   AND data_type IN ('text', 'character varying', 'character') \
+                 ORDER BY table_name, ordinal_position",
+                &[(&schema, tokio_postgres::types::Type::TEXT)],
+            )
+            .await
+            .expect("query information_schema.columns");
+        let columns: Vec<(String, String, String, Option<String>)> = rows
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect();
+        transaction.commit().await.expect("commit");
+        columns
+    };
+    drop_schema(&mut store).await;
+    assert!(
+        !rows.is_empty(),
+        "expected at least one text column in schema {schema}"
+    );
+    let non_c: Vec<String> = rows
+        .iter()
+        .filter(|(_, _, _, collation)| collation.as_deref() != Some("C"))
+        .map(|(table, column, data_type, collation)| {
+            format!(
+                "{table}.{column} ({data_type}): collation={}",
+                collation.as_deref().unwrap_or("<default/null>")
+            )
+        })
+        .collect();
+    assert!(
+        non_c.is_empty(),
+        "text columns without C collation:\n{}",
+        non_c.join("\n")
+    );
+}
