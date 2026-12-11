@@ -39,6 +39,12 @@ pub(crate) struct PooledWriteStore {
     _write_gate: OwnedMutexGuard<()>,
 }
 
+impl PooledWriteStore {
+    pub(crate) fn into_parts(self) -> (PooledStore, OwnedMutexGuard<()>) {
+        (self.store, self._write_gate)
+    }
+}
+
 impl Deref for PooledWriteStore {
     type Target = PostgresStore;
 
