@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
-use khive_storage::{EntityAliasOrigin, EntityFilter, EntityStore, PostgresUrl, StorageError};
+use khive_storage::{
+    EntityAliasOrigin, EntityFilter, EntityStore, EventStore, PageRequest, PostgresUrl, SqlValue,
+    StorageError,
+};
 use uuid::Uuid;
 
 fn live_url() -> Option<PostgresUrl> {
@@ -358,12 +361,314 @@ async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serv
         .expect("read")
         .is_none());
 
-    match stores.count_entities("ns", EntityFilter::default()).await {
+    match stores.get_event(Uuid::new_v4()).await {
         Err(StorageError::Unsupported { operation, .. }) => {
-            assert_eq!(operation, "count_entities")
+            assert_eq!(operation, "get_event")
         }
         other => panic!("expected a named refusal, got {other:?}"),
     }
+    drop(stores);
+    drop_schema(&mut writer).await;
+}
+
+/// The ids of one page of namespace `ns` and the count of the same filter.
+async fn listed(stores: &PostgresStores, filter: EntityFilter) -> (Vec<Uuid>, u64) {
+    let page = stores
+        .query_entities(
+            "ns",
+            filter.clone(),
+            PageRequest {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("page");
+    let count = stores.count_entities("ns", filter).await.expect("count");
+    (page.items.iter().map(|entity| entity.id).collect(), count)
+}
+
+#[tokio::test]
+async fn the_shared_stores_page_count_and_seek_entities_with_the_sqlite_filter_meanings() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("entity_reads");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let [e1, e2, e3, e4, e5, e6] = [(); 6].map(|()| Uuid::new_v4());
+    let seed = format!(
+        r#"INSERT INTO "{schema}".entities
+             (id, namespace, kind, entity_type, name, properties, tags, created_at, updated_at,
+              deleted_at)
+           VALUES
+             ('{e1}', 'ns', 'concept', 'term', 'Alpha',
+              '{{"rank":1,"flag":true,"label":"alpha-one","meta":{{"a":1}}}}', '["Red","blue"]',
+              100, 100, NULL),
+             ('{e2}', 'ns', 'concept', NULL, 'alpha beta', '{{"type":"term","rank":2.5}}', '[]',
+              200, 200, NULL),
+             ('{e3}', 'ns', 'person', 'human', 'Beta', '{{"label":"beta"}}', '["red"]',
+              300, 300, NULL),
+             ('{e4}', 'ns', 'concept', 'term', 'alphabet', NULL, '[]', 400, 450, 450),
+             ('{e5}', 'ns', 'concept', 'term', 'ALPHA', NULL, '[]', 50, 50, NULL),
+             ('{e6}', 'other', 'concept', 'term', 'Alpha', NULL, '[]', 500, 500, NULL);
+           INSERT INTO "{schema}".entity_aliases (namespace, entity_id, alias, origin, created_at)
+           VALUES ('ns', '{e3}', 'Bee', 'caller', 301);
+           INSERT INTO "{schema}".entity_keys
+             (namespace, kind, key, entity_id, created_at, released_at)
+           VALUES ('ns', 'concept', 'k1', '{e1}', 100, NULL),
+                  ('ns', 'concept', 'k2', '{e4}', 400, 450),
+                  ('ns', 'concept', 'k2', '{e2}', 460, NULL);"#
+    );
+    let transaction = writer.write_transaction("test_seed").await.expect("seed");
+    transaction.batch_execute(&seed).await.expect("seed rows");
+    transaction.commit().await.expect("commit the seed");
+
+    let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    let stores = PostgresStores::new(reader);
+    let ids = |items: &[khive_storage::Entity]| items.iter().map(|e| e.id).collect::<Vec<_>>();
+    let page = PageRequest {
+        offset: 0,
+        limit: 10,
+    };
+
+    // Newest first, live rows of the one namespace, with the total from the same snapshot.
+    let all = stores
+        .query_entities("ns", EntityFilter::default(), page.clone())
+        .await
+        .expect("page");
+    assert_eq!(
+        (ids(&all.items), all.total),
+        (vec![e3, e2, e1, e5], Some(4))
+    );
+    let free = stores
+        .query_entities_count_free("ns", EntityFilter::default(), page.clone())
+        .await
+        .expect("count-free page");
+    assert_eq!((ids(&free.items), free.total), (vec![e3, e2, e1, e5], None));
+    let second = stores
+        .query_entities(
+            "ns",
+            EntityFilter::default(),
+            PageRequest {
+                offset: 1,
+                limit: 2,
+            },
+        )
+        .await
+        .expect("offset page");
+    assert_eq!((ids(&second.items), second.total), (vec![e2, e1], Some(4)));
+    assert_eq!(
+        listed(&stores, EntityFilter::default().include_tombstones()).await,
+        (vec![e4, e3, e2, e1, e5], 5)
+    );
+    assert_eq!(
+        listed(&stores, EntityFilter::default().tombstoned_only()).await,
+        (vec![e4], 1)
+    );
+
+    // A name prefix folds ASCII case, matches its wildcard characters literally and puts
+    // exact matches first.
+    let prefix = |text: &str| EntityFilter {
+        name_prefix: Some(text.into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        listed(&stores, prefix("alpha")).await,
+        (vec![e1, e5, e2], 3)
+    );
+    assert_eq!(listed(&stores, prefix("alpha_")).await, (vec![], 0));
+    assert_eq!(
+        listed(
+            &stores,
+            EntityFilter {
+                name_exact: Some("Alpha".into()),
+                ..Default::default()
+            }
+        )
+        .await,
+        (vec![e1], 1)
+    );
+    for name in ["Bee", "Beta"] {
+        let filter = EntityFilter {
+            name_or_alias_exact: Some(name.into()),
+            ..Default::default()
+        };
+        assert_eq!(listed(&stores, filter).await, (vec![e3], 1), "{name}");
+    }
+    let tagged = EntityFilter {
+        tags_any: vec!["RED".into()],
+        ..Default::default()
+    };
+    assert_eq!(listed(&stores, tagged).await, (vec![e3, e1], 2));
+    let people = EntityFilter {
+        kinds: vec!["person".into()],
+        ..Default::default()
+    };
+    assert_eq!(listed(&stores, people).await, (vec![e3], 1));
+
+    // Types, with and without the properties.type fallback, and grouped by kind.
+    let typed = EntityFilter {
+        entity_types: vec!["term".into()],
+        ..Default::default()
+    };
+    assert_eq!(listed(&stores, typed.clone()).await, (vec![e1, e5], 2));
+    let fallback = EntityFilter {
+        legacy_entity_type_fallback: true,
+        ..typed
+    };
+    assert_eq!(listed(&stores, fallback).await, (vec![e2, e1, e5], 3));
+    let mut grouped = EntityFilter::default();
+    grouped
+        .entity_types_by_kind
+        .insert("concept".into(), vec!["term".into()]);
+    assert_eq!(listed(&stores, grouped).await, (vec![e1, e5], 2));
+    let mut empty_group = EntityFilter::default();
+    empty_group
+        .entity_types_by_kind
+        .insert("concept".into(), Vec::new());
+    assert_eq!(listed(&stores, empty_group).await, (vec![], 0));
+
+    // Property predicates keep the comparison SQLite's json_extract gives.
+    for (path, value, expected) in [
+        ("$.rank", SqlValue::Integer(1), vec![e1]),
+        ("$.flag", SqlValue::Bool(true), vec![e1]),
+        ("$.flag", SqlValue::Integer(1), vec![e1]),
+        ("$.rank", SqlValue::Float(2.5), vec![e2]),
+        ("$.label", SqlValue::Text("beta".into()), vec![e3]),
+        ("$.meta", SqlValue::Text("{\"a\": 1}".into()), vec![e1]),
+        ("$.rank", SqlValue::Text("1".into()), vec![]),
+        ("$.rank", SqlValue::Null, vec![]),
+    ] {
+        let count = expected.len() as u64;
+        let filter = EntityFilter::default().property_eq(path, value.clone());
+        assert_eq!(
+            listed(&stores, filter).await,
+            (expected, count),
+            "{path} = {value:?}"
+        );
+    }
+    assert_eq!(
+        listed(
+            &stores,
+            EntityFilter::default().property_prefix("$.label", "alpha")
+        )
+        .await,
+        (vec![e1], 1)
+    );
+    assert!(matches!(
+        stores
+            .count_entities(
+                "ns",
+                EntityFilter::default().property_eq("$.a-b", SqlValue::Integer(1))
+            )
+            .await,
+        Err(StorageError::InvalidInput { .. })
+    ));
+
+    // Listed namespaces replace the argument.
+    let both = EntityFilter {
+        namespaces: vec!["ns".into(), "other".into()],
+        name_exact: Some("Alpha".into()),
+        ..Default::default()
+    };
+    assert_eq!(listed(&stores, both).await, (vec![e6, e1], 2));
+
+    // names_ci gives one entity per folded name, the newest, and no total; an exact id page
+    // needs no total either.
+    let names = EntityFilter {
+        names_ci: vec!["ALPHA".into(), "beta".into(), "zzz".into()],
+        ..Default::default()
+    };
+    let named = stores
+        .query_entities("ns", names, page.clone())
+        .await
+        .expect("names");
+    assert_eq!((ids(&named.items), named.total), (vec![e3, e1], None));
+    let by_id = EntityFilter {
+        ids: vec![e1, e3],
+        ..Default::default()
+    };
+    let by_id = stores
+        .query_entities(
+            "ns",
+            by_id,
+            PageRequest {
+                offset: 0,
+                limit: 2,
+            },
+        )
+        .await
+        .expect("ids");
+    assert_eq!((ids(&by_id.items), by_id.total), (vec![e3, e1], None));
+
+    // Seek pages walk the insertion sequence.
+    let first = stores
+        .query_entities_after("ns", EntityFilter::default(), None, 2)
+        .await
+        .expect("seek");
+    assert_eq!(ids(&first.items), vec![e1, e2]);
+    let cursor = first.next_after.expect("more rows");
+    assert_eq!(cursor.id, e2);
+    assert_eq!(
+        stores.entity_sequence(e2).await.expect("sequence"),
+        Some(cursor.sequence)
+    );
+    let earlier = stores
+        .entity_sequence(e1)
+        .await
+        .expect("sequence")
+        .expect("e1 has one");
+    assert!(earlier < cursor.sequence);
+    assert_eq!(
+        stores
+            .entity_sequence(Uuid::new_v4())
+            .await
+            .expect("sequence"),
+        None
+    );
+    let rest = stores
+        .query_entities_after("ns", EntityFilter::default(), Some(cursor), 2)
+        .await
+        .expect("seek");
+    assert_eq!((ids(&rest.items), rest.next_after), (vec![e3, e5], None));
+
+    // Keys: the live holder, and the keys a deleted entity released that another holds now.
+    for (key, holder) in [("k1", Some(e1)), ("k2", Some(e2)), ("k3", None)] {
+        let found = stores
+            .get_entity_by_key("ns", "concept", key)
+            .await
+            .expect("key");
+        assert_eq!(found.map(|entity| entity.id), holder, "{key}");
+    }
+    let taken = stores.taken_entity_keys(e4).await.expect("taken");
+    let taken: Vec<_> = taken
+        .iter()
+        .map(|held| (held.kind.as_str(), held.key.as_str(), held.holder_id))
+        .collect();
+    assert_eq!(taken, vec![("concept", "k2", e2)]);
+
+    // Live counts by stored type.
+    let mut by_type = stores
+        .count_entities_by_type(&["ns".to_owned()])
+        .await
+        .expect("by type")
+        .expect("served");
+    by_type.sort();
+    assert_eq!(
+        by_type,
+        vec![
+            (None, 1),
+            (Some("human".to_owned()), 1),
+            (Some("term".to_owned()), 2)
+        ]
+    );
+    assert_eq!(
+        stores.count_entities_by_type(&[]).await.expect("by type"),
+        Some(vec![])
+    );
+
     drop(stores);
     drop_schema(&mut writer).await;
 }

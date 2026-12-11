@@ -13,11 +13,15 @@ mod connect;
 #[cfg(feature = "postgres")]
 mod entity;
 #[cfg(feature = "postgres")]
+mod entity_query;
+#[cfg(feature = "postgres")]
 mod event;
 #[cfg(feature = "postgres")]
 mod graph;
 #[cfg(feature = "postgres")]
 mod note;
+#[cfg(feature = "postgres")]
+mod params;
 #[cfg(feature = "postgres")]
 mod schema;
 #[cfg(feature = "postgres")]
