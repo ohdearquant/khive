@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::conforming::{
     call_limit, departures, pins, population, record_limit, Budget, Reading, Tally, Version,
-    CALL_RECORD_BUDGET,
+    CALL_RECORD_BUDGET, RECORD_LIMIT_READ,
 };
 use super::{
     boxed, document_types_sought, evaluate, format_time, forms_named, missing_sought, now_us,
@@ -29,10 +29,11 @@ impl OperationPack {
             .await
     }
 
-    /// `replay` reading at most `limit` records (A41.1): an operation costs its records and the
-    /// records of each moment's prefix; the operations are measured in the order of their ids,
-    /// and the first that would take the call past `limit` is counted under `call_limit`, as is
-    /// every one after it (A41.2).
+    /// `replay` reading at most `limit` records and the one read that crosses it (A41.1): an
+    /// operation's read is charged whatever the operation comes to, and a measured operation's
+    /// moments' prefixes beside it; the operations are read in the order of their ids, and the
+    /// first that would take the call past `limit` is counted under `call_limit`, as is every one
+    /// after it (A41.2).
     pub(super) async fn replay_within(
         &self,
         params: Params,
@@ -117,24 +118,29 @@ impl OperationPack {
             let pinned = pins(own.as_ref(), &version.read);
             let (applied, read_highest) = self.version_read(target, &version, pinned).await?;
             highest.push((operation_id.to_owned(), read_highest));
+            if !budget.spend(applied.as_ref().map_or(RECORD_LIMIT_READ, Vec::len)) {
+                tally.skip(call_limit(limit));
+                continue;
+            }
             let Some(applied) = applied else {
                 tally.skip(record_limit());
                 continue;
             };
-            let moments = Moments::of(&applied, &label);
-            let cost = applied.len() + moments.prefix_records();
-            if !budget.admits(cost) {
-                tally.skip(call_limit(limit));
-                continue;
-            }
-            match departures(&params, &version, &applied, pinned)? {
-                Reading::Departures(found) => tally.add(&found),
+            let found = match departures(&params, &version, &applied, pinned)? {
+                Reading::Departures(found) => found,
                 skipped @ Reading::NotMeasured { .. } => {
                     tally.skip(skipped);
                     continue;
                 }
+            };
+            // The moments' prefixes are read only when they fit what is left; an operation whose
+            // prefixes do not is not measured, and the call is cut.
+            let moments = Moments::of(&applied, &label);
+            if !budget.spend(moments.prefix_records()) {
+                tally.skip(call_limit(limit));
+                continue;
             }
-            budget.charge(cost);
+            tally.add(&found);
             self.read_moments(
                 &params,
                 registry,

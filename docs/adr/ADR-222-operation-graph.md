@@ -6282,14 +6282,18 @@ population digest is taken.
 
 ### A41.1 One budget, in records read
 
-Decided: a call reads at most B records in total. For `conform`, each record of each operation it
+Decided: a call charges every record it reads to a budget of B records. For `conform`, each record of each operation it
 measures counts once; for `replay`, each record of each prefix a moment's frontier is read over
 counts once more. A moment's prefix is every record observed at or before the moment's time,
 whatever its sequence, so a record observed at that time is read whether it was recorded before the
-label result or after it. An operation counted under `record_limit` (A38.5) is not measured and
-draws nothing from B. B is a constant of the build, at least the per-operation record limit (4,096),
-so a `conform` call naming one operation is never cut by `call_limit` before `record_limit` can
-apply. B is set from a measurement written in the pull request that builds it (one conform read and
+label result or after it. A record is charged whatever the operation comes to: the read that finds
+an operation past `record_limit` (A38.5) takes 4,097 records and charges them, an operation counted
+under `work_limit` charges the records read, and one measured charges as above. Once a read would
+take the call past B, the call reads no further records (A41.2), so a call reads at most B records
+and the one read that crosses it, at most 4,097 records more; for `replay` that operation is not
+measured, so its prefixes are not read. B is a constant of the build, at least the 4,097 records
+one read of an operation takes, so a `conform` call naming one operation is never cut by
+`call_limit`. B is set from a measurement written in the pull request that builds it (one conform read and
 one frontier read per moment, on a fixture of operations with hundreds of records and tens of label
 results), and the help of both verbs states it. When the moments of the first operation alone pass
 B, `replay` measures no operation, counts every operation under `not_measured`, and still writes its
@@ -6300,10 +6304,10 @@ of moments does not bound the reads, and `conform` would stay unbounded.
 
 ### A41.2 Past the budget
 
-Decided: a call measures operations in the order of their ids. The first operation whose records
-would take the call past B is not measured, nor any after it; each is counted under `not_measured`
-with the reason `call_limit`, beside `record_limit` (A38.5), and stays in the number of operations
-named. The counts are those a call over the measured operations alone gives. The reply, and for
+Decided: a call reads operations in the order of their ids. The first operation whose reads would
+take the call past B (A41.1) is not measured, nor any after it, and no later operation's records
+are read; each is counted under `not_measured` with the reason `call_limit`, beside `record_limit`
+(A38.5) and `work_limit`, and stays in the number of operations named. The counts are those a call over the measured operations alone gives. The reply, and for
 `replay` the stored row, carry the number of operations measured and the number not measured by
 reason, so a row over a cut population is never read as one over the whole. `replay` still writes
 its row, holding these counts, so a second run over the same population writes the same row
@@ -6328,8 +6332,6 @@ that one read.
 
 B does not bound everything a call reads. These limits are stated, not removed:
 
-- The read that finds an operation past `record_limit` takes up to 4,097 records and is not
-  charged to B, so a call can read up to 10,000 times 4,097 records in such reads beyond B.
 - `propose` in change mode (A37) reads the label moments of each operation it measures, and those
   frontier reads are outside B, which bounds `conform` and `replay` alone.
 - B charges the records each moment's frontier is read over and not the fixed cost of a frontier
@@ -6343,6 +6345,9 @@ B does not bound everything a call reads. These limits are stated, not removed:
   `not_measured` with `call_limit`, and its departure counts equal a call over the measured
   operations alone.
 - `conform` over one operation of at most 4,096 records is never cut by `call_limit`.
+- `conform` over a population of operations past `record_limit` is cut by `call_limit` after
+  B / 4,097 of them and counts the rest under `call_limit`, not `record_limit`.
+- An operation counted under `work_limit` draws the records read from B.
 - `replay` past B writes its row with the same split; a second run writes the same population and
   counts digests.
 - A `replay` row with `call_limit` above 0 shows it in the stored row, not only in the reply.

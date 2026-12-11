@@ -21,7 +21,7 @@ use khive_pack_kg as _;
 use crate::trace::{change_groups, TraceRecord};
 
 use super::conformance::{AFTER_RECORDS_READ, CONFORM_RECORD_LIMIT};
-use super::conforming::{in_read, Version, CALL_RECORD_BUDGET};
+use super::conforming::{in_read, Version, CALL_RECORD_BUDGET, RECORD_LIMIT_READ};
 use super::proposing::digest_of;
 use super::replaying::Moments;
 use super::{stmt, Applied, OperationPack, Params, RuntimeError, Target, OPERATION_HANDLERS};
@@ -315,6 +315,101 @@ async fn one_operation_within_the_record_limit_is_never_cut() {
     let reply = store.conform(std::slice::from_ref(&operation), cost).await;
     assert_eq!(reply["measured"], 1, "{reply}");
     assert_eq!(reply["not_measured"], json!([]), "{reply}");
+}
+
+/// An operation one record past the record limit.
+async fn crowded(store: &Store) -> String {
+    let mut items: Vec<Value> = (0..=CONFORM_RECORD_LIMIT)
+        .map(|n| label("none", &format!("m{n}"), D1))
+        .collect();
+    let rest = items.split_off(1000);
+    let operation = store.operation(Value::Array(items)).await;
+    for batch in rest.chunks(1000) {
+        store.record(&operation, json!(batch)).await;
+    }
+    operation
+}
+
+// A41.1, A41.2: the read that finds an operation past record_limit is charged the records it
+// read, so a population of such operations is cut by call_limit once those reads spend the
+// budget, and the rest are counted under call_limit, not record_limit.
+#[tokio::test]
+async fn reads_past_the_record_limit_draw_from_the_budget_until_it_is_cut() {
+    let store = Store::new().await;
+    let mut operations = Vec::new();
+    for _ in 0..3 {
+        operations.push(crowded(&store).await);
+    }
+    for (limit, past, cut) in [
+        (CALL_RECORD_BUDGET, 3, 0),
+        (2 * RECORD_LIMIT_READ, 2, 1),
+        (2 * RECORD_LIMIT_READ - 1, 1, 2),
+        (RECORD_LIMIT_READ - 1, 0, 3),
+    ] {
+        let mut expected = Vec::new();
+        if cut > 0 {
+            expected.push(json!({"reason": "call_limit", "count": cut}));
+        }
+        if past > 0 {
+            expected.push(json!({"reason": "record_limit", "count": past}));
+        }
+        let reply = store.conform(&operations, limit).await;
+        assert_eq!(reply["operations"], 3, "{reply}");
+        assert_eq!(reply["measured"], 0, "{reply}");
+        assert_eq!(reply["not_measured"], json!(expected), "{limit}: {reply}");
+        let row = store.replay(&operations, limit).await;
+        assert_eq!(
+            row["counts"]["not_measured"],
+            json!(expected),
+            "{limit}: {row}"
+        );
+    }
+}
+
+// A41.1: an operation counted under work_limit is charged the records it read, so the operation
+// after it in id order, which fits the budget beside them, is cut.
+#[tokio::test]
+async fn an_operation_past_the_work_limit_draws_from_the_budget() {
+    let store = Store::new().await;
+    let mut operations = Vec::new();
+    for _ in 0..2 {
+        operations.push(
+            store
+                .operation(json!([act("prepare", "prepared", D1)]))
+                .await,
+        );
+    }
+    operations.sort();
+    // The first in id order holds acts enough that measuring it passes the work limit.
+    let acts: Vec<Value> = (0..1200)
+        .map(|n| act("prepare", &format!("again-{n}"), D2))
+        .collect();
+    for batch in acts.chunks(1000) {
+        store.record(&operations[0], json!(batch)).await;
+    }
+    let heavy = store.records(&operations[0]).await;
+    let light = store.records(&operations[1]).await;
+    let alone = store.conform(&operations[..1], CALL_RECORD_BUDGET).await;
+    assert_eq!(
+        alone["not_measured"],
+        json!([{"reason": "work_limit", "count": 1}]),
+        "{alone}"
+    );
+
+    let reply = store.conform(&operations, heavy + light).await;
+    assert_eq!(reply["measured"], 1, "{reply}");
+    assert_eq!(
+        reply["not_measured"],
+        json!([{"reason": "work_limit", "count": 1}]),
+        "{reply}"
+    );
+    let reply = store.conform(&operations, heavy + light - 1).await;
+    assert_eq!(reply["measured"], 0, "{reply}");
+    assert_eq!(
+        reply["not_measured"],
+        json!([{"reason": "call_limit", "count": 1}, {"reason": "work_limit", "count": 1}]),
+        "{reply}"
+    );
 }
 
 /// Four operations of one size, each with three label results at their own times.

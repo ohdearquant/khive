@@ -19,15 +19,19 @@ use crate::trace::TraceRecord;
 /// The most operations one call reads (A38.5).
 pub(super) const POPULATION_LIMIT: usize = 10_000;
 
-/// The most records one `conform` or `replay` call over a list of operations reads (A41.1): each
-/// record of each operation measured counts once, and for `replay` each record of each moment's
-/// prefix once more. Set from `tests/call_budget_measure.rs`: conform reads about 2.4 us per
+/// The most records one `conform` or `replay` call over a list of operations reads before it is
+/// cut (A41.1): each record the call reads of an operation counts once, whatever the operation
+/// comes to, and for `replay` each record of each moment's prefix once more. Set from `tests/call_budget_measure.rs`: conform reads about 2.4 us per
 /// record and a moment's frontier about 13 us plus 0.24 us per prefix record, so a call reads for
-/// about two and a half seconds at most on the machine measured. At least [`CONFORM_RECORD_LIMIT`], so a call
-/// naming one operation is never cut before the record limit applies.
+/// about two and a half seconds at most on the machine measured. At least [`RECORD_LIMIT_READ`], so a call
+/// naming one operation is never cut by it.
 pub(super) const CALL_RECORD_BUDGET: usize = 1_048_576;
 
-const _: () = assert!(CALL_RECORD_BUDGET >= CONFORM_RECORD_LIMIT);
+/// The records the read of an operation past [`CONFORM_RECORD_LIMIT`] takes to find it past,
+/// each drawn from the budget (A41.1).
+pub(super) const RECORD_LIMIT_READ: usize = CONFORM_RECORD_LIMIT + 1;
+
+const _: () = assert!(CALL_RECORD_BUDGET >= RECORD_LIMIT_READ);
 
 /// The version a conform call reads, as the reply names it.
 pub(super) struct Version {
@@ -111,9 +115,11 @@ impl OperationPack {
             .await
     }
 
-    /// `conform` over a list of operations reading at most `limit` records (A41.1): the
-    /// operations are measured in the order of their ids, and the first whose records would take
-    /// the call past `limit` is counted under `call_limit`, as is every one after it (A41.2).
+    /// `conform` over a list of operations reading at most `limit` records and the one read
+    /// that crosses it (A41.1): every read is charged, whatever the operation comes to. The
+    /// operations are read in the order of their ids, and the first whose read takes the call
+    /// past `limit` is counted under `call_limit`, as is every one after it, and no later
+    /// operation's records are read (A41.2).
     pub(super) async fn conform_within(
         &self,
         params: Params,
@@ -142,19 +148,17 @@ impl OperationPack {
                 Target::Untyped { .. } => None,
             };
             let pinned = pins(own.as_ref(), &version.read);
-            let Some(applied) = self.version_records(target, &version, pinned).await? else {
-                tally.skip(record_limit());
-                continue;
-            };
-            if !budget.admits(applied.len()) {
+            let applied = self.version_records(target, &version, pinned).await?;
+            if !budget.spend(applied.as_ref().map_or(RECORD_LIMIT_READ, Vec::len)) {
                 tally.skip(call_limit(limit));
                 continue;
             }
+            let Some(applied) = applied else {
+                tally.skip(record_limit());
+                continue;
+            };
             match departures(&params, &version, &applied, pinned)? {
-                Reading::Departures(found) => {
-                    budget.charge(applied.len());
-                    tally.add(&found);
-                }
+                Reading::Departures(found) => tally.add(&found),
                 skipped @ Reading::NotMeasured { .. } => tally.skip(skipped),
             }
         }
@@ -286,9 +290,10 @@ pub(super) fn in_version(
     })
 }
 
-/// The records a call over a list of operations has read of its budget (A41.1). Once an
-/// operation would take the call past it, that operation and every later one are left out
-/// (A41.2).
+/// The records a call over a list of operations has read of its budget (A41.1). Every read is
+/// charged, whatever the operation it reads comes to; once a read would take the call past the
+/// budget, that operation and every later one are left out, and no later operation's records are
+/// read (A41.2).
 pub(super) struct Budget {
     limit: usize,
     spent: usize,
@@ -309,18 +314,16 @@ impl Budget {
         self.cut
     }
 
-    /// Whether an operation costing `cost` records fits what is left; the first that does not
-    /// cuts the call.
-    pub(super) fn admits(&mut self, cost: usize) -> bool {
-        if !self.cut && self.spent.saturating_add(cost) > self.limit {
-            self.cut = true;
+    /// Draws `cost` records read from what is left, or, when they do not fit, cuts the call; a
+    /// call already cut draws nothing.
+    pub(super) fn spend(&mut self, cost: usize) -> bool {
+        if !self.cut {
+            match self.spent.checked_add(cost) {
+                Some(spent) if spent <= self.limit => self.spent = spent,
+                _ => self.cut = true,
+            }
         }
         !self.cut
-    }
-
-    /// The records of an operation measured, drawn from the budget.
-    pub(super) fn charge(&mut self, cost: usize) {
-        self.spent += cost;
     }
 }
 
