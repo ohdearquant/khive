@@ -15,7 +15,7 @@ use super::lines::{
 };
 use super::params::{self, Args};
 use super::views::{field_reply, nearest};
-use super::{rule_origin, Ctx};
+use super::{computed, rule_origin, Ctx};
 
 #[path = "write_item_selector.rs"]
 mod item_selectors;
@@ -714,6 +714,32 @@ fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
                 )));
             }
         }
+        "computes" => {
+            // A computing line follows from other lines of its revision: nobody
+            // fills it in, so it is never asked (ADR-223 A12.2).
+            for (key, why) in [
+                ("filled_by", "no subject fills it in"),
+                ("necessity", "it has no necessity"),
+                ("group", "it belongs to no one_of group"),
+                (
+                    "known_to",
+                    "no subject holds its value apart from the document",
+                ),
+                ("document_type", "it takes no attached document"),
+                ("selects", "it is never answered, so it selects nothing"),
+            ] {
+                if given(key) {
+                    return Err(invalid(format!(
+                        "item \"{label}\" computes its field, so {why}; drop {key}"
+                    )));
+                }
+            }
+            if item_kind != "text" && item_kind != "choice" {
+                return Err(invalid(format!(
+                    "item \"{label}\" computes a field, so it is a text or choice item, not {item_kind}"
+                )));
+            }
+        }
         "requires" => {
             if item_kind != "attachment" {
                 return Err(invalid(format!(
@@ -735,7 +761,7 @@ fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
         }
     }
     let filled_by = match relation.as_str() {
-        "states" => None,
+        "states" | "computes" => None,
         _ => Some(params::text(obj, "filled_by")?),
     };
     Ok(ItemSpec {
@@ -1706,6 +1732,8 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     let mut item_rule_properties = HashMap::new();
     let mut pending_links = Vec::new();
     let mut item_replies = Vec::new();
+    // Every line of the revision, for the computed-line checks after the loop.
+    let mut revision_lines: Vec<computed::Line> = Vec::new();
     for item in params::list(doc, "items")? {
         let obj = params::entry(item, "item")?;
         let spec = item_spec(obj)?;
@@ -1748,6 +1776,55 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             spec.filled_by.as_deref(),
             &declared,
         )?);
+        if spec.relation == computed::COMPUTES {
+            if value_name.is_some() {
+                return Err(invalid(format!(
+                    "item \"{}\" computes its field, so it binds the field and not one of its values; drop value",
+                    spec.label
+                )));
+            }
+            if !matches!(slot, Some(Some(_))) {
+                return Err(invalid(format!(
+                    "computed_line_unbound: item \"{}\" computes its field, so it names a field that resolves now to one field",
+                    spec.label
+                )));
+            }
+        }
+        let sources = computed::parse(obj, &spec.label, &spec.relation, &declared, |wording| {
+            match document_field(&fields, &graph, wording)? {
+                Some((field, _)) => Ok((
+                    field,
+                    graph
+                        .get(field)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| wording.to_owned()),
+                )),
+                None => Err(invalid(format!(
+                    "item \"{}\" computes from field \"{wording}\", which waits for forms.same or forms.split; a source resolves now to one field",
+                    spec.label
+                ))),
+            }
+        })?;
+        if !sources.is_empty() {
+            item_properties.insert(
+                "computed_from".to_owned(),
+                Value::Array(sources.iter().map(computed::Source::stored).collect()),
+            );
+        }
+        revision_lines.push(computed::Line {
+            label: spec.label.clone(),
+            relation: spec.relation.clone(),
+            about: item_properties
+                .get("about")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            field: match &slot {
+                Some(Some((field, _))) => Some(*field),
+                _ => None,
+            },
+            field_name: field_name.clone(),
+            computed_from: sources,
+        });
         if let (Some(name), Some(Some((field, _)))) = (&field_name, &slot) {
             let roles = match field_roles.get(field) {
                 Some(roles) => roles.clone(),
@@ -1784,6 +1861,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             printed.push((folded("about"), *field, folded("state")));
         }
         let accepts_necessity = spec.relation != "states"
+            && spec.relation != computed::COMPUTES
             && (vocab::item_needs_field(&spec.item_kind) || spec.relation == "requires");
         let has_group = item_properties.contains_key("group");
         let id = writes.create_entity(
@@ -1858,6 +1936,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         })?;
         writes.link(source, EdgeRelation::LinksTo, target);
     }
+    computed::check_revision(&revision_lines)?;
 
     // Each end of a constraint is a line the form prints, and both ends
     // compare their answers one way.
@@ -2356,6 +2435,12 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     if field.is_some() && same_as.is_some() {
         return Err(invalid("pass field or same_as, not both"));
     }
+    if spec.relation == computed::COMPUTES && same_as.is_none() {
+        return Err(invalid(format!(
+            "item \"{}\" computes its field, so it binds a loaded field now: pass same_as, not field or value",
+            spec.label
+        )));
+    }
     if field.is_none()
         && same_as.is_none()
         && value_binding.is_none()
@@ -2453,6 +2538,45 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
         .get("about")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let sources = computed::parse(
+        item_obj,
+        &spec.label,
+        &spec.relation,
+        &declared,
+        |wording| {
+            let field = graph.find_field(wording)?;
+            Ok((field.id, field.name.clone()))
+        },
+    )?;
+    // The computed-line checks run over the revision with the new line on it
+    // whenever the revision has a computing line or the new line is one.
+    let mut revision_lines = computed::stored_lines(&graph, &key)?;
+    if spec.relation == computed::COMPUTES
+        || revision_lines
+            .iter()
+            .any(|l| l.relation == computed::COMPUTES)
+    {
+        let bound = match (&value_target, same_as.as_deref()) {
+            (Some((field, _)), _) => Some(*field),
+            (None, Some(target)) => Some(graph.find_field(target)?),
+            (None, None) => None,
+        };
+        revision_lines.push(computed::Line {
+            label: spec.label.clone(),
+            relation: spec.relation.clone(),
+            about: about.clone(),
+            field: bound.map(|f| f.id),
+            field_name: bound.map(|f| f.name.clone()),
+            computed_from: sources.clone(),
+        });
+        computed::check_revision(&revision_lines)?;
+    }
+    if !sources.is_empty() {
+        properties.insert(
+            "computed_from".to_owned(),
+            Value::Array(sources.iter().map(computed::Source::stored).collect()),
+        );
+    }
 
     let proposed_field = if let Some(field) = field {
         let proposed = field_spec(field)?;
@@ -2908,6 +3032,7 @@ async fn replay_units_from(
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     replay_necessity::check(doc)?;
     super::replay_premises::check(doc)?;
+    super::replay_computed::check(doc)?;
     rule_origin::replay(doc)?;
     let digest = replay_units::digest(doc)?;
     match replay_units::marker(ctx).await? {

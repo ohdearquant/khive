@@ -1,0 +1,710 @@
+//! Computed lines (ADR-223 Amendment 12), the acceptance of A12.8.
+
+use khive_pack_kg as _;
+use khive_runtime::{
+    KhiveRuntime, NamespaceToken, PackRegistry, RuntimeConfig, RuntimeError, VerbRegistry,
+    VerbRegistryBuilder,
+};
+use khive_types::{Namespace, Pack};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::handlers::{add_item, check, export, lint, load, neighbourhood, replay, Ctx};
+use crate::store::{label, props, Graph, Writes};
+use crate::vocab::{FORM, FORM_ITEM};
+use crate::FormsPack;
+
+struct Harness {
+    runtime: KhiveRuntime,
+    registry: VerbRegistry,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let packs = vec!["kg".to_owned(), FormsPack::NAME.to_owned()];
+        let config = RuntimeConfig {
+            db_path: None,
+            packs: packs.clone(),
+            ..RuntimeConfig::no_embeddings()
+        };
+        let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
+        let mut builder = VerbRegistryBuilder::new();
+        PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
+            .expect("kg and forms are discovered through their factories");
+        let registry = builder.build().expect("registry");
+        registry
+            .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+            .expect("pack schema installation");
+        runtime.install_edge_rules(registry.all_edge_rules());
+        Self { runtime, registry }
+    }
+
+    fn token(&self) -> NamespaceToken {
+        self.runtime
+            .authorize(Namespace::local())
+            .expect("namespace")
+    }
+
+    fn ctx<'a>(&'a self, token: &'a NamespaceToken) -> Ctx<'a> {
+        Ctx {
+            runtime: &self.runtime,
+            registry: &self.registry,
+            token,
+        }
+    }
+}
+
+fn field(name: &str) -> Value {
+    json!({"name": name, "definition": format!("The applicant's {name}."), "value_type": "text"})
+}
+
+fn document(items: Value) -> Value {
+    json!({
+        "form_id": "CL-1",
+        "revision": "1",
+        "title": "Computed lines",
+        "source": {"url": "https://forms.example/cl-1.pdf", "sha256": "3".repeat(64)},
+        "terms": {"kinds": ["person"], "roles": ["applicant"]},
+        "subjects": [{"id": "applicant", "kind": "person", "role": "applicant"}],
+        "sections": [{"label": "Minor", "order": 1}],
+        "fields": [
+            {"name": "Date of birth", "definition": "The applicant's date of birth.", "value_type": "date"},
+            {"name": "Age band", "definition": "The applicant's age band.", "value_type": "choice",
+             "values": [{"name": "Under 18", "definition": "Younger than 18."},
+                        {"name": "18 or over", "definition": "18 or older."}]},
+            field("alpha"), field("beta"), field("gamma"), field("delta"), field("sigma"),
+            field("epsilon"), field("office"), field("guardian name")
+        ],
+        "items": items
+    })
+}
+
+fn asks(label: &str, order: u32, field: &str) -> Value {
+    json!({"label": label, "page": 1, "order": order, "item_kind": "text",
+           "about": "applicant", "filled_by": "applicant", "field": field})
+}
+
+fn computes(label: &str, order: u32, field: &str, from: &[&str]) -> Value {
+    let sources: Vec<Value> = from
+        .iter()
+        .map(|f| json!({"subject": "applicant", "field": f}))
+        .collect();
+    json!({"label": label, "page": 1, "order": order, "item_kind": "text",
+           "about": "applicant", "field": field, "relation": "computes",
+           "computed_from": sources})
+}
+
+fn dob() -> Value {
+    asks("Date of birth", 1, "Date of birth")
+}
+
+fn age_band() -> Value {
+    let mut line = computes("Age band", 2, "Age band", &["Date of birth"]);
+    line["item_kind"] = json!("choice");
+    line
+}
+
+/// The four-line revision: alpha asked, beta and gamma computed from alpha, delta from both.
+fn chain() -> Value {
+    json!([
+        asks("Alpha", 1, "alpha"),
+        computes("Beta", 2, "beta", &["alpha"]),
+        computes("Gamma", 3, "gamma", &["alpha"]),
+        computes("Delta", 4, "delta", &["beta", "gamma"])
+    ])
+}
+
+fn refused(result: Result<Value, RuntimeError>) -> String {
+    match result {
+        Err(RuntimeError::InvalidInput(message)) => message,
+        other => panic!("not refused as invalid input: {other:?}"),
+    }
+}
+
+async fn graph(ctx: &Ctx<'_>) -> Graph {
+    Graph::load(ctx.runtime, ctx.token).await.expect("graph")
+}
+
+/// The first object in `value` printed with `label`, as an item view gives it.
+fn item_labelled<'v>(value: &'v Value, wanted: &str) -> Option<&'v Value> {
+    match value {
+        Value::Object(map) => {
+            if map.get("label").and_then(Value::as_str) == Some(wanted)
+                && map.contains_key("item_kind")
+            {
+                return Some(value);
+            }
+            map.values().find_map(|v| item_labelled(v, wanted))
+        }
+        Value::Array(list) => list.iter().find_map(|v| item_labelled(v, wanted)),
+        _ => None,
+    }
+}
+
+fn computed_entry<'v>(reply: &'v Value, wanted: &str) -> Option<&'v Value> {
+    reply["computed_lines"]
+        .as_array()
+        .expect("computed_lines")
+        .iter()
+        .find(|entry| entry["label"] == wanted)
+}
+
+fn missing_of(reply: &Value, wanted: &str) -> Vec<String> {
+    computed_entry(reply, wanted).unwrap_or_else(|| panic!("{wanted} is listed: {reply}"))
+        ["missing_sources"]
+        .as_array()
+        .expect("missing_sources")
+        .iter()
+        .map(|s| s["field"].as_str().expect("field").to_owned())
+        .collect()
+}
+
+fn findings_name(reply: &Value, wanted: &str) -> bool {
+    reply["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .any(|f| f.to_string().contains(wanted))
+}
+
+#[tokio::test]
+async fn a_computed_line_loads_and_reads_with_its_sources() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let loaded = load(
+        &ctx,
+        json!({"document": document(json!([dob(), age_band()]))}),
+    )
+    .await
+    .expect("the revision loads");
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    let read = neighbourhood(&ctx, json!({"node": "CL-1"}))
+        .await
+        .expect("the form reads");
+    let item = item_labelled(&read, "Age band").unwrap_or_else(|| panic!("Age band: {read}"));
+    assert_eq!(item["relation"], "computes", "{item}");
+    assert_eq!(
+        item["computed_from"],
+        json!([{"subject": "applicant", "field": "Date of birth"}]),
+        "{item}"
+    );
+    assert!(item.get("filled_by").is_none(), "{item}");
+    assert!(item.get("necessity").is_none(), "{item}");
+}
+
+#[tokio::test]
+async fn a_chain_and_a_line_computed_from_a_stating_line_load() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut items = chain();
+    let list = items.as_array_mut().expect("items");
+    list.push(
+        json!({"label": "Sigma", "page": 1, "order": 5, "item_kind": "text",
+                     "about": "applicant", "field": "sigma", "relation": "states"}),
+    );
+    list.push(computes("Epsilon", 6, "epsilon", &["sigma"]));
+    let loaded = load(&ctx, json!({"document": document(items)}))
+        .await
+        .expect("the revision loads");
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+}
+
+#[tokio::test]
+async fn load_refuses_each_malformed_declaration_and_writes_nothing() {
+    let mut with_filled_by = age_band();
+    with_filled_by["filled_by"] = json!("applicant");
+    let mut signature = age_band();
+    signature["item_kind"] = json!("signature");
+    let mut without_sources = age_band();
+    without_sources
+        .as_object_mut()
+        .expect("item")
+        .remove("computed_from");
+    let mut undeclared = age_band();
+    undeclared["computed_from"] = json!([{"subject": "guardian", "field": "Date of birth"}]);
+    let mut on_asking = dob();
+    on_asking["computed_from"] = json!([{"subject": "applicant", "field": "alpha"}]);
+    let mut value_bound = age_band();
+    value_bound["value"] = json!("Under 18");
+    let many: Vec<&str> = std::iter::repeat_n("Date of birth", 17).collect();
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "self-cycle",
+            json!([computes("Beta", 1, "beta", &["beta"])]),
+            "computed_cycle",
+        ),
+        (
+            "two-line cycle",
+            json!([
+                computes("Beta", 1, "beta", &["gamma"]),
+                computes("Gamma", 2, "gamma", &["beta"])
+            ]),
+            "computed_cycle",
+        ),
+        (
+            "three-line cycle",
+            json!([
+                computes("Beta", 1, "beta", &["gamma"]),
+                computes("Gamma", 2, "gamma", &["delta"]),
+                computes("Delta", 3, "delta", &["beta"])
+            ]),
+            "computed_cycle",
+        ),
+        ("a writer", json!([dob(), with_filled_by]), "drop filled_by"),
+        ("a signature", json!([dob(), signature]), "text or choice"),
+        (
+            "no sources",
+            json!([dob(), without_sources]),
+            "computed_from",
+        ),
+        (
+            "an undeclared subject",
+            json!([dob(), undeclared]),
+            "does not declare",
+        ),
+        (
+            "a source no line carries",
+            json!([computes("Beta", 1, "beta", &["alpha"])]),
+            "computed_source_missing",
+        ),
+        (
+            "a collision",
+            json!([
+                asks("Beta asked", 1, "beta"),
+                dob(),
+                computes("Beta", 2, "beta", &["Date of birth"])
+            ]),
+            "computed_collision",
+        ),
+        (
+            "computed_from on an asking line",
+            json!([on_asking]),
+            "computed_from",
+        ),
+        ("a value", json!([dob(), value_bound]), "drop value"),
+        (
+            "seventeen sources",
+            json!([dob(), computes("Beta", 2, "beta", &many)]),
+            "1 to 16",
+        ),
+    ];
+    for (case, items, expected) in cases {
+        let harness = Harness::new();
+        let token = harness.token();
+        let ctx = harness.ctx(&token);
+        let message = refused(load(&ctx, json!({"document": document(items)})).await);
+        assert!(message.contains(expected), "{case}: {message}");
+        let held = graph(&ctx).await;
+        assert!(held.of_type(FORM).is_empty(), "{case} wrote a form");
+        assert!(held.of_type(FORM_ITEM).is_empty(), "{case} wrote an item");
+    }
+}
+
+#[tokio::test]
+async fn add_item_refuses_as_load_does_and_writes_nothing() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    load(&ctx, json!({"document": document(chain())}))
+        .await
+        .expect("the revision loads");
+    let items_before = graph(&ctx).await.of_type(FORM_ITEM).len();
+    let item = |label: &str, field: &str, from: &[&str]| {
+        let mut line = computes(label, 9, field, from);
+        let line_obj = line.as_object_mut().expect("item");
+        line_obj.remove("field");
+        line
+    };
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "self-cycle",
+            json!({"form": "CL-1", "item": item("Epsilon", "epsilon", &["epsilon"]), "same_as": "epsilon"}),
+            "computed_cycle",
+        ),
+        (
+            "a source not on the revision",
+            json!({"form": "CL-1", "item": item("Epsilon", "epsilon", &["sigma"]), "same_as": "epsilon"}),
+            "computed_source_missing",
+        ),
+        (
+            "a collision with a computing line",
+            json!({"form": "CL-1", "item": item("Beta again", "beta", &["alpha"]), "same_as": "beta"}),
+            "computed_collision",
+        ),
+        (
+            "an asking line on a computed field",
+            json!({"form": "CL-1",
+                   "item": {"label": "Beta asked", "page": 1, "order": 9, "item_kind": "text",
+                            "about": "applicant", "filled_by": "applicant"},
+                   "same_as": "beta"}),
+            "computed_collision",
+        ),
+        (
+            "a proposed field",
+            json!({"form": "CL-1", "item": item("Epsilon", "epsilon", &["alpha"]),
+                   "field": {"name": "epsilon two", "definition": "Another.", "value_type": "text"}}),
+            "same_as",
+        ),
+    ];
+    for (case, params, expected) in cases {
+        let message = refused(add_item(&ctx, params).await);
+        assert!(message.contains(expected), "{case}: {message}");
+        assert_eq!(
+            graph(&ctx).await.of_type(FORM_ITEM).len(),
+            items_before,
+            "{case} wrote an item"
+        );
+    }
+    let added = add_item(
+        &ctx,
+        json!({"form": "CL-1", "item": item("Epsilon", "epsilon", &["delta", "alpha"]), "same_as": "epsilon"}),
+    )
+    .await
+    .expect("a line computed from lines on the revision is added");
+    assert_eq!(added["status"], "same", "{added}");
+}
+
+#[tokio::test]
+async fn check_lists_computed_lines_and_never_asks_them() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    load(
+        &ctx,
+        json!({"document": document(json!([dob(), age_band()]))}),
+    )
+    .await
+    .expect("the revision loads");
+
+    let empty = check(&ctx, json!({"forms": ["CL-1"]}))
+        .await
+        .expect("check");
+    assert!(findings_name(&empty, "Date of birth"), "{empty}");
+    assert!(!findings_name(&empty, "Age band"), "{empty}");
+    let entry = computed_entry(&empty, "Age band").expect("Age band is listed");
+    assert_eq!(entry["evaluated"], false, "{entry}");
+    assert_eq!(
+        entry["missing_sources"],
+        json!([{"subject": "applicant", "field": "Date of birth"}]),
+        "{entry}"
+    );
+
+    let answered = check(
+        &ctx,
+        json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "Date of birth", "value": "2010-01-01"}]}),
+    )
+    .await
+    .expect("check");
+    assert!(missing_of(&answered, "Age band").is_empty(), "{answered}");
+    assert_eq!(
+        computed_entry(&answered, "Age band").expect("listed")["evaluated"],
+        false
+    );
+
+    let computed_answer = check(
+        &ctx,
+        json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "Age band", "value": "Under 18"}]}),
+    )
+    .await
+    .expect("check");
+    let unplaced = computed_answer["unplaced_answers"]
+        .as_array()
+        .expect("unplaced");
+    assert_eq!(unplaced.len(), 1, "{computed_answer}");
+    assert!(
+        unplaced[0]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("computes"),
+        "{computed_answer}"
+    );
+}
+
+#[tokio::test]
+async fn missing_sources_name_direct_sources_through_a_chain() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    load(&ctx, json!({"document": document(chain())}))
+        .await
+        .expect("the revision loads");
+    let empty = check(&ctx, json!({"forms": ["CL-1"]}))
+        .await
+        .expect("check");
+    assert_eq!(missing_of(&empty, "Beta"), vec!["alpha"], "{empty}");
+    assert_eq!(missing_of(&empty, "Gamma"), vec!["alpha"], "{empty}");
+    assert_eq!(
+        missing_of(&empty, "Delta"),
+        vec!["beta", "gamma"],
+        "{empty}"
+    );
+    let answered = check(
+        &ctx,
+        json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "alpha", "value": "a"}]}),
+    )
+    .await
+    .expect("check");
+    for line in ["Beta", "Gamma", "Delta"] {
+        assert!(missing_of(&answered, line).is_empty(), "{line}: {answered}");
+        assert_eq!(
+            computed_entry(&answered, line).expect("listed")["evaluated"],
+            false
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rule_on_a_computed_line_is_unchecked_and_an_answer_to_it_holds_no_premise() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut doc = document(json!([dob(), age_band(),
+        {"label": "Guardian name", "page": 1, "order": 3, "item_kind": "text", "about": "applicant",
+         "filled_by": "applicant", "field": "guardian name", "necessity": "optional"}]));
+    doc["rules"] = json!([
+        {"text": "An applicant under 18 names a guardian.", "page": 1, "necessity": "required",
+         "when": {"any": [{"all": [{"field": "Age band", "value": "Under 18", "subject": "applicant"}]}]},
+         "enables": [{"item": "Guardian name"}]}
+    ]);
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    let reply = check(
+        &ctx,
+        json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "Age band", "value": "Under 18"}]}),
+    )
+    .await
+    .expect("check");
+    let unchecked = reply["rules_unchecked"]
+        .as_array()
+        .expect("rules_unchecked");
+    assert_eq!(unchecked.len(), 1, "{reply}");
+    assert_eq!(unchecked[0]["reason"], "computed_premise", "{reply}");
+    assert_eq!(
+        unchecked[0]["computed"],
+        json!([{"subject": "applicant", "field": "Age band"}]),
+        "{reply}"
+    );
+    assert_eq!(unchecked[0]["pending"], json!([]), "{reply}");
+    assert!(!findings_name(&reply, "Guardian name"), "{reply}");
+    assert_eq!(reply["consistent"], false, "{reply}");
+}
+
+#[tokio::test]
+async fn a_computing_line_out_of_force_is_not_listed() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut gated = age_band();
+    gated["section"] = json!("Minor");
+    let mut office = asks("Office", 3, "office");
+    office["necessity"] = json!("optional");
+    let mut doc = document(json!([dob(), gated, office]));
+    doc["rules"] = json!([
+        {"text": "Where an office is named, the minor section applies.", "page": 1,
+         "depends_on": [{"field": "office"}], "enables": [{"section": "Minor"}]}
+    ]);
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    let off = check(&ctx, json!({"forms": ["CL-1"]}))
+        .await
+        .expect("check");
+    assert!(computed_entry(&off, "Age band").is_none(), "{off}");
+    let on = check(
+        &ctx,
+        json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "office", "value": "North"}]}),
+    )
+    .await
+    .expect("check");
+    assert!(computed_entry(&on, "Age band").is_some(), "{on}");
+}
+
+#[tokio::test]
+async fn lint_reads_the_revision_clean_and_flags_a_missing_source_field() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut doc = document(json!([dob(), age_band()]));
+    doc["fields"] = json!([
+        {"name": "Date of birth", "definition": "The applicant's date of birth.", "value_type": "date"},
+        {"name": "Age band", "definition": "The applicant's age band.", "value_type": "text"}
+    ]);
+    doc["items"][1]["item_kind"] = json!("text");
+    doc.as_object_mut().expect("document").remove("sections");
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    let clean = lint(&ctx, json!({})).await.expect("lint");
+    assert_eq!(clean["computed_lines"], json!([]), "{clean}");
+    assert_eq!(clean["missing_required"], json!([]), "{clean}");
+    assert_eq!(clean["clean"], true, "{clean}");
+
+    let held = graph(&ctx).await;
+    let item = held
+        .of_type(FORM_ITEM)
+        .into_iter()
+        .find(|i| label(i) == "Age band")
+        .expect("Age band");
+    let mut properties = props(item);
+    properties.insert(
+        "computed_from".to_owned(),
+        json!([{"subject": "applicant", "field": Uuid::new_v4().to_string()}]),
+    );
+    let mut writes = Writes::new(ctx.token);
+    writes
+        .update_entity(item, None, None, Some(properties))
+        .expect("update");
+    writes
+        .commit(ctx.runtime, ctx.registry, ctx.token)
+        .await
+        .expect("the stored member is replaced");
+    let flagged = lint(&ctx, json!({})).await.expect("lint");
+    let problems = flagged["computed_lines"]
+        .as_array()
+        .expect("computed_lines");
+    assert_eq!(problems.len(), 1, "{flagged}");
+    assert!(
+        problems[0]["problem"]
+            .as_str()
+            .expect("problem")
+            .contains("computed_source_missing"),
+        "{flagged}"
+    );
+    assert_eq!(flagged["clean"], false, "{flagged}");
+}
+
+#[tokio::test]
+async fn export_selects_format_5_and_replay_reads_it_back() {
+    let plain = Harness::new();
+    let plain_token = plain.token();
+    let plain_ctx = plain.ctx(&plain_token);
+    load(&plain_ctx, json!({"document": document(json!([dob()]))}))
+        .await
+        .expect("the revision loads");
+    let today = export(&plain_ctx, json!({})).await.expect("export");
+    assert_eq!(today["format"], "khive.forms/1", "{}", today["format"]);
+
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    load(&source_ctx, json!({"document": document(chain())}))
+        .await
+        .expect("the revision loads");
+    let exported = export(&source_ctx, json!({})).await.expect("export");
+    assert_eq!(
+        exported["format"], "khive.forms/5",
+        "{}",
+        exported["format"]
+    );
+    let delta = exported["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["type"] == FORM_ITEM && n["name"] == "Delta")
+        .expect("Delta");
+    for source in delta["properties"]["computed_from"]
+        .as_array()
+        .expect("computed_from")
+    {
+        let key = source["field"].as_str().expect("field key");
+        assert!(
+            Uuid::parse_str(key).is_err(),
+            "a content key, not an id: {key}"
+        );
+        assert!(
+            exported["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .any(|n| n["key"] == key),
+            "{key} names a node of the document"
+        );
+    }
+
+    let mut downgraded = exported.clone();
+    downgraded["format"] = json!("khive.forms/4");
+    let target = Harness::new();
+    let target_token = target.token();
+    let target_ctx = target.ctx(&target_token);
+    let message = refused(replay(&target_ctx, json!({"document": downgraded})).await);
+    assert!(message.contains("khive.forms/5"), "{message}");
+    assert!(
+        graph(&target_ctx).await.of_type(FORM).is_empty(),
+        "nothing written"
+    );
+
+    replay(&target_ctx, json!({"document": exported.clone()}))
+        .await
+        .expect("the document replays");
+    let again = export(&target_ctx, json!({})).await.expect("export");
+    assert_eq!(again["format"], exported["format"]);
+    assert_eq!(again["nodes"], exported["nodes"]);
+    assert_eq!(again["edges"], exported["edges"]);
+    let answers = json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "alpha", "value": "a"}]});
+    let before = check(&source_ctx, answers.clone()).await.expect("check");
+    let after = check(&target_ctx, answers).await.expect("check");
+    // Ids are the namespace's own; the reply is compared by what it says of each line.
+    let said = |reply: &Value| -> Vec<Value> {
+        reply["computed_lines"]
+            .as_array()
+            .expect("computed_lines")
+            .iter()
+            .map(|e| {
+                json!([
+                    e["label"],
+                    e["about"],
+                    e["field"],
+                    e["computed_from"],
+                    e["evaluated"],
+                    e["missing_sources"]
+                ])
+            })
+            .collect()
+    };
+    assert_eq!(said(&before), said(&after));
+    assert_eq!(said(&before).len(), 3, "{before}");
+    assert_eq!(before["consistent"], after["consistent"]);
+    assert_eq!(
+        before["findings"].as_array().map(Vec::len),
+        after["findings"].as_array().map(Vec::len)
+    );
+}
+
+#[tokio::test]
+async fn replay_refuses_a_cycle_before_any_write() {
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    load(&source_ctx, json!({"document": document(chain())}))
+        .await
+        .expect("the revision loads");
+    let mut exported = export(&source_ctx, json!({})).await.expect("export");
+    let key_of = |name: &str| -> String {
+        exported["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .find(|n| n["type"] == "field" && n["name"] == name)
+            .map(|n| n["key"].as_str().expect("key").to_owned())
+            .unwrap_or_else(|| panic!("field {name}"))
+    };
+    let delta_key = key_of("delta");
+    for node in exported["nodes"].as_array_mut().expect("nodes") {
+        if node["type"] == FORM_ITEM && node["name"] == "Beta" {
+            node["properties"]["computed_from"] =
+                json!([{"subject": "applicant", "field": delta_key}]);
+        }
+    }
+    let target = Harness::new();
+    let target_token = target.token();
+    let target_ctx = target.ctx(&target_token);
+    let message = refused(replay(&target_ctx, json!({"document": exported})).await);
+    assert!(message.contains("computed_cycle"), "{message}");
+    assert!(
+        graph(&target_ctx).await.of_type(FORM).is_empty(),
+        "nothing written"
+    );
+}

@@ -367,7 +367,9 @@ impl FormCheck {
             .filter(|item| {
                 item["about"].as_str().map(fold) == Some(fold(subject))
                     && item["state"].is_null()
-                    && item["relation"].as_str() != Some("requires")
+                    // A computed line is never asked (ADR-223 A12.5), and a requiring line
+                    // takes a document, not the field.
+                    && !matches!(item["relation"].as_str(), Some("requires" | "computes"))
             })
             .collect();
         let by_field: Vec<&&Value> = about
