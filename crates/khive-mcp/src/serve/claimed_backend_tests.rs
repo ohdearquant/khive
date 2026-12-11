@@ -26,6 +26,39 @@ fn declared(path: &std::path::Path, read_only: bool) -> BackendConfig {
     }
 }
 
+#[cfg(feature = "postgres")]
+#[test]
+fn a_postgres_backend_opens_an_in_memory_store_and_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = declared(&dir.path().join("main.db"), true);
+    cfg.kind = BackendKind::Postgres;
+    cfg.path = None;
+    cfg.wal_ceiling_bytes = None;
+
+    open_backend(
+        &cfg,
+        Some(1),
+        khive_db::WalCeilingPolicy::default(),
+        None,
+        None,
+        None,
+    )
+    .expect("a Postgres backend's own store is in memory");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // The declared main has no database path, so a stale one is cleared.
+    let stale = dir.path().join("stale.db");
+    let mut config = RuntimeConfig {
+        db_path: Some(stale),
+        ..RuntimeConfig::default()
+    };
+    super::super::storage_topology::select_declared_main_db_path(&mut config, &[cfg])
+        .expect("a Postgres main is accepted");
+    assert_eq!(config.db_path, None);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(not(feature = "postgres"))]
 #[test]
 fn a_postgres_backend_is_refused_by_name_before_anything_opens() {
     let dir = tempfile::tempdir().unwrap();

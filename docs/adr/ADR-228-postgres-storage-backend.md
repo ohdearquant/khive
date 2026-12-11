@@ -142,3 +142,17 @@ No slice changes khive-db's stores, pool, SQL files, WAL handling or the SQLite 
 - A concurrent write path that relied on the single writer without being listed above admits a duplicate. The multi-writer test of slice 3 covers each listed invariant and any found later.
 - A round trip drops or truncates a field. The round-trip test compares every record and timestamp.
 - The cold two-hop `context` call misses its budget. It is measured in slice 1, and the plan changes on the measurement.
+
+## Amendment 2 (2026-12-11): a bound runtime keeps an in-memory SQLite store
+
+- **Status:** Accepted 2026-12-11 (#7737)
+
+Slice 1 pull request 4 read:
+
+> Runtime composition: a Postgres runtime opens without building a SQLite store or running startup DDL in read-only mode, and `kg` reads are served; unserved verbs refuse by name.
+
+It now reads:
+
+> Runtime composition: a runtime bound to a Postgres project keeps an in-memory SQLite store with no file as its own backend, and a served verb that reaches that store is refused by name. It runs no DDL against the project in read-only mode, `kg` reads are served from the project, and unserved verbs refuse by name.
+
+Reason: the instance this serves has no shared local disk and needs every verb to work or refuse by name (R1); an in-memory store with no file behind that refusal meets both, and a runtime with no SQLite store at all is tracked in #7731. The in-memory store's startup DDL measured 19.8 ms of a 20.2 ms cold open to the first served read (median of 25 rounds, #7737).

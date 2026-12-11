@@ -487,6 +487,9 @@ pub struct KhiveRuntime {
     /// clone of this instance; a view bound to another backend gets a sealed
     /// state of its own.
     pub(crate) recipient_ingress: Arc<crate::comm_recipient::IngressState>,
+    /// The core stores serving the typed accessors in place of `backend`'s own (ADR-228, R1).
+    /// `None` serves them from `backend`.
+    core_stores: Option<crate::core_stores::CoreStoreBinding>,
 }
 
 impl KhiveRuntime {
@@ -1001,6 +1004,7 @@ impl KhiveRuntime {
             blob_hydrator: Arc::new(OnceLock::new()),
             fusion_executors: Arc::new(RwLock::new(HashMap::new())),
             recipient_ingress: crate::comm_recipient::IngressState::new(),
+            core_stores: None,
         }
     }
 
@@ -1217,9 +1221,25 @@ impl KhiveRuntime {
                     blob_hydrator: self.blob_hydrator.clone(),
                     fusion_executors: self.fusion_executors.clone(),
                     recipient_ingress: crate::comm_recipient::IngressState::sealed(),
+                    core_stores: self.core_stores.clone(),
                 }
             }
         }
+    }
+
+    /// Serve the typed core accessors from `binding` instead of the SQLite backend (ADR-228, R1).
+    ///
+    /// The binding governs only those accessors. A registry over this runtime must carry the same
+    /// binding so that it dispatches only the verbs the binding serves; see
+    /// [`crate::core_stores`].
+    pub fn with_core_stores(mut self, binding: crate::core_stores::CoreStoreBinding) -> Self {
+        self.core_stores = Some(binding);
+        self
+    }
+
+    /// The core-store binding in place, if any.
+    pub fn core_store_binding(&self) -> Option<&crate::core_stores::CoreStoreBinding> {
+        self.core_stores.as_ref()
     }
 
     /// Create an in-memory runtime (for tests and ephemeral use).
@@ -1380,14 +1400,30 @@ impl KhiveRuntime {
     /// database file, so the policy boundary sits at the typed accessors
     /// pack code uses, not here. Pack code must not take note stores from
     /// this surface.
+    ///
+    /// With a core-store binding in place every call counts as a touch of the
+    /// runtime's own SQLite backend (see [`crate::core_stores`]).
     pub fn backend(&self) -> &StorageBackend {
+        self.local_backend("backend")
+    }
+
+    /// The runtime's own SQLite backend, reached at `site` by a path a core-store
+    /// binding does not serve. With a binding in place the reach counts as a touch.
+    fn local_backend(&self, site: &'static str) -> &StorageBackend {
+        if let Some(binding) = &self.core_stores {
+            binding.record_local_touch(site);
+        }
         &self.backend
     }
 
     /// Whether this runtime's bound backend is explicitly or filesystem-mode
-    /// detected read-only.
+    /// detected read-only. With a core-store binding in place, whether the bound
+    /// stores refuse every write.
     pub fn is_read_only(&self) -> bool {
-        self.backend.is_read_only()
+        match &self.core_stores {
+            Some(binding) => binding.read_only(),
+            None => self.backend.is_read_only(),
+        }
     }
 
     /// Return the directory containing the backend's database file, or `None`
@@ -1516,6 +1552,9 @@ impl KhiveRuntime {
 
     /// Get an EntityStore scoped to the token's namespace.
     pub fn entities(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn EntityStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().entities(token.namespace().as_str())?);
+        }
         Ok(self
             .backend
             .entities_for_namespace(token.namespace().as_str())?)
@@ -1523,6 +1562,9 @@ impl KhiveRuntime {
 
     /// Get a GraphStore scoped to the token's namespace.
     pub fn graph(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn GraphStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().graph(token.namespace().as_str())?);
+        }
         Ok(self
             .backend
             .graph_for_namespace(token.namespace().as_str())?)
@@ -1566,6 +1608,9 @@ impl KhiveRuntime {
     /// directly rather than run a redundant, less-informed check. Not exposed
     /// outside this crate — every other caller must use [`Self::notes`].
     pub(crate) fn raw_notes(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn NoteStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().notes(token.namespace().as_str())?);
+        }
         Ok(self
             .backend
             .notes_for_namespace(token.namespace().as_str())?)
@@ -1575,6 +1620,9 @@ impl KhiveRuntime {
         &self,
         token: &NamespaceToken,
     ) -> RuntimeResult<Arc<dyn NoteStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().notes(token.namespace().as_str())?);
+        }
         // Every note read awaits this accessor. Keep its initialization future on
         // the heap so callers' futures stay small enough for default thread stacks.
         Ok(Box::pin(
@@ -1597,7 +1645,7 @@ impl KhiveRuntime {
                 self.config.backend_id.as_str()
             )));
         }
-        Ok(self.backend.attachments()?)
+        Ok(self.local_backend("attachments").attachments()?)
     }
 
     /// Get an EventStore scoped to the token's namespace.
@@ -1639,6 +1687,11 @@ impl KhiveRuntime {
         &self,
         namespace: &str,
     ) -> RuntimeResult<Arc<dyn EventStore>> {
+        // A bound core store holds every event row; the events split (ADR-170) is a SQLite
+        // arrangement and does not apply to it.
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().events(namespace)?);
+        }
         let legacy = self.backend.events_for_namespace(namespace)?;
         match &self.config.events_split {
             None => Ok(legacy),
@@ -1710,7 +1763,10 @@ impl KhiveRuntime {
 
     /// Get the raw SQL access capability (for ad-hoc queries).
     pub fn sql(&self) -> Arc<dyn SqlAccess> {
-        self.backend.sql()
+        match &self.core_stores {
+            Some(binding) => binding.stores().sql(),
+            None => self.backend.sql(),
+        }
     }
 
     /// SQL access to the events-split sidecar database for read purposes,
@@ -1789,12 +1845,14 @@ impl KhiveRuntime {
         model_name: &str,
     ) -> RuntimeResult<Arc<dyn khive_storage::VectorStore>> {
         let (model_name, dims) = self.vector_model_metadata(model_name)?;
-        Ok(self.backend.vectors_for_namespace(
-            &sanitize_key(&model_name),
-            &model_name,
-            dims,
-            token.namespace().as_str(),
-        )?)
+        Ok(self
+            .local_backend("vectors_for_model")
+            .vectors_for_namespace(
+                &sanitize_key(&model_name),
+                &model_name,
+                dims,
+                token.namespace().as_str(),
+            )?)
     }
 
     /// Resolve a registered engine's canonical storage identity and output
@@ -1834,6 +1892,8 @@ impl KhiveRuntime {
         identity: &NamedVectorIdentity,
     ) -> RuntimeResult<Arc<dyn VectorStore>> {
         let namespace = token.namespace().as_str();
+        // A cached store is a SQLite vector store too, so the touch counts before the cache.
+        let backend = self.local_backend("vectors_for_named_identity");
         {
             let cached = self.named_vector_stores.read().map_err(|_| {
                 RuntimeError::Internal("named vector store cache lock poisoned".into())
@@ -1845,7 +1905,7 @@ impl KhiveRuntime {
                 }
             }
         }
-        let store = self.backend.vectors_for_namespace(
+        let store = backend.vectors_for_namespace(
             identity.model_key(),
             identity.model_name(),
             identity.dimensions(),
@@ -1915,7 +1975,7 @@ impl KhiveRuntime {
             }
         }
 
-        self.backend
+        backend
             .register_embedding_model(
                 identity.model_key(),
                 identity.model_name(),
@@ -1989,7 +2049,7 @@ impl KhiveRuntime {
         token: &NamespaceToken,
     ) -> RuntimeResult<Arc<dyn khive_storage::TextSearch>> {
         let _ = token;
-        Ok(self.backend.text("entities")?)
+        Ok(self.local_backend("text").text("entities")?)
     }
 
     /// Get a TextSearch index for the notes corpus (single shared table).
@@ -1998,7 +2058,7 @@ impl KhiveRuntime {
         token: &NamespaceToken,
     ) -> RuntimeResult<Arc<dyn khive_storage::TextSearch>> {
         let _ = token;
-        Ok(self.backend.text("notes")?)
+        Ok(self.local_backend("text_for_notes").text("notes")?)
     }
 
     /// Mint an authorization token for the given namespace.
@@ -2913,88 +2973,5 @@ mod git_public_write_tests;
 mod tests;
 
 #[cfg(test)]
-mod background_resource_tests {
-    use super::*;
-
-    fn config() -> RuntimeConfig {
-        RuntimeConfig {
-            db_path: None,
-            warm_concurrency: 3,
-            maintenance_concurrency: 2,
-            ..RuntimeConfig::no_embeddings()
-        }
-    }
-
-    #[test]
-    fn clones_core_and_detached_views_share_the_original_domain() {
-        let runtime = KhiveRuntime::new(config()).expect("root runtime");
-        let root = runtime.background_root().expect("external root");
-        for view in [
-            runtime.clone(),
-            runtime.core(),
-            runtime.detached_for_note_search_ann_provider(),
-        ] {
-            assert!(root.same_domain(&view.background_root().expect("retained external root")));
-        }
-        let other = KhiveRuntime::new(config()).expect("independent root");
-        assert!(!root.same_domain(&other.background_root().unwrap()));
-    }
-
-    #[test]
-    fn assigned_backend_and_rebound_core_keep_the_main_domain() {
-        let main = KhiveRuntime::new(config()).expect("main runtime");
-        let root = main.background_root().unwrap();
-        let secondary_config = RuntimeConfig {
-            backend_id: BackendId::parse("secondary").expect("secondary backend id"),
-            ..config()
-        };
-        let secondary = KhiveRuntime::try_from_backend_in_domain(
-            Arc::new(StorageBackend::memory().unwrap()),
-            secondary_config,
-            root.clone(),
-        )
-        .unwrap()
-        .with_core_backend(Arc::clone(&main.backend));
-        assert!(root.same_domain(&secondary.background_root().unwrap()));
-        assert!(root.same_domain(&secondary.core().background_root().unwrap()));
-    }
-
-    #[test]
-    fn background_view_cannot_keep_the_external_root_alive() {
-        let runtime = KhiveRuntime::new(config()).expect("root runtime");
-        let view = runtime.background_view();
-        let control = view.background_resources_control();
-        assert!(view.background_root().is_err());
-        assert_eq!(view.background_domain().limits().warm(), 3);
-        assert!(!control.is_closed());
-        drop(runtime);
-        assert!(
-            control.is_closed(),
-            "last external root closes despite the job view"
-        );
-    }
-
-    #[test]
-    fn invalid_limits_and_injected_limit_mismatch_are_refused() {
-        for (warm, maintenance) in [(0, 2), (3, 0), (usize::MAX, 2), (3, usize::MAX)] {
-            let mut bad = config();
-            bad.warm_concurrency = warm;
-            bad.maintenance_concurrency = maintenance;
-            assert!(matches!(
-                KhiveRuntime::new(bad),
-                Err(RuntimeError::InvalidInput(_))
-            ));
-        }
-        let main = KhiveRuntime::new(config()).unwrap();
-        let mut different = config();
-        different.warm_concurrency += 1;
-        assert!(matches!(
-            KhiveRuntime::try_from_backend_in_domain(
-                Arc::new(StorageBackend::memory().unwrap()),
-                different,
-                main.background_root().unwrap(),
-            ),
-            Err(RuntimeError::InvalidInput(_))
-        ));
-    }
-}
+#[path = "runtime/background_resource_tests.rs"]
+mod background_resource_tests;

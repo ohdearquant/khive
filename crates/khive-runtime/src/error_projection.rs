@@ -469,6 +469,9 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
         | RuntimeError::NamespaceMismatch { .. }
         | RuntimeError::AmbiguousPrefix { .. }
         | RuntimeError::CrossBackendMergeUnsupported { .. }
+        | RuntimeError::BackendUnserved { .. }
+        | RuntimeError::BackendTouched { .. }
+        | RuntimeError::ShapeUnserved { .. }
         | RuntimeError::UnknownRemote { .. }
         | RuntimeError::RemoteCacheMissing { .. }
         | RuntimeError::AmbiguousId { .. }
