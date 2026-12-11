@@ -5833,6 +5833,10 @@ both over one population:
 An empty population is refused with `population_empty`. The evidence digest is the digest of the
 population's (operation id, highest record sequence) pairs, sorted, with `label` and, in call 3, the
 sorted trace keys and the mode, so a record added to any operation of the population changes it.
+Each operation is read once and both versions are measured on that one read: the highest record
+sequence in its digest entry is taken in the same statement as its records (A41.3), and its trace
+key is read from the same records, so a record appended during the call is in the digest entry,
+both readings and the trace key, or in none of them.
 
 Each operation is read against each version by `conform` (A15.8). It conforms to a version when
 `conform` gives no departure and, for a version with variants, a variant is selected. When `label` is
@@ -5848,7 +5852,9 @@ The measure gives counts only, as section 12 has it:
   and how many of them conform, and the counts left undecided and with none selected; and, with
   `label`, section 12's counts;
 - the comparison: operations that conform to both versions, to the proposed one only, to the base
-  one only, and to neither, four counts that add up to the population;
+  one only, and to neither, and `not_measured`, the operations either version could not measure
+  (A38.5), five counts that add up to the population; an operation in `not_measured` is in none of
+  the other four, so `proposed_only` never counts an operation the base version did not measure;
 - for those that conform to neither: counts by trace key, largest first, and for a proposed version
   with variants, counts by `variant_none`, `variant_undecided` and a selected variant that departs.
 
@@ -5978,7 +5984,7 @@ the proposed version; `define` refuses a slot term naming no slot with `unknown_
 - Two candidates of the kind used are `selector_ambiguous`, both named, and nothing is written.
 - A group of 2 operations, a split short of every-and-none, groups in different orders only,
   groups with no shared step and a base with variants are each refused with their code.
-- The measure's four comparison counts add up to the population, those conforming to neither are
+- The measure's five comparison counts add up to the population, those conforming to neither are
   counted by trace key, and no operation id or value appears in it.
 - With `label`, section 12's counts are given for each version, and a version reading the label
   kind is refused.
@@ -6262,3 +6268,87 @@ digests are computed as before.
   confidence not in the list, a `supersedes` naming no held observed entry, an entry with two kinds
   or none, a version neither published nor held, a threshold outside 0 to 1, and a call with both
   `operation` and `type`.
+
+## Amendment 41 (2026-12-11): the work one `conform` or `replay` call does
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+A38.5 bounds a call at 10,000 operations and one conform read at 4,096 records, and A38.2 has
+`replay` read the frontier once per moment. Nothing bounds the call as a whole: `conform` over a
+population may read 10,000 times 4,096 records, and `replay` reads one frontier per moment, each
+over a prefix of up to 4,096 records, with no bound on the moments. This amendment bounds both verbs
+by one budget, says what the reply and the row carry past it, and says from which read the
+population digest is taken.
+
+### A41.1 One budget, in records read
+
+Decided: a call reads at most B records in total. For `conform`, each record of each operation it
+measures counts once; for `replay`, each record of each prefix a moment's frontier is read over
+counts once more. A moment's prefix is every record observed at or before the moment's time,
+whatever its sequence, so a record observed at that time is read whether it was recorded before the
+label result or after it. An operation counted under `record_limit` (A38.5) is not measured and
+draws nothing from B. B is a constant of the build, at least the per-operation record limit (4,096),
+so a `conform` call naming one operation is never cut by `call_limit` before `record_limit` can
+apply. B is set from a measurement written in the pull request that builds it (one conform read and
+one frontier read per moment, on a fixture of operations with hundreds of records and tens of label
+results), and the help of both verbs states it. When the moments of the first operation alone pass
+B, `replay` measures no operation, counts every operation under `not_measured`, and still writes its
+row.
+
+Rejected: a bound on moments for `replay` alone. A moment's cost grows with its prefix, so a count
+of moments does not bound the reads, and `conform` would stay unbounded.
+
+### A41.2 Past the budget
+
+Decided: a call measures operations in the order of their ids. The first operation whose records
+would take the call past B is not measured, nor any after it; each is counted under `not_measured`
+with the reason `call_limit`, beside `record_limit` (A38.5), and stays in the number of operations
+named. The counts are those a call over the measured operations alone gives. The reply, and for
+`replay` the stored row, carry the number of operations measured and the number not measured by
+reason, so a row over a cut population is never read as one over the whole. `replay` still writes
+its row, holding these counts, so a second run over the same population writes the same row
+(A38.7). The cut follows id order, so which operations it leaves out is arbitrary with respect to
+time. A caller reaches the operations left out by naming them in a second call.
+
+Rejected: refusing the whole call, as the untyped frontier read refuses past its limits. A
+population grows by records, so a type once replayable would stop being replayable at all, and no
+row would record how far it was measured.
+
+### A41.3 The population digest
+
+Decided: an operation's highest record sequence in the population digest (A38.4) is taken from the
+records its measurement reads, in the same read, so a record appended during the call is in both
+the digest and the counts or in neither. An operation counted under `not_measured` enters the
+digest with its highest sequence read alone, in one bounded read per operation that is not charged
+to B; none of its records is counted, so no count can disagree with it. `propose` in change mode
+(A37.5) takes each operation's highest sequence the same way, once, and measures both versions on
+that one read.
+
+### A41.4 Limits
+
+B does not bound everything a call reads. These limits are stated, not removed:
+
+- The read that finds an operation past `record_limit` takes up to 4,097 records and is not
+  charged to B, so a call can read up to 10,000 times 4,097 records in such reads beyond B.
+- `propose` in change mode (A37) reads the label moments of each operation it measures, and those
+  frontier reads are outside B, which bounds `conform` and `replay` alone.
+- B charges the records each moment's frontier is read over and not the fixed cost of a frontier
+  read; a moment's prefix holds its own label result and every earlier one, so at most about
+  130,000 moments fit B across 10,000 operations, and at the measured 13.4 microseconds per moment
+  that fixed cost stays under about 2 s per call.
+
+### A41.5 Acceptance
+
+- `conform` over a population past B measures operations in id order up to B, counts the rest under
+  `not_measured` with `call_limit`, and its departure counts equal a call over the measured
+  operations alone.
+- `conform` over one operation of at most 4,096 records is never cut by `call_limit`.
+- `replay` past B writes its row with the same split; a second run writes the same population and
+  counts digests.
+- A `replay` row with `call_limit` above 0 shows it in the stored row, not only in the reply.
+- `replay` whose first operation's moments alone pass B writes a row with no operation measured
+  and every operation under `not_measured`.
+- A record appended to an operation during a call is in both its digest entry and the counts, or in
+  neither, for `conform`, `replay` and `propose` in change mode.
+- The help of both verbs states B.
+- A label result and an act at one observed time give the same score whichever was recorded first.

@@ -8,18 +8,24 @@ use serde_json::json;
 use super::approving::document_parts;
 use super::conformance::measured_type;
 use super::conforming::{
-    departures, pins, population_in, record_limit, Reading, Tally, Version, POPULATION_LIMIT,
+    departures, in_version, pins, population_in, record_limit, Reading, Tally, Version,
+    POPULATION_LIMIT,
 };
 use super::proposing::digest_of;
+use super::replaying::copy_record;
 use super::traces::Lines;
 use super::{
-    col_text, format_time, now_us, stmt, text, BTreeMap, Loaded, NamespaceToken, OperationPack,
-    OperationSelection, OperationType, Params, Refusal, RuntimeError, SqlValue, StepType, Target,
-    Value, VerbRegistry,
+    col_text, format_time, now_us, stmt, text, Applied, BTreeMap, Loaded, NamespaceToken,
+    OperationPack, OperationSelection, OperationType, Params, Refusal, RuntimeError, SqlValue,
+    StepType, Target, Value, VerbRegistry,
 };
 use crate::definition::{contract_parts, part_diff};
 use crate::replay::{check_label_unread, label_results, LabelTally};
-use crate::trace::Voided;
+use crate::trace::{TraceRecord, Voided};
+
+/// One read of an operation's records, taken once and measured against both versions: the
+/// records `conform` reads and the operation's records cut at the same highest sequence.
+type OneRead = (Vec<Applied>, Vec<TraceRecord>);
 
 /// The members only a version 1 proposal from one trace group takes (A37.1 call 1).
 const FROM_TRACE: [&str; 4] = ["goal", "trace", "voided", "approvers"];
@@ -319,38 +325,65 @@ impl OperationPack {
         let mut both = 0usize;
         let mut proposed_only = 0usize;
         let mut base_only = 0usize;
+        let mut neither = 0usize;
+        let mut not_measured = 0usize;
         let mut by_trace: BTreeMap<String, usize> = BTreeMap::new();
         let mut neither_proposed: BTreeMap<String, usize> = BTreeMap::new();
         let mut lines = Lines::default();
         for target in &targets {
             let operation_id = target.operation_id();
-            highest.push((
-                operation_id.to_owned(),
-                self.highest_sequence(operation_id).await?,
-            ));
+            // One read of the operation for both versions (A37.5, A41.3): its highest sequence
+            // goes into the evidence digest, and both versions and the trace key read the records
+            // it took, so a record appended during the call is in all of them or in none.
+            let (applied, sequence) = self.records_and_highest(operation_id).await?;
+            highest.push((operation_id.to_owned(), sequence));
+            let read: Option<OneRead> = match applied {
+                Some(applied) => {
+                    let mut records = self.trace_records(operation_id).await?;
+                    records.retain(|record| record.sequence <= sequence);
+                    Some((applied, records))
+                }
+                None => None,
+            };
             let mut outcomes = Vec::with_capacity(2);
             for side in &mut sides {
                 outcomes.push(
-                    self.side_reading(&params, registry, token, side, target, label.as_deref())
-                        .await?,
+                    self.side_reading(
+                        &params,
+                        registry,
+                        token,
+                        side,
+                        target,
+                        read.as_ref(),
+                        label.as_deref(),
+                    )
+                    .await?,
                 );
             }
             let proposed = &outcomes[1];
+            // An operation either version cannot measure is in no other comparison count.
+            if !(outcomes[0].measured && proposed.measured) {
+                not_measured += 1;
+                continue;
+            }
             match (outcomes[0].conforms, proposed.conforms) {
                 (true, true) => both += 1,
                 (false, true) => proposed_only += 1,
                 (true, false) => base_only += 1,
                 (false, false) => {
-                    let records = self.trace_records(operation_id).await?;
+                    neither += 1;
+                    let records = read
+                        .as_ref()
+                        .map_or(&[][..], |(_, records)| records.as_slice());
                     let key = match self
-                        .traced(target, &records, Voided::Keep, registry, token, &mut lines)
+                        .traced(target, records, Voided::Keep, registry, token, &mut lines)
                         .await?
                     {
                         Ok(traced) => traced.key,
                         Err(refusal) => format!("refused:{}", refusal.code),
                     };
                     *by_trace.entry(key).or_default() += 1;
-                    if sides[1].has_variants() && proposed.measured {
+                    if sides[1].has_variants() {
                         let reason = match (&proposed.selected, &proposed.gap) {
                             (Some(_), _) => "selected_departs".to_owned(),
                             (None, Some(gap)) => gap.clone(),
@@ -365,7 +398,7 @@ impl OperationPack {
         let [base_side, proposed_side] = sides;
         let proposed_has_variants = proposed_side.has_variants();
         let mut neither = json!({
-            "count": operations - both - proposed_only - base_only,
+            "count": neither,
             "by_trace": largest_first(by_trace, "trace"),
         });
         if proposed_has_variants {
@@ -380,6 +413,7 @@ impl OperationPack {
                 "proposed_only": proposed_only,
                 "base_only": base_only,
                 "neither": neither,
+                "not_measured": not_measured,
             },
         });
         highest.sort();
@@ -525,7 +559,9 @@ impl OperationPack {
     }
 
     /// One operation read against one version (A37.5): conform's departures, the variant it
-    /// selects, and with a label the moments replay compares; counted in `side`.
+    /// selects, and with a label the moments replay compares; counted in `side`. `read` is the
+    /// operation's one read, none past the record limit.
+    #[allow(clippy::too_many_arguments)]
     async fn side_reading(
         &self,
         params: &Params,
@@ -533,6 +569,7 @@ impl OperationPack {
         token: &NamespaceToken,
         side: &mut Side,
         target: &Target,
+        read: Option<&OneRead>,
         label: Option<&str>,
     ) -> Result<Outcome, RuntimeError> {
         let own = match target {
@@ -540,10 +577,17 @@ impl OperationPack {
             Target::Untyped { .. } => None,
         };
         let pinned = pins(own.as_ref(), &side.version.read);
-        let Some(applied) = self.version_records(target, &side.version, pinned).await? else {
+        let Some((applied, records)) = read else {
             side.tally.skip(record_limit());
             return Ok(Outcome::default());
         };
+        let applied = in_version(
+            target,
+            &side.version,
+            pinned,
+            applied.iter().map(copy_record).collect(),
+            records,
+        )?;
         let found = match departures(params, &side.version, &applied, pinned)? {
             Reading::Departures(found) => found,
             skipped @ Reading::NotMeasured { .. } => {

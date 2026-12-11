@@ -5,7 +5,10 @@
 
 use serde_json::json;
 
-use super::conforming::{departures, pins, population, record_limit, Reading, Tally, Version};
+use super::conforming::{
+    call_limit, departures, pins, population, record_limit, Budget, Reading, Tally, Version,
+    CALL_RECORD_BUDGET,
+};
 use super::{
     boxed, document_types_sought, evaluate, format_time, forms_named, missing_sought, now_us,
     read_requiring, stmt, text, unit_value, Applied, AtomicUnitOp, GroupBy, Loaded, NamespaceToken,
@@ -21,6 +24,21 @@ impl OperationPack {
         params: Params,
         registry: &VerbRegistry,
         token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        self.replay_within(params, registry, token, CALL_RECORD_BUDGET)
+            .await
+    }
+
+    /// `replay` reading at most `limit` records (A41.1): an operation costs its records and the
+    /// records of each moment's prefix; the operations are measured in the order of their ids,
+    /// and the first that would take the call past `limit` is counted under `call_limit`, as is
+    /// every one after it (A41.2).
+    pub(super) async fn replay_within(
+        &self,
+        params: Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        limit: usize,
     ) -> Result<Value, RuntimeError> {
         let ids = population(&params)?;
         let type_id = params.str("type")?;
@@ -75,24 +93,40 @@ impl OperationPack {
             typed_by: None,
         };
 
+        targets.sort_by(|left, right| left.operation_id().cmp(right.operation_id()));
         let mut tally = Tally::default();
         let mut labels = LabelTally::default();
+        let mut budget = Budget::new(limit);
         let mut highest: Vec<(String, i64)> = Vec::with_capacity(targets.len());
         for target in &targets {
             let operation_id = target.operation_id();
-            highest.push((
-                operation_id.to_owned(),
-                self.highest_sequence(operation_id).await?,
-            ));
+            if budget.is_cut() {
+                // Left out by the cut, the operation enters the digest with its highest sequence
+                // read alone; none of its records is counted (A41.3).
+                highest.push((
+                    operation_id.to_owned(),
+                    self.highest_sequence(operation_id).await?,
+                ));
+                tally.skip(call_limit(limit));
+                continue;
+            }
             let own = match target {
                 Target::Typed(typed) => Some(typed.type_view()),
                 Target::Untyped { .. } => None,
             };
             let pinned = pins(own.as_ref(), &version.read);
-            let Some(applied) = self.version_records(target, &version, pinned).await? else {
+            let (applied, read_highest) = self.version_read(target, &version, pinned).await?;
+            highest.push((operation_id.to_owned(), read_highest));
+            let Some(applied) = applied else {
                 tally.skip(record_limit());
                 continue;
             };
+            let moments = Moments::of(&applied, &label);
+            let cost = applied.len() + moments.prefix_records();
+            if !budget.admits(cost) {
+                tally.skip(call_limit(limit));
+                continue;
+            }
             match departures(&params, &version, &applied, pinned)? {
                 Reading::Departures(found) => tally.add(&found),
                 skipped @ Reading::NotMeasured { .. } => {
@@ -100,15 +134,16 @@ impl OperationPack {
                     continue;
                 }
             }
-            self.label_moments(
+            budget.charge(cost);
+            self.read_moments(
                 &params,
                 registry,
                 token,
                 &loaded,
                 target,
                 &applied,
+                &moments,
                 pinned,
-                &label,
                 &mut labels,
             )
             .await?;
@@ -185,18 +220,37 @@ impl OperationPack {
         label: &str,
         labels: &mut LabelTally,
     ) -> Result<(), RuntimeError> {
+        let moments = Moments::of(applied, label);
+        self.read_moments(
+            params, registry, token, loaded, target, applied, &moments, pinned, labels,
+        )
+        .await
+    }
+
+    /// The frontier of each of `moments`, read over its prefix of `applied`, compared with its
+    /// label word and counted in `labels`.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_moments(
+        &self,
+        params: &Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        loaded: &Loaded,
+        target: &Target,
+        applied: &[Applied],
+        moments: &Moments,
+        pinned: bool,
+        labels: &mut LabelTally,
+    ) -> Result<(), RuntimeError> {
         let operation_id = target.operation_id();
         // The opener is named only by a held step's supplier, which the owed set never reads.
         let opened_by = match target {
             Target::Typed(typed) => typed.opened_by.as_str(),
             Target::Untyped { .. } => "",
         };
-        for (observed_us, word) in moments(applied, label) {
-            let records: Vec<Applied> = applied
-                .iter()
-                .filter(|record| record.observed_us <= observed_us)
-                .map(copy_record)
-                .collect();
+        for (moment, (observed_us, word)) in moments.found.iter().enumerate() {
+            let observed_us = *observed_us;
+            let records = moments.prefix(applied, moment);
             let records = crate::frontier::project_for_read(
                 &loaded.definition,
                 &loaded.step_types,
@@ -223,7 +277,7 @@ impl OperationPack {
                     }
                     other => other,
                 })?;
-            labels.add(&word, &Owed::of(&view));
+            labels.add(word, &Owed::of(&view));
         }
         Ok(())
     }
@@ -303,28 +357,67 @@ impl OperationPack {
 }
 
 /// The moments of one operation (A38.1): each result of the label check about the operation,
-/// not about an identity, with its observed time and its word, in section 9's order.
-fn moments(applied: &[Applied], label: &str) -> Vec<(i64, String)> {
-    let mut found: Vec<(i64, i64, String)> = applied
-        .iter()
-        .filter_map(|record| match &record.payload {
-            Payload::Observation {
-                word,
-                identity: None,
-                check: Some(check),
-                ..
-            } if check == label => Some((record.observed_us, record.sequence, word.clone())),
-            _ => None,
-        })
-        .collect();
-    found.sort();
-    found
-        .into_iter()
-        .map(|(observed_us, _, word)| (observed_us, word))
-        .collect()
+/// not about an identity, with its observed time and its word, in section 9's order. A moment's
+/// frontier is read over its prefix: every record observed at or before the moment's time,
+/// whatever its sequence (A41.1).
+pub(super) struct Moments {
+    found: Vec<(i64, String)>,
+    /// The positions of the records, in observed order.
+    by_time: Vec<usize>,
+    /// The number of records in each moment's prefix.
+    prefixes: Vec<usize>,
 }
 
-fn copy_record(record: &Applied) -> Applied {
+impl Moments {
+    pub(super) fn of(applied: &[Applied], label: &str) -> Self {
+        let mut found: Vec<(i64, i64, String)> = applied
+            .iter()
+            .filter_map(|record| match &record.payload {
+                Payload::Observation {
+                    word,
+                    identity: None,
+                    check: Some(check),
+                    ..
+                } if check == label => Some((record.observed_us, record.sequence, word.clone())),
+                _ => None,
+            })
+            .collect();
+        found.sort();
+        let mut by_time: Vec<usize> = (0..applied.len()).collect();
+        by_time.sort_by_key(|at| applied[*at].observed_us);
+        let prefixes = found
+            .iter()
+            .map(|(observed_us, _, _)| {
+                by_time.partition_point(|at| applied[*at].observed_us <= *observed_us)
+            })
+            .collect();
+        Self {
+            found: found
+                .into_iter()
+                .map(|(observed_us, _, word)| (observed_us, word))
+                .collect(),
+            by_time,
+            prefixes,
+        }
+    }
+
+    /// The records the moments' frontiers are read over, summed over the moments (A41.1).
+    pub(super) fn prefix_records(&self) -> usize {
+        self.prefixes.iter().sum()
+    }
+
+    /// One moment's prefix, in the order `applied` holds the records.
+    fn prefix(&self, applied: &[Applied], moment: usize) -> Vec<Applied> {
+        let mut positions = self.by_time[..self.prefixes[moment]].to_vec();
+        positions.sort_unstable();
+        positions
+            .into_iter()
+            .map(|at| copy_record(&applied[at]))
+            .collect()
+    }
+}
+
+pub(super) fn copy_record(record: &Applied) -> Applied {
     Applied {
         sequence: record.sequence,
         observed_us: record.observed_us,

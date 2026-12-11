@@ -283,6 +283,42 @@ async fn a_replay_writes_one_row_per_call_and_its_digests_follow_the_population(
     assert_eq!(store.scoreboards().await, 3);
 }
 
+// A41.1 and section 9: a moment's frontier is read over every record observed at or before its
+// time, whatever its sequence, so an act sharing the moment's observed time is read whether it
+// was recorded before the label result or after it.
+#[tokio::test]
+async fn an_act_at_the_moments_time_is_read_in_either_sequence_order() {
+    for act_first in [true, false] {
+        let store = Store::new().await;
+        store.define(chase("chase")).await;
+        let operation = store.open("chase").await;
+        let prepared = act("prepare", "prepared", D2);
+        let waiting = label("signer", "m1", D2);
+        let items = if act_first {
+            json!([prepared, waiting])
+        } else {
+            json!([waiting, prepared])
+        };
+        store.record(&operation, items).await;
+        let reply = store
+            .replay(
+                json!({"type": "chase", "version": 1, "operations": [operation],
+                "label": "waiting_on"}),
+            )
+            .await
+            .expect("replay");
+        assert_eq!(
+            reply["scoreboard"]["counts"]["label"],
+            json!({
+                "moments": 1, "agreed": 1, "agreed_exactly": 1,
+                "labels": [{"label": "signer", "moments": 1, "agreed": 1, "agreed_exactly": 1}],
+                "misses": []
+            }),
+            "act recorded first: {act_first}: {reply}"
+        );
+    }
+}
+
 // #6893 row 11 and A38.1, A38.3, A38.5: each refusal names its code and writes nothing.
 #[tokio::test]
 async fn a_refused_replay_writes_nothing() {
