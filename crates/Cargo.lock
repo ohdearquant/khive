@@ -2265,6 +2265,8 @@ version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures",
+ "khive-db",
  "khive-storage",
  "khive-types",
  "postgres-types",

@@ -750,10 +750,10 @@ pub(crate) fn validate_owner_statement(
     Ok(max_placeholder as usize)
 }
 
-/// Wrapper that encodes a [`SqlValue`] for `tokio_postgres::Client::query_typed` and
-/// `execute_typed`.
+/// Wrapper that encodes a [`SqlValue`] for `tokio_postgres::Client::query_typed`,
+/// `query_typed_raw`, and `execute_typed`.
 #[derive(Debug)]
-struct SqlParam<'a>(&'a SqlValue);
+pub(crate) struct SqlParam<'a>(pub(crate) &'a SqlValue);
 
 fn unspecified_pg_type() -> Type {
     // OID 0 instructs Postgres's Parse message to infer the parameter type from SQL context.
@@ -761,7 +761,7 @@ fn unspecified_pg_type() -> Type {
 }
 
 impl SqlParam<'_> {
-    fn pg_type(&self) -> Type {
+    pub(crate) fn pg_type(&self) -> Type {
         match self.0 {
             SqlValue::Null => unspecified_pg_type(),
             SqlValue::Bool(_) => Type::BOOL,
@@ -837,10 +837,14 @@ impl ToSql for SqlParam<'_> {
     }
 }
 
-fn decode_pg_value(row: &Row, idx: usize, operation: &'static str) -> StorageResult<SqlValue> {
+pub(crate) fn decode_pg_value_with(
+    row: &Row,
+    idx: usize,
+    operation: &'static str,
+    map_err: &dyn Fn(tokio_postgres::Error) -> StorageError,
+) -> StorageResult<SqlValue> {
     let col = &row.columns()[idx];
     let ty = col.type_();
-    let map_err = driver(operation);
     match *ty {
         Type::BOOL => Ok(row
             .try_get::<_, Option<bool>>(idx)
@@ -906,15 +910,23 @@ fn decode_pg_value(row: &Row, idx: usize, operation: &'static str) -> StorageRes
     }
 }
 
-fn decode_row(row: &Row, operation: &'static str) -> StorageResult<SqlRow> {
+pub(crate) fn decode_row_with(
+    row: &Row,
+    operation: &'static str,
+    map_err: &dyn Fn(tokio_postgres::Error) -> StorageError,
+) -> StorageResult<SqlRow> {
     let mut columns = Vec::with_capacity(row.len());
     for idx in 0..row.len() {
         columns.push(SqlColumn {
             name: row.columns()[idx].name().to_owned(),
-            value: decode_pg_value(row, idx, operation)?,
+            value: decode_pg_value_with(row, idx, operation, map_err)?,
         });
     }
     Ok(SqlRow { columns })
+}
+
+fn decode_row(row: &Row, operation: &'static str) -> StorageResult<SqlRow> {
+    decode_row_with(row, operation, &driver(operation))
 }
 
 async fn run_execute_owned(

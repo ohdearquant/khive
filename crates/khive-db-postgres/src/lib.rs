@@ -29,6 +29,8 @@ mod pool;
 #[cfg(feature = "postgres")]
 mod schema;
 #[cfg(feature = "postgres")]
+mod sql_access;
+#[cfg(feature = "postgres")]
 mod store;
 #[cfg(feature = "postgres")]
 mod stores;

@@ -1,0 +1,1856 @@
+//! Live and cross-backend tests for `SqlAccess`, `SqlReader`, and `SqlWriter` on `PostgresStores`.
+//!
+//! Runs against direct Postgres and a transaction-mode connection pooler via
+//! `KHIVE_TEST_POSTGRES_URL`. Shared query and error tests execute the same generic test
+//! functions over `&dyn SqlAccess` against both a temporary SQLite `StorageBackend` and a
+//! live Postgres schema.
+
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use std::any::Any;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{TimeZone, Utc};
+use common::{drop_schema, fresh_schema, live_url};
+use khive_db::StorageBackend;
+use khive_db_postgres::{OpenMode, PoolStatus, PostgresStore, PostgresStores};
+use khive_storage::{
+    render_sql, PageRequest, SqlAccess, SqlDialect, SqlRow, SqlRowConsumer, SqlStatement, SqlValue,
+    StorageCapability, StorageError, StorageResult, TopLevelMaintenance,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+// =============================================================================
+// Shared helpers
+// =============================================================================
+
+/// Build a [`SqlStatement`] from a pack-style `{schema}.` + `?N` template.
+///
+/// On Postgres, the template passes straight into [`SqlAccess`] unchanged so the Postgres
+/// backend's own `render_sql` call is exercised on every call. On SQLite, `khive-db`'s
+/// `SqlBridge` expects SQLite-rendered text (without `{schema}.`), so the helper renders
+/// for `SqlDialect::Sqlite` while keeping `?1`, `?2`, ... intact.
+fn pack_stmt(access: &dyn SqlAccess, template: &str, params: Vec<SqlValue>) -> SqlStatement {
+    let sql = match access.dialect() {
+        SqlDialect::Postgres => template.to_owned(),
+        SqlDialect::Sqlite => {
+            render_sql(template, SqlDialect::Sqlite, None).expect("render sqlite template")
+        }
+    };
+    SqlStatement::new(sql, params)
+}
+
+fn pack_script(access: &dyn SqlAccess, template: &str) -> String {
+    match access.dialect() {
+        SqlDialect::Postgres => template.to_owned(),
+        SqlDialect::Sqlite => {
+            render_sql(template, SqlDialect::Sqlite, None).expect("render sqlite script")
+        }
+    }
+}
+
+fn temp_sqlite_backend() -> StorageBackend {
+    StorageBackend::memory().expect("in-memory sqlite open")
+}
+
+/// Compare two `SqlValue`s for exact equality across all variants (handling float NaN).
+fn assert_sql_value_eq(actual: &SqlValue, expected: &SqlValue) {
+    match (actual, expected) {
+        (SqlValue::Null, SqlValue::Null) => {}
+        (SqlValue::Bool(a), SqlValue::Bool(b)) => assert_eq!(a, b),
+        (SqlValue::Integer(a), SqlValue::Integer(b)) => assert_eq!(a, b),
+        (SqlValue::Float(a), SqlValue::Float(b)) => {
+            if a.is_nan() && b.is_nan() {
+                return;
+            }
+            assert_eq!(a.to_bits(), b.to_bits(), "float mismatch: {a} vs {b}");
+        }
+        (SqlValue::Text(a), SqlValue::Text(b)) => assert_eq!(a, b),
+        (SqlValue::Blob(a), SqlValue::Blob(b)) => assert_eq!(a, b),
+        (SqlValue::Json(a), SqlValue::Json(b)) => assert_eq!(a, b),
+        (SqlValue::Uuid(a), SqlValue::Uuid(b)) => assert_eq!(a, b),
+        (SqlValue::Timestamp(a), SqlValue::Timestamp(b)) => assert_eq!(a, b),
+        _ => panic!("SqlValue mismatch: actual={actual:?}, expected={expected:?}"),
+    }
+}
+
+fn assert_rows_eq(actual: &[SqlRow], expected: &[SqlRow]) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "row count mismatch: actual={actual:?}, expected={expected:?}"
+    );
+    for (row_idx, (a_row, e_row)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            a_row.columns.len(),
+            e_row.columns.len(),
+            "column count mismatch at row {row_idx}"
+        );
+        for (a_col, e_col) in a_row.columns.iter().zip(e_row.columns.iter()) {
+            assert_eq!(
+                a_col.name, e_col.name,
+                "column name mismatch at row {row_idx}"
+            );
+            assert_sql_value_eq(&a_col.value, &e_col.value);
+        }
+    }
+}
+
+struct CollectingConsumer {
+    rows: Vec<SqlRow>,
+    fail_at: Option<usize>,
+}
+
+impl CollectingConsumer {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            fail_at: None,
+        }
+    }
+
+    fn failing_at(index: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            fail_at: Some(index),
+        }
+    }
+}
+
+impl SqlRowConsumer for CollectingConsumer {
+    fn push_row(&mut self, row: SqlRow) -> StorageResult<()> {
+        if self.fail_at == Some(self.rows.len()) {
+            return Err(StorageError::Internal("consumer aborted".to_owned()));
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+/// Shared query parity suite executed identically over `&dyn SqlAccess` on both SQLite and
+/// Postgres, returning the observed results so the caller can assert exact cross-backend parity.
+struct SharedQueryOutputs {
+    row_hit: Option<SqlRow>,
+    row_miss: Option<SqlRow>,
+    all_rows: Vec<SqlRow>,
+    page_middle: Vec<SqlRow>,
+    page_past_end: Vec<SqlRow>,
+    page_zero_limit: Vec<SqlRow>,
+    consumed_rows: Vec<SqlRow>,
+    scalar_hit: Option<SqlValue>,
+    scalar_miss: Option<SqlValue>,
+    count_value: u64,
+}
+
+async fn run_shared_query_suite(access: &dyn SqlAccess) -> SharedQueryOutputs {
+    let mut writer = access.writer().await.expect("acquire writer");
+    let ddl = match access.dialect() {
+        SqlDialect::Postgres => {
+            "\
+            CREATE TABLE {schema}.shared_items (
+                id BIGINT PRIMARY KEY,
+                name TEXT NOT NULL,
+                score DOUBLE PRECISION,
+                payload BYTEA
+            );"
+        }
+        SqlDialect::Sqlite => {
+            "\
+            CREATE TABLE shared_items (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                score REAL,
+                payload BLOB
+            );"
+        }
+    };
+    writer
+        .execute_script(ddl.to_owned())
+        .await
+        .expect("create shared_items");
+
+    let insert_tpl = "INSERT INTO {schema}.shared_items (id, name, score, payload) \
+                      VALUES (?1, ?2, ?3, ?4)";
+    let rows_to_insert = [
+        (1, "alpha", Some(1.5), Some(vec![0x01, 0x02])),
+        (2, "beta", Some(2.25), None),
+        (3, "gamma", None, Some(vec![0xde, 0xad, 0xbe, 0xef])),
+        (4, "delta", Some(-0.5), Some(Vec::new())),
+        (5, "epsilon", Some(100.0), Some(vec![0xff])),
+    ];
+    for (id, name, score, payload) in rows_to_insert {
+        let affected = writer
+            .execute(pack_stmt(
+                access,
+                insert_tpl,
+                vec![
+                    SqlValue::Integer(id),
+                    SqlValue::Text(name.to_owned()),
+                    score.map_or(SqlValue::Null, SqlValue::Float),
+                    payload.map_or(SqlValue::Null, SqlValue::Blob),
+                ],
+            ))
+            .await
+            .expect("insert shared item");
+        assert_eq!(affected, 1);
+    }
+    drop(writer);
+
+    let mut reader = access.reader().await.expect("acquire reader");
+
+    let select_ordered =
+        "SELECT id, name, score, payload FROM {schema}.shared_items ORDER BY id ASC";
+    let select_by_range = "SELECT id, name, score, payload FROM {schema}.shared_items \
+                           WHERE id >= ?1 AND id <= ?2 ORDER BY id ASC";
+
+    // query_row: hit (first of multiple matching rows) and miss.
+    let row_hit = reader
+        .query_row(pack_stmt(
+            access,
+            select_by_range,
+            vec![SqlValue::Integer(2), SqlValue::Integer(4)],
+        ))
+        .await
+        .expect("query_row hit");
+    let row_miss = reader
+        .query_row(pack_stmt(
+            access,
+            select_by_range,
+            vec![SqlValue::Integer(99), SqlValue::Integer(100)],
+        ))
+        .await
+        .expect("query_row miss");
+
+    // query_all
+    let all_rows = reader
+        .query_all(pack_stmt(access, select_ordered, vec![]))
+        .await
+        .expect("query_all");
+
+    // query_page: middle slice, past end, and limit == 0
+    let page_middle = reader
+        .query_page(
+            pack_stmt(access, select_ordered, vec![]),
+            PageRequest {
+                offset: 1,
+                limit: 2,
+            },
+        )
+        .await
+        .expect("query_page middle");
+    let page_past_end = reader
+        .query_page(
+            pack_stmt(access, select_ordered, vec![]),
+            PageRequest {
+                offset: 10,
+                limit: 5,
+            },
+        )
+        .await
+        .expect("query_page past end");
+    let page_zero_limit = reader
+        .query_page(
+            pack_stmt(access, select_ordered, vec![]),
+            PageRequest {
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .await
+        .expect("query_page zero limit");
+
+    // query_page with limit == 0 still validates invalid SQL.
+    let invalid_page = reader
+        .query_page(
+            pack_stmt(
+                access,
+                "SELECT * FROM {schema}.does_not_exist_zero_page",
+                vec![],
+            ),
+            PageRequest {
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .await;
+    assert!(
+        matches!(invalid_page, Err(StorageError::Driver { .. })),
+        "zero-limit page must still fail on missing table, got {invalid_page:?}"
+    );
+
+    // query_consume: full consumption, consumer error propagation, and tx-control refusal.
+    let done = reader
+        .query_consume(
+            pack_stmt(access, select_ordered, vec![]),
+            Box::new(CollectingConsumer::new()),
+        )
+        .await
+        .expect("query_consume");
+    let consumed_rows = done
+        .into_any()
+        .downcast::<CollectingConsumer>()
+        .expect("downcast consumer")
+        .rows;
+
+    let consumer_err = reader
+        .query_consume(
+            pack_stmt(access, select_ordered, vec![]),
+            Box::new(CollectingConsumer::failing_at(2)),
+        )
+        .await
+        .err()
+        .expect("consumer error must propagate");
+    assert!(
+        matches!(consumer_err, StorageError::Internal(ref msg) if msg == "consumer aborted"),
+        "expected consumer Internal error, got {consumer_err:?}"
+    );
+
+    let tx_consume_err = reader
+        .query_consume(
+            SqlStatement::new("BEGIN", vec![]),
+            Box::new(CollectingConsumer::new()),
+        )
+        .await
+        .err()
+        .expect("query_consume must reject transaction control");
+    assert!(
+        matches!(tx_consume_err, StorageError::InvalidInput { .. }),
+        "expected InvalidInput for BEGIN in query_consume, got {tx_consume_err:?}"
+    );
+
+    // query_scalar & count
+    let scalar_hit = reader
+        .query_scalar(pack_stmt(
+            access,
+            "SELECT name FROM {schema}.shared_items WHERE id = ?1",
+            vec![SqlValue::Integer(3)],
+        ))
+        .await
+        .expect("query_scalar hit");
+    let scalar_miss = reader
+        .query_scalar(pack_stmt(
+            access,
+            "SELECT name FROM {schema}.shared_items WHERE id = ?1",
+            vec![SqlValue::Integer(999)],
+        ))
+        .await
+        .expect("query_scalar miss");
+    let count_value = reader
+        .count(pack_stmt(
+            access,
+            "SELECT count(*) FROM {schema}.shared_items WHERE id >= ?1",
+            vec![SqlValue::Integer(2)],
+        ))
+        .await
+        .expect("count");
+
+    SharedQueryOutputs {
+        row_hit,
+        row_miss,
+        all_rows,
+        page_middle,
+        page_past_end,
+        page_zero_limit,
+        consumed_rows,
+        scalar_hit,
+        scalar_miss,
+        count_value,
+    }
+}
+
+/// Shared error-mapping harness over `&dyn SqlAccess`, asserting that each of the six SQL error
+/// situations produces `StorageError::Driver` (`Sql`), that unique violation on `execute`
+/// satisfies `is_unique_constraint_violation()`, and that neither `Display` nor `Debug` exposes
+/// any canary parameter value or secret URL fragment.
+async fn run_shared_error_mapping_suite(access: &dyn SqlAccess, secret_url_canary: Option<&str>) {
+    let mut writer = access.writer().await.expect("acquire writer");
+    let ddl = match access.dialect() {
+        SqlDialect::Postgres => {
+            "\
+            CREATE TABLE {schema}.err_parent (
+                id TEXT PRIMARY KEY
+            );
+            CREATE TABLE {schema}.err_child (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL REFERENCES {schema}.err_parent (id),
+                label TEXT NOT NULL,
+                amount BIGINT NOT NULL CHECK (amount > 0)
+            );"
+        }
+        SqlDialect::Sqlite => {
+            "\
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE err_parent (
+                id TEXT PRIMARY KEY
+            );
+            CREATE TABLE err_child (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL REFERENCES err_parent (id),
+                label TEXT NOT NULL,
+                amount INTEGER NOT NULL CHECK (amount > 0)
+            );"
+        }
+    };
+    writer
+        .execute_script(ddl.to_owned())
+        .await
+        .expect("create error test tables");
+
+    let parent_canary = "canary-parent-secret-9911";
+    let child_canary = "canary-child-secret-2233";
+    let missing_fk_canary = "canary-missing-fk-4455";
+    let label_canary = "canary-label-secret-6677";
+    let check_canary = "canary-check-secret-8899";
+
+    writer
+        .execute(pack_stmt(
+            access,
+            "INSERT INTO {schema}.err_parent (id) VALUES (?1)",
+            vec![SqlValue::Text(parent_canary.to_owned())],
+        ))
+        .await
+        .expect("insert parent");
+
+    writer
+        .execute(pack_stmt(
+            access,
+            "INSERT INTO {schema}.err_child (id, parent_id, label, amount) VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                SqlValue::Text(child_canary.to_owned()),
+                SqlValue::Text(parent_canary.to_owned()),
+                SqlValue::Text(label_canary.to_owned()),
+                SqlValue::Integer(10),
+            ],
+        ))
+        .await
+        .expect("insert first child");
+
+    let assert_no_leaks = |err: &StorageError, canaries: &[&str], case: &str| {
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for canary in canaries {
+            assert!(
+                !display.contains(canary),
+                "{case}: Display leaked canary {canary:?}: {display}"
+            );
+            assert!(
+                !debug.contains(canary),
+                "{case}: Debug leaked canary {canary:?}: {debug}"
+            );
+        }
+        if let Some(url_canary) = secret_url_canary {
+            assert!(
+                !display.contains(url_canary),
+                "{case}: Display leaked URL fragment: {display}"
+            );
+            assert!(
+                !debug.contains(url_canary),
+                "{case}: Debug leaked URL fragment: {debug}"
+            );
+        }
+    };
+
+    // 1. Unique violation
+    let unique_err = writer
+        .execute(pack_stmt(
+            access,
+            "INSERT INTO {schema}.err_child (id, parent_id, label, amount) VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                SqlValue::Text(child_canary.to_owned()),
+                SqlValue::Text(parent_canary.to_owned()),
+                SqlValue::Text(label_canary.to_owned()),
+                SqlValue::Integer(20),
+            ],
+        ))
+        .await
+        .expect_err("duplicate PK must fail");
+    assert!(
+        matches!(
+            unique_err.without_sqlite_write_stage(),
+            StorageError::Driver {
+                capability: StorageCapability::Sql,
+                ..
+            }
+        ),
+        "unique violation must map to Driver(Sql), got {unique_err:?}"
+    );
+    assert!(
+        unique_err.is_unique_constraint_violation(),
+        "unique violation on execute must satisfy is_unique_constraint_violation(): {unique_err:?}"
+    );
+    assert_no_leaks(
+        &unique_err,
+        &[child_canary, parent_canary, label_canary],
+        "unique_violation",
+    );
+
+    // 2. Foreign key violation
+    let fk_err = writer
+        .execute(pack_stmt(
+            access,
+            "INSERT INTO {schema}.err_child (id, parent_id, label, amount) VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                SqlValue::Text("fk-row".to_owned()),
+                SqlValue::Text(missing_fk_canary.to_owned()),
+                SqlValue::Text(label_canary.to_owned()),
+                SqlValue::Integer(10),
+            ],
+        ))
+        .await
+        .expect_err("bad FK must fail");
+    assert!(
+        matches!(
+            fk_err.without_sqlite_write_stage(),
+            StorageError::Driver {
+                capability: StorageCapability::Sql,
+                ..
+            }
+        ),
+        "FK violation must map to Driver(Sql), got {fk_err:?}"
+    );
+    assert!(
+        !fk_err.is_unique_constraint_violation(),
+        "FK violation must not classify as unique violation"
+    );
+    assert_no_leaks(
+        &fk_err,
+        &[missing_fk_canary, label_canary],
+        "foreign_key_violation",
+    );
+
+    // 3. Not-null violation
+    let not_null_err = writer
+        .execute(pack_stmt(
+            access,
+            "INSERT INTO {schema}.err_child (id, parent_id, label, amount) VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                SqlValue::Text("nn-row".to_owned()),
+                SqlValue::Text(parent_canary.to_owned()),
+                SqlValue::Null,
+                SqlValue::Integer(10),
+            ],
+        ))
+        .await
+        .expect_err("NULL into NOT NULL must fail");
+    assert!(
+        matches!(
+            not_null_err.without_sqlite_write_stage(),
+            StorageError::Driver {
+                capability: StorageCapability::Sql,
+                ..
+            }
+        ),
+        "NOT NULL violation must map to Driver(Sql), got {not_null_err:?}"
+    );
+    assert_no_leaks(&not_null_err, &[parent_canary], "not_null_violation");
+
+    // 4. Check violation
+    let check_err = writer
+        .execute(pack_stmt(
+            access,
+            "INSERT INTO {schema}.err_child (id, parent_id, label, amount) VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                SqlValue::Text("chk-row".to_owned()),
+                SqlValue::Text(parent_canary.to_owned()),
+                SqlValue::Text(check_canary.to_owned()),
+                SqlValue::Integer(-5),
+            ],
+        ))
+        .await
+        .expect_err("CHECK violation must fail");
+    assert!(
+        matches!(
+            check_err.without_sqlite_write_stage(),
+            StorageError::Driver {
+                capability: StorageCapability::Sql,
+                ..
+            }
+        ),
+        "CHECK violation must map to Driver(Sql), got {check_err:?}"
+    );
+    assert_no_leaks(
+        &check_err,
+        &[parent_canary, check_canary],
+        "check_violation",
+    );
+
+    drop(writer);
+    let mut reader = access.reader().await.expect("acquire reader");
+
+    // 5. Syntax error
+    let syntax_err = reader
+        .query_all(SqlStatement::new(
+            "SELECT FROM WHERE",
+            vec![SqlValue::Text(label_canary.to_owned())],
+        ))
+        .await
+        .expect_err("syntax error must fail");
+    assert!(
+        matches!(
+            syntax_err,
+            StorageError::Driver {
+                capability: StorageCapability::Sql,
+                ..
+            }
+        ),
+        "syntax error must map to Driver(Sql), got {syntax_err:?}"
+    );
+    assert_no_leaks(&syntax_err, &[label_canary], "syntax_error");
+
+    // 6. Missing table
+    let missing_err = reader
+        .query_all(pack_stmt(
+            access,
+            "SELECT * FROM {schema}.completely_missing_table WHERE id = ?1",
+            vec![SqlValue::Text(label_canary.to_owned())],
+        ))
+        .await
+        .expect_err("missing table must fail");
+    assert!(
+        matches!(
+            missing_err,
+            StorageError::Driver {
+                capability: StorageCapability::Sql,
+                ..
+            }
+        ),
+        "missing table must map to Driver(Sql), got {missing_err:?}"
+    );
+    assert_no_leaks(&missing_err, &[label_canary], "missing_table");
+}
+
+// =============================================================================
+// Live tests (run on both direct Postgres and transaction-mode pooler)
+// =============================================================================
+
+#[tokio::test]
+async fn dialect_identity_and_file_maintenance_refusals() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_meta");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+
+    let sql: Arc<dyn SqlAccess> = stores.sql_access();
+    assert_eq!(sql.dialect(), SqlDialect::Postgres);
+    assert_eq!(stores.dialect(), SqlDialect::Postgres);
+    assert_eq!(sql.database_path(), None);
+
+    match sql
+        .copy_database(
+            Path::new("/tmp/never-created.db"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+    {
+        Err(StorageError::Unsupported {
+            capability,
+            operation,
+            ..
+        }) => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, "copy_database");
+        }
+        other => panic!("expected Unsupported(copy_database), got {other:?}"),
+    }
+
+    let mut writer = sql.writer().await.expect("acquire writer");
+    match writer
+        .execute_script_top_level(TopLevelMaintenance::WalCheckpointTruncate)
+        .await
+    {
+        Err(StorageError::Unsupported {
+            capability,
+            operation,
+            ..
+        }) => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, "checkpoint");
+        }
+        other => panic!("expected Unsupported(checkpoint), got {other:?}"),
+    }
+    match writer
+        .execute_script_top_level(TopLevelMaintenance::Vacuum)
+        .await
+    {
+        Err(StorageError::Unsupported {
+            capability,
+            operation,
+            ..
+        }) => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, "vacuum_capacity");
+        }
+        other => panic!("expected Unsupported(vacuum_capacity), got {other:?}"),
+    }
+    drop(writer);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn every_sql_value_variant_round_trips_and_unsupported_types_refuse() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_vals");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    let sql = stores.sql_access();
+
+    let mut writer = sql.writer().await.expect("writer");
+    writer
+        .execute_script(
+            "CREATE TABLE {schema}.all_types (
+                id TEXT PRIMARY KEY,
+                v_bool BOOLEAN,
+                v_int BIGINT,
+                v_int4 INTEGER,
+                v_int2 SMALLINT,
+                v_float DOUBLE PRECISION,
+                v_float4 REAL,
+                v_text TEXT,
+                v_blob BYTEA,
+                v_json JSONB,
+                v_uuid UUID,
+                v_ts TIMESTAMPTZ
+            );"
+            .to_owned(),
+        )
+        .await
+        .expect("create all_types");
+
+    let sample_uuid = Uuid::new_v4();
+    let sample_ts = Utc
+        .timestamp_opt(1_735_000_123, 654_321_000)
+        .single()
+        .expect("timestamp");
+    let sample_json = json!({"nested": [1, true, "ok", null], "count": 7});
+    let sample_blob = vec![0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff];
+
+    // Non-null round-trip for every variant.
+    writer
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.all_types \
+             (id, v_bool, v_int, v_int4, v_int2, v_float, v_float4, v_text, v_blob, v_json, v_uuid, v_ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            vec![
+                SqlValue::Text("full".to_owned()),
+                SqlValue::Bool(true),
+                SqlValue::Integer(i64::MIN + 7),
+                SqlValue::Integer(123_456),
+                SqlValue::Integer(-42),
+                SqlValue::Float(std::f64::consts::PI),
+                SqlValue::Float(1.5),
+                SqlValue::Text("hello 🌍".to_owned()),
+                SqlValue::Blob(sample_blob.clone()),
+                SqlValue::Json(sample_json.clone()),
+                SqlValue::Uuid(sample_uuid),
+                SqlValue::Timestamp(sample_ts),
+            ],
+        ))
+        .await
+        .expect("insert full row");
+
+    // Untyped Null parameters into every single column type (works through pooler too).
+    writer
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.all_types \
+             (id, v_bool, v_int, v_int4, v_int2, v_float, v_float4, v_text, v_blob, v_json, v_uuid, v_ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            vec![
+                SqlValue::Text("nulls".to_owned()),
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Null,
+            ],
+        ))
+        .await
+        .expect("insert null row");
+    drop(writer);
+
+    let mut reader = sql.reader().await.expect("reader");
+    let full = reader
+        .query_row(SqlStatement::new(
+            "SELECT v_bool, v_int, v_int4, v_int2, v_float, v_float4, v_text, v_blob, v_json, v_uuid, v_ts \
+             FROM {schema}.all_types WHERE id = ?1",
+            vec![SqlValue::Text("full".to_owned())],
+        ))
+        .await
+        .expect("query full")
+        .expect("full row exists");
+
+    assert_sql_value_eq(full.get("v_bool").unwrap(), &SqlValue::Bool(true));
+    assert_sql_value_eq(full.get("v_int").unwrap(), &SqlValue::Integer(i64::MIN + 7));
+    assert_sql_value_eq(full.get("v_int4").unwrap(), &SqlValue::Integer(123_456));
+    assert_sql_value_eq(full.get("v_int2").unwrap(), &SqlValue::Integer(-42));
+    assert_sql_value_eq(
+        full.get("v_float").unwrap(),
+        &SqlValue::Float(std::f64::consts::PI),
+    );
+    assert_sql_value_eq(full.get("v_float4").unwrap(), &SqlValue::Float(1.5));
+    assert_sql_value_eq(
+        full.get("v_text").unwrap(),
+        &SqlValue::Text("hello 🌍".to_owned()),
+    );
+    assert_sql_value_eq(full.get("v_blob").unwrap(), &SqlValue::Blob(sample_blob));
+    assert_sql_value_eq(full.get("v_json").unwrap(), &SqlValue::Json(sample_json));
+    assert_sql_value_eq(full.get("v_uuid").unwrap(), &SqlValue::Uuid(sample_uuid));
+    assert_sql_value_eq(full.get("v_ts").unwrap(), &SqlValue::Timestamp(sample_ts));
+
+    let nulls = reader
+        .query_row(SqlStatement::new(
+            "SELECT v_bool, v_int, v_int4, v_int2, v_float, v_float4, v_text, v_blob, v_json, v_uuid, v_ts \
+             FROM {schema}.all_types WHERE id = ?1",
+            vec![SqlValue::Text("nulls".to_owned())],
+        ))
+        .await
+        .expect("query nulls")
+        .expect("null row exists");
+    for col in &nulls.columns {
+        assert_sql_value_eq(&col.value, &SqlValue::Null);
+    }
+
+    // Untyped null parameter in COALESCE and IS NOT DISTINCT FROM.
+    let coalesced = reader
+        .query_scalar(SqlStatement::new(
+            "SELECT COALESCE(?1, 'fallback')",
+            vec![SqlValue::Null],
+        ))
+        .await
+        .expect("coalesce null")
+        .expect("scalar present");
+    assert_sql_value_eq(&coalesced, &SqlValue::Text("fallback".to_owned()));
+
+    let matched_null = reader
+        .query_scalar(SqlStatement::new(
+            "SELECT id FROM {schema}.all_types WHERE v_int IS NOT DISTINCT FROM ?1",
+            vec![SqlValue::Null],
+        ))
+        .await
+        .expect("is not distinct from null")
+        .expect("null row matched");
+    assert_sql_value_eq(&matched_null, &SqlValue::Text("nulls".to_owned()));
+
+    // Postgres types with no lossless SqlValue rule refuse with a named Unsupported error.
+    for (expr, expected_type) in [
+        (
+            "SELECT 12345678901234567890.123456::numeric AS val",
+            "numeric",
+        ),
+        ("SELECT ARRAY[1, 2, 3] AS val", "_int4"),
+        ("SELECT DATE '2026-12-11' AS val", "date"),
+    ] {
+        let err = reader
+            .query_row(SqlStatement::new(expr, vec![]))
+            .await
+            .expect_err(&format!("unsupported type {expected_type} must refuse"));
+        match err {
+            StorageError::Unsupported {
+                capability,
+                message,
+                ..
+            } => {
+                assert_eq!(capability, StorageCapability::Sql);
+                assert!(
+                    message.contains("val") && message.contains(expected_type),
+                    "expected column and type in message, got {message}"
+                );
+            }
+            other => panic!("expected Unsupported for {expected_type}, got {other:?}"),
+        }
+    }
+
+    // Already Postgres-shaped statement ($1, $2 and quoted schema) passes through unchanged.
+    let pg_shaped =
+        format!("SELECT id, v_text FROM \"{schema}\".all_types WHERE id = $1 AND v_bool = $2");
+    let direct_row = reader
+        .query_row(SqlStatement::new(
+            pg_shaped,
+            vec![SqlValue::Text("full".to_owned()), SqlValue::Bool(true)],
+        ))
+        .await
+        .expect("postgres-shaped query")
+        .expect("row exists");
+    assert_eq!(direct_row.text("id").unwrap(), "full");
+    assert_eq!(direct_row.text("v_text").unwrap(), "hello 🌍");
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn shared_reads_match_sqlite_on_query_row_all_page_and_consume() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_parity");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+
+    let sqlite_backend = temp_sqlite_backend();
+    let sqlite_sql = sqlite_backend.sql();
+    let pg_sql = stores.sql_access();
+
+    let sqlite_out = run_shared_query_suite(sqlite_sql.as_ref()).await;
+    let pg_out = run_shared_query_suite(pg_sql.as_ref()).await;
+
+    assert_rows_eq(sqlite_out.row_hit.as_slice(), pg_out.row_hit.as_slice());
+    assert!(sqlite_out.row_miss.is_none() && pg_out.row_miss.is_none());
+    assert_rows_eq(&pg_out.all_rows, &sqlite_out.all_rows);
+    assert_rows_eq(&pg_out.page_middle, &sqlite_out.page_middle);
+    assert_eq!(pg_out.page_middle.len(), 2);
+    assert_rows_eq(&pg_out.page_past_end, &sqlite_out.page_past_end);
+    assert!(pg_out.page_past_end.is_empty());
+    assert_rows_eq(&pg_out.page_zero_limit, &sqlite_out.page_zero_limit);
+    assert!(pg_out.page_zero_limit.is_empty());
+    assert_rows_eq(&pg_out.consumed_rows, &sqlite_out.consumed_rows);
+    assert_eq!(pg_out.consumed_rows.len(), 5);
+    assert_sql_value_eq(
+        pg_out.scalar_hit.as_ref().unwrap(),
+        sqlite_out.scalar_hit.as_ref().unwrap(),
+    );
+    assert!(pg_out.scalar_miss.is_none() && sqlite_out.scalar_miss.is_none());
+    assert_eq!(pg_out.count_value, sqlite_out.count_value);
+    assert_eq!(pg_out.count_value, 4);
+
+    drop(pg_sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn execute_batch_is_atomic_and_rejects_transaction_control() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_batch");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    let sql = stores.sql_access();
+
+    let mut writer = sql.writer().await.expect("writer");
+    writer
+        .execute_script(
+            "CREATE TABLE {schema}.batch_items (id TEXT PRIMARY KEY, val BIGINT NOT NULL);"
+                .to_owned(),
+        )
+        .await
+        .expect("create batch_items");
+
+    // Rejects BEGIN (and other transaction-control statements) before running anything.
+    let begin_err = writer
+        .execute_batch(vec![
+            SqlStatement::new(
+                "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("never".to_owned()), SqlValue::Integer(1)],
+            ),
+            SqlStatement::new("BEGIN", vec![]),
+        ])
+        .await
+        .expect_err("execute_batch must reject BEGIN");
+    match begin_err {
+        StorageError::InvalidInput {
+            capability,
+            operation,
+            message,
+        } => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, "execute_batch");
+            assert!(message.contains("BEGIN"), "{message}");
+        }
+        other => panic!("expected InvalidInput for BEGIN in execute_batch, got {other:?}"),
+    }
+
+    // Atomic rollback: second statement fails unique constraint, first leaves no row.
+    let batch_err = writer
+        .execute_batch(vec![
+            SqlStatement::new(
+                "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("dup".to_owned()), SqlValue::Integer(1)],
+            ),
+            SqlStatement::new(
+                "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("dup".to_owned()), SqlValue::Integer(2)],
+            ),
+        ])
+        .await
+        .expect_err("second duplicate insert must fail batch");
+    assert!(
+        matches!(
+            batch_err,
+            StorageError::Driver {
+                capability: StorageCapability::Sql,
+                ..
+            }
+        ),
+        "expected Driver(Sql), got {batch_err:?}"
+    );
+    // Batch unique errors must NOT classify as single-execute unique violations.
+    assert!(!batch_err.is_unique_constraint_violation());
+
+    // Valid batch commits all rows and returns total affected.
+    let count_after_fail = writer
+        .count(SqlStatement::new(
+            "SELECT count(*) FROM {schema}.batch_items",
+            vec![],
+        ))
+        .await
+        .expect("count after failed batch");
+    assert_eq!(count_after_fail, 0, "failed batch must leave no row");
+
+    let affected = writer
+        .execute_batch(vec![
+            SqlStatement::new(
+                "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("a".to_owned()), SqlValue::Integer(10)],
+            ),
+            SqlStatement::new(
+                "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("b".to_owned()), SqlValue::Integer(20)],
+            ),
+        ])
+        .await
+        .expect("valid batch");
+    assert_eq!(affected, 2);
+
+    let count_after_ok = writer
+        .count(SqlStatement::new(
+            "SELECT count(*) FROM {schema}.batch_items",
+            vec![],
+        ))
+        .await
+        .expect("count after ok batch");
+    assert_eq!(count_after_ok, 2);
+
+    // execute_batch inside an explicit transaction uses a savepoint so a failed batch rolls back
+    // only itself without aborting the outer transaction.
+    writer
+        .execute(SqlStatement::new("BEGIN", vec![]))
+        .await
+        .expect("begin outer tx");
+    writer
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+            vec![SqlValue::Text("outer".to_owned()), SqlValue::Integer(30)],
+        ))
+        .await
+        .expect("insert outer");
+    let inner_batch_err = writer
+        .execute_batch(vec![
+            SqlStatement::new(
+                "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("inner-1".to_owned()), SqlValue::Integer(40)],
+            ),
+            SqlStatement::new(
+                "INSERT INTO {schema}.batch_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("a".to_owned()), SqlValue::Integer(41)],
+            ),
+        ])
+        .await
+        .expect_err("duplicate PK inside nested batch must fail");
+    assert!(matches!(inner_batch_err, StorageError::Driver { .. }));
+    // Outer transaction stays healthy and can still commit its own row.
+    writer
+        .execute(SqlStatement::new("COMMIT", vec![]))
+        .await
+        .expect("commit outer after failed inner batch");
+
+    let final_ids: Vec<String> = writer
+        .query_all(SqlStatement::new(
+            "SELECT id FROM {schema}.batch_items ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("select final batch_items")
+        .iter()
+        .map(|r| r.text("id").unwrap().to_owned())
+        .collect();
+    assert_eq!(final_ids, vec!["a", "b", "outer"]);
+
+    // execute_script is also atomic: a second failing statement rolls back the first.
+    let script_err = writer
+        .execute_script(
+            "INSERT INTO {schema}.batch_items (id, val) VALUES ('script-1', 50);
+             INSERT INTO {schema}.batch_items (id, val) VALUES ('a', 51);"
+                .to_owned(),
+        )
+        .await
+        .expect_err("second statement in script must fail");
+    assert!(matches!(script_err, StorageError::Driver { .. }));
+    assert_eq!(
+        writer
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.batch_items WHERE id = ?1",
+                vec![SqlValue::Text("script-1".to_owned())],
+            ))
+            .await
+            .expect("count after failed script"),
+        0
+    );
+
+    drop(writer);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn explicit_transactions_commit_rollback_savepoint_and_drop_cleanup() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_tx");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    let sql = stores.sql_access();
+
+    {
+        let mut writer = sql.writer().await.expect("writer");
+        writer
+            .execute_script(
+                "CREATE TABLE {schema}.tx_items (id TEXT PRIMARY KEY, val BIGINT NOT NULL);"
+                    .to_owned(),
+            )
+            .await
+            .expect("create tx_items");
+
+        // Stray COMMIT/ROLLBACK outside a transaction fails cleanly.
+        assert!(matches!(
+            writer.execute(SqlStatement::new("COMMIT", vec![])).await,
+            Err(StorageError::Transaction { .. })
+        ));
+        assert!(matches!(
+            writer.execute(SqlStatement::new("ROLLBACK", vec![])).await,
+            Err(StorageError::Transaction { .. })
+        ));
+
+        // 1. BEGIN ... ROLLBACK leaves no row.
+        writer
+            .execute(SqlStatement::new("BEGIN", vec![]))
+            .await
+            .expect("begin 1");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                vec![
+                    SqlValue::Text("rolled-back".to_owned()),
+                    SqlValue::Integer(1),
+                ],
+            ))
+            .await
+            .expect("insert 1");
+        // Visible on the same writer inside the transaction.
+        assert_eq!(
+            writer
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.tx_items WHERE id = ?1",
+                    vec![SqlValue::Text("rolled-back".to_owned())],
+                ))
+                .await
+                .expect("count inside tx"),
+            1
+        );
+        // Invisible on another reader before commit.
+        let mut other_reader = sql.reader().await.expect("other reader");
+        assert_eq!(
+            other_reader
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.tx_items WHERE id = ?1",
+                    vec![SqlValue::Text("rolled-back".to_owned())],
+                ))
+                .await
+                .expect("other reader count"),
+            0
+        );
+        drop(other_reader);
+
+        // Nested BEGIN is rejected without aborting the outer transaction.
+        assert!(matches!(
+            writer.execute(SqlStatement::new("BEGIN", vec![])).await,
+            Err(StorageError::Transaction { .. })
+        ));
+
+        writer
+            .execute(SqlStatement::new("ROLLBACK", vec![]))
+            .await
+            .expect("rollback 1");
+
+        assert_eq!(
+            writer
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.tx_items",
+                    vec![],
+                ))
+                .await
+                .expect("count after rollback"),
+            0
+        );
+
+        // 2. BEGIN ... SAVEPOINT ... ROLLBACK TO ... COMMIT persists only kept rows.
+        writer
+            .execute(SqlStatement::new("BEGIN IMMEDIATE", vec![]))
+            .await
+            .expect("begin immediate");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("kept".to_owned()), SqlValue::Integer(10)],
+            ))
+            .await
+            .expect("insert kept");
+        writer
+            .execute(SqlStatement::new("SAVEPOINT sp_a", vec![]))
+            .await
+            .expect("savepoint");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("undone".to_owned()), SqlValue::Integer(20)],
+            ))
+            .await
+            .expect("insert undone");
+        writer
+            .execute(SqlStatement::new("ROLLBACK TO SAVEPOINT sp_a", vec![]))
+            .await
+            .expect("rollback to savepoint");
+        writer
+            .execute(SqlStatement::new("RELEASE SAVEPOINT sp_a", vec![]))
+            .await
+            .expect("release savepoint");
+        writer
+            .execute(SqlStatement::new("COMMIT", vec![]))
+            .await
+            .expect("commit");
+
+        // Aborted transaction (25P02) recovers cleanly after ROLLBACK.
+        writer
+            .execute(SqlStatement::new("BEGIN", vec![]))
+            .await
+            .expect("begin for abort recovery");
+        let _ = writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                vec![SqlValue::Text("kept".to_owned()), SqlValue::Integer(99)],
+            ))
+            .await
+            .expect_err("duplicate PK aborts transaction");
+        let aborted_err = writer
+            .query_all(SqlStatement::new(
+                "SELECT id FROM {schema}.tx_items",
+                vec![],
+            ))
+            .await
+            .expect_err("query in aborted tx fails with 25P02");
+        assert!(
+            matches!(aborted_err, StorageError::Transaction { .. }),
+            "expected Transaction(25P02), got {aborted_err:?}"
+        );
+        writer
+            .execute(SqlStatement::new("ROLLBACK", vec![]))
+            .await
+            .expect("rollback recovers aborted transaction");
+    }
+
+    // 3. Dropped writer with an open transaction rolls back and leaves no row.
+    {
+        let mut writer = sql.writer().await.expect("writer for drop test");
+        writer
+            .execute(SqlStatement::new("BEGIN", vec![]))
+            .await
+            .expect("begin before drop");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                vec![
+                    SqlValue::Text("abandoned".to_owned()),
+                    SqlValue::Integer(99),
+                ],
+            ))
+            .await
+            .expect("insert abandoned");
+        // Drop without COMMIT or ROLLBACK.
+    }
+
+    // Acquire a new writer (waits until drop cleanup releases the write gate) and verify only
+    // "kept" exists and the pool/connection is healthy for a new write.
+    {
+        let mut writer = sql.writer().await.expect("writer after abandoned drop");
+        let ids = writer
+            .query_all(SqlStatement::new(
+                "SELECT id FROM {schema}.tx_items ORDER BY id",
+                vec![],
+            ))
+            .await
+            .expect("select after drop");
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].text("id").unwrap(), "kept");
+
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                vec![
+                    SqlValue::Text("after-drop".to_owned()),
+                    SqlValue::Integer(30),
+                ],
+            ))
+            .await
+            .expect("insert after abandoned drop");
+    }
+
+    // 4. atomic_unit commits on Ok, rolls back on Err, and refuses bare BEGIN/COMMIT.
+    let schema_err_outcome = sql
+        .atomic_unit(Box::new(|w| {
+            Box::pin(async move {
+                w.execute(SqlStatement::new(
+                    "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                    vec![SqlValue::Text("atomic-rb".to_owned()), SqlValue::Integer(5)],
+                ))
+                .await?;
+                Err(StorageError::Internal("abort unit".to_owned()))
+            })
+        }))
+        .await;
+    assert!(matches!(schema_err_outcome, Err(StorageError::Internal(_))));
+
+    let bad_begin_outcome = sql
+        .atomic_unit(Box::new(|w| {
+            Box::pin(async move {
+                w.execute(SqlStatement::new("COMMIT", vec![])).await?;
+                Ok(Box::new(()) as Box<dyn Any + Send>)
+            })
+        }))
+        .await;
+    assert!(matches!(
+        bad_begin_outcome,
+        Err(StorageError::InvalidInput { .. })
+    ));
+
+    let committed = sql
+        .atomic_unit(Box::new(|w| {
+            Box::pin(async move {
+                let n = w
+                    .execute(SqlStatement::new(
+                        "INSERT INTO {schema}.tx_items (id, val) VALUES (?1, ?2)",
+                        vec![SqlValue::Text("atomic-ok".to_owned()), SqlValue::Integer(7)],
+                    ))
+                    .await?;
+                Ok(Box::new(n) as Box<dyn Any + Send>)
+            })
+        }))
+        .await
+        .expect("atomic_unit commit");
+    assert_eq!(*committed.downcast::<u64>().unwrap(), 1);
+
+    let mut reader = sql.reader().await.expect("final reader");
+    let final_ids: Vec<String> = reader
+        .query_all(SqlStatement::new(
+            "SELECT id FROM {schema}.tx_items ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("final ids")
+        .iter()
+        .map(|r| r.text("id").unwrap().to_owned())
+        .collect();
+    assert_eq!(final_ids, vec!["after-drop", "atomic-ok", "kept"]);
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn read_only_store_refuses_writer_and_reader_returns_connection_on_drop() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_ro");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let ro_stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open read-only"),
+    );
+    let ro_sql = ro_stores.sql_access();
+
+    match ro_sql.writer().await {
+        Err(StorageError::Unsupported {
+            capability,
+            operation,
+            ..
+        }) => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, "writer");
+        }
+        Ok(_) => panic!("read-only store must refuse writer()"),
+        Err(other) => panic!("expected Unsupported(writer), got {other:?}"),
+    }
+
+    match ro_sql
+        .atomic_unit(Box::new(|_| {
+            Box::pin(async { Ok(Box::new(()) as Box<dyn Any + Send>) })
+        }))
+        .await
+    {
+        Err(StorageError::Unsupported {
+            capability,
+            operation,
+            ..
+        }) => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, "atomic_unit");
+        }
+        other => panic!("expected Unsupported(atomic_unit), got {other:?}"),
+    }
+
+    // Reader checks out a pooled connection and returns it to idle on drop.
+    assert_eq!(
+        ro_stores.pool_status(),
+        PoolStatus {
+            open: 1,
+            idle: 1,
+            cap: 4,
+        }
+    );
+    {
+        let mut reader = ro_sql.reader().await.expect("ro reader");
+        assert_eq!(
+            ro_stores.pool_status(),
+            PoolStatus {
+                open: 1,
+                idle: 0,
+                cap: 4,
+            }
+        );
+        let n = reader
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.entities",
+                vec![],
+            ))
+            .await
+            .expect("ro count");
+        assert_eq!(n, 0);
+    }
+    assert_eq!(
+        ro_stores.pool_status(),
+        PoolStatus {
+            open: 1,
+            idle: 1,
+            cap: 4,
+        },
+        "dropping SqlReader must return its pooled connection"
+    );
+
+    drop(ro_sql);
+    drop(ro_stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn second_writer_waits_for_first_bounded_by_checkout_timeout() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_gate");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+
+    let short_timeout = stores.with_checkout_timeout(Duration::from_millis(150));
+    let sql = stores.sql_access();
+    let bounded_sql = short_timeout.sql_access();
+
+    // Hold the first writer.
+    let first_writer = sql.writer().await.expect("first writer");
+
+    // A reader on the same handle still succeeds concurrently without waiting on the write gate.
+    let mut reader = bounded_sql.reader().await.expect("concurrent reader");
+    assert_eq!(
+        reader
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.entities",
+                vec![],
+            ))
+            .await
+            .expect("reader count while writer held"),
+        0
+    );
+    drop(reader);
+
+    // A second writer times out on the write gate after checkout_timeout.
+    let started = Instant::now();
+    match bounded_sql.writer().await {
+        Err(StorageError::Pool { operation, message }) => {
+            assert_eq!(operation, "postgres_write_gate");
+            assert!(message.contains("write gate"), "{message}");
+        }
+        Ok(_) => panic!("second writer must not bypass write gate while first is held"),
+        Err(other) => panic!("expected Pool(postgres_write_gate), got {other:?}"),
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "second writer should wait near checkout_timeout before failing"
+    );
+
+    // A waiting second writer proceeds as soon as the first writer drops.
+    let waiter_sql = Arc::clone(&sql);
+    let waiter = tokio::spawn(async move {
+        let mut second = waiter_sql
+            .writer()
+            .await
+            .expect("second writer after release");
+        second
+            .query_scalar(SqlStatement::new("SELECT 1::bigint", vec![]))
+            .await
+            .expect("scalar on second writer")
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(first_writer);
+    let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiting writer finishes after release")
+        .expect("waiter task did not panic");
+    assert_sql_value_eq(result.as_ref().unwrap(), &SqlValue::Integer(1));
+
+    // A PgWriteUnit shares the same write gate as SqlAccess::writer().
+    let unit = stores.write_unit().await.expect("open write_unit");
+    match bounded_sql.writer().await {
+        Err(StorageError::Pool { operation, .. }) => {
+            assert_eq!(operation, "postgres_write_gate");
+        }
+        Ok(_) => panic!("sql writer must wait on write gate while write_unit is open"),
+        Err(other) => panic!("expected Pool(postgres_write_gate), got {other:?}"),
+    }
+    drop(unit);
+
+    drop(bounded_sql);
+    drop(sql);
+    drop(short_timeout);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn writer_claim_is_enforced_across_execute_begin_and_execute_batch() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_claim");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores A"),
+    );
+    let stores_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores B"),
+    );
+
+    let sql_a = stores_a.sql_access();
+    {
+        let mut w = sql_a.writer().await.expect("setup writer");
+        w.execute_script("CREATE TABLE {schema}.claim_probe (id TEXT PRIMARY KEY);".to_owned())
+            .await
+            .expect("create claim_probe");
+    }
+
+    // Handle A claims the project with a short lease, then handle B takes over after expiry.
+    stores_a
+        .take_writer_claim("proj-sql", "holder-a", "host-a", Duration::from_millis(120))
+        .await
+        .expect("A takes claim");
+
+    // Acquire a writer on A *before* expiry so we test the in-transaction claim check on BEGIN.
+    let mut writer_a = sql_a.writer().await.expect("writer A while claim held");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stores_b
+        .take_writer_claim("proj-sql", "holder-b", "host-b", Duration::from_secs(10))
+        .await
+        .expect("B takes expired claim");
+
+    // BEGIN on writer_a must verify the claim right after BEGIN and refuse with Conflict.
+    let begin_err = writer_a
+        .execute(SqlStatement::new("BEGIN", vec![]))
+        .await
+        .expect_err("BEGIN must fail when writer claim was lost");
+    assert!(
+        matches!(begin_err, StorageError::Conflict { .. }),
+        "expected Conflict on lost claim at BEGIN, got {begin_err:?}"
+    );
+    assert!(stores_a.writer_claim_status().is_lost());
+
+    // Subsequent execute and execute_batch on writer_a also refuse without writing.
+    let exec_err = writer_a
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.claim_probe (id) VALUES (?1)",
+            vec![SqlValue::Text("ghost".to_owned())],
+        ))
+        .await
+        .expect_err("execute must fail when claim lost");
+    assert!(matches!(exec_err, StorageError::Conflict { .. }));
+
+    let batch_err = writer_a
+        .execute_batch(vec![SqlStatement::new(
+            "INSERT INTO {schema}.claim_probe (id) VALUES (?1)",
+            vec![SqlValue::Text("ghost-batch".to_owned())],
+        )])
+        .await
+        .expect_err("execute_batch must fail when claim lost");
+    assert!(matches!(batch_err, StorageError::Conflict { .. }));
+    drop(writer_a);
+
+    // Acquiring a fresh writer on A refuses immediately now that the claim is marked lost.
+    assert!(matches!(
+        sql_a.writer().await,
+        Err(StorageError::Conflict { .. })
+    ));
+
+    // Handle B still writes cleanly and no ghost rows from A exist.
+    let sql_b = stores_b.sql_access();
+    let mut writer_b = sql_b.writer().await.expect("writer B");
+    writer_b
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.claim_probe (id) VALUES (?1)",
+            vec![SqlValue::Text("from-b".to_owned())],
+        ))
+        .await
+        .expect("B writes");
+    assert_eq!(
+        writer_b
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.claim_probe",
+                vec![],
+            ))
+            .await
+            .expect("count"),
+        1
+    );
+    drop(writer_b);
+
+    stores_b
+        .release_writer_claim()
+        .await
+        .expect("release B claim");
+    drop(sql_a);
+    drop(sql_b);
+    drop(stores_a);
+    drop(stores_b);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn error_mappings_match_sqlite_and_never_leak_params_or_url() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_errs");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+
+    let sqlite_backend = temp_sqlite_backend();
+    let sqlite_sql = sqlite_backend.sql();
+    let pg_sql = stores.sql_access();
+
+    let raw_url = std::env::var("KHIVE_TEST_POSTGRES_URL").ok();
+
+    run_shared_error_mapping_suite(sqlite_sql.as_ref(), None).await;
+    run_shared_error_mapping_suite(pg_sql.as_ref(), raw_url.as_deref()).await;
+
+    // Also verify schema rendering errors map to InvalidInput without leaking values.
+    let mut reader = pg_sql.reader().await.expect("reader");
+    let bare_err = reader
+        .query_all(SqlStatement::new(
+            "SELECT * FROM {schema}.err_parent WHERE id = ?",
+            vec![SqlValue::Text("secret-render-canary".to_owned())],
+        ))
+        .await
+        .expect_err("bare '?' must refuse");
+    assert!(matches!(
+        bare_err,
+        StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            ..
+        }
+    ));
+    assert!(!bare_err.to_string().contains("secret-render-canary"));
+
+    drop(reader);
+    drop(pg_sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn explain_returns_text_plan_rows_on_reader_and_writer() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_explain");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    let sql = stores.sql_access();
+
+    let mut writer = sql.writer().await.expect("writer");
+    let writer_plan = writer
+        .explain(SqlStatement::new(
+            "SELECT id, name FROM {schema}.entities WHERE namespace = ?1 AND kind = ?2",
+            vec![
+                SqlValue::Text("local".to_owned()),
+                SqlValue::Text("concept".to_owned()),
+            ],
+        ))
+        .await
+        .expect("writer explain");
+    assert!(
+        !writer_plan.is_empty(),
+        "EXPLAIN on writer must return at least one plan row"
+    );
+    for row in &writer_plan {
+        assert!(
+            matches!(row.columns.first().map(|c| &c.value), Some(SqlValue::Text(s)) if !s.is_empty()),
+            "expected non-empty Text plan row, got {row:?}"
+        );
+    }
+    drop(writer);
+
+    let mut reader = sql.reader().await.expect("reader");
+    let reader_plan = reader
+        .explain(SqlStatement::new(
+            "SELECT id FROM {schema}.entities WHERE id = ?1",
+            vec![SqlValue::Text("e1".to_owned())],
+        ))
+        .await
+        .expect("reader explain");
+    assert!(
+        !reader_plan.is_empty(),
+        "EXPLAIN on reader must return at least one plan row"
+    );
+    for row in &reader_plan {
+        assert!(
+            matches!(row.columns.first().map(|c| &c.value), Some(SqlValue::Text(s)) if !s.is_empty()),
+            "expected non-empty Text plan row, got {row:?}"
+        );
+    }
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn schema_and_numbered_placeholders_run_unchanged_across_both_backends() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_tpl");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    let sqlite_backend = temp_sqlite_backend();
+
+    async fn check_template(access: &dyn SqlAccess) -> Vec<SqlRow> {
+        let mut w = access.writer().await.expect("writer");
+        w.execute_script(pack_script(
+            access,
+            "CREATE TABLE {schema}.tpl_probe (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        ))
+        .await
+        .expect("create tpl_probe");
+        w.execute(pack_stmt(
+            access,
+            "INSERT INTO {schema}.tpl_probe (k, v) VALUES (?1, ?2)",
+            vec![
+                SqlValue::Text("k1".to_owned()),
+                SqlValue::Text("v1".to_owned()),
+            ],
+        ))
+        .await
+        .expect("insert tpl_probe");
+        drop(w);
+
+        let mut r = access.reader().await.expect("reader");
+        r.query_all(pack_stmt(
+            access,
+            "SELECT k, v FROM {schema}.tpl_probe WHERE k = ?1 AND v = ?2",
+            vec![
+                SqlValue::Text("k1".to_owned()),
+                SqlValue::Text("v1".to_owned()),
+            ],
+        ))
+        .await
+        .expect("select tpl_probe")
+    }
+
+    let sqlite_rows = check_template(sqlite_backend.sql().as_ref()).await;
+    let pg_rows = check_template(stores.sql_access().as_ref()).await;
+    assert_rows_eq(&pg_rows, &sqlite_rows);
+    assert_eq!(pg_rows.len(), 1);
+    assert_eq!(pg_rows[0].text("k").unwrap(), "k1");
+    assert_eq!(pg_rows[0].text("v").unwrap(), "v1");
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
