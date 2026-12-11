@@ -24,6 +24,8 @@ mod schema;
 mod store;
 #[cfg(feature = "postgres")]
 mod stores;
+#[cfg(feature = "postgres")]
+mod text;
 
 #[cfg(feature = "postgres")]
 pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, SCHEMA_VERSION};
