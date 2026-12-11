@@ -570,7 +570,7 @@ async fn read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids() {
                         verb,
                         shape,
                         ..
-                    }) if backend == "postgres" && verb == "context" && shape == "query"
+                    }) if backend == "postgres" && *verb == "context" && *shape == "query"
                 ),
                 "expected ShapeUnserved(query) for {args}, got {refused_context:?}"
             );
@@ -588,7 +588,7 @@ async fn read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids() {
                     verb,
                     shape,
                     ..
-                }) if backend == "postgres" && verb == "get" && shape == "hydrate"
+                }) if backend == "postgres" && *verb == "get" && *shape == "hydrate"
             ),
             "expected ShapeUnserved(hydrate), got {refused_hydrate:?}"
         );

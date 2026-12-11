@@ -780,9 +780,9 @@ impl KgPack {
             if let Some(binding) = self.runtime.core_store_binding() {
                 return Err(RuntimeError::ShapeUnserved {
                     backend: binding.backend().to_owned(),
-                    verb: "context".to_owned(),
-                    shape: "query".to_owned(),
-                    needs: "text search".to_owned(),
+                    verb: "context",
+                    shape: "query",
+                    needs: "text search",
                 });
             }
         }
