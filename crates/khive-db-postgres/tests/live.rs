@@ -2187,39 +2187,6 @@ async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
     drop_schema(&mut witness).await;
 }
 
-fn url_for_role(
-    base: &khive_storage::PostgresUrl,
-    role: &str,
-    password: &str,
-) -> khive_storage::PostgresUrl {
-    let login_user = match base.user().and_then(|user| user.split_once('.')) {
-        Some((_, tenant)) => format!("{role}.{tenant}"),
-        None => role.to_owned(),
-    };
-    let host = if base.host().contains(':') {
-        format!("[{}]", base.host())
-    } else {
-        base.host().to_owned()
-    };
-    let mut text = format!("postgres://{login_user}:{password}@{host}:{}", base.port());
-    if let Some(db) = base.database() {
-        text.push('/');
-        text.push_str(db);
-    }
-    if !base.params().is_empty() {
-        text.push('?');
-        for (index, (name, value)) in base.params().iter().enumerate() {
-            if index > 0 {
-                text.push('&');
-            }
-            text.push_str(name);
-            text.push('=');
-            text.push_str(value);
-        }
-    }
-    khive_storage::PostgresUrl::parse(&text).expect("valid role Postgres URL")
-}
-
 #[tokio::test]
 async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
     use khive_db_postgres::import_ndjson;
@@ -2228,7 +2195,6 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
     let schema = fresh_schema("vguard_role");
     let owner_dst_schema = fresh_schema("vguard_owner_dst");
     let writer_role = fresh_schema("vguard_writer");
-    let writer_password = "khive_vguard_writer_pw";
 
     let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
         .await
@@ -2243,8 +2209,8 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
             .await
             .expect("create role tx");
         tx.batch_execute(&format!(
-            "CREATE ROLE \"{writer_role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
-             PASSWORD '{writer_password}';"
+            "CREATE ROLE \"{writer_role}\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT; \
+             GRANT \"{writer_role}\" TO CURRENT_USER;"
         ))
         .await
         .expect("create writer role");
@@ -2269,22 +2235,22 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
                 .map_err(|error| format!("commit writer grants: {error}"))?;
         }
 
-        let writer_url = url_for_role(&url, &writer_role, writer_password);
-        let mut writer = PostgresStore::open(&writer_url, &schema, OpenMode::ReadWrite)
-            .await
-            .map_err(|error| format!("open store as writer role: {error}"))?;
-
+        // The writer role is taken with SET LOCAL ROLE inside the owner's transaction, so the
+        // test needs no second login and runs the same on the server's port and through a
+        // transaction pooler.
         // (a) Non-owner role with khive.import_versions = 'on' inserting version 7 is refused
         // with the version-1 message.
         let v7_id = Uuid::new_v4();
         {
-            let tx = writer
+            let tx = admin
                 .write_transaction("writer_insert_v7")
                 .await
                 .map_err(|error| format!("writer v7 tx: {error}"))?;
-            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
-                .await
-                .map_err(|error| format!("set local import_versions: {error}"))?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE \"{writer_role}\"; SET LOCAL khive.import_versions = 'on'"
+            ))
+            .await
+            .map_err(|error| format!("set local role and import_versions: {error}"))?;
             let outcome = tx
                 .batch_execute(&format!(
                     "INSERT INTO \"{schema}\".entities \
@@ -2326,13 +2292,15 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
         // (b) Same non-owner role with khive.import_versions = 'on' inserting version 1 succeeds.
         let v1_id = Uuid::new_v4();
         {
-            let tx = writer
+            let tx = admin
                 .write_transaction("writer_insert_v1")
                 .await
                 .map_err(|error| format!("writer v1 tx: {error}"))?;
-            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
-                .await
-                .map_err(|error| format!("set local import_versions for v1: {error}"))?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE \"{writer_role}\"; SET LOCAL khive.import_versions = 'on'"
+            ))
+            .await
+            .map_err(|error| format!("set local role and import_versions for v1: {error}"))?;
             tx.batch_execute(&format!(
                 "INSERT INTO \"{schema}\".entities \
                    (id, namespace, kind, name, created_at, updated_at, version) \
@@ -2355,8 +2323,6 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
                 "version 1 entity inserted by writer role must be stored at version 1".to_owned(),
             );
         }
-        drop(writer);
-
         // (c) The table owner importing through import_ndjson still preserves high versions.
         let owner_v7_id = Uuid::new_v4();
         let ndjson = format!(
