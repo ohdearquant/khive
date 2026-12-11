@@ -308,12 +308,14 @@ async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serv
         .expect("read")
         .is_none());
 
-    match stores.count_entities("ns", EntityFilter::default()).await {
-        Err(StorageError::Unsupported { operation, .. }) => {
-            assert_eq!(operation, "count_entities")
-        }
-        other => panic!("expected a named refusal, got {other:?}"),
-    }
+    assert_eq!(
+        stores
+            .count_entities("ns", EntityFilter::default())
+            .await
+            .expect("count"),
+        1,
+        "the count leaves the deleted entity out"
+    );
     drop(stores);
     drop_schema(&mut writer).await;
 }

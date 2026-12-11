@@ -15,15 +15,23 @@ mod connect;
 #[cfg(feature = "postgres")]
 mod entity;
 #[cfg(feature = "postgres")]
+mod entity_query;
+#[cfg(feature = "postgres")]
 mod event;
 #[cfg(feature = "postgres")]
 mod graph;
 #[cfg(feature = "postgres")]
+mod identity;
+#[cfg(feature = "postgres")]
 mod note;
+#[cfg(feature = "postgres")]
+mod note_query;
 #[cfg(feature = "postgres")]
 mod owner_statements;
 #[cfg(feature = "postgres")]
 mod pack_schema;
+#[cfg(feature = "postgres")]
+mod params;
 #[cfg(feature = "postgres")]
 mod pg_error;
 #[cfg(feature = "postgres")]
@@ -32,6 +40,8 @@ mod pool;
 mod roles;
 #[cfg(feature = "postgres")]
 mod schema;
+#[cfg(feature = "postgres")]
+mod sqlite_json;
 #[cfg(feature = "postgres")]
 mod store;
 #[cfg(feature = "postgres")]
@@ -45,6 +55,8 @@ mod writer_claim;
 
 #[cfg(feature = "postgres")]
 pub use connect::OpenOptions;
+#[cfg(feature = "postgres")]
+pub use identity::IdRecord;
 #[cfg(feature = "postgres")]
 pub use owner_statements::{OwnerStatement, OwnerStatements};
 #[cfg(feature = "postgres")]

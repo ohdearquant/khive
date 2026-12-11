@@ -1,5 +1,6 @@
-//! [`NoteStore`] on Postgres. Core write operations are served; read operations and filter-based
-//! property patches refuse by name until the change that serves them.
+//! [`NoteStore`] on Postgres. Core writes and every read are served on the pooled handle;
+//! filter-based property patches, and reads inside a write unit, refuse by name until the change
+//! that serves them.
 
 use async_trait::async_trait;
 use khive_storage::note::{validate_note_key_for_store, NoteKeyAssignOutcome};
@@ -574,12 +575,15 @@ impl NoteStore for PostgresStores {
         Ok(summary)
     }
 
-    async fn get_note(&self, _id: Uuid) -> StorageResult<Option<Note>> {
-        Err(unserved(CAPABILITY, "get_note"))
+    async fn get_note(&self, id: Uuid) -> StorageResult<Option<Note>> {
+        Ok(self.notes_by_id("get_note", &[id], true).await?.pop())
     }
 
-    async fn get_note_including_deleted(&self, _id: Uuid) -> StorageResult<Option<Note>> {
-        Err(unserved(CAPABILITY, "get_note_including_deleted"))
+    async fn get_note_including_deleted(&self, id: Uuid) -> StorageResult<Option<Note>> {
+        Ok(self
+            .notes_by_id("get_note_including_deleted", &[id], false)
+            .await?
+            .pop())
     }
 
     async fn delete_note(&self, id: Uuid, mode: DeleteMode) -> StorageResult<bool> {
@@ -648,33 +652,166 @@ impl NoteStore for PostgresStores {
 
     async fn query_notes(
         &self,
-        _namespace: &str,
-        _kind: Option<&str>,
-        _page: PageRequest,
+        namespace: &str,
+        kind: Option<&str>,
+        page: PageRequest,
     ) -> StorageResult<Page<Note>> {
-        Err(unserved(CAPABILITY, "query_notes"))
+        let filter = NoteFilter {
+            kind: kind.map(str::to_owned),
+            ..Default::default()
+        };
+        self.note_page(
+            "query_notes",
+            namespace,
+            &filter,
+            page,
+            crate::note_query::NoteRead::Counted,
+        )
+        .await
+    }
+
+    async fn query_notes_count_free(
+        &self,
+        namespace: &str,
+        kind: Option<&str>,
+        page: PageRequest,
+    ) -> StorageResult<Page<Note>> {
+        let filter = NoteFilter {
+            kind: kind.map(str::to_owned),
+            ..Default::default()
+        };
+        self.note_page(
+            "query_notes_count_free",
+            namespace,
+            &filter,
+            page,
+            crate::note_query::NoteRead::CountFree,
+        )
+        .await
     }
 
     async fn query_notes_filtered(
         &self,
-        _namespace: &str,
-        _filter: &NoteFilter,
-        _page: PageRequest,
+        namespace: &str,
+        filter: &NoteFilter,
+        page: PageRequest,
     ) -> StorageResult<Page<Note>> {
-        Err(unserved(CAPABILITY, "query_notes_filtered"))
+        self.note_page(
+            "query_notes_filtered",
+            namespace,
+            filter,
+            page,
+            crate::note_query::NoteRead::Counted,
+        )
+        .await
+    }
+
+    async fn query_notes_filtered_count_free(
+        &self,
+        namespace: &str,
+        filter: &NoteFilter,
+        page: PageRequest,
+    ) -> StorageResult<Page<Note>> {
+        self.note_page(
+            "query_notes_filtered_count_free",
+            namespace,
+            filter,
+            page,
+            crate::note_query::NoteRead::CountFree,
+        )
+        .await
+    }
+
+    async fn count_notes_filtered_in_snapshot(
+        &self,
+        namespace: &str,
+        filters: &[NoteFilter],
+    ) -> StorageResult<Vec<u64>> {
+        self.note_counts("count_notes_filtered_in_snapshot", namespace, filters, None)
+            .await
+    }
+
+    async fn count_notes_filtered_bounded_in_snapshot(
+        &self,
+        namespace: &str,
+        filters: &[NoteFilter],
+        cap: u32,
+    ) -> StorageResult<Vec<khive_storage::BoundedCount>> {
+        self.bounded_note_counts(namespace, filters, cap).await
+    }
+
+    async fn note_sequence(&self, id: Uuid) -> StorageResult<Option<i64>> {
+        self.note_sequence_of(id).await
+    }
+
+    async fn query_notes_filtered_after(
+        &self,
+        namespace: &str,
+        filter: &NoteFilter,
+        after: Option<khive_storage::SeekCursor>,
+        limit: u32,
+    ) -> StorageResult<khive_storage::SeekPage<Note>> {
+        self.notes_after_sequence(namespace, filter, after, limit)
+            .await
     }
 
     async fn query_notes_filtered_bounded(
         &self,
-        _namespace: &str,
-        _filter: &NoteFilter,
-        _max_rows: u32,
+        namespace: &str,
+        filter: &NoteFilter,
+        max_rows: u32,
     ) -> StorageResult<Vec<Note>> {
-        Err(unserved(CAPABILITY, "query_notes_filtered_bounded"))
+        self.notes_bounded(namespace, filter, max_rows).await
     }
 
-    async fn count_notes(&self, _namespace: &str, _kind: Option<&str>) -> StorageResult<u64> {
-        Err(unserved(CAPABILITY, "count_notes"))
+    async fn count_notes(&self, namespace: &str, kind: Option<&str>) -> StorageResult<u64> {
+        self.live_note_count("count_notes", namespace, Vec::new(), kind)
+            .await
+    }
+
+    async fn count_notes_in_namespaces(
+        &self,
+        namespaces: &[String],
+        kind: Option<&str>,
+    ) -> StorageResult<u64> {
+        if namespaces.is_empty() {
+            return Ok(0);
+        }
+        self.live_note_count("count_notes_in_namespaces", "", namespaces.to_vec(), kind)
+            .await
+    }
+
+    async fn count_notes_by_kind(
+        &self,
+        namespaces: &[String],
+        annotates: Option<Uuid>,
+    ) -> StorageResult<Option<Vec<(String, u64)>>> {
+        Ok(Some(self.note_counts_by_kind(namespaces, annotates).await?))
+    }
+
+    async fn get_live_notes_by_key(
+        &self,
+        namespace: &str,
+        key: &str,
+        kind: Option<&str>,
+    ) -> StorageResult<Vec<Note>> {
+        self.live_notes_by_key(namespace, key, kind).await
+    }
+
+    async fn get_notes_batch(&self, ids: &[Uuid]) -> StorageResult<Vec<Note>> {
+        self.notes_by_id("get_notes_batch", ids, true).await
+    }
+
+    async fn get_notes_batch_including_deleted(&self, ids: &[Uuid]) -> StorageResult<Vec<Note>> {
+        self.notes_by_id("get_notes_batch_including_deleted", ids, false)
+            .await
+    }
+
+    async fn get_note_visibility_batch(
+        &self,
+        ids: &[Uuid],
+    ) -> StorageResult<Vec<khive_storage::NoteVisibility>> {
+        self.note_visibility(ids).await
     }
 
     async fn try_insert_note(&self, note: Note) -> StorageResult<bool> {

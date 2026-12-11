@@ -75,6 +75,7 @@ pub struct PostgresStores {
     mode: OpenMode,
     identity: Arc<str>,
     writer_claim: WriterClaimCell,
+    namespace: Option<Arc<str>>,
 }
 
 impl fmt::Debug for PostgresStores {
@@ -114,6 +115,7 @@ impl PostgresStores {
             mode,
             identity,
             writer_claim,
+            namespace: None,
         }
     }
 
@@ -150,7 +152,20 @@ impl PostgresStores {
             mode,
             identity,
             writer_claim,
+            namespace: None,
         }
+    }
+
+    /// A handle sharing the same pool, write gate, and writer claim, scoped to `namespace`.
+    pub fn scoped(&self, namespace: &str) -> Self {
+        let mut handle = self.clone();
+        handle.namespace = Some(namespace.into());
+        handle
+    }
+
+    /// The namespace scope on this handle, if set.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
     }
 
     pub fn mode(&self) -> OpenMode {
@@ -245,6 +260,11 @@ impl PostgresStores {
     /// `name` qualified with the quoted `schema`.
     pub(crate) fn table_for(quoted_schema: &str, name: &str) -> String {
         format!("{quoted_schema}.{name}")
+    }
+
+    /// `name` qualified with this store's schema, quoted.
+    pub(crate) fn table(&self, name: &str) -> String {
+        Self::table_for(&self.schema, name)
     }
 }
 
