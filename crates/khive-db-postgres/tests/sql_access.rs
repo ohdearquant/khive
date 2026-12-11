@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
-use common::{drop_schema, fresh_schema, live_url};
+use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
 use khive_db::StorageBackend;
-use khive_db_postgres::{OpenMode, PoolStatus, PostgresStore, PostgresStores};
+use khive_db_postgres::{OpenMode, PoolStatus, PostgresStore, PostgresStores, WriterClaimStatus};
 use khive_storage::{
     render_sql, PageRequest, SqlAccess, SqlDialect, SqlRow, SqlRowConsumer, SqlStatement, SqlValue,
     StorageCapability, StorageError, StorageResult, TopLevelMaintenance,
@@ -644,6 +644,7 @@ async fn dialect_identity_and_file_maintenance_refusals() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-meta", "test-holder").await;
 
     let sql: Arc<dyn SqlAccess> = stores.sql_access();
     assert_eq!(sql.dialect(), SqlDialect::Postgres);
@@ -715,6 +716,7 @@ async fn every_sql_value_variant_round_trips_and_unsupported_types_refuse() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-vals", "test-holder").await;
     let sql = stores.sql_access();
 
     let mut writer = sql.writer().await.expect("writer");
@@ -866,7 +868,8 @@ async fn every_sql_value_variant_round_trips_and_unsupported_types_refuse() {
             "numeric",
         ),
         ("SELECT ARRAY[1, 2, 3] AS val", "_int4"),
-        ("SELECT DATE '2026-12-11' AS val", "date"),
+        ("SELECT INTERVAL '1 day' AS val", "interval"),
+        ("SELECT INET '127.0.0.1' AS val", "inet"),
     ] {
         let err = reader
             .query_row(SqlStatement::new(expr, vec![]))
@@ -920,6 +923,7 @@ async fn shared_reads_match_sqlite_on_query_row_all_page_and_consume() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-parity", "test-holder").await;
 
     let sqlite_backend = temp_sqlite_backend();
     let sqlite_sql = sqlite_backend.sql();
@@ -964,6 +968,7 @@ async fn execute_batch_is_atomic_and_rejects_transaction_control() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-batch", "test-holder").await;
     let sql = stores.sql_access();
 
     let mut writer = sql.writer().await.expect("writer");
@@ -1144,6 +1149,7 @@ async fn explicit_transactions_commit_rollback_savepoint_and_drop_cleanup() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-tx", "test-holder").await;
     let sql = stores.sql_access();
 
     {
@@ -1502,6 +1508,7 @@ async fn second_writer_waits_for_first_bounded_by_checkout_timeout() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-gate", "test-holder").await;
 
     let short_timeout = stores.with_checkout_timeout(Duration::from_millis(150));
     let sql = stores.sql_access();
@@ -1596,17 +1603,24 @@ async fn writer_claim_is_enforced_across_execute_begin_and_execute_batch() {
             .expect("open stores B"),
     );
 
-    let sql_a = stores_a.sql_access();
     {
-        let mut w = sql_a.writer().await.expect("setup writer");
-        w.execute_script("CREATE TABLE {schema}.claim_probe (id TEXT PRIMARY KEY);".to_owned())
+        let tx = admin
+            .write_transaction("setup_claim_probe")
             .await
-            .expect("create claim_probe");
+            .expect("setup tx");
+        tx.batch_execute(&format!(
+            "CREATE TABLE \"{schema}\".claim_probe (id TEXT PRIMARY KEY);"
+        ))
+        .await
+        .expect("create claim_probe");
+        tx.commit().await.expect("commit claim_probe");
     }
+
+    let sql_a = stores_a.sql_access();
 
     // Handle A claims the project with a short lease, then handle B takes over after expiry.
     stores_a
-        .take_writer_claim("proj-sql", "holder-a", "host-a", Duration::from_millis(120))
+        .take_writer_claim("proj-sql", "host-a", Duration::from_millis(120))
         .await
         .expect("A takes claim");
 
@@ -1615,7 +1629,7 @@ async fn writer_claim_is_enforced_across_execute_begin_and_execute_batch() {
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     stores_b
-        .take_writer_claim("proj-sql", "holder-b", "host-b", Duration::from_secs(10))
+        .take_writer_claim("proj-sql", "host-b", Duration::from_secs(10))
         .await
         .expect("B takes expired claim");
 
@@ -1701,6 +1715,7 @@ async fn error_mappings_match_sqlite_and_never_leak_params_or_url() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-errs", "test-holder").await;
 
     let sqlite_backend = temp_sqlite_backend();
     let sqlite_sql = sqlite_backend.sql();
@@ -1747,6 +1762,7 @@ async fn explain_returns_text_plan_rows_on_reader_and_writer() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-explain", "test-holder").await;
     let sql = stores.sql_access();
 
     let mut writer = sql.writer().await.expect("writer");
@@ -1809,6 +1825,7 @@ async fn schema_and_numbered_placeholders_run_unchanged_across_both_backends() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "sql-tpl", "test-holder").await;
     let sqlite_backend = temp_sqlite_backend();
 
     async fn check_template(access: &dyn SqlAccess) -> Vec<SqlRow> {
@@ -1851,6 +1868,697 @@ async fn schema_and_numbered_placeholders_run_unchanged_across_both_backends() {
     assert_eq!(pg_rows[0].text("k").unwrap(), "k1");
     assert_eq!(pg_rows[0].text("v").unwrap(), "v1");
 
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+fn assert_not_taken_conflict(err: StorageError, expected_op: &str) {
+    match err {
+        StorageError::Conflict {
+            capability,
+            operation,
+            message,
+        } => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(
+                operation, expected_op,
+                "expected operation '{expected_op}', got '{operation}' ({message})"
+            );
+            assert!(
+                message.contains("has not taken"),
+                "expected not-taken wording in message: {message}"
+            );
+            assert!(
+                !message.to_ascii_lowercase().contains("lost"),
+                "expected not-taken error rather than lost: {message}"
+            );
+        }
+        other => panic!("expected Conflict for untaken claim ({expected_op}), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unclaimed_read_write_handle_refuses_writes_and_allows_reads() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_unclaimed");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    {
+        let tx = admin
+            .write_transaction("setup_unclaimed_probe")
+            .await
+            .expect("setup tx");
+        tx.batch_execute(&format!(
+            "CREATE TABLE \"{schema}\".unclaimed_probe (id TEXT PRIMARY KEY); \
+             INSERT INTO \"{schema}\".unclaimed_probe (id) VALUES ('seed');"
+        ))
+        .await
+        .expect("create and seed unclaimed_probe");
+        tx.commit().await.expect("commit setup");
+    }
+
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write stores"),
+    );
+    assert_eq!(stores.writer_claim_status(), WriterClaimStatus::None);
+    let sql = stores.sql_access();
+
+    // Fresh unclaimed read-write handle refuses writer() and atomic_unit() before touching the DB.
+    let writer_err = sql
+        .writer()
+        .await
+        .err()
+        .expect("unclaimed handle must refuse writer()");
+    assert_not_taken_conflict(writer_err, "writer");
+
+    let atomic_err = sql
+        .atomic_unit(Box::new(|w| {
+            Box::pin(async move {
+                w.execute(SqlStatement::new(
+                    "INSERT INTO {schema}.unclaimed_probe (id) VALUES (?1)",
+                    vec![SqlValue::Text("from-atomic".to_owned())],
+                ))
+                .await?;
+                Ok(Box::new(()) as Box<dyn Any + Send>)
+            })
+        }))
+        .await
+        .expect_err("unclaimed handle must refuse atomic_unit()");
+    assert_not_taken_conflict(atomic_err, "atomic_unit");
+
+    // Reads on the unclaimed handle succeed.
+    let mut reader = sql.reader().await.expect("reader on unclaimed handle");
+    let rows = reader
+        .query_all(SqlStatement::new(
+            "SELECT id FROM {schema}.unclaimed_probe ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("read on unclaimed handle");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text("id").unwrap(), "seed");
+    drop(reader);
+
+    // An already-acquired writer whose handle releases its claim (returning to unclaimed status)
+    // refuses execute, execute_batch, execute_script, and BEGIN without modifying the table.
+    take_test_claim(&stores, "sql-unclaimed-release", "test-holder").await;
+    let mut writer = sql.writer().await.expect("writer while claim held");
+    stores
+        .release_writer_claim()
+        .await
+        .expect("release claim while writer held");
+    assert_eq!(stores.writer_claim_status(), WriterClaimStatus::None);
+
+    let exec_err = writer
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.unclaimed_probe (id) VALUES (?1)",
+            vec![SqlValue::Text("from-exec".to_owned())],
+        ))
+        .await
+        .expect_err("execute must refuse on unclaimed handle");
+    assert_not_taken_conflict(exec_err, "execute");
+
+    let batch_err = writer
+        .execute_batch(vec![SqlStatement::new(
+            "INSERT INTO {schema}.unclaimed_probe (id) VALUES (?1)",
+            vec![SqlValue::Text("from-batch".to_owned())],
+        )])
+        .await
+        .expect_err("execute_batch must refuse on unclaimed handle");
+    assert_not_taken_conflict(batch_err, "execute_batch");
+
+    let script_err = writer
+        .execute_script(
+            "INSERT INTO {schema}.unclaimed_probe (id) VALUES ('from-script');".to_owned(),
+        )
+        .await
+        .expect_err("execute_script must refuse on unclaimed handle");
+    assert_not_taken_conflict(script_err, "execute_script");
+
+    let begin_err = writer
+        .execute(SqlStatement::new("BEGIN", vec![]))
+        .await
+        .expect_err("BEGIN must refuse on unclaimed handle");
+    assert_not_taken_conflict(begin_err, "execute");
+
+    // Reads through both the writer and a fresh reader still work, and the table is unchanged.
+    let writer_rows = writer
+        .query_all(SqlStatement::new(
+            "SELECT id FROM {schema}.unclaimed_probe ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("writer read on unclaimed handle");
+    assert_eq!(writer_rows.len(), 1);
+    assert_eq!(writer_rows[0].text("id").unwrap(), "seed");
+    drop(writer);
+
+    let mut reader = sql.reader().await.expect("reader after refused writes");
+    let reader_rows = reader
+        .query_all(SqlStatement::new(
+            "SELECT id FROM {schema}.unclaimed_probe ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("reader query after refused writes");
+    assert_eq!(reader_rows.len(), 1);
+    assert_eq!(reader_rows[0].text("id").unwrap(), "seed");
+    drop(reader);
+
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".unclaimed_probe")
+        )
+        .await,
+        1
+    );
+
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn numeric_decoding_rules_cover_integers_exact_floats_and_refusals() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_numeric");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    let sql = stores.sql_access();
+    let mut reader = sql.reader().await.expect("reader");
+
+    // Integer NUMERIC values (no fractional digits, within i64 range).
+    for (expr, expected) in [
+        ("SELECT 0::numeric", SqlValue::Integer(0)),
+        ("SELECT 42::numeric", SqlValue::Integer(42)),
+        ("SELECT (-42)::numeric", SqlValue::Integer(-42)),
+        (
+            "SELECT 9223372036854775807::numeric",
+            SqlValue::Integer(i64::MAX),
+        ),
+        (
+            "SELECT (-9223372036854775808)::numeric",
+            SqlValue::Integer(i64::MIN),
+        ),
+        ("SELECT NULL::numeric", SqlValue::Null),
+    ] {
+        let val = reader
+            .query_scalar(SqlStatement::new(expr, vec![]))
+            .await
+            .expect(expr)
+            .expect("scalar present");
+        assert_sql_value_eq(&val, &expected);
+    }
+
+    // Fractional NUMERIC values whose canonical decimal text round-trips through f64.
+    for (expr, expected) in [
+        ("SELECT 0.0::numeric", SqlValue::Float(0.0)),
+        ("SELECT 1.5::numeric", SqlValue::Float(1.5)),
+        ("SELECT 1.5000000000000000::numeric", SqlValue::Float(1.5)),
+        ("SELECT 15.0000000000000000::numeric", SqlValue::Float(15.0)),
+        ("SELECT (-0.0005)::numeric", SqlValue::Float(-0.0005)),
+        ("SELECT 0.1::numeric", SqlValue::Float(0.1)),
+        (
+            "SELECT AVG(v) FROM (VALUES (10::bigint), (20::bigint)) AS t(v)",
+            SqlValue::Float(15.0),
+        ),
+        (
+            "SELECT AVG(v) FROM (VALUES (1::bigint), (2::bigint)) AS t(v)",
+            SqlValue::Float(1.5),
+        ),
+    ] {
+        let val = reader
+            .query_scalar(SqlStatement::new(expr, vec![]))
+            .await
+            .expect(expr)
+            .expect("scalar present");
+        assert_sql_value_eq(&val, &expected);
+    }
+
+    // Overflowing integers, precision-losing decimals, and special NUMERIC values refuse.
+    for expr in [
+        "SELECT 9223372036854775808::numeric AS num_col",
+        "SELECT (-9223372036854775809)::numeric AS num_col",
+        "SELECT 12345678901234567890.123456::numeric AS num_col",
+        "SELECT 0.1234567890123456789::numeric AS num_col",
+        "SELECT 'NaN'::numeric AS num_col",
+        "SELECT 'Infinity'::numeric AS num_col",
+        "SELECT '-Infinity'::numeric AS num_col",
+    ] {
+        let err = reader
+            .query_row(SqlStatement::new(expr, vec![]))
+            .await
+            .expect_err(&format!("lossy/special numeric must refuse: {expr}"));
+        match err {
+            StorageError::Unsupported {
+                capability,
+                message,
+                ..
+            } => {
+                assert_eq!(capability, StorageCapability::Sql);
+                assert!(
+                    message.contains("num_col") && message.contains("numeric"),
+                    "expected column and numeric type in message, got {message}"
+                );
+            }
+            other => panic!("expected Unsupported for {expr}, got {other:?}"),
+        }
+    }
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn date_and_time_columns_decode_to_iso_text() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_datetime");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "sql-datetime", "test-holder").await;
+    let sql = stores.sql_access();
+
+    let mut writer = sql.writer().await.expect("writer");
+    writer
+        .execute_script(
+            "CREATE TABLE {schema}.dt_probe (
+                id TEXT PRIMARY KEY,
+                d DATE,
+                t TIME
+            );
+            INSERT INTO {schema}.dt_probe (id, d, t) VALUES
+                ('whole', DATE '2026-12-11', TIME '14:30:05'),
+                ('micros', DATE '2000-01-02', TIME '09:05:01.123456'),
+                ('nulls', NULL, NULL);"
+                .to_owned(),
+        )
+        .await
+        .expect("create and populate dt_probe");
+    drop(writer);
+
+    let mut reader = sql.reader().await.expect("reader");
+    let rows = reader
+        .query_all(SqlStatement::new(
+            "SELECT id, d, t FROM {schema}.dt_probe ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("select dt_probe");
+    assert_eq!(rows.len(), 3);
+
+    // micros
+    assert_eq!(rows[0].text("id").unwrap(), "micros");
+    assert_sql_value_eq(
+        rows[0].get("d").unwrap(),
+        &SqlValue::Text("2000-01-02".to_owned()),
+    );
+    assert_sql_value_eq(
+        rows[0].get("t").unwrap(),
+        &SqlValue::Text("09:05:01.123456".to_owned()),
+    );
+
+    // nulls
+    assert_eq!(rows[1].text("id").unwrap(), "nulls");
+    assert_sql_value_eq(rows[1].get("d").unwrap(), &SqlValue::Null);
+    assert_sql_value_eq(rows[1].get("t").unwrap(), &SqlValue::Null);
+
+    // whole
+    assert_eq!(rows[2].text("id").unwrap(), "whole");
+    assert_sql_value_eq(
+        rows[2].get("d").unwrap(),
+        &SqlValue::Text("2026-12-11".to_owned()),
+    );
+    assert_sql_value_eq(
+        rows[2].get("t").unwrap(),
+        &SqlValue::Text("14:30:05".to_owned()),
+    );
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn one_dimensional_text_int8_and_uuid_arrays_decode_to_json_arrays() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_arrays");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "sql-arrays", "test-holder").await;
+    let sql = stores.sql_access();
+
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+
+    let mut writer = sql.writer().await.expect("writer");
+    writer
+        .execute_script(format!(
+            "CREATE TABLE {{schema}}.arr_probe (
+                id TEXT PRIMARY KEY,
+                texts TEXT[],
+                ints BIGINT[],
+                uuids UUID[]
+            );
+            INSERT INTO {{schema}}.arr_probe (id, texts, ints, uuids) VALUES
+                ('populated', ARRAY['alpha', NULL, 'beta']::text[], ARRAY[-5, 0, NULL, 9223372036854775807]::bigint[], ARRAY['{u1}'::uuid, NULL, '{u2}'::uuid]),
+                ('empty', ARRAY[]::text[], ARRAY[]::bigint[], ARRAY[]::uuid[]),
+                ('nulls', NULL, NULL, NULL);"
+        ))
+        .await
+        .expect("create and populate arr_probe");
+    drop(writer);
+
+    let mut reader = sql.reader().await.expect("reader");
+    let rows = reader
+        .query_all(SqlStatement::new(
+            "SELECT id, texts, ints, uuids FROM {schema}.arr_probe ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("select arr_probe");
+    assert_eq!(rows.len(), 3);
+
+    // empty
+    assert_eq!(rows[0].text("id").unwrap(), "empty");
+    assert_sql_value_eq(rows[0].get("texts").unwrap(), &SqlValue::Json(json!([])));
+    assert_sql_value_eq(rows[0].get("ints").unwrap(), &SqlValue::Json(json!([])));
+    assert_sql_value_eq(rows[0].get("uuids").unwrap(), &SqlValue::Json(json!([])));
+
+    // nulls
+    assert_eq!(rows[1].text("id").unwrap(), "nulls");
+    assert_sql_value_eq(rows[1].get("texts").unwrap(), &SqlValue::Null);
+    assert_sql_value_eq(rows[1].get("ints").unwrap(), &SqlValue::Null);
+    assert_sql_value_eq(rows[1].get("uuids").unwrap(), &SqlValue::Null);
+
+    // populated
+    assert_eq!(rows[2].text("id").unwrap(), "populated");
+    assert_sql_value_eq(
+        rows[2].get("texts").unwrap(),
+        &SqlValue::Json(json!(["alpha", null, "beta"])),
+    );
+    assert_sql_value_eq(
+        rows[2].get("ints").unwrap(),
+        &SqlValue::Json(json!([-5, 0, null, i64::MAX])),
+    );
+    assert_sql_value_eq(
+        rows[2].get("uuids").unwrap(),
+        &SqlValue::Json(json!([u1.to_string(), null, u2.to_string()])),
+    );
+
+    // Multi-dimensional arrays and unsupported element array types refuse with Unsupported.
+    for (expr, expected_type) in [
+        (
+            "SELECT ARRAY[['a', 'b'], ['c', 'd']]::text[][] AS arr_col",
+            "_text",
+        ),
+        (
+            "SELECT ARRAY[[1, 2], [3, 4]]::bigint[][] AS arr_col",
+            "_int8",
+        ),
+        (
+            &format!("SELECT ARRAY[ARRAY['{u1}'::uuid], ARRAY['{u2}'::uuid]] AS arr_col"),
+            "_uuid",
+        ),
+        ("SELECT ARRAY[1, 2, 3]::int4[] AS arr_col", "_int4"),
+    ] {
+        let err = reader
+            .query_row(SqlStatement::new(expr, vec![]))
+            .await
+            .expect_err(&format!("unsupported array must refuse: {expr}"));
+        match err {
+            StorageError::Unsupported {
+                capability,
+                message,
+                ..
+            } => {
+                assert_eq!(capability, StorageCapability::Sql);
+                assert!(
+                    message.contains("arr_col") && message.contains(expected_type),
+                    "expected column and type {expected_type} in message, got {message}"
+                );
+            }
+            other => panic!("expected Unsupported for {expr}, got {other:?}"),
+        }
+    }
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+struct SharedAggregateOutputs {
+    empty_row: SqlRow,
+    populated_row: SqlRow,
+    avg_empty: Option<SqlValue>,
+    avg_whole: Option<SqlValue>,
+    avg_half: Option<SqlValue>,
+}
+
+async fn run_shared_aggregates_suite(access: &dyn SqlAccess) -> SharedAggregateOutputs {
+    let mut writer = access.writer().await.expect("writer");
+    let ddl = match access.dialect() {
+        SqlDialect::Postgres => {
+            "CREATE TABLE {schema}.agg_items (id BIGINT PRIMARY KEY, n BIGINT);"
+        }
+        SqlDialect::Sqlite => "CREATE TABLE agg_items (id INTEGER PRIMARY KEY, n INTEGER);",
+    };
+    writer
+        .execute_script(ddl.to_owned())
+        .await
+        .expect("create agg_items");
+    drop(writer);
+
+    let agg_sql =
+        "SELECT COUNT(*), SUM(n), MAX(n), MIN(n), COALESCE(SUM(n), 0) FROM {schema}.agg_items";
+
+    let mut reader = access.reader().await.expect("reader on empty");
+    let empty_row = reader
+        .query_row(pack_stmt(access, agg_sql, vec![]))
+        .await
+        .expect("aggregates on empty table")
+        .expect("aggregate row present");
+    let avg_empty = reader
+        .query_scalar(pack_stmt(
+            access,
+            "SELECT AVG(n) FROM {schema}.agg_items",
+            vec![],
+        ))
+        .await
+        .expect("avg on empty table");
+    drop(reader);
+
+    let mut writer = access.writer().await.expect("writer insert");
+    for (id, n) in [(1, Some(10)), (2, Some(25)), (3, Some(-5)), (4, None)] {
+        writer
+            .execute(pack_stmt(
+                access,
+                "INSERT INTO {schema}.agg_items (id, n) VALUES (?1, ?2)",
+                vec![
+                    SqlValue::Integer(id),
+                    n.map_or(SqlValue::Null, SqlValue::Integer),
+                ],
+            ))
+            .await
+            .expect("insert agg item");
+    }
+    drop(writer);
+
+    let mut reader = access.reader().await.expect("reader on populated");
+    let populated_row = reader
+        .query_row(pack_stmt(access, agg_sql, vec![]))
+        .await
+        .expect("aggregates on populated table")
+        .expect("aggregate row present");
+    let avg_whole = reader
+        .query_scalar(pack_stmt(
+            access,
+            "SELECT AVG(n) FROM {schema}.agg_items WHERE id IN (1, 2, 3)",
+            vec![],
+        ))
+        .await
+        .expect("avg whole");
+    let avg_half = reader
+        .query_scalar(pack_stmt(
+            access,
+            "SELECT AVG(n) FROM {schema}.agg_items WHERE id IN (1, 2)",
+            vec![],
+        ))
+        .await
+        .expect("avg half");
+    drop(reader);
+
+    SharedAggregateOutputs {
+        empty_row,
+        populated_row,
+        avg_empty,
+        avg_whole,
+        avg_half,
+    }
+}
+
+fn assert_row_values_eq(actual: &SqlRow, expected: &SqlRow) {
+    assert_eq!(
+        actual.columns.len(),
+        expected.columns.len(),
+        "column count mismatch: actual={actual:?}, expected={expected:?}"
+    );
+    for (a_col, e_col) in actual.columns.iter().zip(expected.columns.iter()) {
+        assert_sql_value_eq(&a_col.value, &e_col.value);
+    }
+}
+
+#[tokio::test]
+async fn shared_bigint_aggregates_match_sqlite() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_agg");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "sql-agg", "test-holder").await;
+
+    let sqlite_backend = temp_sqlite_backend();
+    let sqlite_out = run_shared_aggregates_suite(sqlite_backend.sql().as_ref()).await;
+    let pg_out = run_shared_aggregates_suite(stores.sql_access().as_ref()).await;
+
+    assert_row_values_eq(&pg_out.empty_row, &sqlite_out.empty_row);
+    assert_sql_value_eq(&pg_out.empty_row.columns[0].value, &SqlValue::Integer(0));
+    assert_sql_value_eq(&pg_out.empty_row.columns[1].value, &SqlValue::Null);
+    assert_sql_value_eq(&pg_out.empty_row.columns[2].value, &SqlValue::Null);
+    assert_sql_value_eq(&pg_out.empty_row.columns[3].value, &SqlValue::Null);
+    assert_sql_value_eq(&pg_out.empty_row.columns[4].value, &SqlValue::Integer(0));
+
+    assert_row_values_eq(&pg_out.populated_row, &sqlite_out.populated_row);
+    assert_sql_value_eq(
+        &pg_out.populated_row.columns[0].value,
+        &SqlValue::Integer(4),
+    );
+    assert_sql_value_eq(
+        &pg_out.populated_row.columns[1].value,
+        &SqlValue::Integer(30),
+    );
+    assert_sql_value_eq(
+        &pg_out.populated_row.columns[2].value,
+        &SqlValue::Integer(25),
+    );
+    assert_sql_value_eq(
+        &pg_out.populated_row.columns[3].value,
+        &SqlValue::Integer(-5),
+    );
+    assert_sql_value_eq(
+        &pg_out.populated_row.columns[4].value,
+        &SqlValue::Integer(30),
+    );
+
+    assert_sql_value_eq(
+        pg_out.avg_empty.as_ref().unwrap(),
+        sqlite_out.avg_empty.as_ref().unwrap(),
+    );
+    assert_sql_value_eq(pg_out.avg_empty.as_ref().unwrap(), &SqlValue::Null);
+
+    assert_sql_value_eq(
+        pg_out.avg_whole.as_ref().unwrap(),
+        sqlite_out.avg_whole.as_ref().unwrap(),
+    );
+    assert_sql_value_eq(pg_out.avg_whole.as_ref().unwrap(), &SqlValue::Float(10.0));
+
+    assert_sql_value_eq(
+        pg_out.avg_half.as_ref().unwrap(),
+        sqlite_out.avg_half.as_ref().unwrap(),
+    );
+    assert_sql_value_eq(pg_out.avg_half.as_ref().unwrap(), &SqlValue::Float(17.5));
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn bool_columns_decode_to_sql_value_bool() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_bool");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "sql-bool", "test-holder").await;
+    let sql = stores.sql_access();
+
+    let mut writer = sql.writer().await.expect("writer");
+    writer
+        .execute_script(
+            "CREATE TABLE {schema}.bool_probe (id TEXT PRIMARY KEY, flag BOOLEAN);
+             INSERT INTO {schema}.bool_probe (id, flag) VALUES
+                 ('a_true', TRUE),
+                 ('b_false', FALSE),
+                 ('c_null', NULL);"
+                .to_owned(),
+        )
+        .await
+        .expect("create and populate bool_probe");
+    drop(writer);
+
+    let mut reader = sql.reader().await.expect("reader");
+    let rows = reader
+        .query_all(SqlStatement::new(
+            "SELECT id, flag FROM {schema}.bool_probe ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("select bool_probe");
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(rows[0].get("flag"), Some(SqlValue::Bool(true))));
+    assert!(matches!(rows[1].get("flag"), Some(SqlValue::Bool(false))));
+    assert!(matches!(rows[2].get("flag"), Some(SqlValue::Null)));
+
+    let expr_row = reader
+        .query_row(SqlStatement::new(
+            "SELECT TRUE AS t, FALSE AS f, NULL::boolean AS n",
+            vec![],
+        ))
+        .await
+        .expect("select boolean expressions")
+        .expect("row present");
+    assert!(matches!(expr_row.get("t"), Some(SqlValue::Bool(true))));
+    assert!(matches!(expr_row.get("f"), Some(SqlValue::Bool(false))));
+    assert!(matches!(expr_row.get("n"), Some(SqlValue::Null)));
+
+    drop(reader);
+    drop(sql);
     drop(stores);
     drop_schema(&mut admin).await;
 }

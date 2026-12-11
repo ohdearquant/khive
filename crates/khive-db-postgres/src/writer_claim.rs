@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::pool::WeakPostgresPool;
 use crate::schema::WRITER_CLAIM_TABLE;
-use crate::store::{check_writable, driver, OpenMode};
+use crate::store::{check_writable, driver, OpenMode, PostgresStore};
 use crate::stores::PostgresStores;
 
 pub(crate) const TAKE_WRITER_CLAIM: &str = "take_writer_claim";
@@ -384,6 +384,55 @@ pub(crate) async fn verify_writer_claim_in_tx(
         return Ok(true);
     }
     renew_writer_claim_in_tx(client, quoted_schema, project, holder, lease, operation).await
+}
+
+/// Check the handle's writer claim before sending any SQL, start a write transaction with
+/// `begin_sql`, verify the claim inside that transaction, and mark the claim lost if verification
+/// observes the row is missing or held by another holder.
+///
+/// Refuses immediately with no database round-trip when the handle has no claim or its claim is
+/// already marked lost. When `begin_sql` or in-transaction verification fails, issues a best-effort
+/// `ROLLBACK` on `store` and marks `store` abandoned if rollback fails.
+pub(crate) async fn begin_claimed_write_transaction(
+    claim: &WriterClaimCell,
+    store: &PostgresStore,
+    quoted_schema: &str,
+    begin_sql: &str,
+    operation: &'static str,
+    map_begin_err: impl FnOnce(tokio_postgres::Error) -> StorageError,
+) -> StorageResult<()> {
+    let (project, holder, lease) = claim.prepare_write_check(operation)?;
+    if let Err(error) = store.client().batch_execute(begin_sql).await {
+        if store.client().batch_execute("ROLLBACK").await.is_err() {
+            store.mark_abandoned_transaction();
+        }
+        return Err(map_begin_err(error));
+    }
+    match verify_writer_claim_in_tx(
+        store.client(),
+        quoted_schema,
+        &project,
+        &holder,
+        lease,
+        operation,
+    )
+    .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            if store.client().batch_execute("ROLLBACK").await.is_err() {
+                store.mark_abandoned_transaction();
+            }
+            claim.mark_lost(&project, &holder);
+            Err(writer_claim_lost_error(operation, &project))
+        }
+        Err(error) => {
+            if store.client().batch_execute("ROLLBACK").await.is_err() {
+                store.mark_abandoned_transaction();
+            }
+            Err(error)
+        }
+    }
 }
 
 struct WeakPostgresStores {

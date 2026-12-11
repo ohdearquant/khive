@@ -9,18 +9,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use khive_storage::types::SqlColumn;
 use khive_storage::{
     render_sql, validate_pack_postgres_migrations, PackPostgresMigration, SqlDialect, SqlRow,
     SqlValue, StorageCapability, StorageError, StorageResult,
 };
 use postgres_types::private::BytesMut;
-use postgres_types::{Format, IsNull, Kind, ToSql, Type};
+use postgres_types::{Format, FromSql, IsNull, Kind, ToSql, Type};
 use serde_json::Value as JsonValue;
-use tokio_postgres::{Client, Row};
+use tokio_postgres::{Client, Column, Row};
 use uuid::Uuid;
 
 use crate::store::driver;
@@ -837,6 +838,182 @@ impl ToSql for SqlParam<'_> {
     }
 }
 
+const PG_NUMERIC_POS: u16 = 0x0000;
+const PG_NUMERIC_NEG: u16 = 0x4000;
+
+/// Lossless decoded representation of a Postgres binary `NUMERIC` value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PgNumeric {
+    Integer(i64),
+    Float(f64),
+    Unsupported,
+}
+
+fn decode_numeric_wire(raw: &[u8]) -> Result<PgNumeric, Box<dyn StdError + Sync + Send>> {
+    if raw.len() < 8 {
+        return Err("truncated Postgres NUMERIC payload".into());
+    }
+    let ndigits = u16::from_be_bytes([raw[0], raw[1]]);
+    let weight = i16::from_be_bytes([raw[2], raw[3]]);
+    let sign = u16::from_be_bytes([raw[4], raw[5]]);
+    let dscale = u16::from_be_bytes([raw[6], raw[7]]);
+
+    let expected_len = 8 + usize::from(ndigits) * 2;
+    if raw.len() != expected_len {
+        return Err("malformed Postgres NUMERIC length".into());
+    }
+
+    let negative = match sign {
+        PG_NUMERIC_POS => false,
+        PG_NUMERIC_NEG => true,
+        // NaN (0xC000), +Infinity (0xD000), -Infinity (0xF000), or any unknown special sign.
+        _ => return Ok(PgNumeric::Unsupported),
+    };
+
+    let mut digits = Vec::with_capacity(usize::from(ndigits));
+    let (digit_chunks, remainder) = raw[8..].as_chunks::<2>();
+    debug_assert!(remainder.is_empty());
+    for chunk in digit_chunks {
+        let digit = u16::from_be_bytes(*chunk);
+        if digit >= 10_000 {
+            return Err("invalid base-10000 digit in Postgres NUMERIC".into());
+        }
+        digits.push(digit);
+    }
+
+    let Some(start) = digits.iter().position(|&d| d != 0) else {
+        return Ok(if dscale == 0 {
+            PgNumeric::Integer(0)
+        } else {
+            PgNumeric::Float(0.0)
+        });
+    };
+    let end = digits
+        .iter()
+        .rposition(|&d| d != 0)
+        .expect("non-zero digit found above")
+        + 1;
+    let sig = &digits[start..end];
+    let sig_weight = i32::from(weight) - i32::try_from(start).unwrap_or(i32::MAX);
+    let last_place = sig_weight - (i32::try_from(sig.len()).unwrap_or(i32::MAX) - 1);
+
+    if dscale == 0 && last_place >= 0 {
+        // Every i64 has at most 19 decimal digits (base-10000 weight <= 4).
+        if sig_weight > 4 {
+            return Ok(PgNumeric::Unsupported);
+        }
+        let mut mag: i128 = 0;
+        for &d in sig {
+            mag = mag * 10_000 + i128::from(d);
+        }
+        for _ in 0..last_place {
+            mag = mag.saturating_mul(10_000);
+        }
+        let signed = if negative { -mag } else { mag };
+        return Ok(match i64::try_from(signed) {
+            Ok(v) => PgNumeric::Integer(v),
+            Err(_) => PgNumeric::Unsupported,
+        });
+    }
+
+    // Finite f64 shortest decimal text lies within [5e-324, ~1.8e308] (base-10000 place in
+    // [-82, 77]). Reject values outside this range before allocating any string.
+    if sig_weight > 77 || last_place < -82 {
+        return Ok(PgNumeric::Unsupported);
+    }
+
+    let mut text = String::new();
+    if negative {
+        text.push('-');
+    }
+    if sig_weight < 0 {
+        text.push('0');
+    } else {
+        let int_groups = usize::try_from(sig_weight).expect("non-negative weight") + 1;
+        for idx in 0..int_groups {
+            let d = sig.get(idx).copied().unwrap_or(0);
+            if idx == 0 {
+                let _ = write!(text, "{d}");
+            } else {
+                let _ = write!(text, "{d:04}");
+            }
+        }
+    }
+
+    if last_place < 0 {
+        text.push('.');
+        if sig_weight < -1 {
+            for _ in 0..(-sig_weight - 1) {
+                text.push_str("0000");
+            }
+        }
+        let frac_start = if sig_weight < 0 {
+            0
+        } else {
+            usize::try_from(sig_weight).expect("non-negative weight") + 1
+        };
+        for &d in &sig[frac_start..] {
+            let _ = write!(text, "{d:04}");
+        }
+        while text.ends_with('0') {
+            text.pop();
+        }
+    }
+
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() && value.to_string() == text => Ok(PgNumeric::Float(value)),
+        _ => Ok(PgNumeric::Unsupported),
+    }
+}
+
+impl<'a> FromSql<'a> for PgNumeric {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        decode_numeric_wire(raw)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+}
+
+/// Decodes a Postgres 0- or 1-dimensional array while distinguishing multi-dimensional arrays so
+/// they fail with `StorageError::Unsupported` instead of a generic driver error.
+enum PgArray<T> {
+    OneDim(Vec<Option<T>>),
+    MultiDim,
+}
+
+impl<'a, T> FromSql<'a> for PgArray<T>
+where
+    Vec<Option<T>>: FromSql<'a>,
+{
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        if raw.len() >= 4 {
+            let ndim = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if ndim > 1 {
+                return Ok(Self::MultiDim);
+            }
+        }
+        Ok(Self::OneDim(Vec::<Option<T>>::from_sql(ty, raw)?))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <Vec<Option<T>> as FromSql<'a>>::accepts(ty)
+    }
+}
+
+fn unsupported_pg_column(col: &Column, operation: &'static str) -> StorageError {
+    StorageError::Unsupported {
+        capability: StorageCapability::Sql,
+        operation: operation.into(),
+        message: format!(
+            "column {:?} has unsupported Postgres type {}",
+            col.name(),
+            col.type_().name()
+        ),
+    }
+}
+
 pub(crate) fn decode_pg_value_with(
     row: &Row,
     idx: usize,
@@ -874,10 +1051,24 @@ pub(crate) fn decode_pg_value_with(
             .try_get::<_, Option<f64>>(idx)
             .map_err(map_err)?
             .map_or(SqlValue::Null, SqlValue::Float)),
+        Type::NUMERIC => match row.try_get::<_, Option<PgNumeric>>(idx).map_err(map_err)? {
+            None => Ok(SqlValue::Null),
+            Some(PgNumeric::Integer(v)) => Ok(SqlValue::Integer(v)),
+            Some(PgNumeric::Float(v)) => Ok(SqlValue::Float(v)),
+            Some(PgNumeric::Unsupported) => Err(unsupported_pg_column(col, operation)),
+        },
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => Ok(row
             .try_get::<_, Option<String>>(idx)
             .map_err(map_err)?
             .map_or(SqlValue::Null, SqlValue::Text)),
+        Type::DATE => Ok(row
+            .try_get::<_, Option<NaiveDate>>(idx)
+            .map_err(map_err)?
+            .map_or(SqlValue::Null, |v| SqlValue::Text(v.to_string()))),
+        Type::TIME => Ok(row
+            .try_get::<_, Option<NaiveTime>>(idx)
+            .map_err(map_err)?
+            .map_or(SqlValue::Null, |v| SqlValue::Text(v.to_string()))),
         Type::BYTEA => Ok(row
             .try_get::<_, Option<Vec<u8>>>(idx)
             .map_err(map_err)?
@@ -886,6 +1077,45 @@ pub(crate) fn decode_pg_value_with(
             .try_get::<_, Option<JsonValue>>(idx)
             .map_err(map_err)?
             .map_or(SqlValue::Null, SqlValue::Json)),
+        Type::TEXT_ARRAY => match row
+            .try_get::<_, Option<PgArray<String>>>(idx)
+            .map_err(map_err)?
+        {
+            None => Ok(SqlValue::Null),
+            Some(PgArray::OneDim(items)) => Ok(SqlValue::Json(JsonValue::Array(
+                items
+                    .into_iter()
+                    .map(|item| item.map_or(JsonValue::Null, JsonValue::String))
+                    .collect(),
+            ))),
+            Some(PgArray::MultiDim) => Err(unsupported_pg_column(col, operation)),
+        },
+        Type::INT8_ARRAY => match row
+            .try_get::<_, Option<PgArray<i64>>>(idx)
+            .map_err(map_err)?
+        {
+            None => Ok(SqlValue::Null),
+            Some(PgArray::OneDim(items)) => Ok(SqlValue::Json(JsonValue::Array(
+                items
+                    .into_iter()
+                    .map(|item| item.map_or(JsonValue::Null, |n| JsonValue::Number(n.into())))
+                    .collect(),
+            ))),
+            Some(PgArray::MultiDim) => Err(unsupported_pg_column(col, operation)),
+        },
+        Type::UUID_ARRAY => match row
+            .try_get::<_, Option<PgArray<Uuid>>>(idx)
+            .map_err(map_err)?
+        {
+            None => Ok(SqlValue::Null),
+            Some(PgArray::OneDim(items)) => Ok(SqlValue::Json(JsonValue::Array(
+                items
+                    .into_iter()
+                    .map(|item| item.map_or(JsonValue::Null, |u| JsonValue::String(u.to_string())))
+                    .collect(),
+            ))),
+            Some(PgArray::MultiDim) => Err(unsupported_pg_column(col, operation)),
+        },
         Type::UUID => Ok(row
             .try_get::<_, Option<Uuid>>(idx)
             .map_err(map_err)?
@@ -898,15 +1128,7 @@ pub(crate) fn decode_pg_value_with(
             .try_get::<_, Option<NaiveDateTime>>(idx)
             .map_err(map_err)?
             .map_or(SqlValue::Null, |v| SqlValue::Timestamp(v.and_utc()))),
-        _ => Err(StorageError::Unsupported {
-            capability: StorageCapability::Sql,
-            operation: operation.into(),
-            message: format!(
-                "column {:?} has unsupported Postgres type {}",
-                col.name(),
-                ty.name()
-            ),
-        }),
+        _ => Err(unsupported_pg_column(col, operation)),
     }
 }
 
@@ -1258,5 +1480,122 @@ mod tests {
         let sql = "SELECT id FROM {schema}.alpha_items WHERE label = ?2 OR id = ?1 OR label = ?1";
         let params = validate_owner_statement("alpha", "reused", sql, &owned).expect("valid");
         assert_eq!(params, 2);
+    }
+
+    fn encode_numeric_wire(weight: i16, sign: u16, dscale: u16, digits: &[u16]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(8 + digits.len() * 2);
+        buf.extend_from_slice(&u16::try_from(digits.len()).unwrap().to_be_bytes());
+        buf.extend_from_slice(&weight.to_be_bytes());
+        buf.extend_from_slice(&sign.to_be_bytes());
+        buf.extend_from_slice(&dscale.to_be_bytes());
+        for &d in digits {
+            buf.extend_from_slice(&d.to_be_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn decode_numeric_wire_handles_integers_exact_floats_and_refuses_lossy_values() {
+        // Zero without and with fractional scale.
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(0, PG_NUMERIC_POS, 0, &[])).unwrap(),
+            PgNumeric::Integer(0)
+        );
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(0, PG_NUMERIC_POS, 4, &[])).unwrap(),
+            PgNumeric::Float(0.0)
+        );
+
+        // Positive, negative, and boundary i64 integers.
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(0, PG_NUMERIC_POS, 0, &[42])).unwrap(),
+            PgNumeric::Integer(42)
+        );
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(0, PG_NUMERIC_NEG, 0, &[42])).unwrap(),
+            PgNumeric::Integer(-42)
+        );
+        // i64::MAX = 9_223_372_036_854_775_807
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(
+                4,
+                PG_NUMERIC_POS,
+                0,
+                &[922, 3372, 368, 5477, 5807]
+            ))
+            .unwrap(),
+            PgNumeric::Integer(i64::MAX)
+        );
+        // i64::MIN = -9_223_372_036_854_775_808
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(
+                4,
+                PG_NUMERIC_NEG,
+                0,
+                &[922, 3372, 368, 5477, 5808]
+            ))
+            .unwrap(),
+            PgNumeric::Integer(i64::MIN)
+        );
+        // i64::MAX + 1 refuses.
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(
+                4,
+                PG_NUMERIC_POS,
+                0,
+                &[922, 3372, 368, 5477, 5808]
+            ))
+            .unwrap(),
+            PgNumeric::Unsupported
+        );
+        // i64::MIN - 1 refuses.
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(
+                4,
+                PG_NUMERIC_NEG,
+                0,
+                &[922, 3372, 368, 5477, 5809]
+            ))
+            .unwrap(),
+            PgNumeric::Unsupported
+        );
+
+        // Fractional values that round-trip through f64 (including trailing zeros from AVG).
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(0, PG_NUMERIC_POS, 16, &[1, 5000])).unwrap(),
+            PgNumeric::Float(1.5)
+        );
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(0, PG_NUMERIC_POS, 16, &[15])).unwrap(),
+            PgNumeric::Float(15.0)
+        );
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(-1, PG_NUMERIC_NEG, 4, &[5])).unwrap(),
+            PgNumeric::Float(-0.0005)
+        );
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(-2, PG_NUMERIC_POS, 5, &[5000])).unwrap(),
+            PgNumeric::Float(0.00005)
+        );
+
+        // Lossy high-precision decimal refuses.
+        assert_eq!(
+            decode_numeric_wire(&encode_numeric_wire(
+                4,
+                PG_NUMERIC_POS,
+                6,
+                &[1234, 5678, 9012, 3456, 7890, 1234, 5600]
+            ))
+            .unwrap(),
+            PgNumeric::Unsupported
+        );
+
+        // Special NUMERIC signs (NaN, +Infinity, -Infinity) refuse.
+        for special in [0xC000u16, 0xD000, 0xF000] {
+            assert_eq!(
+                decode_numeric_wire(&encode_numeric_wire(0, special, 0, &[])).unwrap(),
+                PgNumeric::Unsupported
+            );
+        }
     }
 }

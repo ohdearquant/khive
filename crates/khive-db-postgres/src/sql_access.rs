@@ -16,16 +16,30 @@
 //! |---|---|---|
 //! | `Null` | OID `0` (inferred from SQL context) | `NULL` of any supported type |
 //! | `Bool(bool)` | `BOOL` | `BOOL` |
-//! | `Integer(i64)` | `INT8` (`BIGINT`) | `INT2`, `INT4`, `INT8`, `OID` |
-//! | `Float(f64)` | `FLOAT8` (`DOUBLE PRECISION`) | `FLOAT4`, `FLOAT8` |
-//! | `Text(String)` | `TEXT` | `TEXT`, `VARCHAR`, `BPCHAR`, `NAME`, `UNKNOWN` |
+//! | `Integer(i64)` | `INT8` (`BIGINT`) | `INT2`, `INT4`, `INT8`, `OID`, `NUMERIC` (no fractional digits, fits in `i64`) |
+//! | `Float(f64)` | `FLOAT8` (`DOUBLE PRECISION`) | `FLOAT4`, `FLOAT8`, `NUMERIC` (with fractional scale whose canonical decimal text round-trips through `f64`) |
+//! | `Text(String)` | `TEXT` | `TEXT`, `VARCHAR`, `BPCHAR`, `NAME`, `UNKNOWN`, `DATE` (ISO `YYYY-MM-DD`), `TIME` (ISO `HH:MM:SS[.ffffff]`) |
 //! | `Blob(Vec<u8>)` | `BYTEA` | `BYTEA` |
-//! | `Json(Value)` | `JSONB` | `JSON`, `JSONB` |
+//! | `Json(Value)` | `JSONB` | `JSON`, `JSONB`, 1D `TEXT[]`, 1D `INT8[]`, 1D `UUID[]` (decoded as JSON arrays) |
 //! | `Uuid(Uuid)` | `UUID` | `UUID` |
 //! | `Timestamp(DateTime<Utc>)` | `TIMESTAMPTZ` | `TIMESTAMPTZ`, `TIMESTAMP` (UTC) |
 //!
-//! Result columns of Postgres types that [`SqlValue`] cannot represent losslessly (such as
-//! `NUMERIC`, array types, `DATE`, `TIME`, `INTERVAL`, `INET`, or custom types) fail with
+//! Additional result-decoding rules:
+//! - `BOOL` columns decode directly to [`SqlValue::Bool`] (`true` / `false`), not to integers `0`/`1`.
+//! - `NUMERIC` results (including Postgres `SUM` over `BIGINT` and `AVG` aggregates): a finite
+//!   `NUMERIC` with no fractional digits (`dscale == 0`) that fits in `i64` decodes to
+//!   [`SqlValue::Integer`]; a finite `NUMERIC` with fractional scale whose canonical decimal text
+//!   (with trailing fractional zeros removed) parses to a finite `f64` and formats back to the
+//!   exact same text decodes to [`SqlValue::Float`]; overflowing integers, precision-losing
+//!   decimals, and `NaN`/`Infinity` fail with [`StorageError::Unsupported`].
+//! - `DATE` decodes to [`SqlValue::Text`] in ISO-8601 `YYYY-MM-DD` form; `TIME` decodes to
+//!   [`SqlValue::Text`] in ISO-8601 `HH:MM:SS` (or `HH:MM:SS.fff[fff]`) form.
+//! - One-dimensional (including empty) `TEXT[]`, `INT8[]`, and `UUID[]` arrays decode to
+//!   [`SqlValue::Json`] arrays (with `NULL` elements as JSON `null` and UUIDs as canonical text);
+//!   multi-dimensional arrays and other array element types fail with [`StorageError::Unsupported`].
+//!
+//! Result columns of Postgres types that have no lossless rule (such as `INTERVAL`, `INET`,
+//! `INT4[]`, multi-dimensional arrays, precision-losing `NUMERIC`, or custom types) fail with
 //! [`StorageError::Unsupported`] naming the column and Postgres type. No silent lossy conversion
 //! is ever performed.
 //!
@@ -53,7 +67,7 @@
 //! | Read-only store on `writer()` / `atomic_unit()` | `Unsupported` (`Sql`) | Refused by name before waiting on the write gate |
 //! | `copy_database` / `execute_script_top_level` | `Unsupported` (`Sql`) | [`Maintenance`] file-operation refusal |
 //! | Write gate / pool checkout timeout | `Pool` | Bounded by `PostgresStores` checkout timeout |
-//! | Lost writer claim | `Conflict` (`Sql`) | Same claim check as [`PostgresStores::write_unit`] |
+//! | Untaken or lost writer claim | `Conflict` (`Sql`) | Same claim check as [`PostgresStores::write_unit`] |
 
 use std::any::Any;
 use std::error::Error as StdError;
@@ -77,7 +91,7 @@ use crate::owner_statements::{decode_row_with, SqlParam};
 use crate::pool::PooledStore;
 use crate::store::Maintenance;
 use crate::stores::{PooledWriteStore, PostgresStores};
-use crate::writer_claim::{verify_writer_claim_in_tx, writer_claim_lost_error};
+use crate::writer_claim::begin_claimed_write_transaction;
 
 /// SQL statement heads that are transaction control, matching SQLite's `execute_batch` contract.
 const TRANSACTION_CONTROL_KEYWORDS: [&str; 7] = [
@@ -796,40 +810,43 @@ impl PostgresSqlWriter {
     }
 
     async fn begin_explicit_tx(&mut self, operation: &'static str) -> StorageResult<()> {
-        let active_claim = self.stores.writer_claim().prepare_write_check(operation)?;
-        let held = self.held_mut(operation)?;
-        held.client()
-            .batch_execute("START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE")
-            .await
-            .map_err(|err| map_pg_error(err, operation))?;
+        if self.held.is_none() {
+            return Err(StorageError::Pool {
+                operation: operation.into(),
+                message: "writer connection was discarded after a failed rollback".to_owned(),
+            });
+        }
         self.in_explicit_tx = true;
-        if let Some((project, holder, lease)) = active_claim {
-            let check_result = {
-                let held = self.held.as_ref().expect("held writer present after begin");
-                verify_writer_claim_in_tx(
-                    held.client(),
-                    self.stores.quoted_schema(),
-                    &project,
-                    &holder,
-                    lease,
-                    operation,
-                )
-                .await
-            };
-            match check_result {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.rollback_open_tx_best_effort().await;
-                    self.stores.writer_claim().mark_lost(&project, &holder);
-                    return Err(writer_claim_lost_error(operation, &project));
+        let result = {
+            let held = self.held.as_ref().expect("held writer checked above");
+            begin_claimed_write_transaction(
+                self.stores.writer_claim(),
+                held,
+                self.stores.quoted_schema(),
+                "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE",
+                operation,
+                |err| map_pg_error(err, operation),
+            )
+            .await
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.in_explicit_tx = false;
+                if self
+                    .held
+                    .as_ref()
+                    .is_some_and(|held| held.has_abandoned_transaction())
+                {
+                    if let Some(held) = self.held.take() {
+                        let (store, _write_gate) = held.into_parts();
+                        store.discard();
+                        drop(_write_gate);
+                    }
                 }
-                Err(error) => {
-                    self.rollback_open_tx_best_effort().await;
-                    return Err(error);
-                }
+                Err(error)
             }
         }
-        Ok(())
     }
 
     async fn commit_explicit_tx(&mut self, operation: &'static str) -> StorageResult<()> {
