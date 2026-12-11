@@ -52,10 +52,13 @@ pub struct RoleWritePrivileges {
     /// Write default privileges (`USAGE` or `UPDATE`) for future sequences created by
     /// `schema_owner` in `schema` (or globally) that apply to this role.
     pub default_sequence_writes: BTreeSet<String>,
-    /// `SECURITY DEFINER` functions and procedures in the schema that this role can execute, as
-    /// reported by `has_function_privilege`, written as `name(argument types)`. Such a routine
-    /// runs with its owner's privileges, so calling it can change data this role cannot write
-    /// directly.
+    /// `SECURITY DEFINER` functions and procedures this role can execute, as reported by
+    /// `has_function_privilege`, that can change the inspected schema: every such routine in the
+    /// schema, and one in another schema whose owner is not a superuser and owns the schema, may
+    /// create in it, or holds a write privilege on one of its tables or sequences. Written as `name(argument types)`
+    /// for a routine in the schema and `schema.name(argument types)` for one outside it. Such a
+    /// routine runs with its owner's privileges, so calling it can change data this role cannot
+    /// write directly.
     pub executable_definer_routines: BTreeSet<String>,
 }
 
@@ -117,11 +120,22 @@ pub struct RoleGrantReport {
     /// holds any write privilege (`USAGE` or `UPDATE`, counting inheritance and `PUBLIC`), as
     /// reported by `has_sequence_privilege`.
     pub effective_writable_sequences: BTreeSet<String>,
-    /// `SECURITY DEFINER` functions and procedures in `schema` that `role` or any role it holds
-    /// `MEMBER` status in can execute (counting inheritance and `PUBLIC`, which holds `EXECUTE`
-    /// on a new routine unless it is revoked), as reported by `has_function_privilege`, written
-    /// as `name(argument types)`. Routines in other schemas are not inspected.
+    /// `SECURITY DEFINER` functions and procedures that `role` or any role it holds `MEMBER`
+    /// status in can execute (counting inheritance and `PUBLIC`, which holds `EXECUTE` on a new
+    /// routine unless it is revoked), as reported by `has_function_privilege`, and that can
+    /// change `schema`: every such routine in `schema`, and one in any other schema whose owner
+    /// owns `schema` (or holds its owner's privileges), may create in it, or holds a write
+    /// privilege on one of its tables or sequences, and is not a superuser. Written as
+    /// `name(argument types)` for a routine in `schema` and `schema.name(argument types)`, the
+    /// schema name quoted where needed, for one outside it.
     pub effective_executable_definer_routines: BTreeSet<String>,
+    /// `SECURITY DEFINER` functions and procedures outside `schema`, owned by a superuser, that
+    /// `role` or any role it holds `MEMBER` status in can execute, written as
+    /// `schema.name(argument types)`. Managed Postgres images ship such routines. A superuser can
+    /// write anywhere, so trusting the server's own superuser-owned code is the trust already
+    /// placed in the server; these routines are reported here and do not affect
+    /// [`RoleGrantReport::has_expected_read_only_grants`].
+    pub platform_definer_routines: BTreeSet<String>,
     /// Effective write privileges carried by each role `r` for which
     /// `pg_has_role(role, r.oid, 'MEMBER')` is true, keyed by role name. Only roles that carry
     /// at least one write privilege appear in this map; it is empty when neither `role` nor any
@@ -160,8 +174,10 @@ impl RoleGrantReport {
     /// `UPDATE`) on any table in the schema, no write privilege (`USAGE`, `UPDATE`) on any
     /// sequence in the schema, `SELECT`-only default privileges for future tables, and no `USAGE`
     /// or `UPDATE` default privileges for future sequences, and no `SECURITY DEFINER` function or
-    /// procedure in the schema that it can execute, since such a routine runs with its owner's
-    /// privileges. `REFERENCES` is omitted from the
+    /// procedure it can execute that can change the schema (see
+    /// [`Self::effective_executable_definer_routines`]), since such a routine runs with its
+    /// owner's privileges. Superuser-owned routines outside the schema are listed in
+    /// [`Self::platform_definer_routines`] and do not count. `REFERENCES` is omitted from the
     /// table write list because creating a referencing table already requires `CREATE` on a
     /// schema, which is checked here. Member roles are matched with `MEMBER`, a superset of the
     /// roles this role can actually use, so the verdict can be false for a membership that
@@ -607,14 +623,34 @@ async fn read_role_grants_in_tx(
         .query_typed(
             "SELECT \
                  r.rolname::TEXT, \
-                 p.proname::TEXT || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' \
+                 CASE WHEN n.nspname = $1 THEN '' \
+                   ELSE pg_catalog.quote_ident(n.nspname) || '.' END \
+                 || p.proname::TEXT || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' \
              FROM pg_catalog.pg_proc p \
              JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
              JOIN pg_catalog.pg_roles r \
                ON pg_catalog.pg_has_role($2, r.oid, 'MEMBER') \
-             WHERE n.nspname = $1 \
-               AND p.prosecdef \
+             JOIN pg_catalog.pg_roles o ON o.oid = p.proowner \
+             WHERE p.prosecdef \
                AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE') \
+               AND (n.nspname = $1 OR (NOT o.rolsuper AND EXISTS ( \
+                 SELECT 1 FROM pg_catalog.pg_namespace s \
+                 WHERE s.nspname = $1 \
+                   AND (pg_catalog.pg_has_role(p.proowner, s.nspowner, 'USAGE') \
+                     OR pg_catalog.has_schema_privilege(p.proowner, s.oid, 'CREATE') \
+                     OR EXISTS ( \
+                       SELECT 1 FROM pg_catalog.pg_class c \
+                       WHERE c.relnamespace = s.oid \
+                         AND CASE \
+                           WHEN c.relkind IN ('r', 'p', 'v', 'm', 'f') THEN \
+                             pg_catalog.has_table_privilege(p.proowner, c.oid, \
+                               'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER') \
+                             OR pg_catalog.has_any_column_privilege(p.proowner, c.oid, \
+                               'INSERT, UPDATE') \
+                           WHEN c.relkind = 'S' THEN \
+                             pg_catalog.has_sequence_privilege(p.proowner, c.oid, 'UPDATE') \
+                           ELSE false \
+                         END))))) \
              ORDER BY 1, 2",
             &[(&schema, Type::TEXT), (&role_oid, Type::OID)],
         )
@@ -630,6 +666,31 @@ async fn read_role_grants_in_tx(
             .or_default()
             .executable_definer_routines
             .insert(routine);
+    }
+
+    let platform_routine_rows = tx
+        .query_typed(
+            "SELECT DISTINCT \
+                 pg_catalog.quote_ident(n.nspname) || '.' || p.proname::TEXT \
+                 || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             JOIN pg_catalog.pg_roles o ON o.oid = p.proowner \
+             JOIN pg_catalog.pg_roles r \
+               ON pg_catalog.pg_has_role($2, r.oid, 'MEMBER') \
+             WHERE p.prosecdef \
+               AND o.rolsuper \
+               AND n.nspname <> $1 \
+               AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE') \
+             ORDER BY 1",
+            &[(&schema, Type::TEXT), (&role_oid, Type::OID)],
+        )
+        .await
+        .map_err(driver(REPORT_GRANTS_OP))?;
+    let mut platform_definer_routines = BTreeSet::new();
+    for row in platform_routine_rows {
+        let routine: String = row.try_get(0).map_err(driver(REPORT_GRANTS_OP))?;
+        platform_definer_routines.insert(routine);
     }
 
     let default_rows = tx
@@ -703,6 +764,7 @@ async fn read_role_grants_in_tx(
         effective_writable_column_tables,
         effective_writable_sequences,
         effective_executable_definer_routines,
+        platform_definer_routines,
         effective_write_roles,
     })
 }

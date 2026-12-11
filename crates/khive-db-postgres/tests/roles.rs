@@ -2065,8 +2065,10 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
 
     let anchor_schema = fresh_schema("roles_def_anchor");
     let test_schema = fresh_schema("roles_def");
+    let ext_schema = fresh_schema("roles_def_ext");
     let rw_role = random_role_name("def_rw");
     let ro_role = random_role_name("def_ro");
+    let none_role = random_role_name("def_none");
     let role_password = format!("pw_{}", Uuid::new_v4().simple());
 
     let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
@@ -2079,7 +2081,8 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
             .expect("create roles tx");
         tx.batch_execute(&format!(
             "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
-             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';"
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{none_role}\" NOLOGIN;"
         ))
         .await
         .expect("create roles");
@@ -2108,8 +2111,8 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
             ));
         }
 
-        // The schema owner adds a SECURITY DEFINER routine that deletes rows. PUBLIC holds
-        // EXECUTE on a new routine, so the read-only role can call it and delete through it.
+        // The schema owner adds a SECURITY DEFINER routine that deletes rows and grants EXECUTE
+        // on it to the read-only role, which can then call it and delete through it.
         {
             let tx = owner_store
                 .write_transaction("test_create_definer_routine")
@@ -2118,7 +2121,10 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
             tx.batch_execute(&format!(
                 "CREATE FUNCTION \"{test_schema}\".purge_entities(keep integer) RETURNS void \
                  LANGUAGE sql SECURITY DEFINER \
-                 AS $$ DELETE FROM \"{test_schema}\".entities WHERE keep < 0 $$;"
+                 AS $$ DELETE FROM \"{test_schema}\".entities WHERE keep < 0 $$;\n\
+                 REVOKE EXECUTE ON FUNCTION \"{test_schema}\".purge_entities(integer) FROM PUBLIC;\n\
+                 GRANT EXECUTE ON FUNCTION \"{test_schema}\".purge_entities(integer) \
+                 TO \"{ro_role}\";"
             ))
             .await
             .map_err(|e| format!("create definer routine: {e}"))?;
@@ -2175,14 +2181,15 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
         }
         drop(ro_store);
 
-        // Revoking EXECUTE from PUBLIC restores the read-only verdict; the routine stays.
+        // Revoking EXECUTE from the read-only role restores the verdict; the routine stays.
         {
             let tx = owner_store
                 .write_transaction("test_revoke_definer_execute")
                 .await
                 .map_err(|e| format!("revoke definer execute tx: {e}"))?;
             tx.batch_execute(&format!(
-                "REVOKE EXECUTE ON FUNCTION \"{test_schema}\".purge_entities(integer) FROM PUBLIC;"
+                "REVOKE EXECUTE ON FUNCTION \"{test_schema}\".purge_entities(integer) \
+                 FROM \"{ro_role}\";"
             ))
             .await
             .map_err(|e| format!("revoke definer execute: {e}"))?;
@@ -2201,13 +2208,126 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
             ));
         }
 
+        // A SECURITY DEFINER routine in another schema counts when its owner is not a superuser
+        // and can write the inspected schema: here the read-write role owns it. A definer
+        // routine there whose owner holds nothing on the inspected schema stays out of the
+        // report, and one owned by a superuser and executable by PUBLIC is listed as a platform
+        // routine without changing the verdict.
+        {
+            let tx = admin
+                .write_transaction("test_create_external_definer_routines")
+                .await
+                .map_err(|e| format!("create external definer routines tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "CREATE SCHEMA \"{ext_schema}\";\n\
+                 CREATE FUNCTION \"{ext_schema}\".purge_remote(keep integer) RETURNS void \
+                 LANGUAGE sql SECURITY DEFINER \
+                 AS $$ DELETE FROM \"{test_schema}\".entities WHERE keep < 0 $$;\n\
+                 ALTER FUNCTION \"{ext_schema}\".purge_remote(integer) OWNER TO \"{rw_role}\";\n\
+                 REVOKE EXECUTE ON FUNCTION \"{ext_schema}\".purge_remote(integer) FROM PUBLIC;\n\
+                 GRANT EXECUTE ON FUNCTION \"{ext_schema}\".purge_remote(integer) \
+                 TO \"{ro_role}\";\n\
+                 CREATE FUNCTION \"{ext_schema}\".platform_purge(keep integer) RETURNS void \
+                 LANGUAGE sql SECURITY DEFINER \
+                 AS $$ DELETE FROM \"{test_schema}\".entities WHERE keep < 0 $$;\n\
+                 CREATE FUNCTION \"{ext_schema}\".harmless(keep integer) RETURNS integer \
+                 LANGUAGE sql SECURITY DEFINER AS $$ SELECT keep $$;\n\
+                 ALTER FUNCTION \"{ext_schema}\".harmless(integer) OWNER TO \"{none_role}\";\n\
+                 REVOKE EXECUTE ON FUNCTION \"{ext_schema}\".harmless(integer) FROM PUBLIC;\n\
+                 GRANT EXECUTE ON FUNCTION \"{ext_schema}\".harmless(integer) \
+                 TO \"{ro_role}\";\n\
+                 GRANT USAGE ON SCHEMA \"{ext_schema}\" TO \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("create external definer routines: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit external definer routines: {e}"))?;
+        }
+        let external = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after external definer routine: {e}"))?;
+        let expected_external = format!("{ext_schema}.purge_remote(integer)");
+        let expected_platform = format!("{ext_schema}.platform_purge(integer)");
+        if !external.platform_definer_routines.contains(&expected_platform) {
+            return Err(format!(
+                "expected platform_definer_routines to name {expected_platform}, got {:?}",
+                external.platform_definer_routines
+            ));
+        }
+        if external.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false with an external definer routine, got {external:?}"
+            ));
+        }
+        if external.effective_executable_definer_routines
+            != BTreeSet::from([expected_external.clone()])
+        {
+            return Err(format!(
+                "expected effective_executable_definer_routines to name only {expected_external}, got {:?}",
+                external.effective_executable_definer_routines
+            ));
+        }
+        let ro_external = external.effective_write_roles.get(&ro_role).ok_or_else(|| {
+            format!(
+                "expected effective_write_roles to name {ro_role}, got {:?}",
+                external.effective_write_roles
+            )
+        })?;
+        if !ro_external
+            .executable_definer_routines
+            .contains(&expected_external)
+        {
+            return Err(format!(
+                "expected {ro_role} executable_definer_routines to name {expected_external}, got {ro_external:?}"
+            ));
+        }
+
+        {
+            let tx = admin
+                .write_transaction("test_revoke_external_definer_execute")
+                .await
+                .map_err(|e| format!("revoke external definer execute tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE EXECUTE ON FUNCTION \"{ext_schema}\".purge_remote(integer) \
+                 FROM \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke external definer execute: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit revoke external definer execute: {e}"))?;
+        }
+        let external_restored = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("external restored report: {e}"))?;
+        if !external_restored.has_expected_read_only_grants()
+            || !external_restored
+                .effective_executable_definer_routines
+                .is_empty()
+        {
+            return Err(format!(
+                "expected read-only verdict restored after external EXECUTE revoke, got {external_restored:?}"
+            ));
+        }
+        if !external_restored
+            .platform_definer_routines
+            .contains(&expected_platform)
+        {
+            return Err(format!(
+                "expected the platform routine to stay listed beside a true verdict, got {:?}",
+                external_restored.platform_definer_routines
+            ));
+        }
+
         drop(owner_store);
         Ok(())
     }
     .await;
 
+    drop_schema_by_name(&mut admin, &ext_schema).await;
     drop_schema_by_name(&mut admin, &test_schema).await;
-    drop_roles(&mut admin, &[&rw_role, &ro_role]).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role, &none_role]).await;
     drop_schema(&mut admin).await;
 
     outcome.expect("SECURITY DEFINER routine check passed");
