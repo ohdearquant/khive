@@ -1,17 +1,38 @@
-//! `operation.conform` (ADR-222 section 12, A15.8): how one operation's history departs from a
-//! version of a type. With the operation alone, the version it pins; with `type` and `version`, a
+//! `operation.conform` (ADR-222 section 12, A15.8, A38.5): how operations' histories depart from a
+//! version of a type. With one operation alone, the version it pins; with `type` and `version`, a
 //! published version; with `proposal`, a version 1 proposal's candidate, or the version published
-//! from it. It writes nothing.
+//! from it. Over a list of operations it gives counts only. It writes nothing.
+
+use std::collections::BTreeSet;
 
 use serde_json::json;
 
-use super::conformance::{measure_applied, measure_pinned_applied};
+use super::conformance::{measure_applied, measure_pinned_applied, CONFORM_RECORD_LIMIT};
 use super::proposing::in_change_order;
 use super::typing::conform_names;
 use super::{
-    BTreeMap, HashMap, NamespaceToken, OperationPack, Params, RuntimeError, Target, Value,
-    VerbRegistry,
+    BTreeMap, HashMap, NamespaceToken, OperationPack, OperationType, Params, Refusal, RuntimeError,
+    StepType, Target, Value, VerbRegistry,
 };
+
+/// The most operations one call reads (A38.5).
+pub(super) const POPULATION_LIMIT: usize = 10_000;
+
+/// The version a conform call reads, as the reply names it.
+struct Version {
+    read: Value,
+    definition: OperationType,
+    step_types: HashMap<String, StepType>,
+}
+
+/// One operation read against a version: its departures, or why it was not measured.
+enum Reading {
+    Departures(Vec<Value>),
+    NotMeasured {
+        reason: &'static str,
+        message: String,
+    },
+}
 
 impl OperationPack {
     pub(super) async fn conform(
@@ -20,87 +41,291 @@ impl OperationPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
+        if params.opt_value("operations").is_some() {
+            if params.opt_value("operation").is_some() {
+                return Err(params.invalid("operation and operations are not given together"));
+            }
+            return self.conform_population(params, registry, token).await;
+        }
         let operation = params.str("operation")?;
         // The operation first: one the call does not read is not found before a type is read.
         let target = self.load_target(&operation, token).await?;
-        let type_id = params.opt_str("type")?;
-        let version = params.opt_i64("version")?;
-        let type_namespace = params.opt_str("type_namespace")?;
         let own = match &target {
             Target::Typed(loaded) => Some(loaded.type_view()),
             Target::Untyped { .. } => None,
         };
-        let (read, definition, step_types) = if let Some(id) = params.opt_str("proposal")? {
+        let version = match self.named_version(&params, registry, token).await? {
+            Some(version) => version,
+            None => {
+                let Target::Typed(loaded) = &target else {
+                    return Err(params.invalid(format!(
+                        "operation {operation} was opened with no type; name type and version, or proposal"
+                    )));
+                };
+                Version {
+                    read: loaded.type_view(),
+                    definition: loaded.definition.clone(),
+                    step_types: loaded.step_types.clone(),
+                }
+            }
+        };
+        let pinned = pins(own.as_ref(), &version.read);
+        let operation_id = target.operation_id().to_owned();
+        let departures = match self
+            .conform_reading(&params, &target, &version, pinned)
+            .await?
+        {
+            Reading::Departures(departures) => departures,
+            Reading::NotMeasured { message, .. } => return Err(params.invalid(message)),
+        };
+        Ok(json!({
+            "operation": operation_id,
+            "type": version.read,
+            "pinned": pinned,
+            "counts": counts(&departures),
+            "departures": departures,
+        }))
+    }
+
+    /// `conform` over a list of operations (A38.5): every id is read before any is measured, so an
+    /// id the call cannot read refuses the call; the reply holds counts and no operation id,
+    /// identity or value.
+    async fn conform_population(
+        &self,
+        params: Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        let ids = population(&params)?;
+        let Some(version) = self.named_version(&params, registry, token).await? else {
+            return Err(params.invalid("operations is given with type and version, or proposal"));
+        };
+        let mut targets = Vec::with_capacity(ids.len());
+        for id in &ids {
+            targets.push(self.load_target(id, token).await?);
+        }
+        let mut tally = Tally::default();
+        for target in &targets {
+            let own = match target {
+                Target::Typed(loaded) => Some(loaded.type_view()),
+                Target::Untyped { .. } => None,
+            };
+            let pinned = pins(own.as_ref(), &version.read);
+            match self
+                .conform_reading(&params, target, &version, pinned)
+                .await?
+            {
+                Reading::Departures(departures) => tally.add(&departures),
+                Reading::NotMeasured { reason, .. } => {
+                    *tally.not_measured.entry(reason).or_default() += 1;
+                }
+            }
+        }
+        Ok(tally.reply(version.read, targets.len()))
+    }
+
+    /// The version named by `type` and `version`, or by `proposal`; none when neither is given.
+    async fn named_version(
+        &self,
+        params: &Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Option<Version>, RuntimeError> {
+        let type_id = params.opt_str("type")?;
+        let version = params.opt_i64("version")?;
+        let type_namespace = params.opt_str("type_namespace")?;
+        if let Some(id) = params.opt_str("proposal")? {
             if type_id.is_some() || version.is_some() {
                 return Err(params.invalid("proposal is not given with type or version"));
             }
             if type_namespace.is_some() {
                 return Err(params.invalid("type_namespace is not given with proposal"));
             }
-            self.proposal_version(&params, registry, token, &id).await?
-        } else if let Some(type_id) = type_id {
-            let version = version.ok_or_else(|| params.invalid("version is required with type"))?;
-            let published = self
-                .published_type(&params, &type_id, version, type_namespace.as_deref(), token)
-                .await?;
-            let read = json!({
-                "namespace": published.namespace,
-                "id": type_id,
-                "version": version,
-                "digest": published.digest,
-            });
-            let step_types: HashMap<_, _> = published.step_types.into_iter().collect();
-            (read, published.definition, step_types)
-        } else {
+            let (read, definition, step_types) =
+                self.proposal_version(params, registry, token, &id).await?;
+            return Ok(Some(Version {
+                read,
+                definition,
+                step_types,
+            }));
+        }
+        let Some(type_id) = type_id else {
             if version.is_some() || type_namespace.is_some() {
                 return Err(params.invalid("version and type_namespace are given only with type"));
             }
-            let Target::Typed(loaded) = &target else {
-                return Err(params.invalid(format!(
-                    "operation {operation} was opened with no type; name type and version, or proposal"
-                )));
-            };
-            (
-                loaded.type_view(),
-                loaded.definition.clone(),
-                loaded.step_types.clone(),
-            )
+            return Ok(None);
         };
-
-        // The version the operation pins, however it was named, reads its acts on the steps they
-        // were recorded on. Any other version places them by act type and slot (A3.6, A23.6).
-        let pinned = own.as_ref().is_some_and(|own| {
-            ["namespace", "id", "version", "digest"]
-                .iter()
-                .all(|member| own[*member] == read[*member])
-        });
-        let operation_id = target.operation_id().to_owned();
-        let applied = self
-            .measure_records(&operation_id, i64::MAX, &params)
+        let version = version.ok_or_else(|| params.invalid("version is required with type"))?;
+        let published = self
+            .published_type(params, &type_id, version, type_namespace.as_deref(), token)
             .await?;
-        let records = self.trace_records(&operation_id).await?;
+        let read = json!({
+            "namespace": published.namespace,
+            "id": type_id,
+            "version": version,
+            "digest": published.digest,
+        });
+        Ok(Some(Version {
+            read,
+            definition: published.definition,
+            step_types: published.step_types.into_iter().collect(),
+        }))
+    }
+
+    /// One operation's departures from `version`, or the bound that kept it from being measured.
+    async fn conform_reading(
+        &self,
+        params: &Params,
+        target: &Target,
+        version: &Version,
+        pinned: bool,
+    ) -> Result<Reading, RuntimeError> {
+        let operation_id = target.operation_id();
+        let Some(applied) = self.bounded_measure_records(operation_id, i64::MAX).await? else {
+            return Ok(Reading::NotMeasured {
+                reason: "record_limit",
+                message: format!(
+                    "conformance record limit exceeded: at most {CONFORM_RECORD_LIMIT} applying records"
+                ),
+            });
+        };
+        let records = self.trace_records(operation_id).await?;
         let applied = in_change_order(&records, applied);
         // An operation typed by a typing record reads its earlier records in the names of the
         // version (A15.9, A27.2).
-        let applied = conform_names(&target, &definition, applied, pinned).map_err(|message| {
-            RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-        })?;
+        let applied =
+            conform_names(target, &version.definition, applied, pinned).map_err(|message| {
+                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+            })?;
+        // The version the operation pins reads its acts on the steps they were recorded on. Any
+        // other version places them by act type and slot (A3.6, A23.6).
+        if let Err(message) = crate::frontier::check_work(&version.definition, &applied, pinned) {
+            return Ok(Reading::NotMeasured {
+                reason: "work_limit",
+                message,
+            });
+        }
         let mut measure = if pinned {
-            measure_pinned_applied(&params, &definition, &step_types, &applied)?
+            measure_pinned_applied(params, &version.definition, &version.step_types, &applied)?
         } else {
-            measure_applied(&params, &definition, &step_types, &applied)?
+            measure_applied(params, &version.definition, &version.step_types, &applied)?
         };
-        let departures = match measure["departures"].take() {
+        Ok(Reading::Departures(match measure["departures"].take() {
             Value::Array(departures) => departures,
             _ => Vec::new(),
-        };
-        Ok(json!({
-            "operation": operation_id,
-            "type": read,
-            "pinned": pinned,
-            "counts": counts(&departures),
-            "departures": departures,
         }))
+    }
+}
+
+/// Whether the version read is the one the operation pins, however it was named.
+fn pins(own: Option<&Value>, read: &Value) -> bool {
+    own.is_some_and(|own| {
+        ["namespace", "id", "version", "digest"]
+            .iter()
+            .all(|member| own[*member] == read[*member])
+    })
+}
+
+/// The `operations` list: 1 to [`POPULATION_LIMIT`] ids, none repeated.
+fn population(params: &Params) -> Result<Vec<String>, RuntimeError> {
+    let Some(Value::Array(items)) = params.opt_value("operations") else {
+        return Err(params.invalid("operations must be an array of operation ids"));
+    };
+    if items.is_empty() {
+        return Err(params.invalid("operations must name at least one operation"));
+    }
+    if items.len() > POPULATION_LIMIT {
+        return Err(params.refused(Refusal::new(
+            "replay_too_large",
+            format!(
+                "operations names {} operations; at most {POPULATION_LIMIT} are read in one call",
+                items.len()
+            ),
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
+            return Err(params.invalid("operations must be an array of operation ids"));
+        };
+        if !seen.insert(id) {
+            return Err(params.invalid(format!("operations names {id} more than once")));
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
+/// Departure counts over a population (A38.5): a kind counts the operations with at least one
+/// departure of that kind, and a kind at a step the operations with that kind at that step.
+#[derive(Default)]
+struct Tally {
+    kinds: BTreeMap<String, usize>,
+    steps: BTreeMap<String, BTreeMap<String, usize>>,
+    not_measured: BTreeMap<&'static str, usize>,
+}
+
+impl Tally {
+    fn add(&mut self, departures: &[Value]) {
+        let mut kinds = BTreeSet::new();
+        let mut steps = BTreeSet::new();
+        for departure in departures {
+            let Some(kind) = departure["kind"].as_str() else {
+                continue;
+            };
+            kinds.insert(kind);
+            if let Some(step) = departure["step"].as_str() {
+                steps.insert((kind, step));
+            }
+        }
+        for kind in kinds {
+            *self.kinds.entry(kind.to_owned()).or_default() += 1;
+        }
+        for (kind, step) in steps {
+            *self
+                .steps
+                .entry(kind.to_owned())
+                .or_default()
+                .entry(step.to_owned())
+                .or_default() += 1;
+        }
+    }
+
+    fn reply(self, read: Value, operations: usize) -> Value {
+        let not_measured: usize = self.not_measured.values().sum();
+        let mut kinds: Vec<(String, usize)> = self.kinds.into_iter().collect();
+        kinds.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let counts: Vec<Value> = kinds
+            .into_iter()
+            .map(|(kind, count)| {
+                let mut steps: Vec<(String, usize)> = self
+                    .steps
+                    .get(&kind)
+                    .map(|steps| steps.iter().map(|(step, n)| (step.clone(), *n)).collect())
+                    .unwrap_or_default();
+                steps
+                    .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                let steps: Vec<Value> = steps
+                    .into_iter()
+                    .map(|(step, count)| json!({ "step": step, "count": count }))
+                    .collect();
+                json!({ "kind": kind, "count": count, "steps": steps })
+            })
+            .collect();
+        let reasons: Vec<Value> = self
+            .not_measured
+            .into_iter()
+            .map(|(reason, count)| json!({ "reason": reason, "count": count }))
+            .collect();
+        json!({
+            "type": read,
+            "operations": operations,
+            "measured": operations - not_measured,
+            "counts": counts,
+            "not_measured": reasons,
+            "record_limit": CONFORM_RECORD_LIMIT,
+        })
     }
 }
 

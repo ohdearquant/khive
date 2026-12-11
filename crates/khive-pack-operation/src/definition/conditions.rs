@@ -77,7 +77,8 @@ impl Term {
             Self::Fact(term) => term.slot.as_deref(),
             Self::Check(term) => term.slot.as_deref(),
             Self::Observation(term) => term.slot.as_deref(),
-            Self::Step(_) | Self::Condition { .. } => None,
+            // A slot term reads whether the slot has any binding, not one identity of it.
+            Self::Step(_) | Self::Condition { .. } | Self::Slot(_) => None,
         }
     }
 
