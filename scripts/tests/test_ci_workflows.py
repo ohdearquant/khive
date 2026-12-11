@@ -569,7 +569,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
     DOCS_LANE_JOBS = {
         "ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
         "dependency-review", "coverage-measurement", "coverage-ratchet",
-        "wasm-parity", "vamana-portability", "minio-blob-compat",
+        "wasm-parity", "vamana-portability", "minio-blob-compat", "postgres-store",
         "core-only", "release-checks", "channel-tests", "s3-blob-tests",
         "clippy-checks",
     }
@@ -2555,6 +2555,7 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
         "wasm-parity": "wasm-parity (khive-changeset)",
         "vamana-portability": "vamana portability (ADR-110 Layer A)",
         "minio-blob-compat": "MinIO BlobStore compatibility (ADR-111 Amendment 2)",
+        "postgres-store": "Postgres store (ADR-228)",
         "check-windows": "Windows compile check",
         "core-only": "Core-only feature set build and tests",
         "release-checks": "Release build and release checks (${{ matrix.os }})",
