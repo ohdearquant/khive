@@ -2736,6 +2736,7 @@ dependencies = [
  "inventory",
  "khive-changeset",
  "khive-db",
+ "khive-db-postgres",
  "khive-gate",
  "khive-pack-comm",
  "khive-pack-formal",
