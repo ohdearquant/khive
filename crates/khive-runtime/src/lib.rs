@@ -32,6 +32,7 @@ pub mod blob_tree;
 pub mod bounded_read;
 pub mod build_info;
 mod code_map_runtime;
+pub mod core_stores;
 pub use code_map_runtime::{
     CodeMapRegistry, FileIdentity, RegisteredCodeMap, RegistrationGeneration,
 };
@@ -181,6 +182,7 @@ pub use config::{
     ann_fresh_tail_enabled_from_env, client_cwd_from_process, process_ref_from_env,
     WalCeilingSource,
 };
+pub use core_stores::{CoreStoreBinding, CoreStores};
 pub use cost_unit::{base_resource_payload, cost_unit_for_dispatch, resource_payload};
 pub use curation::{
     entity_embedding_text, entity_fts_document, entity_merge_guard_compared_values,

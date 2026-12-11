@@ -487,6 +487,9 @@ pub struct KhiveRuntime {
     /// clone of this instance; a view bound to another backend gets a sealed
     /// state of its own.
     pub(crate) recipient_ingress: Arc<crate::comm_recipient::IngressState>,
+    /// The core stores serving the typed accessors in place of `backend`'s own (ADR-228, R1).
+    /// `None` serves them from `backend`.
+    core_stores: Option<crate::core_stores::CoreStoreBinding>,
 }
 
 impl KhiveRuntime {
@@ -1001,6 +1004,7 @@ impl KhiveRuntime {
             blob_hydrator: Arc::new(OnceLock::new()),
             fusion_executors: Arc::new(RwLock::new(HashMap::new())),
             recipient_ingress: crate::comm_recipient::IngressState::new(),
+            core_stores: None,
         }
     }
 
@@ -1217,9 +1221,25 @@ impl KhiveRuntime {
                     blob_hydrator: self.blob_hydrator.clone(),
                     fusion_executors: self.fusion_executors.clone(),
                     recipient_ingress: crate::comm_recipient::IngressState::sealed(),
+                    core_stores: self.core_stores.clone(),
                 }
             }
         }
+    }
+
+    /// Serve the typed core accessors from `binding` instead of the SQLite backend (ADR-228, R1).
+    ///
+    /// The binding governs only those accessors. A registry over this runtime must carry the same
+    /// binding so that it dispatches only the verbs the binding serves; see
+    /// [`crate::core_stores`].
+    pub fn with_core_stores(mut self, binding: crate::core_stores::CoreStoreBinding) -> Self {
+        self.core_stores = Some(binding);
+        self
+    }
+
+    /// The core-store binding in place, if any.
+    pub fn core_store_binding(&self) -> Option<&crate::core_stores::CoreStoreBinding> {
+        self.core_stores.as_ref()
     }
 
     /// Create an in-memory runtime (for tests and ephemeral use).
@@ -1516,6 +1536,9 @@ impl KhiveRuntime {
 
     /// Get an EntityStore scoped to the token's namespace.
     pub fn entities(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn EntityStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().entities(token.namespace().as_str())?);
+        }
         Ok(self
             .backend
             .entities_for_namespace(token.namespace().as_str())?)
@@ -1523,6 +1546,9 @@ impl KhiveRuntime {
 
     /// Get a GraphStore scoped to the token's namespace.
     pub fn graph(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn GraphStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().graph(token.namespace().as_str())?);
+        }
         Ok(self
             .backend
             .graph_for_namespace(token.namespace().as_str())?)
@@ -1566,6 +1592,9 @@ impl KhiveRuntime {
     /// directly rather than run a redundant, less-informed check. Not exposed
     /// outside this crate — every other caller must use [`Self::notes`].
     pub(crate) fn raw_notes(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn NoteStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().notes(token.namespace().as_str())?);
+        }
         Ok(self
             .backend
             .notes_for_namespace(token.namespace().as_str())?)
@@ -1575,6 +1604,9 @@ impl KhiveRuntime {
         &self,
         token: &NamespaceToken,
     ) -> RuntimeResult<Arc<dyn NoteStore>> {
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().notes(token.namespace().as_str())?);
+        }
         // Every note read awaits this accessor. Keep its initialization future on
         // the heap so callers' futures stay small enough for default thread stacks.
         Ok(Box::pin(
@@ -1639,6 +1671,11 @@ impl KhiveRuntime {
         &self,
         namespace: &str,
     ) -> RuntimeResult<Arc<dyn EventStore>> {
+        // A bound core store holds every event row; the events split (ADR-170) is a SQLite
+        // arrangement and does not apply to it.
+        if let Some(binding) = &self.core_stores {
+            return Ok(binding.stores().events(namespace)?);
+        }
         let legacy = self.backend.events_for_namespace(namespace)?;
         match &self.config.events_split {
             None => Ok(legacy),
@@ -1710,7 +1747,10 @@ impl KhiveRuntime {
 
     /// Get the raw SQL access capability (for ad-hoc queries).
     pub fn sql(&self) -> Arc<dyn SqlAccess> {
-        self.backend.sql()
+        match &self.core_stores {
+            Some(binding) => binding.stores().sql(),
+            None => self.backend.sql(),
+        }
     }
 
     /// SQL access to the events-split sidecar database for read purposes,

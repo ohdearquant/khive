@@ -859,6 +859,18 @@ impl VerbRegistry {
             };
             return result.map_err(DispatchError::before_dispatch);
         }
+        // A bound core store serves some verbs only; every other verb would reach the SQLite
+        // backend this deployment did not choose, so it refuses before the gate and the handler.
+        if let Some(binding) = &self.core_stores {
+            if !binding.serves(verb) {
+                return Err(DispatchError::before_dispatch(
+                    RuntimeError::BackendUnserved {
+                        backend: binding.backend().to_owned(),
+                        verb: verb.to_owned(),
+                    },
+                ));
+            }
+        }
         // Resolve namespace before `params` is moved into pack.dispatch, so the
         // post-dispatch hook can reference it.
         //

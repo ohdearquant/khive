@@ -91,6 +91,8 @@ pub struct VerbRegistryBuilder {
     /// `AuditBatchConfig::default()`.
     audit_batch_config: Option<crate::audit_batch::AuditBatchConfig>,
     audit_success_rows_mode: Option<AuditSuccessRowsMode>,
+    /// The core-store binding whose served verbs alone are dispatched (ADR-228, R1).
+    core_stores: Option<crate::core_stores::CoreStoreBinding>,
 }
 
 impl VerbRegistryBuilder {
@@ -116,7 +118,17 @@ impl VerbRegistryBuilder {
             dispatch_hook: None,
             audit_batch_config: None,
             audit_success_rows_mode: None,
+            core_stores: None,
         }
+    }
+
+    /// Dispatch only the verbs `binding` serves; every other verb refuses with
+    /// [`RuntimeError::BackendUnserved`] before its handler runs (ADR-228, R1). A runtime given
+    /// to [`Self::with_runtime_event_store`] that carries a binding supplies it when this is not
+    /// called.
+    pub fn with_core_stores(&mut self, binding: crate::core_stores::CoreStoreBinding) -> &mut Self {
+        self.core_stores = Some(binding);
+        self
     }
 
     /// Disable public handlers owned by a loaded pack; validated when the registry builds.
@@ -681,6 +693,11 @@ impl VerbRegistryBuilder {
         // distinguishes that from a healthy registry. Reject it now, with an
         // actionable message, instead of at the first audited dispatch.
         let config_lock_runtime = self.runtime_event_store;
+        let core_stores = self.core_stores.or_else(|| {
+            config_lock_runtime
+                .as_ref()
+                .and_then(|runtime| runtime.core_store_binding().cloned())
+        });
         let event_store = match &config_lock_runtime {
             Some(runtime) => Some(runtime.raw_events_for_namespace(&self.default_namespace)?),
             None => self.event_store,
@@ -755,6 +772,7 @@ impl VerbRegistryBuilder {
             read_replay_safe_verbs: Arc::new(read_replay_safe_verbs),
             reference_ring: Arc::new(crate::reference_ring::ReferenceRing::new()),
             audit_batch,
+            core_stores,
         })
     }
 }

@@ -977,6 +977,11 @@ pub enum RuntimeError {
         from_backend: String,
     },
 
+    /// The verb reaches storage the bound core backend does not serve (ADR-228, R1). Refused
+    /// before the verb's handler runs.
+    #[error("{verb} is not served on the {backend} backend")]
+    BackendUnserved { backend: String, verb: String },
+
     // ── Remote Resolution and Content-Hash Verification ──────────────────────
     /// A `kg://` ref names a remote not declared in `schema.yaml`.
     #[error("unknown remote: {name:?}")]
@@ -1376,6 +1381,7 @@ impl RuntimeError {
             Self::NamespaceMismatch { .. } => "NamespaceMismatch",
             Self::AmbiguousPrefix { .. } => "AmbiguousPrefix",
             Self::CrossBackendMergeUnsupported { .. } => "CrossBackendMergeUnsupported",
+            Self::BackendUnserved { .. } => "BackendUnserved",
             Self::UnknownRemote { .. } => "UnknownRemote",
             Self::RemoteCacheMissing { .. } => "RemoteCacheMissing",
             Self::AmbiguousId { .. } => "AmbiguousId",

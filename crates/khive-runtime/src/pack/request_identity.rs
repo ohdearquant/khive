@@ -93,6 +93,8 @@ pub struct VerbRegistry {
     /// audit call site falls back to its pre-ADR-133 tracing-only/no-op
     /// path.
     pub(super) audit_batch: Option<Arc<crate::audit_batch::AuditBatch>>,
+    /// When set, only the verbs this binding serves are dispatched (ADR-228, R1).
+    pub(super) core_stores: Option<crate::core_stores::CoreStoreBinding>,
 }
 
 /// Result of an operation handled outside normal pack dispatch, paired with
