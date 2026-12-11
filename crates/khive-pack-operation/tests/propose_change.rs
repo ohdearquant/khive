@@ -598,7 +598,7 @@ async fn a_removal_publishes_only_once_its_own_approval_counts() {
     );
 }
 
-// A37.2, Leo's ruling on removal rows: remove a part, publish, and add it back unchanged. The
+// A37.2, removal rows: remove a part, publish, and add it back unchanged. The
 // removal row carries the part's digest, and it is no approval of the part added back.
 #[tokio::test]
 async fn a_removal_approval_is_no_approval_of_the_part_added_back() {
