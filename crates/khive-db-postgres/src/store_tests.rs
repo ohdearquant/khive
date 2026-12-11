@@ -115,3 +115,20 @@ fn drop_confirmation_requires_an_exact_schema_name_match() {
         }
     }
 }
+
+#[test]
+fn lock_tables_sql_quotes_identifiers_and_preserves_name_order() {
+    assert_eq!(lock_tables_sql("tenant_a", &[]), None);
+    let tables = vec![
+        "entities".to_owned(),
+        "graph_edges".to_owned(),
+        "odd \"name\"".to_owned(),
+    ];
+    assert_eq!(
+        lock_tables_sql("tenant_a", &tables).as_deref(),
+        Some(
+            "LOCK TABLE \"tenant_a\".\"entities\", \"tenant_a\".\"graph_edges\", \
+             \"tenant_a\".\"odd \"\"name\"\"\" IN ACCESS EXCLUSIVE MODE"
+        )
+    );
+}

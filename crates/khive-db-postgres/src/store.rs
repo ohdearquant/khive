@@ -215,6 +215,24 @@ pub(crate) fn check_drop_confirmation(schema: &str, confirm: &str) -> Result<(),
     }
 }
 
+/// Build the `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` statement for `tables` in `schema`,
+/// preserving the caller's ordering and quoting every identifier. Returns `None` when `tables`
+/// is empty.
+pub(crate) fn lock_tables_sql(schema: &str, tables: &[String]) -> Option<String> {
+    if tables.is_empty() {
+        return None;
+    }
+    let quoted_schema = quote_ident(schema);
+    let targets: Vec<String> = tables
+        .iter()
+        .map(|name| format!("{quoted_schema}.{}", quote_ident(name)))
+        .collect();
+    Some(format!(
+        "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        targets.join(", ")
+    ))
+}
+
 /// Whether the ledger rows a schema holds are exactly this build's migrations: each one
 /// applied, with the checksum of its text, and none this build does not know.
 pub(crate) fn check_versions(held: &[(i64, String)]) -> Result<(), StorageError> {
@@ -451,9 +469,22 @@ impl PostgresStore {
     ///   (`StorageError::Conflict`);
     /// - any object outside the schema depends on an object inside it (`StorageError::Conflict`).
     ///
-    /// The ledger check, external dependency check, and `DROP SCHEMA <schema> CASCADE` run in one
-    /// transaction under the same transaction-scoped advisory lock the migrator takes, so a
-    /// migration and a drop cannot interleave.
+    /// Inside one `READ COMMITTED` transaction, this takes the same transaction-scoped advisory
+    /// lock the migrator takes, verifies the ledger table, locks every ordinary and partitioned
+    /// table in the schema `IN ACCESS EXCLUSIVE MODE` in name order, checks `pg_depend` for
+    /// external dependents, and only then runs `DROP SCHEMA <schema> CASCADE`.
+    ///
+    /// Locking every table before the dependency check closes the race for external dependents
+    /// on tables (such as views, materialized views, foreign keys, and SQL-standard functions
+    /// referencing tables), which is where a tenant's data and anything derived from it live:
+    /// creating such a dependent takes a lock on the table that conflicts with `ACCESS EXCLUSIVE`,
+    /// so any concurrent creator either commits before the lock is acquired (and is then seen by
+    /// the `READ COMMITTED` dependency check) or waits until the drop commits and fails.
+    ///
+    /// This does not close two narrow cases: an outside object that depends only on a function,
+    /// type, or sequence in the schema can still be created between the dependency check and the
+    /// drop, and an outside function whose string body names an object in this schema is never
+    /// recorded as a dependent by Postgres.
     pub async fn drop_schema_checked(&mut self, confirm: &str) -> Result<(), StorageError> {
         check_writable(self.mode, DROP_SCHEMA)?;
         check_drop_confirmation(&self.schema, confirm)?;
@@ -487,6 +518,32 @@ impl PostgresStore {
                      ({LEDGER_TABLE})"
                 ),
             });
+        }
+
+        // Lock every ordinary and partitioned table in name order before reading pg_depend so
+        // no concurrent session can commit a new external dependent on a table between the
+        // dependency check and DROP SCHEMA CASCADE.
+        let table_rows = transaction
+            .query_typed(
+                "SELECT c.relname::text \
+                 FROM pg_catalog.pg_namespace n \
+                 JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+                 WHERE n.nspname = $1 \
+                   AND c.relkind IN ('r', 'p') \
+                 ORDER BY c.relname::text COLLATE \"C\"",
+                &[(&schema, Type::TEXT)],
+            )
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+        let mut table_names = Vec::with_capacity(table_rows.len());
+        for row in table_rows {
+            table_names.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+        }
+        if let Some(lock_sql) = lock_tables_sql(&schema, &table_names) {
+            transaction
+                .batch_execute(&lock_sql)
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
         }
 
         let dependent_rows = transaction

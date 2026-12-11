@@ -2818,3 +2818,298 @@ async fn drop_schema_checked_refuses_external_dependents_and_keeps_both_schemas_
     drop_schema(&mut target).await;
     check.expect("external-dependent refusal assertions passed");
 }
+
+async fn is_drop_waiting_on_table_lock(
+    observer: &mut PostgresStore,
+    target_schema: &str,
+    table_name: &str,
+) -> Result<bool, String> {
+    let tx = observer
+        .read_transaction()
+        .await
+        .map_err(|error| format!("lock observer read tx: {error}"))?;
+    let rows = tx
+        .query_typed(
+            "SELECT count(*) \
+             FROM pg_catalog.pg_locks l \
+             JOIN pg_catalog.pg_class c ON c.oid = l.relation \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid \
+             WHERE l.locktype = 'relation' \
+               AND NOT l.granted \
+               AND l.mode = 'AccessExclusiveLock' \
+               AND n.nspname = $1 \
+               AND c.relname = $2 \
+               AND a.wait_event_type = 'Lock' \
+               AND a.wait_event = 'relation' \
+               AND a.query LIKE 'LOCK TABLE %'",
+            &[
+                (&target_schema, tokio_postgres::types::Type::TEXT),
+                (&table_name, tokio_postgres::types::Type::TEXT),
+            ],
+        )
+        .await
+        .map_err(|error| format!("query pg_locks/pg_stat_activity: {error}"))?;
+    let waiting: i64 = rows[0]
+        .try_get(0)
+        .map_err(|error| format!("read waiting count: {error}"))?;
+    tx.commit()
+        .await
+        .map_err(|error| format!("commit lock observer tx: {error}"))?;
+    Ok(waiting >= 1)
+}
+
+async fn run_drop_schema_checked_concurrent_view_race(commit: bool) {
+    use std::time::{Duration, Instant};
+
+    let Some(url) = live_url() else { return };
+    let label = if commit {
+        "drop_race_commit"
+    } else {
+        "drop_race_rollback"
+    };
+    let target_schema = fresh_schema(&format!("{label}_tgt"));
+    let other_schema = fresh_schema(&format!("{label}_ext"));
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+    let mut observer = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open observer");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_race_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{target_schema}\".entities \
+                   (id, namespace, kind, name, created_at, updated_at) \
+                 VALUES ('e-race', 'ns', 'concept', 'Race', 1, 1)"
+            ))
+            .await
+            .map_err(|error| format!("seed target entity: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target seed: {error}"))?;
+        }
+
+        // Session A: open a transaction and create an external view over target.entities
+        // without committing, holding AccessShareLock on target.entities.
+        let tx_a = other
+            .write_transaction("race_create_view")
+            .await
+            .map_err(|error| format!("session A begin: {error}"))?;
+        tx_a.batch_execute(&format!(
+            "CREATE VIEW \"{other_schema}\".race_view AS \
+             SELECT id, name FROM \"{target_schema}\".entities"
+        ))
+        .await
+        .map_err(|error| format!("session A create view: {error}"))?;
+
+        // Session B: start drop_schema_checked concurrently; it must block on the table lock.
+        let target_schema_for_b = target_schema.clone();
+        let mut drop_handle =
+            tokio::spawn(async move { target.drop_schema_checked(&target_schema_for_b).await });
+
+        let observe_result: Result<(), String> = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if drop_handle.is_finished() {
+                    let early = (&mut drop_handle)
+                        .await
+                        .map_err(|error| format!("session B join error: {error}"))?;
+                    return Err(format!(
+                        "drop_schema_checked finished before waiting on table lock: {early:?}"
+                    ));
+                }
+                if is_drop_waiting_on_table_lock(&mut observer, &target_schema, "entities").await? {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(
+                        "timed out waiting for drop_schema_checked to block on entities lock"
+                            .to_owned(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Confirm Session B does not complete after a short bounded wait and remains
+            // blocked on the relation lock in pg_locks / pg_stat_activity.
+            if let Ok(early) =
+                tokio::time::timeout(Duration::from_millis(150), &mut drop_handle).await
+            {
+                let early = early.map_err(|error| format!("session B join error: {error}"))?;
+                return Err(format!(
+                    "drop_schema_checked completed while session A held the view transaction: \
+                     {early:?}"
+                ));
+            }
+            if !is_drop_waiting_on_table_lock(&mut observer, &target_schema, "entities").await? {
+                return Err(
+                    "drop_schema_checked was no longer waiting on the entities AccessExclusiveLock"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = observe_result {
+            let _ = tx_a.rollback().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut drop_handle).await;
+            drop_handle.abort();
+            return Err(err);
+        }
+
+        if commit {
+            tx_a.commit()
+                .await
+                .map_err(|error| format!("session A commit: {error}"))?;
+        } else {
+            tx_a.rollback()
+                .await
+                .map_err(|error| format!("session A rollback: {error}"))?;
+        }
+
+        let drop_outcome = match tokio::time::timeout(Duration::from_secs(10), &mut drop_handle)
+            .await
+        {
+            Ok(joined) => joined.map_err(|error| format!("session B join error: {error}"))?,
+            Err(_) => {
+                drop_handle.abort();
+                return Err(
+                    "timed out waiting for drop_schema_checked after session A finished".to_owned(),
+                );
+            }
+        };
+
+        if commit {
+            match drop_outcome {
+                Err(StorageError::Conflict {
+                    operation, message, ..
+                }) => {
+                    if operation != "drop_schema_checked" {
+                        return Err(format!("unexpected refusal operation {operation:?}"));
+                    }
+                    if !message.contains("external dependents") {
+                        return Err(format!(
+                            "expected external dependents refusal message, got {message:?}"
+                        ));
+                    }
+                }
+                other_res => {
+                    return Err(format!(
+                        "expected Conflict refusal after session A committed view, got {other_res:?}"
+                    ));
+                }
+            }
+            for (desc, query, expected) in [
+                (
+                    "target schema still exists",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                    ),
+                    1,
+                ),
+                (
+                    "other schema still exists",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+                    ),
+                    1,
+                ),
+                (
+                    "external view still exists in pg_views",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_views \
+                         WHERE schemaname = '{other_schema}' AND viewname = 'race_view'"
+                    ),
+                    1,
+                ),
+                (
+                    "external view still reads the target row",
+                    format!("SELECT count(*) FROM \"{other_schema}\".race_view"),
+                    1,
+                ),
+            ] {
+                if count(&mut observer, &query).await != expected {
+                    return Err(format!("{desc}: query {query} did not return {expected}"));
+                }
+            }
+        } else {
+            drop_outcome.map_err(|error| {
+                format!(
+                    "expected drop_schema_checked to succeed after session A rolled back, \
+                     got {error:?}"
+                )
+            })?;
+            for (desc, query, expected) in [
+                (
+                    "target schema was dropped",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                    ),
+                    0,
+                ),
+                (
+                    "other schema remains intact",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+                    ),
+                    1,
+                ),
+                (
+                    "rolled-back view does not exist",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_views \
+                         WHERE schemaname = '{other_schema}' AND viewname = 'race_view'"
+                    ),
+                    0,
+                ),
+            ] {
+                if count(&mut observer, &query).await != expected {
+                    return Err(format!("{desc}: query {query} did not return {expected}"));
+                }
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Drop session A's client so any uncommitted transaction closes before cleanup drops schemas.
+    drop(other);
+
+    // Clean up other_schema first (dropping any lingering external view), then target_schema.
+    let cleanup_tx = observer
+        .write_transaction("race_test_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{other_schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{target_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("concurrent view drop_schema_checked race assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_waits_for_concurrent_view_and_refuses_when_it_commits() {
+    run_drop_schema_checked_concurrent_view_race(true).await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_waits_for_concurrent_view_and_drops_when_it_rolls_back() {
+    run_drop_schema_checked_concurrent_view_race(false).await;
+}
