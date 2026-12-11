@@ -1811,11 +1811,10 @@ mod kg_blend {
         (resp, usage.snapshot())
     }
 
-    /// The blend finds `concept` and `document` entities with one vector query shared
-    /// by both kinds, so the vector store is queried once for the call rather than once
-    /// per kind, and both kinds still come back.
+    /// The blend finds `concept` and `document` entities with one kind-filtered vector
+    /// query per blend kind, all from the one query embedding, and both kinds come back.
     #[tokio::test]
-    async fn kg_blend_searches_both_kinds_in_one_vector_pass() {
+    async fn kg_blend_searches_each_kind_with_its_own_filtered_vector_query() {
         let f = pack(rt_with_marker_embedder());
         let domain_id = seed_domain_and_atom(&f).await;
         let concept_id = seed_kg_concept(&f).await;
@@ -1824,8 +1823,8 @@ mod kg_blend {
         let (resp, usage) = compose_counting_usage(&f, &domain_id).await;
 
         assert_eq!(
-            usage["vector_passes"], 1,
-            "one blend search over both kinds must run one vector pass, got: {usage}"
+            usage["vector_passes"], 2,
+            "a blend over two kinds must run one vector query per kind, got: {usage}"
         );
         let entities = resp["data"]["entities"]
             .as_array()
@@ -1838,10 +1837,10 @@ mod kg_blend {
         );
     }
 
-    /// With only one blend kind present, the shared vector query returns that kind's
-    /// entity and the call still runs one vector pass.
+    /// With only one blend kind present, its filtered vector query returns that kind's
+    /// entity, and the other kind is still queried and contributes nothing.
     #[tokio::test]
-    async fn kg_blend_with_one_kind_present_returns_it_in_one_vector_pass() {
+    async fn kg_blend_with_one_kind_present_returns_only_that_kind() {
         for kind in ["concept", "document"] {
             let f = pack(rt_with_marker_embedder());
             let domain_id = seed_domain_and_atom(&f).await;
@@ -1854,8 +1853,8 @@ mod kg_blend {
             let (resp, usage) = compose_counting_usage(&f, &domain_id).await;
 
             assert_eq!(
-                usage["vector_passes"], 1,
-                "a {kind}-only blend must run one vector pass, got: {usage}"
+                usage["vector_passes"], 2,
+                "a {kind}-only blend must still query both kinds, got: {usage}"
             );
             let entities = resp["data"]["entities"]
                 .as_array()
@@ -1869,13 +1868,12 @@ mod kg_blend {
         }
     }
 
-    /// The shared vector query leaves each kind with the list a per-kind search returns,
-    /// also when one kind has more matches than its budget.
+    /// Each kind's filtered vector query leaves that kind with the list a per-kind search
+    /// returns, also when one kind has more matches than its budget.
     ///
     /// Scenario: with a limit of 2, six concepts match both the text query and the vector,
     /// so the concept list is cut to its budget. Two documents match only by vector. The
-    /// oracle is the per-kind `hybrid_search` call the blend made before it shared the
-    /// vector query.
+    /// oracle is the per-kind `hybrid_search` call.
     #[tokio::test]
     async fn kg_blend_each_kind_matches_the_per_kind_search_when_a_kind_is_over_budget() {
         const LIMIT: u32 = 2;
