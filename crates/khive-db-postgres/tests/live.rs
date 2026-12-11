@@ -367,3 +367,428 @@ async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serv
     drop(stores);
     drop_schema(&mut writer).await;
 }
+
+fn sample_definition(
+    namespace: &str,
+    definition_id: &str,
+    version: i64,
+    kind: &str,
+) -> khive_db_postgres::OperationDefinition {
+    khive_db_postgres::OperationDefinition {
+        namespace: namespace.to_owned(),
+        definition_id: definition_id.to_owned(),
+        version,
+        kind: kind.to_owned(),
+        digest: format!("sha256:{namespace}-{definition_id}-v{version}"),
+        definition_bytes: vec![0x00, 0x01, b'{', b'}', 0xff, version as u8],
+        source_bytes: format!(r#"{{"id":"{definition_id}","version":{version}}}"#),
+        created_at_us: 1_700_000_000_000_000 + version,
+        published_by: Some("publisher-a".to_owned()),
+        proposal_id: Some(format!("prop-{version}")),
+    }
+}
+
+#[tokio::test]
+async fn operation_definitions_insert_and_read_back_by_version_latest_and_list() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("versions_rw");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+
+    let mut v1 = sample_definition("ns_a", "review", 1, "operation_type");
+    v1.published_by = None;
+    v1.proposal_id = None;
+    let v3 = sample_definition("ns_a", "review", 3, "operation_type");
+    let v2 = sample_definition("ns_a", "review", 2, "operation_type");
+    let step_same_ns = sample_definition("ns_a", "check", 1, "step_type");
+    let other_ns = sample_definition("ns_b", "review", 1, "step_type");
+
+    // Insert out of version order to prove reads sort by version DESC, not insertion order.
+    for def in [&v1, &v3, &v2, &step_same_ns, &other_ns] {
+        stores
+            .insert_operation_definition(def)
+            .await
+            .expect("insert definition");
+    }
+
+    let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    let read_stores = PostgresStores::new(reader);
+
+    assert_eq!(
+        read_stores
+            .get_operation_definition("ns_a", "review", 1)
+            .await
+            .expect("get v1"),
+        Some(v1.clone())
+    );
+    assert_eq!(
+        read_stores
+            .get_operation_definition("ns_a", "review", 2)
+            .await
+            .expect("get v2"),
+        Some(v2.clone())
+    );
+    assert_eq!(
+        read_stores
+            .get_operation_definition("ns_a", "review", 99)
+            .await
+            .expect("get missing version"),
+        None
+    );
+    assert_eq!(
+        read_stores
+            .get_operation_definition("ns_b", "review", 1)
+            .await
+            .expect("get other namespace"),
+        Some(other_ns.clone())
+    );
+
+    assert_eq!(
+        read_stores
+            .latest_operation_definition("ns_a", "review")
+            .await
+            .expect("latest review"),
+        Some(v3.clone())
+    );
+    assert_eq!(
+        read_stores
+            .latest_operation_definition("ns_a", "unknown")
+            .await
+            .expect("latest unknown"),
+        None
+    );
+
+    assert_eq!(
+        read_stores
+            .list_operation_definition_versions("ns_a", "review")
+            .await
+            .expect("list review versions"),
+        vec![v3, v2, v1]
+    );
+    assert_eq!(
+        read_stores
+            .list_operation_definition_versions("ns_a", "check")
+            .await
+            .expect("list check versions"),
+        vec![step_same_ns]
+    );
+    assert!(read_stores
+        .list_operation_definition_versions("ns_a", "unknown")
+        .await
+        .expect("list unknown")
+        .is_empty());
+
+    match read_stores
+        .insert_operation_definition(&sample_definition("ns_a", "review", 4, "operation_type"))
+        .await
+    {
+        Err(StorageError::Unsupported { operation, .. }) => {
+            assert_eq!(operation, "insert_operation_definition");
+        }
+        other => panic!("expected a read-only refusal, got {other:?}"),
+    }
+
+    drop(read_stores);
+    drop(stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("cleanup open");
+    drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn operation_definitions_refuse_duplicate_version_with_unique_violation() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("versions_dup");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+
+    let first = sample_definition("ns", "review", 1, "operation_type");
+    stores
+        .insert_operation_definition(&first)
+        .await
+        .expect("first insert");
+
+    let mut duplicate = sample_definition("ns", "review", 1, "operation_type");
+    duplicate.digest = "sha256:different".to_owned();
+    match stores.insert_operation_definition(&duplicate).await {
+        Err(StorageError::AlreadyExists { resource, key, .. }) => {
+            assert_eq!(resource, "operation_definition");
+            assert_eq!(key, "ns/review@v1");
+        }
+        other => panic!("expected AlreadyExists on duplicate insert, got {other:?}"),
+    }
+
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open raw");
+    let tx = raw
+        .write_transaction("test_duplicate_raw")
+        .await
+        .expect("write tx");
+    let error = tx
+        .batch_execute(&format!(
+            "INSERT INTO \"{schema}\".operation_definitions \
+             (namespace, definition_id, version, kind, digest, definition_bytes, source_bytes, created_at_us) \
+             VALUES ('ns', 'review', 1, 'operation_type', 'sha256:dup', '\\x01'::bytea, '{{}}', 1)"
+        ))
+        .await
+        .expect_err("duplicate insert must raise unique_violation");
+    let db_error = error.as_db_error().expect("postgres db error");
+    assert_eq!(
+        *db_error.code(),
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+    );
+    drop(tx);
+
+    assert_eq!(
+        stores
+            .get_operation_definition("ns", "review", 1)
+            .await
+            .expect("read back"),
+        Some(first)
+    );
+
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn operation_definitions_refuse_update_by_trigger() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("versions_no_upd");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+
+    let original = sample_definition("ns", "review", 1, "operation_type");
+    stores
+        .insert_operation_definition(&original)
+        .await
+        .expect("insert");
+
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open raw");
+    for statement in [
+        format!(
+            "UPDATE \"{schema}\".operation_definitions \
+             SET digest = 'sha256:tampered' \
+             WHERE namespace = 'ns' AND definition_id = 'review' AND version = 1"
+        ),
+        format!(
+            "INSERT INTO \"{schema}\".operation_definitions \
+             (namespace, definition_id, version, kind, digest, definition_bytes, source_bytes, created_at_us) \
+             VALUES ('ns', 'review', 1, 'operation_type', 'sha256:tampered', '\\x01'::bytea, '{{}}', 1) \
+             ON CONFLICT (namespace, definition_id, version) DO UPDATE SET digest = EXCLUDED.digest"
+        ),
+    ] {
+        let tx = raw
+            .write_transaction("test_refuse_update")
+            .await
+            .expect("write tx");
+        let error = tx
+            .batch_execute(&statement)
+            .await
+            .expect_err("update must be refused by trigger");
+        let db_error = error.as_db_error().expect("postgres db error");
+        assert!(
+            db_error
+                .message()
+                .contains("operation definitions are immutable"),
+            "unexpected trigger message: {}",
+            db_error.message()
+        );
+        drop(tx);
+    }
+
+    assert_eq!(
+        stores
+            .get_operation_definition("ns", "review", 1)
+            .await
+            .expect("read back"),
+        Some(original)
+    );
+
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn operation_definitions_refuse_delete_by_trigger() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("versions_no_del");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+
+    let original = sample_definition("ns", "review", 1, "operation_type");
+    stores
+        .insert_operation_definition(&original)
+        .await
+        .expect("insert");
+
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open raw");
+    let tx = raw
+        .write_transaction("test_refuse_delete")
+        .await
+        .expect("write tx");
+    let error = tx
+        .batch_execute(&format!(
+            "DELETE FROM \"{schema}\".operation_definitions \
+             WHERE namespace = 'ns' AND definition_id = 'review' AND version = 1"
+        ))
+        .await
+        .expect_err("delete must be refused by trigger");
+    let db_error = error.as_db_error().expect("postgres db error");
+    assert!(
+        db_error
+            .message()
+            .contains("operation definitions are immutable"),
+        "unexpected trigger message: {}",
+        db_error.message()
+    );
+    drop(tx);
+
+    assert_eq!(
+        stores
+            .get_operation_definition("ns", "review", 1)
+            .await
+            .expect("read back"),
+        Some(original)
+    );
+
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn operation_definitions_refuse_truncate_by_trigger() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("versions_no_trunc");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+
+    let original = sample_definition("ns", "review", 1, "operation_type");
+    stores
+        .insert_operation_definition(&original)
+        .await
+        .expect("insert");
+
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open raw");
+    let tx = raw
+        .write_transaction("test_refuse_truncate")
+        .await
+        .expect("write tx");
+    let error = tx
+        .batch_execute(&format!("TRUNCATE \"{schema}\".operation_definitions"))
+        .await
+        .expect_err("truncate must be refused by trigger");
+    let db_error = error.as_db_error().expect("postgres db error");
+    assert!(
+        db_error
+            .message()
+            .contains("operation definitions are immutable"),
+        "unexpected trigger message: {}",
+        db_error.message()
+    );
+    drop(tx);
+
+    assert_eq!(
+        stores
+            .get_operation_definition("ns", "review", 1)
+            .await
+            .expect("read back"),
+        Some(original)
+    );
+
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn operation_definitions_refuse_kind_change_across_versions_by_trigger() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("versions_one_kind");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+
+    let v1 = sample_definition("ns", "review", 1, "operation_type");
+    stores
+        .insert_operation_definition(&v1)
+        .await
+        .expect("insert v1");
+
+    let wrong_kind = sample_definition("ns", "review", 2, "step_type");
+    match stores.insert_operation_definition(&wrong_kind).await {
+        Err(StorageError::Conflict { message, .. }) => {
+            assert!(
+                message.contains("an operation definition id keeps one kind"),
+                "unexpected conflict message: {message}"
+            );
+        }
+        other => panic!("expected Conflict from one_kind trigger, got {other:?}"),
+    }
+
+    assert_eq!(
+        stores
+            .list_operation_definition_versions("ns", "review")
+            .await
+            .expect("list"),
+        vec![v1]
+    );
+
+    drop(stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("cleanup open");
+    drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn operation_definitions_enforce_check_constraints() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("versions_checks");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+
+    let mut zero_version = sample_definition("ns", "review", 0, "operation_type");
+    zero_version.created_at_us = 1;
+    let bad_kind = sample_definition("ns", "review", 1, "invalid_kind");
+    let empty_namespace = sample_definition("", "review", 1, "operation_type");
+    let mut negative_time = sample_definition("ns", "review", 1, "operation_type");
+    negative_time.created_at_us = -1;
+
+    for invalid in [zero_version, bad_kind, empty_namespace, negative_time] {
+        match stores.insert_operation_definition(&invalid).await {
+            Err(StorageError::InvalidInput { operation, .. }) => {
+                assert_eq!(operation, "insert_operation_definition");
+            }
+            other => panic!("expected InvalidInput for {invalid:?}, got {other:?}"),
+        }
+    }
+
+    drop(stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("cleanup open");
+    drop_schema(&mut cleanup).await;
+}

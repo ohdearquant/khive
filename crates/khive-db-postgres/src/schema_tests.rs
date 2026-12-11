@@ -1,7 +1,7 @@
 use super::*;
 
-/// The tables the core and knowledge graph migration creates.
-const TABLES: [&str; 10] = [
+/// The tables the registered migrations create.
+const TABLES: [&str; 11] = [
     "entities",
     "entities_seq",
     "entity_keys",
@@ -12,6 +12,7 @@ const TABLES: [&str; 10] = [
     "notes_seq",
     "events",
     "event_observations",
+    "operation_definitions",
 ];
 
 fn without_comments(sql: &str) -> String {
@@ -97,11 +98,17 @@ fn the_migration_never_changes_the_search_path_or_keeps_session_state() {
 }
 
 #[test]
-fn versions_start_at_one_and_rise_by_one() {
-    for (index, migration) in MIGRATIONS.iter().enumerate() {
-        assert_eq!(migration.version, index as i64 + 1);
+fn versions_start_at_one_and_strictly_increase() {
+    assert_eq!(MIGRATIONS.first().map(|m| m.version), Some(1));
+    for pair in MIGRATIONS.windows(2) {
+        assert!(
+            pair[0].version < pair[1].version,
+            "migration {} does not strictly follow {}",
+            pair[1].version,
+            pair[0].version
+        );
     }
-    assert_eq!(SCHEMA_VERSION, MIGRATIONS.len() as i64);
+    assert_eq!(MIGRATIONS.last().map(|m| m.version), Some(SCHEMA_VERSION));
 }
 
 #[test]

@@ -24,6 +24,8 @@ mod schema;
 mod store;
 #[cfg(feature = "postgres")]
 mod stores;
+#[cfg(feature = "postgres")]
+mod versions;
 
 #[cfg(feature = "postgres")]
 pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, SCHEMA_VERSION};
@@ -31,3 +33,5 @@ pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, SCHEMA_VERSION};
 pub use store::{Maintenance, OpenMode, PostgresStore};
 #[cfg(feature = "postgres")]
 pub use stores::PostgresStores;
+#[cfg(feature = "postgres")]
+pub use versions::OperationDefinition;

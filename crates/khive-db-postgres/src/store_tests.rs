@@ -45,7 +45,7 @@ fn a_migration_applied_from_other_text_is_refused() {
 #[test]
 fn a_schema_newer_than_this_build_is_refused() {
     let mut held = held_by_this_build();
-    held.push((MIGRATIONS.len() as i64 + 1, "f".repeat(64)));
+    held.push((crate::schema::SCHEMA_VERSION + 1, "f".repeat(64)));
     let message = refusal_message(check_versions(&held).expect_err("newer"));
     assert!(message.contains("does not know"), "{message}");
 }
