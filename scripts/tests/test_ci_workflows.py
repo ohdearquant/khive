@@ -5458,5 +5458,27 @@ class BenchmarkInventoryTests(unittest.TestCase):
             self.assertEqual(offenders, ["nested-default", "rlib-default"])
 
 
+class NoDefaultFeaturesPlacementTests(unittest.TestCase):
+    """The no-default-features Clippy build runs beside the test shards, on every OS the full suite uses."""
+
+    STEP = "No-default-features check"
+
+    def setUp(self):
+        self.workflow = workflow_text("ci.yml")
+        self.ci = indented_block(self.workflow, "ci", 2)
+        self.clippy = indented_block(self.workflow, "clippy-checks", 2)
+
+    def test_no_test_shard_runs_the_check(self):
+        self.assertIn("- name: Workspace tests (nextest shard", self.ci, "the ci job was read")
+        self.assertNotIn("ci.sh no-default-features", self.ci)
+
+    def test_the_clippy_job_runs_the_check_on_each_of_its_systems(self):
+        step = step_block(self.clippy, self.STEP)
+        self.assertIn("run: ../scripts/ci.sh no-default-features", step)
+        self.assertNotIn("if:", step)
+        self.assertIn('\'["ubuntu-latest","macos-latest"]\'', self.clippy)
+        self.assertEqual(self.workflow.count("ci.sh no-default-features"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
