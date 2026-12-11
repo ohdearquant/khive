@@ -132,6 +132,13 @@ pub(crate) const RUNTIME_TABLE_WRITE_INVENTORY: &[RuntimeTableWriteInventoryEntr
         expected_writes: 1,
         properties_route: None,
     },
+    // The Postgres migration ledger row: version, name and checksum in the
+    // configured schema's ledger table. No properties column is written.
+    RuntimeTableWriteInventoryEntry {
+        site: "khive-db-postgres/src/store.rs::PostgresStore::apply",
+        expected_writes: 1,
+        properties_route: None,
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

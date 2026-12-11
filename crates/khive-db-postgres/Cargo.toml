@@ -16,10 +16,27 @@ publish = false
 bench = false
 
 [dependencies]
+khive-storage = { version = "0.28.0", path = "../khive-storage", optional = true }
+tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 postgres-types = { workspace = true, optional = true }
 tokio-postgres-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [features]
 default = []
-postgres = ["dep:tokio-postgres", "dep:postgres-types", "dep:tokio-postgres-rustls"]
+postgres = [
+    "dep:khive-storage",
+    "dep:tokio",
+    "dep:tokio-postgres",
+    "dep:postgres-types",
+    "dep:tokio-postgres-rustls",
+    "dep:rustls",
+    "dep:webpki-roots",
+    "dep:sha2",
+]
