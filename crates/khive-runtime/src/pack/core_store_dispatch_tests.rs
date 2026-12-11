@@ -557,45 +557,83 @@ async fn the_intercepted_path_refuses_unserved_and_touching_verbs_too() {
     assert_touched(touching.into_source(), "second", "touch.clean", 1, 1);
 }
 
-#[tokio::test]
-async fn each_pack_answers_to_its_own_binding() {
-    let kg = CoreStoreBinding::new("kg-project", Arc::new(NoStores), ["list"]);
-    let everyone = CoreStoreBinding::new("other-project", Arc::new(NoStores), Vec::<String>::new());
-    let mut builder = VerbRegistryBuilder::new();
-    builder.register(AlphaPack);
-    builder.register(BetaPack);
-    builder.with_core_stores(everyone);
-    builder.with_pack_core_stores("kg", Some(kg));
-    builder.with_pack_core_stores("beta", None);
-    let reg = builder.build().expect("registry with per-pack bindings");
+/// Builds [`TouchPack`] over the runtime registration hands it.
+struct TouchFactory;
 
-    reg.dispatch("list", Value::Null)
-        .await
-        .expect("a verb its pack's binding serves dispatches");
-    let error = reg
-        .dispatch("create", Value::Null)
-        .await
-        .expect_err("a verb its pack's binding does not serve refuses");
-    assert_unserved(error, "kg-project", "create");
-    // beta is named unbound, so the registry-wide binding (which serves nothing) does not
-    // govern it.
-    reg.dispatch("beta.notify", Value::Null)
-        .await
-        .expect("a pack named unbound dispatches unrestricted");
+impl PackFactory for TouchFactory {
+    fn name(&self) -> &'static str {
+        "touch"
+    }
+    fn create(&self, runtime: KhiveRuntime) -> Box<dyn PackRuntime> {
+        Box::new(TouchPack {
+            runtime,
+            release: Arc::new(tokio::sync::Notify::new()),
+            detached: Arc::new(std::sync::Mutex::new(None)),
+        })
+    }
 }
 
-#[test]
-fn a_binding_for_an_unregistered_pack_fails_the_build() {
+inventory::submit! { PackRegistration(&TouchFactory) }
+
+#[tokio::test]
+async fn a_pack_built_over_a_bound_runtime_answers_to_that_runtimes_binding() {
+    let second = Arc::new(StorageBackend::memory().expect("second backend"));
+    let bound = KhiveRuntime::memory()
+        .expect("runtime")
+        .with_core_stores(CoreStoreBinding::new(
+            "second",
+            Arc::new(SecondBackend(second)),
+            ["touch.local", "touch.clean"],
+        ));
+    let unbound = KhiveRuntime::memory().expect("default runtime");
+    let runtimes = HashMap::from([("touch".to_string(), bound)]);
     let mut builder = VerbRegistryBuilder::new();
-    builder.register(AlphaPack);
-    builder.with_pack_core_stores("knowledge", None);
-    let Err(error) = builder.build() else {
-        panic!("a binding naming no registered pack is refused");
-    };
-    assert!(
-        error.to_string().contains("\"knowledge\""),
-        "the refusal names the pack: {error}"
-    );
+    PackRegistry::register_packs_with_runtimes(
+        &["touch".to_string()],
+        &runtimes,
+        &unbound,
+        &mut builder,
+    )
+    .expect("touch registers over its own runtime");
+    let reg = builder.build().expect("registry");
+
+    // No binding was named to the builder: the pack carries its runtime's.
+    reg.dispatch("touch.clean", Value::Null)
+        .await
+        .expect("a served verb that reaches no SQLite store answers");
+    let unserved = reg
+        .dispatch("touch.spawn", Value::Null)
+        .await
+        .expect_err("a verb the runtime's binding does not serve refuses");
+    assert_unserved(unserved, "second", "touch.spawn");
+    let touched = reg
+        .dispatch("touch.local", Value::Null)
+        .await
+        .expect_err("a touch of the runtime the pack was built over refuses its dispatch");
+    assert_touched(touched, "second", "touch.local", 1, 1);
+}
+
+#[tokio::test]
+async fn a_registry_binding_does_not_govern_a_pack_built_over_an_unbound_runtime() {
+    let unbound = KhiveRuntime::memory().expect("runtime");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_core_stores(CoreStoreBinding::new(
+        "elsewhere",
+        Arc::new(NoStores),
+        Vec::<String>::new(),
+    ));
+    PackRegistry::register_packs(&["touch".to_string()], unbound, &mut builder)
+        .expect("touch registers over an unbound runtime");
+    let reg = builder.build().expect("registry");
+
+    // A binding whose counter the pack's storage access never reaches would read clean while
+    // the pack answers from SQLite, so it governs nothing here: the pack runs on SQLite and
+    // dispatches as a pack on SQLite.
+    let reply = reg
+        .dispatch("touch.local", Value::Null)
+        .await
+        .expect("a pack over an unbound runtime dispatches unrestricted");
+    assert_eq!(reply["verb"], "touch.local");
 }
 
 #[test]

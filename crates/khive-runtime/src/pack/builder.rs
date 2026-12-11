@@ -93,8 +93,11 @@ pub struct VerbRegistryBuilder {
     audit_success_rows_mode: Option<AuditSuccessRowsMode>,
     /// The core-store binding whose served verbs alone are dispatched (ADR-228, R1).
     core_stores: Option<crate::core_stores::CoreStoreBinding>,
-    /// Per-pack bindings, overriding `core_stores` for the packs they name.
-    pack_core_stores: HashMap<String, Option<crate::core_stores::CoreStoreBinding>>,
+    /// Per-pack bindings, overriding `core_stores` for the packs they name. Each is the binding
+    /// of the runtime the pack was built over, recorded by [`PackRegistry::register_packs`] and
+    /// [`PackRegistry::register_packs_with_runtimes`] when they build the pack, so no caller
+    /// names a binding its pack's storage access does not reach.
+    pub(super) pack_core_stores: HashMap<String, Option<crate::core_stores::CoreStoreBinding>>,
 }
 
 impl VerbRegistryBuilder {
@@ -131,19 +134,6 @@ impl VerbRegistryBuilder {
     /// called.
     pub fn with_core_stores(&mut self, binding: crate::core_stores::CoreStoreBinding) -> &mut Self {
         self.core_stores = Some(binding);
-        self
-    }
-
-    /// Govern the verbs of `pack` by `binding` alone (ADR-228): the binding of the runtime the
-    /// pack was built over, or `None` for a pack on a SQLite backend, which then dispatches
-    /// unrestricted. A pack named here ignores the registry-wide binding. Every named pack must
-    /// be registered by the time the registry builds.
-    pub fn with_pack_core_stores(
-        &mut self,
-        pack: impl Into<String>,
-        binding: Option<crate::core_stores::CoreStoreBinding>,
-    ) -> &mut Self {
-        self.pack_core_stores.insert(pack.into(), binding);
         self
     }
 
@@ -760,15 +750,6 @@ impl VerbRegistryBuilder {
             })
             .collect();
 
-        if let Some(name) = self.pack_core_stores.keys().find(|name| {
-            !ordered_packs
-                .iter()
-                .any(|pack| pack.name() == name.as_str())
-        }) {
-            return Err(RuntimeError::InvalidInput(format!(
-                "a core-store binding names pack {name:?}, which is not registered"
-            )));
-        }
         let core_stores =
             crate::core_stores::RegistryBindings::new(core_stores, self.pack_core_stores);
         core_stores.seal_all();
