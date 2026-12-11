@@ -93,7 +93,8 @@ pub(crate) enum RuleStatus {
 }
 
 /// One condition of a rule or a requirement: a fact test, a step's completion, an observation
-/// of a status word, or the latest result of a check (ADR-222 A3.1).
+/// of a status word, the latest result of a check (ADR-222 A3.1), or whether a slot is bound
+/// (A37.4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Term {
@@ -102,6 +103,18 @@ pub(crate) enum Term {
     Step(StepTerm),
     Observation(ObservationTerm),
     Check(CheckTerm),
+    Slot(SlotTerm),
+}
+
+/// Holds when slot `name` has at least one binding at the as-of time (`bound: true`) or none
+/// (`bound: false`). A history holds the bindings made and no record that one was not made, so
+/// the term is never missing. It may name a repeating slot anywhere a term is read: whether such
+/// a slot has any binding is one answer for the operation (A37.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlotTerm {
+    pub name: String,
+    pub bound: bool,
 }
 
 mod gap_codes;
@@ -1821,6 +1834,21 @@ impl Scope<'_> {
                         format!(
                             "{}: step term names {}, which the type does not declare",
                             self.type_id, step.name
+                        ),
+                    ))
+                }
+            }
+            // Whether a slot has any binding is one answer for the operation, so a slot term
+            // may name a repeating slot under any governing place (A37.4).
+            Term::Slot(slot) => {
+                if self.slots.contains_key(slot.name.as_str()) {
+                    Ok(())
+                } else {
+                    Err(Refusal::new(
+                        "unknown_slot",
+                        format!(
+                            "{}: slot term names slot {}, which the type does not declare",
+                            self.type_id, slot.name
                         ),
                     ))
                 }

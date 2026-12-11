@@ -267,6 +267,76 @@ fn selector_missing_checks_and_unbound_absence_tests_are_reported_together() {
     );
 }
 
+/// Two variants told apart by one never-missing term: the first holds by absence before the
+/// record exists, the second once it does (A37.4, A37.9).
+fn absence_and_presence(absent: Value, present: Value) -> Value {
+    let mut source = source();
+    source["slots"] = json!([{"name":"office"},{"name":"municipality","required":false},
+        {"name":"applicant","repeats":true,"required":false}]);
+    source["variants"] = json!([
+        {"name":"without","when":[absent],"steps":["local"]},
+        {"name":"with","when":[present],"steps":["regional"]}
+    ]);
+    source
+}
+
+#[test]
+fn a_bound_false_variant_holds_with_no_record_and_the_bound_one_cites_the_first_binding() {
+    for slot in ["municipality", "applicant"] {
+        let source = absence_and_presence(
+            json!({"slot":{"name":slot,"bound":false}}),
+            json!({"slot":{"name":slot,"bound":true}}),
+        );
+        let mut records = bound();
+        let view = frontier(source.clone(), &records, &Places::new());
+        assert_eq!(
+            view["variant"],
+            json!({"name":"without","by":"selector","since":null,"records":[]}),
+            "{slot}"
+        );
+        assert!(view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["kind"] != "variant_undecided"));
+        for (sequence, key) in [(2, "first"), (3, "second")] {
+            records.push(record(
+                sequence,
+                json!({"kind":"binding","slot":slot,"identity":{"kind":"party","key":key}}),
+            ));
+        }
+        let view = frontier(source, &records, &Places::new());
+        assert_eq!(view["variant"]["name"], "with", "{slot}");
+        assert_eq!(view["variant"]["records"], json!([2]), "{slot}");
+        assert_eq!(
+            view["variant"]["since"],
+            json!(crate::pack::format_time(2_000_000)),
+            "{slot}"
+        );
+    }
+}
+
+#[test]
+fn a_present_false_variant_holds_with_no_record_until_the_fact_is_recorded() {
+    let source = absence_and_presence(
+        json!({"fact":{"field":"rush","present":false}}),
+        json!({"fact":{"field":"rush","present":true}}),
+    );
+    let mut records = bound();
+    let view = frontier(source.clone(), &records, &Places::new());
+    assert_eq!(
+        view["variant"],
+        json!({"name":"without","by":"selector","since":null,"records":[]})
+    );
+    records.push(record(
+        2,
+        json!({"kind":"fact","field":"rush","value":true}),
+    ));
+    let view = frontier(source, &records, &Places::new());
+    assert_eq!(view["variant"]["name"], "with");
+    assert_eq!(view["variant"]["records"], json!([2]));
+}
+
 #[test]
 fn excluded_steps_are_not_evaluated_and_empty_variants_do_not_change_the_reply() {
     let mut records = bound();
