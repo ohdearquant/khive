@@ -307,10 +307,11 @@ impl PostgresStore {
     /// A `READ COMMITTED` transaction that may write. A store opened read-only refuses it
     /// before anything reaches the database.
     ///
-    /// When this store has an active writer claim, the transaction runs the `FOR SHARE` claim
-    /// check as its first statement after `BEGIN`. If the claim is gone or expired, the
-    /// transaction is rolled back, the claim is marked lost, and the call refuses. Once marked
-    /// lost, every later write refuses before touching the database.
+    /// When this store has an active writer claim, the transaction verifies the claim as its first
+    /// step after `BEGIN`: locking an unexpired own row `FOR SHARE`, or renewing an expired own
+    /// row in place in the same transaction. If the claim row is missing or held by another
+    /// holder, the transaction is rolled back, the claim is marked lost, and the call refuses.
+    /// Once marked lost, every later write refuses before touching the database.
     pub async fn write_transaction(
         &mut self,
         operation: &'static str,
@@ -324,13 +325,14 @@ impl PostgresStore {
             .start()
             .await
             .map_err(driver(operation))?;
-        if let Some((project, holder)) = active_claim {
+        if let Some((project, holder, lease)) = active_claim {
             let quoted_schema = quote_ident(&self.schema);
             match verify_writer_claim_in_tx(
                 transaction.client(),
                 &quoted_schema,
                 &project,
                 &holder,
+                lease,
                 operation,
             )
             .await

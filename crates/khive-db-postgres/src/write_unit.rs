@@ -125,9 +125,11 @@ impl PostgresStores {
     ///
     /// Takes the store's connection lock, starts a `READ COMMITTED` read-write transaction, and
     /// runs `SET LOCAL search_path = pg_catalog`. When this handle holds a writer claim, the
-    /// transaction also locks and verifies the live claim row `FOR SHARE` before returning the
-    /// unit; if the claim is gone or expired, the transaction is rolled back, the claim is marked
-    /// lost, and this refuses. Once marked lost, later calls refuse before acquiring the lock.
+    /// transaction verifies the claim before returning the unit: locking an unexpired own row
+    /// `FOR SHARE`, or renewing an expired own row in place in the same transaction. If the claim
+    /// row is missing or held by another holder, the transaction is rolled back, the claim is
+    /// marked lost, and this refuses. Once marked lost, later calls refuse before acquiring the
+    /// lock.
     ///
     /// Both lock and transaction stay held until [`PgWriteUnit::commit`] completes; dropping the
     /// unit without committing rolls back the transaction.
@@ -166,7 +168,7 @@ impl PostgresStores {
             rollback_unit(&mut unit).await;
             return Err(driver(WRITE_UNIT_BEGIN)(error));
         }
-        if let Some((project, holder)) = active_claim {
+        if let Some((project, holder, lease)) = active_claim {
             let check_result = {
                 let store = unit
                     .guard
@@ -178,6 +180,7 @@ impl PostgresStores {
                     self.quoted_schema(),
                     &project,
                     &holder,
+                    lease,
                     WRITE_UNIT_BEGIN,
                 )
                 .await

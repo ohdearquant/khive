@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{count, drop_schema, fresh_schema, live_url};
@@ -15,6 +16,8 @@ use khive_db_postgres::{
 };
 use khive_storage::{Entity, EntityStore, StorageError};
 use serde_json::json;
+use tokio::sync::Barrier;
+use tokio_postgres::types::Type;
 use uuid::Uuid;
 
 fn sample_entity(name: &str) -> Entity {
@@ -52,6 +55,34 @@ fn assert_lost_error(err: StorageError, project: &str) {
         }
         other => panic!("expected Conflict for lost writer claim, got {other:?}"),
     }
+}
+
+async fn claim_row_state(admin: &mut PostgresStore, project: &str) -> Option<(String, bool)> {
+    let schema = admin.schema().to_owned();
+    let tx = admin.read_transaction().await.expect("read claim row");
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT holder, expires_at > clock_timestamp() \
+                 FROM \"{schema}\".{WRITER_CLAIM_TABLE} \
+                 WHERE project = $1"
+            ),
+            &[(&project, Type::TEXT)],
+        )
+        .await
+        .expect("query claim row");
+    assert!(
+        rows.len() <= 1,
+        "primary key on project admits at most one claim row, got {}",
+        rows.len()
+    );
+    let result = rows.first().map(|row| {
+        let holder: String = row.get(0);
+        let in_future: bool = row.get(1);
+        (holder, in_future)
+    });
+    tx.commit().await.expect("commit claim row read");
+    result
 }
 
 #[tokio::test]
@@ -635,4 +666,521 @@ async fn spawned_renewal_marks_lost_and_exits_when_claim_row_disappears() {
     assert_lost_error(err, "proj-vanish");
 
     drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn expired_own_claim_renews_in_place_on_per_call_write() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_stall_write");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+
+    let lease = Duration::from_secs(2);
+    stores_a
+        .take_writer_claim("proj-stall-write", "holder-a", "host-a", lease)
+        .await
+        .expect("A takes claim");
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-stall-write").await,
+        Some(("holder-a".to_owned(), false)),
+        "claim row should be expired before the next write"
+    );
+
+    let entity = sample_entity("written-after-stall");
+    stores_a
+        .upsert_entity(entity.clone())
+        .await
+        .expect("per-call write should renew expired own claim in place");
+
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Held {
+            project: "proj-stall-write".to_owned(),
+            holder: "holder-a".to_owned(),
+            lease,
+        }
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-stall-write").await,
+        Some(("holder-a".to_owned(), true)),
+        "claim row expiry should be back in the future after write"
+    );
+    assert!(
+        stores_a
+            .get_entity(entity.id)
+            .await
+            .expect("read written entity")
+            .is_some(),
+        "entity written after in-place renewal must be persisted"
+    );
+
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn expired_own_claim_renews_in_place_on_write_unit() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_stall_unit");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+
+    let lease = Duration::from_secs(2);
+    stores_a
+        .take_writer_claim("proj-stall-unit", "holder-a", "host-a", lease)
+        .await
+        .expect("A takes claim");
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-stall-unit").await,
+        Some(("holder-a".to_owned(), false)),
+        "claim row should be expired before opening write_unit"
+    );
+
+    let unit = stores_a
+        .write_unit()
+        .await
+        .expect("write_unit should renew expired own claim in place");
+    let entity = sample_entity("unit-written-after-stall");
+    unit.upsert_entity(entity.clone())
+        .await
+        .expect("upsert inside write_unit");
+    unit.commit()
+        .await
+        .expect("commit write_unit after in-place renewal");
+
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Held {
+            project: "proj-stall-unit".to_owned(),
+            holder: "holder-a".to_owned(),
+            lease,
+        }
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-stall-unit").await,
+        Some(("holder-a".to_owned(), true)),
+        "claim row expiry should be back in the future after write_unit commit"
+    );
+    assert!(
+        stores_a
+            .get_entity(entity.id)
+            .await
+            .expect("read unit entity")
+            .is_some(),
+        "entity committed in write_unit must be persisted"
+    );
+
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn expired_own_claim_renews_directly_and_stays_held() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_stall_renew");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+
+    let lease = Duration::from_secs(2);
+    stores_a
+        .take_writer_claim("proj-stall-renew", "holder-a", "host-a", lease)
+        .await
+        .expect("A takes claim");
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-stall-renew").await,
+        Some(("holder-a".to_owned(), false)),
+        "claim row should be expired before renew_writer_claim"
+    );
+
+    stores_a
+        .renew_writer_claim()
+        .await
+        .expect("renew_writer_claim should renew expired own claim");
+
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Held {
+            project: "proj-stall-renew".to_owned(),
+            holder: "holder-a".to_owned(),
+            lease,
+        }
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-stall-renew").await,
+        Some(("holder-a".to_owned(), true)),
+        "claim row expiry should be back in the future after renewal"
+    );
+
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn expired_claim_taken_by_second_holder_refuses_first_holder_renewal_and_write() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_taken_renew");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+    let stores_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open B"),
+    );
+
+    let lease = Duration::from_secs(2);
+    stores_a
+        .take_writer_claim("proj-taken-renew", "holder-a", "host-a", lease)
+        .await
+        .expect("A takes claim");
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    stores_b
+        .take_writer_claim(
+            "proj-taken-renew",
+            "holder-b",
+            "host-b",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("B takes expired claim");
+
+    let err = stores_a
+        .renew_writer_claim()
+        .await
+        .expect_err("A's renewal after B took claim must refuse");
+    assert_lost_error(err, "proj-taken-renew");
+
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Lost {
+            project: "proj-taken-renew".to_owned(),
+            holder: "holder-a".to_owned(),
+        }
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-taken-renew").await,
+        Some(("holder-b".to_owned(), true)),
+        "claim row must still name the second holder"
+    );
+
+    let refused = sample_entity("refused-after-lost-renew");
+    let err = stores_a
+        .upsert_entity(refused.clone())
+        .await
+        .expect_err("A's next write after lost renewal must refuse");
+    assert_lost_error(err, "proj-taken-renew");
+    assert!(
+        stores_b
+            .get_entity(refused.id)
+            .await
+            .expect("read through B")
+            .is_none(),
+        "refused write must not persist"
+    );
+
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn deleted_claim_row_refuses_next_write_and_marks_lost() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_deleted_row");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+
+    stores_a
+        .take_writer_claim(
+            "proj-deleted",
+            "holder-a",
+            "host-a",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("A takes claim");
+
+    {
+        let tx = admin
+            .write_transaction("delete_claim_row")
+            .await
+            .expect("admin tx");
+        tx.batch_execute(&format!(
+            "DELETE FROM \"{schema}\".{WRITER_CLAIM_TABLE} WHERE project = 'proj-deleted'"
+        ))
+        .await
+        .expect("delete claim row");
+        tx.commit().await.expect("commit delete");
+    }
+
+    let refused = sample_entity("after-row-deleted");
+    let err = stores_a
+        .upsert_entity(refused.clone())
+        .await
+        .expect_err("write after claim row deleted must refuse");
+    assert_lost_error(err, "proj-deleted");
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Lost {
+            project: "proj-deleted".to_owned(),
+            holder: "holder-a".to_owned(),
+        }
+    );
+    assert!(
+        stores_a
+            .get_entity(refused.id)
+            .await
+            .expect("read entity")
+            .is_none(),
+        "refused write must not persist"
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-deleted").await,
+        None,
+        "refused write must not recreate the deleted claim row"
+    );
+
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn spawned_renewal_renews_expired_own_claim_after_stall() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_timer_stall");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+
+    let lease = Duration::from_secs(2);
+    stores_a
+        .take_writer_claim("proj-timer-stall", "holder-a", "host-a", lease)
+        .await
+        .expect("A takes claim");
+
+    // Simulate a stall past the lease before the timer ticks.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-timer-stall").await,
+        Some(("holder-a".to_owned(), false))
+    );
+
+    let renewal_task = stores_a.spawn_writer_claim_renewal();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Held {
+            project: "proj-timer-stall".to_owned(),
+            holder: "holder-a".to_owned(),
+            lease,
+        }
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-timer-stall").await,
+        Some(("holder-a".to_owned(), true)),
+        "timer tick after stall should renew the expired own claim"
+    );
+
+    drop(stores_a);
+    tokio::time::timeout(Duration::from_secs(3), renewal_task)
+        .await
+        .expect("renewal task should stop once handle is dropped")
+        .expect("renewal task should not panic");
+
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner() {
+    let Some(url) = live_url() else { return };
+
+    // Run 20 rounds in 4 batches of 5 concurrent schemas so all 20 rounds complete well within
+    // the suite time budget while staying gentle on pooler connections.
+    const TOTAL_ROUNDS: usize = 20;
+    const BATCH_SIZE: usize = 5;
+
+    for batch_start in (0..TOTAL_ROUNDS).step_by(BATCH_SIZE) {
+        let mut handles = Vec::with_capacity(BATCH_SIZE);
+        for round in batch_start..(batch_start + BATCH_SIZE).min(TOTAL_ROUNDS) {
+            let url = url.clone();
+            handles.push(tokio::spawn(async move {
+                let schema = fresh_schema(&format!("wc_race_{round}"));
+                let project = format!("proj-race-{round}");
+                let stores_a = PostgresStores::new(
+                    PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                        .await
+                        .expect("open A"),
+                );
+                let stores_b = PostgresStores::new(
+                    PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                        .await
+                        .expect("open B"),
+                );
+
+                stores_a
+                    .take_writer_claim(&project, "holder-a", "host-a", Duration::from_secs(2))
+                    .await
+                    .expect("A takes 2s lease");
+
+                tokio::time::sleep(Duration::from_secs(3)).await;
+
+                let barrier = Arc::new(Barrier::new(2));
+                let entity = sample_entity(&format!("race-entity-{round}"));
+
+                let a_stores = stores_a.clone();
+                let a_barrier = Arc::clone(&barrier);
+                let a_entity = entity.clone();
+
+                let b_stores = stores_b.clone();
+                let b_barrier = Arc::clone(&barrier);
+                let b_project = project.clone();
+
+                let (write_res, take_res) = if round % 2 == 0 {
+                    let task_a = tokio::spawn(async move {
+                        a_barrier.wait().await;
+                        a_stores.upsert_entity(a_entity).await
+                    });
+                    let task_b = tokio::spawn(async move {
+                        b_barrier.wait().await;
+                        b_stores
+                            .take_writer_claim(
+                                &b_project,
+                                "holder-b",
+                                "host-b",
+                                Duration::from_secs(10),
+                            )
+                            .await
+                    });
+                    (
+                        task_a.await.expect("task A did not panic"),
+                        task_b.await.expect("task B did not panic"),
+                    )
+                } else {
+                    let task_b = tokio::spawn(async move {
+                        b_barrier.wait().await;
+                        b_stores
+                            .take_writer_claim(
+                                &b_project,
+                                "holder-b",
+                                "host-b",
+                                Duration::from_secs(10),
+                            )
+                            .await
+                    });
+                    let task_a = tokio::spawn(async move {
+                        a_barrier.wait().await;
+                        a_stores.upsert_entity(a_entity).await
+                    });
+                    (
+                        task_a.await.expect("task A did not panic"),
+                        task_b.await.expect("task B did not panic"),
+                    )
+                };
+
+                let entity_present = stores_b
+                    .get_entity(entity.id)
+                    .await
+                    .expect("check entity presence")
+                    .is_some();
+                let status_a = stores_a.writer_claim_status();
+                let status_b = stores_b.writer_claim_status();
+
+                drop(stores_a);
+                drop(stores_b);
+
+                let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                    .await
+                    .expect("open admin");
+                let row = claim_row_state(&mut admin, &project)
+                    .await
+                    .expect("claim row must exist after race");
+                drop_schema(&mut admin).await;
+
+                let (winner, in_future) = row;
+                assert!(
+                    in_future,
+                    "round {round}: winning claim for '{winner}' must have expiry in the future"
+                );
+                match winner.as_str() {
+                    "holder-a" => {
+                        assert!(
+                            write_res.is_ok(),
+                            "round {round}: row names holder-a so write must have succeeded, got {write_res:?}"
+                        );
+                        assert!(
+                            matches!(take_res, Err(StorageError::Conflict { .. })),
+                            "round {round}: row names holder-a so second holder must be refused, got {take_res:?}"
+                        );
+                        assert!(entity_present, "round {round}: holder-a's entity must exist");
+                        assert!(status_a.is_held(), "round {round}: holder-a must be Held");
+                        assert!(status_b.is_none(), "round {round}: holder-b must be None");
+                    }
+                    "holder-b" => {
+                        let err = write_res.expect_err(
+                            "row names holder-b so holder-a's write must have refused",
+                        );
+                        assert_lost_error(err, &project);
+                        assert!(
+                            take_res.is_ok(),
+                            "round {round}: row names holder-b so takeover must have succeeded, got {take_res:?}"
+                        );
+                        assert!(
+                            !entity_present,
+                            "round {round}: holder-a's refused entity must be absent"
+                        );
+                        assert!(status_a.is_lost(), "round {round}: holder-a must be Lost");
+                        assert!(status_b.is_held(), "round {round}: holder-b must be Held");
+                    }
+                    other => panic!("round {round}: unexpected holder '{other}' in claim row"),
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("race round task did not panic");
+        }
+    }
 }
