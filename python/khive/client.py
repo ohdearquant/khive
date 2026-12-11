@@ -2,8 +2,8 @@
 
 khive is treated here as a database: entities, notes, and edges are the
 substrate; search, graph traversal, and GQL/SPARQL are the read planes;
-`diagnostics()`/`metrics()` are the observability plane. Operation methods
-provide access to the operation pack.
+`diagnostics()`/`metrics()` are the observability plane. Forms and operation
+methods provide access to the forms and operation packs.
 
 Write semantics, stated once because every experiment depends on them:
 
@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from .errors import BatchError, OperationError
 from .models import Attachment, Edge, EdgeRelation, Entity, Incidence, Note, OpResult, Page
@@ -95,6 +96,10 @@ class Khive:
 
     >>> db = Khive()                          # ~/.khive/khived.sock
     >>> db = Khive(socket_path="/tmp/x.sock") # a scratch daemon
+
+    ``namespace``, when given, is this client's default namespace for scoped
+    helper ops; a per-call ``namespace=`` overrides it. ``None`` sends no op
+    namespace unless a call passes one.
     """
 
     def __init__(
@@ -102,7 +107,7 @@ class Khive:
         *,
         socket_path: str | None = None,
         transport: Transport | None = None,
-        namespace: str = "local",
+        namespace: str | None = None,
         actor_id: str | None = None,
         timeout: float = 30.0,
     ) -> None:
@@ -114,6 +119,7 @@ class Khive:
         self.notes = _Notes(self)
         self.graph = _Graph(self)
         self.blobs = _Blobs(self)
+        self.forms = _Forms(self)
         self.operation = _Operations(self)
 
     @classmethod
@@ -123,7 +129,7 @@ class Khive:
         socket_path: str | Path | None = None,
         packs: Sequence[str] | None = None,
         timeout: float = 30.0,
-        namespace: str = "local",
+        namespace: str | None = None,
         actor_id: str | None = None,
     ) -> Self:
         """Connect to a local daemon, starting one if needed.
@@ -162,29 +168,48 @@ class Khive:
             raise BatchError(results, failures)
         return parsed
 
+    def _call(self, verb: str, /, *, namespace: str | None = None, **args: Any) -> Any:
+        return _one(
+            self.session.request(
+                encode([op(verb, namespace=self.session._op_namespace(namespace), **args)])
+            )
+        )
+
     # -- database-wide reads ----------------------------------------------
 
-    def stats(self) -> dict[str, Any]:
-        return _one(self.session.request(encode([op("stats")])))
+    def stats(self, *, namespace: str | None = None) -> dict[str, Any]:
+        return self._call("stats", namespace=namespace)
 
-    def diagnostics(self) -> dict[str, Any]:
+    def diagnostics(self, *, namespace: str | None = None) -> dict[str, Any]:
         """Writer/WAL/checkpoint/contention diagnostics (db_diagnostics)."""
-        return _one(self.session.request(encode([op("db_diagnostics")])))
+        return self._call("db_diagnostics", namespace=namespace)
 
     def metrics(self) -> dict[str, Any]:
         """Server-side gauge snapshot straight off the frame (no dispatch)."""
         return self.session.metrics()
 
-    def whoami(self) -> dict[str, Any]:
-        return _one(self.session.request(encode([op("whoami")])))
+    def whoami(self, *, namespace: str | None = None) -> dict[str, Any]:
+        """Report the server's resolved default identity for this connection.
 
-    def get(self, id: str) -> dict[str, Any]:
+        Without an explicit ``namespace=``, this does not attach the session's
+        client-side default namespace: the daemon resolves an unscoped call's
+        write namespace to ``"local"`` (its connection default) alongside the
+        caller's full ``visible_namespaces`` set, whereas
+        ``Khive(namespace=...)`` is a client-side default applied to scoped
+        helper ops. Pass ``namespace=`` explicitly to inspect how the server
+        resolves that single-namespace scope.
+        """
+        return _one(self.session.request(encode([op("whoami", namespace=namespace)])))
+
+    def get(self, id: str, *, namespace: str | None = None) -> dict[str, Any]:
         """Fetch any record by id — entity, note, or edge, auto-detected."""
-        return _one(self.session.request(encode([op("get", id=id)])))
+        return self._call("get", id=id, namespace=namespace)
 
-    def query(self, text: str, *, page_size: int | None = None) -> Any:
+    def query(
+        self, text: str, *, page_size: int | None = None, namespace: str | None = None
+    ) -> Any:
         """GQL or SPARQL. Deterministically paged; continue with SKIP."""
-        return _one(self.session.request(encode([op("query", query=text, page_size=page_size)])))
+        return self._call("query", query=text, page_size=page_size, namespace=namespace)
 
     def search(
         self,
@@ -194,6 +219,7 @@ class Khive:
         limit: int | None = None,
         min_rank_score: float | None = None,
         min_score: float | None = None,
+        namespace: str | None = None,
     ) -> list[dict[str, Any]]:
         """KG search with a strategy-local, inclusive rank floor in [0, 1].
 
@@ -204,21 +230,14 @@ class Khive:
         """
         if min_rank_score is not None and min_score is not None:
             raise ValueError("supply only one of min_rank_score and min_score")
-        raw = _one(
-            self.session.request(
-                encode(
-                    [
-                        op(
-                            "search",
-                            kind=kind,
-                            query=query,
-                            limit=limit,
-                            min_rank_score=min_rank_score,
-                            min_score=min_score,
-                        )
-                    ]
-                )
-            )
+        raw = self._call(
+            "search",
+            kind=kind,
+            query=query,
+            limit=limit,
+            min_rank_score=min_rank_score,
+            min_score=min_score,
+            namespace=namespace,
         )
         if isinstance(raw, dict):
             return raw.get("items", raw.get("results", []))
@@ -229,28 +248,28 @@ class _Entities:
     def __init__(self, db: Khive) -> None:
         self._db = db
 
-    def create(self, entity: Entity | None = None, /, **fields: Any) -> Entity:
+    def create(
+        self,
+        entity: Entity | None = None,
+        /,
+        *,
+        namespace: str | None = None,
+        **fields: Any,
+    ) -> Entity:
         e = entity or Entity(**fields)
-        raw = _one(
-            self._db.session.request(
-                encode(
-                    [
-                        op(
-                            "create",
-                            kind=e.kind,
-                            name=e.name,
-                            description=e.description,
-                            properties=e.properties or None,
-                            tags=e.tags or None,
-                        )
-                    ]
-                )
-            )
+        raw = self._db._call(
+            "create",
+            kind=e.kind,
+            name=e.name,
+            description=e.description,
+            properties=e.properties or None,
+            tags=e.tags or None,
+            namespace=namespace if namespace is not None else e.namespace,
         )
         return Entity.model_validate(raw)
 
-    def get(self, id: str) -> Entity:
-        return Entity.model_validate(_one(self._db.session.request(encode([op("get", id=id)]))))
+    def get(self, id: str, *, namespace: str | None = None) -> Entity:
+        return Entity.model_validate(self._db._call("get", id=id, namespace=namespace))
 
     def list(
         self,
@@ -258,26 +277,23 @@ class _Entities:
         kind: str = "entity",
         limit: int | None = None,
         offset: int | None = None,
+        namespace: str | None = None,
         **filters: Any,
     ) -> Page:
-        raw = _one(
-            self._db.session.request(
-                encode([op("list", kind=kind, limit=limit, offset=offset, **filters)])
-            )
+        raw = self._db._call(
+            "list", kind=kind, limit=limit, offset=offset, namespace=namespace, **filters
         )
         return _page(raw, Entity.model_validate, cursor_key="entities")
 
-    def update(self, id: str, **patch: Any) -> Entity:
-        raw = _one(self._db.session.request(encode([op("update", id=id, **patch)])))
+    def update(self, id: str, *, namespace: str | None = None, **patch: Any) -> Entity:
+        raw = self._db._call("update", id=id, namespace=namespace, **patch)
         return Entity.model_validate(raw)
 
-    def delete(self, id: str, *, hard: bool = False) -> Any:
-        return _one(self._db.session.request(encode([op("delete", id=id, hard=hard or None)])))
+    def delete(self, id: str, *, hard: bool = False, namespace: str | None = None) -> Any:
+        return self._db._call("delete", id=id, hard=hard or None, namespace=namespace)
 
-    def merge(self, into_id: str, from_id: str) -> Any:
-        return _one(
-            self._db.session.request(encode([op("merge", into_id=into_id, from_id=from_id)]))
-        )
+    def merge(self, into_id: str, from_id: str, *, namespace: str | None = None) -> Any:
+        return self._db._call("merge", into_id=into_id, from_id=from_id, namespace=namespace)
 
 
 class _Notes:
@@ -291,38 +307,37 @@ class _Notes:
         *,
         fence: dict[str, Any] | list[dict[str, Any]] | None = None,
         embed: bool | None = None,
+        namespace: str | None = None,
         **fields: Any,
     ) -> Note:
         n = note or Note(**fields)
         # subject rides in properties until the daemon grows the column.
         props = {**n.properties, "subject": n.subject} if n.subject else (n.properties or None)
-        raw = _one(
-            self._db.session.request(
-                encode(
-                    [
-                        op(
-                            "create",
-                            kind=n.kind,
-                            content=n.content,
-                            key=n.key,
-                            fence=fence,
-                            embed=embed,
-                            properties=props or None,
-                            tags=n.tags or None,
-                        )
-                    ]
-                )
-            )
+        raw = self._db._call(
+            "create",
+            kind=n.kind,
+            content=n.content,
+            key=n.key,
+            fence=fence,
+            embed=embed,
+            properties=props or None,
+            tags=n.tags or None,
+            namespace=namespace if namespace is not None else n.namespace,
         )
         return _note_from_wire(raw)
 
-    def get(self, id: str) -> Note:
-        return _note_from_wire(_one(self._db.session.request(encode([op("get", id=id)]))))
+    def get(self, id: str, *, namespace: str | None = None) -> Note:
+        return _note_from_wire(self._db._call("get", id=id, namespace=namespace))
 
-    def list(self, *, kind: str = "note", limit: int | None = None, **filters: Any) -> Page:
-        raw = _one(
-            self._db.session.request(encode([op("list", kind=kind, limit=limit, **filters)]))
-        )
+    def list(
+        self,
+        *,
+        kind: str = "note",
+        limit: int | None = None,
+        namespace: str | None = None,
+        **filters: Any,
+    ) -> Page:
+        raw = self._db._call("list", kind=kind, limit=limit, namespace=namespace, **filters)
         return _page(raw, _note_from_wire, cursor_key="notes")
 
 
@@ -339,6 +354,7 @@ class _Graph:
         source_weight: float = 1.0,
         target_weight: float = 1.0,
         metadata: dict[str, Any] | None = None,
+        namespace: str | None = None,
     ) -> Edge:
         """Binary directed edge — the two-incidence special case."""
         return self.hyperlink(
@@ -348,6 +364,7 @@ class _Graph:
                 Incidence(node_id=target_id, role="target", weight=target_weight),
             ],
             metadata=metadata,
+            namespace=namespace,
         )
 
     def hyperlink(
@@ -356,6 +373,7 @@ class _Graph:
         *,
         members: list[Incidence],
         metadata: dict[str, Any] | None = None,
+        namespace: str | None = None,
     ) -> Edge:
         """One edge over N weighted incidences.
 
@@ -368,21 +386,14 @@ class _Graph:
         src, tgt = members[0], members[1]
         meta = dict(metadata or {})
         meta["incidences"] = [m.model_dump() for m in members]
-        raw = _one(
-            self._db.session.request(
-                encode(
-                    [
-                        op(
-                            "link",
-                            source_id=src.node_id,
-                            target_id=tgt.node_id,
-                            relation=str(getattr(kind, "value", kind)),
-                            weight=src.weight,
-                            metadata=meta,
-                        )
-                    ]
-                )
-            )
+        raw = self._db._call(
+            "link",
+            source_id=src.node_id,
+            target_id=tgt.node_id,
+            relation=str(getattr(kind, "value", kind)),
+            weight=src.weight,
+            metadata=meta,
+            namespace=namespace,
         )
         return _edge_from_wire(raw)
 
@@ -392,11 +403,14 @@ class _Graph:
         *,
         direction: str | None = None,
         relations: list[str] | None = None,
+        namespace: str | None = None,
     ) -> Any:
-        return _one(
-            self._db.session.request(
-                encode([op("neighbors", node_id=node_id, direction=direction, relations=relations)])
-            )
+        return self._db._call(
+            "neighbors",
+            node_id=node_id,
+            direction=direction,
+            relations=relations,
+            namespace=namespace,
         )
 
     def traverse(
@@ -407,28 +421,22 @@ class _Graph:
         direction: str | None = None,
         relations: list[str] | None = None,
         limit: int | None = None,
+        namespace: str | None = None,
     ) -> Any:
-        return _one(
-            self._db.session.request(
-                encode(
-                    [
-                        op(
-                            "traverse",
-                            roots=roots,
-                            max_depth=max_depth,
-                            direction=direction,
-                            relations=relations,
-                            limit=limit,
-                        )
-                    ]
-                )
-            )
+        return self._db._call(
+            "traverse",
+            roots=roots,
+            max_depth=max_depth,
+            direction=direction,
+            relations=relations,
+            limit=limit,
+            namespace=namespace,
         )
 
-    def edges(self, *, limit: int | None = None, **filters: Any) -> Page:
-        raw = _one(
-            self._db.session.request(encode([op("list", kind="edge", limit=limit, **filters)]))
-        )
+    def edges(
+        self, *, limit: int | None = None, namespace: str | None = None, **filters: Any
+    ) -> Page:
+        raw = self._db._call("list", kind="edge", limit=limit, namespace=namespace, **filters)
         return _page(raw, _edge_from_wire, cursor_key="edges")
 
     # -- incidence-aware reads (client-side PROTOTYPE) ---------------------
@@ -437,19 +445,25 @@ class _Graph:
     # Until that lands, these scan the edge list client-side. Correct on any
     # edge arity; O(edges) — fine for experiments, not for a big store.
 
-    def incident(self, node_id: str, *, kind: str | None = None) -> list[Edge]:
+    def incident(
+        self, node_id: str, *, kind: str | None = None, namespace: str | None = None
+    ) -> list[Edge]:
         """Every edge this node participates in, whatever its arity."""
-        page = self.edges(limit=1000)
+        page = self.edges(limit=1000, namespace=namespace)
         return [
             e
             for e in page.items
             if node_id in e.node_ids and (kind is None or e.kind.value == kind)
         ]
 
-    def co_members(self, node_id: str) -> list[tuple[Edge, Incidence]]:
+    def co_members(
+        self, node_id: str, *, namespace: str | None = None
+    ) -> list[tuple[Edge, Incidence]]:
         """(edge, other-member) pairs — the hypergraph neighbor view,
         each neighbor carrying ITS OWN weight in the shared edge."""
-        return [(e, m) for e in self.incident(node_id) for m in e.others(node_id)]
+        return [
+            (e, m) for e in self.incident(node_id, namespace=namespace) for m in e.others(node_id)
+        ]
 
 
 class _Blobs:
@@ -462,20 +476,16 @@ class _Blobs:
     def __init__(self, db: Khive) -> None:
         self._db = db
 
-    def put(self, data: bytes) -> str:
-        raw = _one(
-            self._db.session.request(
-                encode([op("blob.put", bytes=base64.b64encode(data).decode())])
-            )
-        )
+    def put(self, data: bytes, *, namespace: str | None = None) -> str:
+        raw = self._db._call("blob.put", bytes=base64.b64encode(data).decode(), namespace=namespace)
         return raw["content_ref"]
 
-    def get(self, content_ref: str) -> bytes:
-        raw = _one(self._db.session.request(encode([op("blob.get", content_ref=content_ref)])))
+    def get(self, content_ref: str, *, namespace: str | None = None) -> bytes:
+        raw = self._db._call("blob.get", content_ref=content_ref, namespace=namespace)
         return base64.b64decode(raw["bytes"])
 
-    def stat(self, content_ref: str) -> dict[str, Any]:
-        return _one(self._db.session.request(encode([op("blob.stat", content_ref=content_ref)])))
+    def stat(self, content_ref: str, *, namespace: str | None = None) -> dict[str, Any]:
+        return self._db._call("blob.stat", content_ref=content_ref, namespace=namespace)
 
     # -- attachments (PROTOTYPE carrier) -----------------------------------
     # The db has a first-class attachments table keyed (record, role), but
@@ -490,27 +500,188 @@ class _Blobs:
         *,
         role: str = "attachment",
         media_type: str | None = None,
+        namespace: str | None = None,
     ) -> Attachment:
-        ref = self.put(data)
+        ref = self.put(data, namespace=namespace)
         att = Attachment(content_ref=ref, role=role, media_type=media_type, size=len(data))
-        rec = _one(self._db.session.request(encode([op("get", id=record_id)])))
+        rec = self._db._call("get", id=record_id, namespace=namespace)
         atts = dict((rec.get("properties") or {}).get("attachments") or {})
         atts[role] = att.model_dump(exclude_none=True)
         props = dict(rec.get("properties") or {})
         props["attachments"] = atts
-        _one(self._db.session.request(encode([op("update", id=record_id, properties=props)])))
+        self._db._call("update", id=record_id, properties=props, namespace=namespace)
         return att
 
-    def attachment(self, record_id: str, role: str = "attachment") -> bytes:
-        rec = _one(self._db.session.request(encode([op("get", id=record_id)])))
+    def attachment(
+        self, record_id: str, role: str = "attachment", *, namespace: str | None = None
+    ) -> bytes:
+        rec = self._db._call("get", id=record_id, namespace=namespace)
         atts = (rec.get("properties") or {}).get("attachments") or {}
         if role not in atts:
             raise KeyError(f"record {record_id} has no attachment role {role!r}")
-        return self.get(atts[role]["content_ref"])
+        return self.get(atts[role]["content_ref"], namespace=namespace)
 
 
 def _json_pretty(value: Any) -> str:
     return json.dumps(value, indent=2, default=str)
+
+
+class _Forms:
+    """Load, inspect, and check forms using the forms pack."""
+
+    def __init__(self, db: Khive) -> None:
+        self._db = db
+
+    def _call(self, verb: str, /, *, namespace: str | None = None, **args: Any) -> Any:
+        return self._db._call(f"forms.{verb}", namespace=namespace, **args)
+
+    def load(self, document: dict[str, Any], *, namespace: str | None = None) -> dict[str, Any]:
+        return self._call("load", document=document, namespace=namespace)
+
+    def add_item(
+        self,
+        form: str,
+        item: dict[str, Any],
+        *,
+        field: dict[str, Any] | None = None,
+        value: dict[str, Any] | None = None,
+        same_as: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "add_item",
+            form=form,
+            item=item,
+            field=field,
+            value=value,
+            same_as=same_as,
+            namespace=namespace,
+        )
+
+    def same(
+        self,
+        item: str,
+        *,
+        field: str | None = None,
+        new_field: dict[str, Any] | None = None,
+        aliases: list[str] | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "same",
+            item=item,
+            field=field,
+            new_field=new_field,
+            aliases=aliases,
+            namespace=namespace,
+        )
+
+    def split(
+        self,
+        field: str,
+        item: str,
+        existing_name: str,
+        new_name: str,
+        new_definition: str,
+        *,
+        existing_definition: str | None = None,
+        general_definition: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "split",
+            field=field,
+            item=item,
+            existing_name=existing_name,
+            new_name=new_name,
+            new_definition=new_definition,
+            existing_definition=existing_definition,
+            general_definition=general_definition,
+            namespace=namespace,
+        )
+
+    def fields(
+        self,
+        text: str,
+        *,
+        form: str | None = None,
+        without_form: bool | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "fields", text=text, form=form, without_form=without_form, namespace=namespace
+        )
+
+    def resolve(
+        self,
+        text: str,
+        *,
+        form: str | None = None,
+        types: list[str] | None = None,
+        limit: int | None = None,
+        min_rung: str | None = None,
+        min_similarity: float | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "resolve",
+            text=text,
+            form=form,
+            types=types,
+            limit=limit,
+            min_rung=min_rung,
+            min_similarity=min_similarity,
+            namespace=namespace,
+        )
+
+    def neighbourhood(
+        self,
+        *,
+        node: str | None = None,
+        nodes: list[str] | None = None,
+        depth: int | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call("neighbourhood", node=node, nodes=nodes, depth=depth, namespace=namespace)
+
+    def terms(self, *, namespace: str | None = None) -> dict[str, Any]:
+        return self._call("terms", namespace=namespace)
+
+    def subjects(
+        self,
+        form: str,
+        *,
+        revision: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call("subjects", form=form, revision=revision, namespace=namespace)
+
+    def check(
+        self,
+        forms: list[str],
+        *,
+        answers: dict[str, Any] | list[dict[str, Any]] | None = None,
+        channel: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "check", forms=forms, answers=answers, channel=channel, namespace=namespace
+        )
+
+    def lint(self, *, namespace: str | None = None) -> dict[str, Any]:
+        return self._call("lint", namespace=namespace)
+
+    def export(self, *, namespace: str | None = None) -> dict[str, Any]:
+        return self._call("export", namespace=namespace)
+
+    def replay(
+        self,
+        document: dict[str, Any],
+        *,
+        abandon: bool | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call("replay", document=document, abandon=abandon, namespace=namespace)
 
 
 class _Operations:
@@ -519,11 +690,11 @@ class _Operations:
     def __init__(self, db: Khive) -> None:
         self._db = db
 
-    def _call(self, verb: str, **args: Any) -> Any:
-        return _one(self._db.session.request(encode([op(f"operation.{verb}", **args)])))
+    def _call(self, verb: str, /, *, namespace: str | None = None, **args: Any) -> Any:
+        return self._db._call(f"operation.{verb}", namespace=namespace, **args)
 
-    def define(self, document: dict[str, Any]) -> dict[str, Any]:
-        return self._call("define", document=document)
+    def define(self, document: dict[str, Any], *, namespace: str | None = None) -> dict[str, Any]:
+        return self._call("define", document=document, namespace=namespace)
 
     def open(
         self,
@@ -535,10 +706,18 @@ class _Operations:
         parent: str | None = None,
         observed_at: str | None = None,
         goals: list[str] | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "open", type=type, version=version, type_namespace=type_namespace,
-            bindings=bindings, parent=parent, observed_at=observed_at, goals=goals,
+            "open",
+            type=type,
+            version=version,
+            type_namespace=type_namespace,
+            bindings=bindings,
+            parent=parent,
+            observed_at=observed_at,
+            goals=goals,
+            namespace=namespace,
         )
 
     def bind(
@@ -549,14 +728,26 @@ class _Operations:
         *,
         key: str | None = None,
         observed_at: str | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "bind", operation=operation, slot=slot, identity=identity,
-            key=key, observed_at=observed_at,
+            "bind",
+            operation=operation,
+            slot=slot,
+            identity=identity,
+            key=key,
+            observed_at=observed_at,
+            namespace=namespace,
         )
 
-    def record(self, operation: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        return self._call("record", operation=operation, items=items)
+    def record(
+        self,
+        operation: str,
+        items: list[dict[str, Any]],
+        *,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call("record", operation=operation, items=items, namespace=namespace)
 
     def frontier(
         self,
@@ -565,9 +756,15 @@ class _Operations:
         as_of: str | None = None,
         basis: str | None = None,
         group_by: str | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "frontier", operation=operation, as_of=as_of, basis=basis, group_by=group_by,
+            "frontier",
+            operation=operation,
+            as_of=as_of,
+            basis=basis,
+            group_by=group_by,
+            namespace=namespace,
         )
 
     def check(
@@ -576,8 +773,11 @@ class _Operations:
         *,
         as_of: str | None = None,
         basis: str | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
-        return self._call("check", operation=operation, as_of=as_of, basis=basis)
+        return self._call(
+            "check", operation=operation, as_of=as_of, basis=basis, namespace=namespace
+        )
 
     def resolve(
         self,
@@ -588,10 +788,17 @@ class _Operations:
         version: int | None = None,
         type_namespace: str | None = None,
         revision: str | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "resolve", form=form, type=type, operation=operation, version=version,
-            type_namespace=type_namespace, revision=revision,
+            "resolve",
+            form=form,
+            type=type,
+            operation=operation,
+            version=version,
+            type_namespace=type_namespace,
+            revision=revision,
+            namespace=namespace,
         )
 
     def decide(
@@ -603,22 +810,41 @@ class _Operations:
         *,
         slot: str | None = None,
         not_this_type: bool | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "decide", type=type, form=form, subjects=subjects, reason=reason,
-            slot=slot, not_this_type=not_this_type,
+            "decide",
+            type=type,
+            form=form,
+            subjects=subjects,
+            reason=reason,
+            slot=slot,
+            not_this_type=not_this_type,
+            namespace=namespace,
         )
 
     def export_records(
-        self, *, ids: list[str] | None = None, type: str | None = None
+        self,
+        *,
+        ids: list[str] | None = None,
+        type: str | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
-        return self._call("export_records", ids=ids, type=type)
+        return self._call("export_records", ids=ids, type=type, namespace=namespace)
 
-    def import_records(self, document: dict[str, Any]) -> dict[str, Any]:
-        return self._call("import_records", document=document)
+    def import_records(
+        self, document: dict[str, Any], *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        return self._call("import_records", document=document, namespace=namespace)
 
-    def trace(self, operation: str, *, voided: str | None = None) -> dict[str, Any]:
-        return self._call("trace", operation=operation, voided=voided)
+    def trace(
+        self,
+        operation: str,
+        *,
+        voided: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call("trace", operation=operation, voided=voided, namespace=namespace)
 
     def traces(
         self,
@@ -628,10 +854,16 @@ class _Operations:
         act_type: str | None = None,
         typed: bool | None = None,
         voided: str | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "traces", goal=goal, document_type=document_type, act_type=act_type,
-            typed=typed, voided=voided,
+            "traces",
+            goal=goal,
+            document_type=document_type,
+            act_type=act_type,
+            typed=typed,
+            voided=voided,
+            namespace=namespace,
         )
 
     def list(
@@ -645,14 +877,23 @@ class _Operations:
         voided: str | None = None,
         identity: dict[str, Any] | None = None,
         page: dict[str, Any] | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "list", goal=goal, opened_from=opened_from, opened_to=opened_to, typed=typed,
-            trace=trace, voided=voided, identity=identity, page=page,
+            "list",
+            goal=goal,
+            opened_from=opened_from,
+            opened_to=opened_to,
+            typed=typed,
+            trace=trace,
+            voided=voided,
+            identity=identity,
+            page=page,
+            namespace=namespace,
         )
 
-    def get(self, id: str) -> dict[str, Any]:
-        return self._call("get", id=id)
+    def get(self, id: str, *, namespace: str | None = None) -> dict[str, Any]:
+        return self._call("get", id=id, namespace=namespace)
 
     def propose(
         self,
@@ -662,7 +903,14 @@ class _Operations:
         *,
         voided: str | None = None,
         approvers: dict[str, Any] | None = None,
+        namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
-            "propose", goal=goal, trace=trace, type=type, voided=voided, approvers=approvers,
+            "propose",
+            goal=goal,
+            trace=trace,
+            type=type,
+            voided=voided,
+            approvers=approvers,
+            namespace=namespace,
         )
