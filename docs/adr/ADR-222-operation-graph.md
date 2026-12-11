@@ -6271,7 +6271,7 @@ digests are computed as before.
 
 ## Amendment 41 (2026-12-11): the work one `conform` or `replay` call does
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-11 (#7715). It does not change the status of the base ADR.
 
 A38.5 bounds a call at 10,000 operations and one conform read at 4,096 records, and A38.2 has
 `replay` read the frontier once per moment. Nothing bounds the call as a whole: `conform` over a
