@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use khive_runtime::{NamespaceToken, RuntimeError};
-use khive_storage::types::{SqlStatement, SqlValue};
+#[cfg(test)]
+use khive_storage::types::SqlStatement;
+use khive_storage::types::SqlValue;
 
 use crate::ann;
+use crate::queries::{self, Query};
 use crate::MemoryPack;
 
 use super::common::{
@@ -71,29 +74,22 @@ impl MemoryPack {
 
         // Collect IDs to prune: memories matching any of the configured criteria.
         // We query via SqlAccess to avoid a full note-store scan.
-        let sql = self.runtime.sql();
-        let mut reader = sql.reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
 
         // Effective selection needs age, decay and memory_type properties.
         // Raw/expiry selection keeps the same rows and Rust predicates while
         // avoiding those unused values. Namespace/kind do not bound row count.
-        let projection = if p.min_effective_salience.is_some() {
-            "id, salience, decay_factor, created_at, expires_at, properties"
+        let query = if p.min_effective_salience.is_some() {
+            Query::PruneCandidatesEffective
         } else {
-            "id, salience, expires_at"
+            Query::PruneCandidatesBasic
         };
         let rows = reader
-            .query_all(SqlStatement {
-                sql: format!(
-                    "SELECT {projection} \
-                     FROM notes \
-                     WHERE kind = 'memory' \
-                       AND namespace = ? \
-                       AND deleted_at IS NULL"
-                ),
-                params: vec![SqlValue::Text(namespace.clone())],
-                label: Some("memory.prune.candidates".to_string()),
-            })
+            .query_all(
+                queries::statement(query, dialect, vec![SqlValue::Text(namespace.clone())])
+                    .labelled("memory.prune.candidates"),
+            )
             .await?;
 
         #[cfg(test)]
@@ -257,8 +253,7 @@ impl MemoryPack {
         })?;
 
         // SQLite forbids VACUUM in a transaction; top-level execution still uses one writer.
-        let sql = self.runtime.sql();
-        let mut writer = sql.writer().await?;
+        let mut writer = self.sql.writer().await?;
         writer
             .execute_script_top_level(khive_storage::TopLevelMaintenance::Vacuum)
             .await?;

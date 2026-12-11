@@ -108,7 +108,15 @@ pub(crate) async fn session_unmet_fences(
     rt: &KhiveRuntime,
     fence: &crate::visibility::VisibilityFence,
 ) -> Vec<String> {
-    let mut reader = match rt.sql().reader().await {
+    let sql_access = rt.sql();
+    if sql_access.dialect() == SqlDialect::Postgres {
+        return fence
+            .fences
+            .iter()
+            .map(|entry| entry.model.clone())
+            .collect();
+    }
+    let mut reader = match sql_access.reader().await {
         Ok(reader) => reader,
         Err(error) => {
             tracing::warn!(%error, "session fence probe could not open a reader");
@@ -424,7 +432,14 @@ pub(crate) async fn fresh_tail_serving(
     s: u64,
     consumer: Option<&str>,
 ) -> FreshTailOutcome {
-    let mut reader = match rt.sql().reader().await {
+    let sql_access = rt.sql();
+    if sql_access.dialect() == SqlDialect::Postgres {
+        return FreshTailOutcome::Skipped(SkipReason::with_error(
+            "fresh-tail: unsupported on Postgres",
+            unsupported_on_postgres("memory_ann_fresh_tail_serving"),
+        ));
+    }
+    let mut reader = match sql_access.reader().await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, model, "fresh-tail: reader open failed; skipping exact leg");
@@ -596,7 +611,14 @@ pub(super) async fn fresh_tail_pathless_reresolve(
         }
     };
 
-    let mut reader = match rt.sql().reader().await {
+    let sql_access = rt.sql();
+    if sql_access.dialect() == SqlDialect::Postgres {
+        return FreshTailOutcome::Replace(
+            candidates,
+            Some("fresh-tail: unsupported on Postgres; served re-resolved candidates without fresh-tail merge"),
+        );
+    }
+    let mut reader = match sql_access.reader().await {
         Ok(reader) => reader,
         Err(e) => {
             tracing::warn!(error = %e, model, "fresh-tail: pathless re-resolved reader open failed");
@@ -757,7 +779,14 @@ pub(super) async fn fresh_tail_reresolve(
         // Re-validate the registry minimum and run the tail scan inside one
         // snapshot so a concurrent checkpoint can't compact past `s_loaded`
         // between the load above and this fetch (docs/ann.md).
-        let mut reader = match rt.sql().reader().await {
+        let sql_access = rt.sql();
+        if sql_access.dialect() == SqlDialect::Postgres {
+            return FreshTailOutcome::Replace(
+                candidates,
+                Some("fresh-tail: unsupported on Postgres"),
+            );
+        }
+        let mut reader = match sql_access.reader().await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(error = %e, model, "fresh-tail: re-resolved reader open failed; serving re-resolved candidates without further tail");
