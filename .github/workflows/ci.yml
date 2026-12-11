@@ -2016,8 +2016,10 @@ jobs:
             sudo pg_dropcluster --stop "$version" "$cluster"
           done
           sudo pg_createcluster 17 ci --port 5432 --start -- --auth-local=peer --auth-host=scram-sha-256
+          # CREATEROLE: the live tests make a second login role to check what a role that does
+          # not own the tables may write. The role is still not a superuser.
           sudo -u postgres psql -v ON_ERROR_STOP=1 \
-            -c "CREATE ROLE ${PG_USER} LOGIN PASSWORD '${PG_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE" \
+            -c "CREATE ROLE ${PG_USER} LOGIN PASSWORD '${PG_PASSWORD}' NOSUPERUSER NOCREATEDB CREATEROLE" \
             -c "CREATE DATABASE ${PG_DATABASE} OWNER ${PG_USER}"
           mkdir -p "$RUNNER_TEMP/pgbouncer"
           printf '"%s" "%s"\n' "$PG_USER" "$PG_PASSWORD" > "$RUNNER_TEMP/pgbouncer/users.txt"
