@@ -385,7 +385,7 @@ async fn delete_entity_in_tx(
 impl EntityStore for PostgresStores {
     async fn upsert_entity(&self, entity: Entity) -> StorageResult<()> {
         let mut store = self.store_for_write("upsert_entity").await?;
-        let transaction = store.write_transaction("upsert_entity").await?;
+        let transaction = store.begin_write_transaction("upsert_entity").await?;
         let mut tx = PgTx::new(transaction.client());
         upsert_entity_in_tx(&mut tx, self.quoted_schema(), &entity).await?;
         transaction
@@ -397,7 +397,9 @@ impl EntityStore for PostgresStores {
 
     async fn insert_entity_if_absent(&self, entity: Entity) -> StorageResult<bool> {
         let mut store = self.store_for_write("insert_entity_if_absent").await?;
-        let transaction = store.write_transaction("insert_entity_if_absent").await?;
+        let transaction = store
+            .begin_write_transaction("insert_entity_if_absent")
+            .await?;
         let mut tx = PgTx::new(transaction.client());
         let inserted =
             insert_entity_if_absent_in_tx(&mut tx, self.quoted_schema(), &entity).await?;
@@ -410,7 +412,7 @@ impl EntityStore for PostgresStores {
 
     async fn upsert_entities(&self, entities: Vec<Entity>) -> StorageResult<BatchWriteSummary> {
         let mut store = self.store_for_write("upsert_entities").await?;
-        let transaction = store.write_transaction("upsert_entities").await?;
+        let transaction = store.begin_write_transaction("upsert_entities").await?;
         let mut tx = PgTx::new(transaction.client());
         let summary = upsert_entities_in_tx(&mut tx, self.quoted_schema(), &entities).await?;
         transaction
@@ -428,7 +430,7 @@ impl EntityStore for PostgresStores {
     ) -> StorageResult<bool> {
         let mut store = self.store_for_write("replace_entity_if_unchanged").await?;
         let transaction = store
-            .write_transaction("replace_entity_if_unchanged")
+            .begin_write_transaction("replace_entity_if_unchanged")
             .await?;
         let mut tx = PgTx::new(transaction.client());
         let replaced = replace_entity_if_unchanged_in_tx(
@@ -448,7 +450,7 @@ impl EntityStore for PostgresStores {
 
     async fn get_entity(&self, id: Uuid) -> StorageResult<Option<Entity>> {
         let mut store = self.store().await?;
-        let transaction = store.read_transaction().await?;
+        let transaction = store.begin_read_transaction().await?;
         let mut tx = PgTx::new(transaction.client());
         let entity =
             entity_by_id_in_tx(&mut tx, self.quoted_schema(), "get_entity", id, true).await?;
@@ -458,7 +460,7 @@ impl EntityStore for PostgresStores {
 
     async fn delete_entity(&self, id: Uuid, mode: DeleteMode) -> StorageResult<bool> {
         let mut store = self.store_for_write("delete_entity").await?;
-        let transaction = store.write_transaction("delete_entity").await?;
+        let transaction = store.begin_write_transaction("delete_entity").await?;
         let mut tx = PgTx::new(transaction.client());
         let deleted = delete_entity_in_tx(&mut tx, self.quoted_schema(), id, mode).await?;
         transaction
@@ -483,7 +485,7 @@ impl EntityStore for PostgresStores {
 
     async fn get_entity_including_deleted(&self, id: Uuid) -> StorageResult<Option<Entity>> {
         let mut store = self.store().await?;
-        let transaction = store.read_transaction().await?;
+        let transaction = store.begin_read_transaction().await?;
         let mut tx = PgTx::new(transaction.client());
         let entity = entity_by_id_in_tx(
             &mut tx,

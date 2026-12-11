@@ -1033,7 +1033,7 @@ impl PostgresStores {
         statement.check_params(params, QUERY_OWNED_OP)?;
 
         let mut store = self.store().await?;
-        let transaction = store.read_transaction().await?;
+        let transaction = store.begin_read_transaction().await?;
         transaction
             .batch_execute("SET LOCAL search_path = pg_catalog")
             .await

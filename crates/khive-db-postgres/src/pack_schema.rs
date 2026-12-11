@@ -240,8 +240,13 @@ impl PostgresStore {
         pack: &str,
     ) -> Result<Vec<AppliedPackMigration>, StorageError> {
         let ledger = pack_ledger_name(self.schema());
-        let transaction = self.read_transaction().await?;
-        let present = relation_exists(&transaction, &ledger, PACK_SCHEMA_VERSION_CHECK).await?;
+        let transaction = self.begin_read_transaction().await?;
+        let present = relation_exists(
+            transaction.as_transaction(),
+            &ledger,
+            PACK_SCHEMA_VERSION_CHECK,
+        )
+        .await?;
         let mut held = Vec::new();
         if present {
             let rows = transaction
@@ -293,8 +298,13 @@ impl PostgresStore {
         migrations: &[PackPostgresMigration],
     ) -> Result<(), StorageError> {
         let ledger = pack_ledger_name(self.schema());
-        let transaction = self.read_transaction().await?;
-        let present = relation_exists(&transaction, &ledger, PACK_SCHEMA_VERSION_CHECK).await?;
+        let transaction = self.begin_read_transaction().await?;
+        let present = relation_exists(
+            transaction.as_transaction(),
+            &ledger,
+            PACK_SCHEMA_VERSION_CHECK,
+        )
+        .await?;
         let mut held = Vec::new();
         if present {
             let rows = transaction
@@ -343,12 +353,12 @@ impl PostgresStore {
         // Pack migrations serialize on the schema's transaction-scoped advisory lock rather than
         // a project writer claim.
         let transaction = self.write_transaction_unchecked(PACK_MIGRATE).await?;
-        acquire_migration_lock(&transaction, &schema, PACK_MIGRATE).await?;
+        acquire_migration_lock(transaction.as_transaction(), &schema, PACK_MIGRATE).await?;
         transaction
             .batch_execute("SET LOCAL search_path = pg_catalog")
             .await
             .map_err(driver(PACK_MIGRATE))?;
-        if !relation_exists(&transaction, &ledger, PACK_MIGRATE).await? {
+        if !relation_exists(transaction.as_transaction(), &ledger, PACK_MIGRATE).await? {
             transaction
                 .batch_execute(&pack_ledger_ddl(&schema))
                 .await
@@ -374,6 +384,7 @@ impl PostgresStore {
         for &(migration, version, ref checksum) in &prepared {
             if let Some((_, held_checksum)) = held.iter().find(|(v, _)| *v == version) {
                 if held_checksum != checksum {
+                    let _ = transaction.rollback().await;
                     return Err(ledger_refusal(
                         PACK_SCHEMA_VERSION_CHECK,
                         format!(
@@ -388,6 +399,7 @@ impl PostgresStore {
             .iter()
             .find(|(v, _)| !prepared.iter().any(|(_, version, _)| *version == *v))
         {
+            let _ = transaction.rollback().await;
             return Err(ledger_refusal(
                 PACK_SCHEMA_VERSION_CHECK,
                 format!(
@@ -405,7 +417,8 @@ impl PostgresStore {
                 .batch_execute(&rendered)
                 .await
                 .map_err(driver(PACK_MIGRATE))?;
-            refuse_objects_outside_schema(&transaction, &schema, pack, migration).await?;
+            refuse_objects_outside_schema(transaction.as_transaction(), &schema, pack, migration)
+                .await?;
             transaction
                 .query_typed(
                     &format!(
