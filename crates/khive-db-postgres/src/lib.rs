@@ -21,6 +21,8 @@ mod note;
 #[cfg(feature = "postgres")]
 mod pg_error;
 #[cfg(feature = "postgres")]
+mod roles;
+#[cfg(feature = "postgres")]
 mod schema;
 #[cfg(feature = "postgres")]
 mod store;
@@ -29,6 +31,13 @@ mod stores;
 #[cfg(feature = "postgres")]
 mod transfer;
 
+#[cfg(feature = "postgres")]
+pub use connect::OpenOptions;
+#[cfg(feature = "postgres")]
+pub use roles::{
+    grant_schema_roles, report_role_grants, report_schema_role_grants, RoleGrantReport,
+    SchemaRolesReport,
+};
 #[cfg(feature = "postgres")]
 pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, NOTE_EXTERNAL_ID_INDEX, SCHEMA_VERSION};
 #[cfg(feature = "postgres")]

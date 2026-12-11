@@ -1,6 +1,7 @@
 //! `[postgres.<backend>]` settings for a backend with `kind = "postgres"` (ADR-228).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 
@@ -17,6 +18,7 @@ use super::{BackendConfig, BackendKind, ConfigError};
 /// [postgres.main]
 /// url_env = "KHIVE_POSTGRES_URL"
 /// schema = "khive"
+/// root_cert_path = "/etc/khive/ca.pem" # optional custom CA bundle for verify-full
 /// ```
 ///
 /// The database URL is read from the named environment variable when the
@@ -33,6 +35,12 @@ pub struct PostgresBackendSettings {
     /// Required; an empty name is refused at validation.
     #[serde(default)]
     pub schema: String,
+    /// Optional path to a PEM file of trusted root certificates for
+    /// `sslmode=verify-full`. When set, only those roots are trusted and the
+    /// bundled public web roots are not loaded. When unset, the bundled public
+    /// web roots are used.
+    #[serde(default)]
+    pub root_cert_path: Option<PathBuf>,
     /// A `url` key written in the file. Its value is dropped unread, so the
     /// refusal that follows quotes nothing of it; an unknown-field error from
     /// the TOML parser would print the whole line, password included.
@@ -107,6 +115,11 @@ pub(super) fn validate_postgres_backends(
     }
     khive_storage::validate_postgres_schema_name(&entry.schema)
         .map_err(|error| invalid(format!("schema: {error}")))?;
+    if let Some(path) = &entry.root_cert_path {
+        if path.as_os_str().is_empty() {
+            return Err(invalid("root_cert_path is not empty".to_owned()));
+        }
+    }
     Err(ConfigError::PostgresBackendNotServed {
         name: backend.name.clone(),
     })

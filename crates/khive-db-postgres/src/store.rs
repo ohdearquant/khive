@@ -6,7 +6,7 @@ use khive_storage::{validate_postgres_schema_name, PostgresUrl, StorageCapabilit
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Transaction};
 
-use crate::connect::{connect, settings};
+use crate::connect::{connect, settings_with_options, OpenOptions};
 use crate::schema::{advisory_key, ledger_ddl, ledger_name, quote_ident, Migration, MIGRATIONS};
 
 const MIGRATE: &str = "postgres_migrate";
@@ -130,19 +130,32 @@ pub(crate) fn check_versions(held: &[(i64, String)]) -> Result<(), StorageError>
 }
 
 impl PostgresStore {
-    /// Open `schema` of the database `url` names. The schema name is checked first, and no
-    /// error carries the URL's password or any of its query parameter values.
+    /// Open `schema` of the database `url` names with default [`OpenOptions`]. The schema name
+    /// is checked first, and no error carries the URL's password or any of its query parameter
+    /// values.
     pub async fn open(
         url: &PostgresUrl,
         schema: &str,
         mode: OpenMode,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_options(url, schema, mode, &OpenOptions::default()).await
+    }
+
+    /// Open `schema` of the database `url` names using `options` (for example a custom CA root
+    /// certificate file for `sslmode=verify-full`). The schema name and root certificate file
+    /// are validated before any network connection is attempted.
+    pub async fn open_with_options(
+        url: &PostgresUrl,
+        schema: &str,
+        mode: OpenMode,
+        options: &OpenOptions,
     ) -> Result<Self, StorageError> {
         validate_postgres_schema_name(schema).map_err(|error| StorageError::InvalidInput {
             capability: StorageCapability::Sql,
             operation: "postgres_open".into(),
             message: error.to_string(),
         })?;
-        let client = connect(&settings(url)?).await?;
+        let client = connect(&settings_with_options(url, options)?).await?;
         let mut store = Self {
             client,
             schema: schema.to_owned(),

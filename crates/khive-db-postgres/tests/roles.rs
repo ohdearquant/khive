@@ -1,0 +1,871 @@
+//! Role setup, read-only enforcement, schema isolation, and default privileges against a live
+//! Postgres server and transaction-mode pooler (ADR-228 R8, R12).
+//!
+//! These tests read `KHIVE_TEST_POSTGRES_URL` (and fail if `KHIVE_TEST_POSTGRES_REQUIRED=1` is
+//! set without a URL). Every test creates fresh schemas and throwaway roles with random names,
+//! and drops all schemas and roles before returning even when an assertion fails.
+
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{count, drop_schema, fresh_schema, live_url};
+use khive_db_postgres::{
+    grant_schema_roles, report_role_grants, report_schema_role_grants, OpenMode, PostgresStore,
+    PostgresStores, LEDGER_TABLE,
+};
+use khive_storage::{
+    DeleteMode, Edge, EdgeRelation, Entity, EntityStore, Event, EventStore, GraphStore, LinkId,
+    Note, NoteStore, PostgresUrl, StorageCapability, StorageError, SubstrateKind,
+};
+use khive_types::EventKind;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::Type;
+use uuid::Uuid;
+
+fn random_role_name(prefix: &str) -> String {
+    let suffix = Uuid::new_v4().simple().to_string();
+    format!("khive_test_{prefix}_{}", &suffix[..16])
+}
+
+fn url_for_role(base: &PostgresUrl, role: &str, password: &str) -> PostgresUrl {
+    let login_user = match base.user().and_then(|user| user.split_once('.')) {
+        Some((_, tenant)) => format!("{role}.{tenant}"),
+        None => role.to_owned(),
+    };
+    let host = if base.host().contains(':') {
+        format!("[{}]", base.host())
+    } else {
+        base.host().to_owned()
+    };
+    let mut text = format!("postgres://{login_user}:{password}@{host}:{}", base.port());
+    if let Some(db) = base.database() {
+        text.push('/');
+        text.push_str(db);
+    }
+    if !base.params().is_empty() {
+        text.push('?');
+        for (index, (name, value)) in base.params().iter().enumerate() {
+            if index > 0 {
+                text.push('&');
+            }
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+        }
+    }
+    PostgresUrl::parse(&text).expect("valid role Postgres URL")
+}
+
+fn pg_error(error: &StorageError) -> Option<&tokio_postgres::Error> {
+    match error {
+        StorageError::Driver { source, .. } => source.downcast_ref::<tokio_postgres::Error>(),
+        _ => None,
+    }
+}
+
+fn is_insufficient_privilege(error: &StorageError) -> bool {
+    pg_error(error).is_some_and(|pg| pg.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE))
+}
+
+fn assert_read_only_refusal(
+    result: Result<impl std::fmt::Debug, StorageError>,
+    expected_op: &str,
+) -> Result<(), String> {
+    match result {
+        Err(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation,
+            message,
+        }) if operation == expected_op && message == "the store is open read-only" => Ok(()),
+        other => Err(format!(
+            "expected read-only Unsupported refusal for {expected_op}, got {other:?}"
+        )),
+    }
+}
+
+async fn drop_schema_by_name(admin: &mut PostgresStore, schema: &str) {
+    let tx = admin
+        .write_transaction("test_cleanup_schema")
+        .await
+        .expect("cleanup schema tx");
+    tx.batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .await
+        .expect("drop schema");
+    tx.commit().await.expect("commit drop schema");
+}
+
+async fn drop_roles(admin: &mut PostgresStore, roles: &[&str]) {
+    let mut sql = String::new();
+    for role in roles {
+        sql.push_str(&format!("DROP ROLE IF EXISTS \"{role}\";\n"));
+    }
+    let tx = admin
+        .write_transaction("test_cleanup_roles")
+        .await
+        .expect("cleanup roles tx");
+    tx.batch_execute(&sql).await.expect("drop roles");
+    tx.commit().await.expect("commit drop roles");
+}
+
+#[tokio::test]
+async fn role_grants_enforce_read_only_isolation_and_default_privileges() {
+    let Some(url) = live_url() else { return };
+
+    // Anchor schema used for admin cleanup after the test schemas are dropped.
+    let anchor_schema = fresh_schema("roles_anchor");
+    let primary_schema = fresh_schema("roles_primary");
+    let other_schema = fresh_schema("roles_other");
+    let unmigrated_schema = fresh_schema("roles_unmigrated");
+    let absent_schema = fresh_schema("roles_absent");
+
+    let rw_role = random_role_name("rw");
+    let ro_role = random_role_name("ro");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+
+    // Create the two throwaway login roles before any schema grants run.
+    {
+        let tx = admin
+            .write_transaction("test_create_roles")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';"
+        ))
+        .await
+        .expect("create throwaway roles");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let rw_url = url_for_role(&url, &rw_role, &role_password);
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        // 1. Owner migrates the primary schema and seeds representative rows across every table.
+        let mut owner_store = PostgresStore::open(&url, &primary_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open primary schema as owner: {e}"))?;
+
+        // Before grants, the catalog report shows neither role has any privileges.
+        let before = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("report before grants: {e:?}"))?;
+        if before.read_write.has_expected_read_write_grants()
+            || before.read_only.has_expected_read_only_grants()
+        {
+            return Err(format!(
+                "expected no grants before grant_schema_roles, got {before:?}"
+            ));
+        }
+
+        // Apply grants once and re-apply to prove idempotency.
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("first grant_schema_roles: {e}"))?;
+        let after_first = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("report after first grant: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("second grant_schema_roles (idempotency): {e}"))?;
+        let after_second = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("report after second grant: {e}"))?;
+
+        if after_first != after_second {
+            return Err(format!(
+                "grant_schema_roles was not idempotent:\nfirst={after_first:?}\nsecond={after_second:?}"
+            ));
+        }
+        if !after_first.read_write.has_expected_read_write_grants() {
+            return Err(format!(
+                "read-write role missing expected grants: {:?}",
+                after_first.read_write
+            ));
+        }
+        if !after_first.read_only.has_expected_read_only_grants() {
+            return Err(format!(
+                "read-only role missing expected grants: {:?}",
+                after_first.read_only
+            ));
+        }
+        if !after_first.read_only.table_privileges.contains_key(LEDGER_TABLE) {
+            return Err(format!("ledger table {LEDGER_TABLE} missing from report"));
+        }
+        if after_first.read_write.sequence_privileges.is_empty() {
+            return Err("expected identity sequences to be reported in sequence_privileges".into());
+        }
+
+        // Seed rows as the owner via PostgresStores.
+        let owner_stores = PostgresStores::new(owner_store);
+        let live_id = Uuid::new_v4();
+        let deleted_id = Uuid::new_v4();
+        let absent_id = Uuid::new_v4();
+
+        let live_entity = Entity::minimal(live_id, "ns", "concept", "Seed Live", 100, 100);
+        let deleted_entity =
+            Entity::minimal(deleted_id, "ns", "concept", "Seed Deleted", 101, 101);
+        owner_stores
+            .upsert_entity(live_entity.clone())
+            .await
+            .map_err(|e| format!("seed live entity: {e}"))?;
+        owner_stores
+            .upsert_entity(deleted_entity)
+            .await
+            .map_err(|e| format!("seed deleted entity: {e}"))?;
+        owner_stores
+            .delete_entity(deleted_id, DeleteMode::Soft)
+            .await
+            .map_err(|e| format!("soft-delete entity: {e}"))?;
+
+        let mut note = Note::new("ns", "observation", "seeded observation");
+        note.name = Some("seed-note".to_owned());
+        owner_stores
+            .upsert_note(note)
+            .await
+            .map_err(|e| format!("seed note: {e}"))?;
+
+        let edge = Edge {
+            id: LinkId::from(Uuid::new_v4()),
+            namespace: "ns".to_owned(),
+            source_id: live_id,
+            target_id: deleted_id,
+            relation: EdgeRelation::Supports,
+            weight: 0.5,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            deleted_at: None,
+            metadata: Some(serde_json::json!({"origin": "owner"})),
+            target_backend: None,
+        };
+        owner_stores
+            .upsert_edge(edge)
+            .await
+            .map_err(|e| format!("seed edge: {e}"))?;
+
+        let mut event = Event::new(
+            "ns",
+            "create",
+            EventKind::EntityCreated,
+            SubstrateKind::Entity,
+            "owner",
+        );
+        event.target_id = Some(live_id);
+        owner_stores
+            .append_event(event)
+            .await
+            .map_err(|e| format!("seed event: {e}"))?;
+
+        // 2. Open READ-ONLY as the read-only role and verify every served read matches the owner.
+        let mut ro_store_direct = PostgresStore::open(&ro_url, &primary_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open primary schema read-only as ro_role: {e}"))?;
+        let mut owner_check_store =
+            PostgresStore::open(&url, &primary_schema, OpenMode::ReadOnly)
+                .await
+                .map_err(|e| format!("open primary schema read-only as owner: {e}"))?;
+
+        let ro_migrations = ro_store_direct
+            .applied_migrations()
+            .await
+            .map_err(|e| format!("ro applied_migrations: {e}"))?;
+        let owner_migrations = owner_check_store
+            .applied_migrations()
+            .await
+            .map_err(|e| format!("owner applied_migrations: {e}"))?;
+        if ro_migrations != owner_migrations {
+            return Err(format!(
+                "applied_migrations mismatch: ro={ro_migrations:?} owner={owner_migrations:?}"
+            ));
+        }
+
+        // Verify catalog inspection works even from a read-only connection as the read-only role.
+        let ro_self_report = report_role_grants(&mut ro_store_direct, &ro_role)
+            .await
+            .map_err(|e| format!("ro report_role_grants: {e}"))?;
+        if ro_self_report != after_first.read_only {
+            return Err(format!(
+                "catalog report differs on ro connection: {ro_self_report:?} vs {:?}",
+                after_first.read_only
+            ));
+        }
+
+        // Attempted write_transaction on the read-only store refuses before reaching the database.
+        assert_read_only_refusal(
+            ro_store_direct.write_transaction("entity_upsert").await.map(|_| ()),
+            "entity_upsert",
+        )?;
+        // grant_schema_roles on a read-only store also refuses before reaching the database.
+        assert_read_only_refusal(
+            grant_schema_roles(&mut ro_store_direct, &rw_role, &ro_role).await,
+            "postgres_grant_roles",
+        )?;
+
+        let ro_stores = PostgresStores::new(ro_store_direct);
+
+        let owner_live = owner_stores
+            .get_entity(live_id)
+            .await
+            .map_err(|e| format!("owner get_entity(live): {e}"))?;
+        let ro_live = ro_stores
+            .get_entity(live_id)
+            .await
+            .map_err(|e| format!("ro get_entity(live): {e}"))?;
+        if ro_live.is_none()
+            || serde_json::to_value(&ro_live).ok() != serde_json::to_value(&owner_live).ok()
+        {
+            return Err(format!("get_entity(live) mismatch: ro={ro_live:?} owner={owner_live:?}"));
+        }
+
+        let owner_deleted_hidden = owner_stores
+            .get_entity(deleted_id)
+            .await
+            .map_err(|e| format!("owner get_entity(deleted): {e}"))?;
+        let ro_deleted_hidden = ro_stores
+            .get_entity(deleted_id)
+            .await
+            .map_err(|e| format!("ro get_entity(deleted): {e}"))?;
+        if owner_deleted_hidden.is_some() || ro_deleted_hidden.is_some() {
+            return Err(format!(
+                "get_entity(deleted) mismatch: ro={ro_deleted_hidden:?} owner={owner_deleted_hidden:?}"
+            ));
+        }
+
+        let ro_absent = ro_stores
+            .get_entity(absent_id)
+            .await
+            .map_err(|e| format!("ro get_entity(absent): {e}"))?;
+        if ro_absent.is_some() {
+            return Err(format!("expected None for absent entity, got {ro_absent:?}"));
+        }
+
+        let owner_deleted_inc = owner_stores
+            .get_entity_including_deleted(deleted_id)
+            .await
+            .map_err(|e| format!("owner get_entity_including_deleted: {e}"))?;
+        let ro_deleted_inc = ro_stores
+            .get_entity_including_deleted(deleted_id)
+            .await
+            .map_err(|e| format!("ro get_entity_including_deleted: {e}"))?;
+        if ro_deleted_inc.is_none()
+            || serde_json::to_value(&ro_deleted_inc).ok()
+                != serde_json::to_value(&owner_deleted_inc).ok()
+        {
+            return Err(format!(
+                "get_entity_including_deleted mismatch: ro={ro_deleted_inc:?} owner={owner_deleted_inc:?}"
+            ));
+        }
+
+        let owner_ndjson = owner_stores
+            .export_ndjson()
+            .await
+            .map_err(|e| format!("owner export_ndjson: {e}"))?;
+        let ro_ndjson = ro_stores
+            .export_ndjson()
+            .await
+            .map_err(|e| format!("ro export_ndjson: {e}"))?;
+        if ro_ndjson != owner_ndjson {
+            return Err("export_ndjson mismatch between owner and read-only role".into());
+        }
+
+        // Every write through PostgresStores opened read-only refuses by name before the database.
+        assert_read_only_refusal(
+            ro_stores
+                .upsert_entity(Entity::minimal(
+                    Uuid::new_v4(),
+                    "ns",
+                    "concept",
+                    "Blocked",
+                    200,
+                    200,
+                ))
+                .await,
+            "upsert_entity",
+        )?;
+        assert_read_only_refusal(
+            ro_stores.delete_entity(live_id, DeleteMode::Soft).await,
+            "delete_entity",
+        )?;
+        assert_read_only_refusal(
+            ro_stores
+                .upsert_note(Note::new("ns", "observation", "blocked"))
+                .await,
+            "upsert_note",
+        )?;
+        assert_read_only_refusal(
+            ro_stores
+                .upsert_edge(Edge {
+                    id: LinkId::from(Uuid::new_v4()),
+                    namespace: "ns".to_owned(),
+                    source_id: live_id,
+                    target_id: deleted_id,
+                    relation: EdgeRelation::Supports,
+                    weight: 1.0,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                    deleted_at: None,
+                    metadata: None,
+                    target_backend: None,
+                })
+                .await,
+            "upsert_edge",
+        )?;
+        assert_read_only_refusal(
+            ro_stores
+                .append_event(Event::new(
+                    "ns",
+                    "create",
+                    EventKind::EntityCreated,
+                    SubstrateKind::Entity,
+                    "ro",
+                ))
+                .await,
+            "append_event",
+        )?;
+
+        // 3. A raw INSERT sent on the read-only role's connection (in a read-write transaction)
+        // is refused by Postgres itself with SQLSTATE 42501 (insufficient_privilege).
+        {
+            let mut ro_raw = PostgresStore::open(&ro_url, &primary_schema, OpenMode::ReadWrite)
+                .await
+                .map_err(|e| format!("open raw connection as ro_role: {e}"))?;
+            let tx = ro_raw
+                .write_transaction("raw_ro_insert_probe")
+                .await
+                .map_err(|e| format!("ro raw write tx: {e}"))?;
+            let probe_id = Uuid::new_v4().to_string();
+            match tx
+                .query_typed(
+                    &format!(
+                        "INSERT INTO \"{primary_schema}\".entities \
+                           (id, namespace, kind, name, created_at, updated_at) \
+                         VALUES ($1, 'ns', 'concept', 'Denied', 1, 1)"
+                    ),
+                    &[(&probe_id, Type::TEXT)],
+                )
+                .await
+            {
+                Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {}
+                other => {
+                    return Err(format!(
+                        "expected SQLSTATE 42501 on raw INSERT as read-only role, got {other:?}"
+                    ));
+                }
+            }
+            drop(tx);
+        }
+
+        // 4. Open READ-WRITE as the read-write role; write succeeds and the EXISTING read-only
+        // connection sees it without reconnecting.
+        let rw_stores = PostgresStores::new(
+            PostgresStore::open(&rw_url, &primary_schema, OpenMode::ReadWrite)
+                .await
+                .map_err(|e| format!("open primary schema read-write as rw_role: {e}"))?,
+        );
+        let rw_entity_id = Uuid::new_v4();
+        let rw_entity = Entity::minimal(rw_entity_id, "ns", "concept", "Written By RW", 300, 300);
+        rw_stores
+            .upsert_entity(rw_entity.clone())
+            .await
+            .map_err(|e| format!("rw upsert_entity: {e}"))?;
+        let mut rw_note = Note::new("ns", "observation", "written by rw role");
+        rw_note.name = Some("rw-note".to_owned());
+        rw_stores
+            .upsert_note(rw_note)
+            .await
+            .map_err(|e| format!("rw upsert_note: {e}"))?;
+        let rw_edge = Edge {
+            id: LinkId::from(Uuid::new_v4()),
+            namespace: "ns".to_owned(),
+            source_id: rw_entity_id,
+            target_id: live_id,
+            relation: EdgeRelation::Supports,
+            weight: 0.75,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            deleted_at: None,
+            metadata: None,
+            target_backend: None,
+        };
+        rw_stores
+            .upsert_edge(rw_edge)
+            .await
+            .map_err(|e| format!("rw upsert_edge: {e}"))?;
+        rw_stores
+            .append_event(Event::new(
+                "ns",
+                "create",
+                EventKind::EntityCreated,
+                SubstrateKind::Entity,
+                "rw-role",
+            ))
+            .await
+            .map_err(|e| format!("rw append_event: {e}"))?;
+
+        let seen_by_ro = ro_stores
+            .get_entity(rw_entity_id)
+            .await
+            .map_err(|e| format!("ro get_entity after rw write: {e}"))?;
+        if seen_by_ro.as_ref().map(|e| e.name.as_str()) != Some("Written By RW") {
+            return Err(format!(
+                "existing read-only connection did not observe rw write: {seen_by_ro:?}"
+            ));
+        }
+        let ro_ndjson_after_rw = ro_stores
+            .export_ndjson()
+            .await
+            .map_err(|e| format!("ro export_ndjson after rw write: {e}"))?;
+        if !ro_ndjson_after_rw.contains("written by rw role")
+            || !ro_ndjson_after_rw.contains("rw-role")
+        {
+            return Err(
+                "existing read-only connection did not observe rw note and event writes".into(),
+            );
+        }
+
+        // 5. Second schema not granted to the read-only role: SQLSTATE 42501 on USAGE.
+        let other_owner = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open other schema as owner: {e}"))?;
+        let other_stores = PostgresStores::new(other_owner);
+        other_stores
+            .upsert_entity(Entity::minimal(
+                Uuid::new_v4(),
+                "ns",
+                "concept",
+                "Private",
+                400,
+                400,
+            ))
+            .await
+            .map_err(|e| format!("seed other schema: {e}"))?;
+
+        match PostgresStore::open(&ro_url, &other_schema, OpenMode::ReadOnly).await {
+            Err(error) if is_insufficient_privilege(&error) => {}
+            other => {
+                return Err(format!(
+                    "expected SQLSTATE 42501 opening ungranted schema as ro_role, got {:?}",
+                    other.map(|_| ())
+                ));
+            }
+        }
+        {
+            let mut ro_probe = PostgresStore::open(&ro_url, &primary_schema, OpenMode::ReadOnly)
+                .await
+                .map_err(|e| format!("open ro_probe for cross-schema read: {e}"))?;
+            let tx = ro_probe
+                .read_transaction()
+                .await
+                .map_err(|e| format!("ro_probe read tx: {e}"))?;
+            match tx
+                .query_typed(&format!("SELECT count(*) FROM \"{other_schema}\".entities"), &[])
+                .await
+            {
+                Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {}
+                other => {
+                    return Err(format!(
+                        "expected SQLSTATE 42501 reading ungranted schema as ro_role, got {other:?}"
+                    ));
+                }
+            }
+            drop(tx);
+        }
+
+        // 6. Table and sequence added AFTER grants by the owner inherit default privileges.
+        {
+            let mut owner_ddl = PostgresStore::open(&url, &primary_schema, OpenMode::ReadWrite)
+                .await
+                .map_err(|e| format!("open owner_ddl: {e}"))?;
+            let tx = owner_ddl
+                .write_transaction("test_add_later_table")
+                .await
+                .map_err(|e| format!("owner_ddl tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TABLE \"{primary_schema}\".later_migration_probe (\
+                     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
+                     label TEXT NOT NULL\
+                 );\n\
+                 CREATE SEQUENCE \"{primary_schema}\".later_migration_seq;"
+            ))
+            .await
+            .map_err(|e| format!("create later table and sequence: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit later DDL: {e}"))?;
+
+            // Catalog report confirms the new objects carry the expected grants automatically.
+            let updated_report =
+                report_schema_role_grants(&mut owner_ddl, &rw_role, &ro_role)
+                    .await
+                    .map_err(|e| format!("report after later DDL: {e}"))?;
+            let expected_rw_table: BTreeSet<String> = ["SELECT", "INSERT", "UPDATE", "DELETE"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let expected_ro_table: BTreeSet<String> =
+                ["SELECT"].into_iter().map(str::to_owned).collect();
+            let expected_rw_seq: BTreeSet<String> =
+                ["USAGE", "SELECT"].into_iter().map(str::to_owned).collect();
+
+            if updated_report
+                .read_write
+                .table_privileges
+                .get("later_migration_probe")
+                != Some(&expected_rw_table)
+            {
+                return Err(format!(
+                    "later table did not inherit rw default privileges: {:?}",
+                    updated_report.read_write.table_privileges
+                ));
+            }
+            if updated_report
+                .read_only
+                .table_privileges
+                .get("later_migration_probe")
+                != Some(&expected_ro_table)
+            {
+                return Err(format!(
+                    "later table did not inherit ro default privileges: {:?}",
+                    updated_report.read_only.table_privileges
+                ));
+            }
+            if updated_report
+                .read_write
+                .sequence_privileges
+                .get("later_migration_seq")
+                != Some(&expected_rw_seq)
+            {
+                return Err(format!(
+                    "later sequence did not inherit rw default privileges: {:?}",
+                    updated_report.read_write.sequence_privileges
+                ));
+            }
+        }
+
+        // Read-write role writes to the newly added table and advances the new sequence.
+        {
+            let mut rw_raw = PostgresStore::open(&rw_url, &primary_schema, OpenMode::ReadWrite)
+                .await
+                .map_err(|e| format!("open rw_raw for later table: {e}"))?;
+            let tx = rw_raw
+                .write_transaction("rw_later_table_write")
+                .await
+                .map_err(|e| format!("rw later write tx: {e}"))?;
+            let seq_rows = tx
+                .query_typed(
+                    &format!("SELECT nextval('\"{primary_schema}\".later_migration_seq')"),
+                    &[],
+                )
+                .await
+                .map_err(|e| format!("rw nextval on later sequence: {e}"))?;
+            let next_val: i64 = seq_rows[0].get(0);
+            if next_val != 1 {
+                return Err(format!("expected nextval 1, got {next_val}"));
+            }
+            tx.query_typed(
+                &format!(
+                    "INSERT INTO \"{primary_schema}\".later_migration_probe (label) VALUES ($1)"
+                ),
+                &[(&"from-rw", Type::TEXT)],
+            )
+            .await
+            .map_err(|e| format!("rw insert into later table: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit rw later write: {e}"))?;
+        }
+
+        // Read-only role reads the newly added table and is refused with 42501 on INSERT.
+        {
+            let mut ro_later = PostgresStore::open(&ro_url, &primary_schema, OpenMode::ReadOnly)
+                .await
+                .map_err(|e| format!("open ro_later: {e}"))?;
+            let tx = ro_later
+                .read_transaction()
+                .await
+                .map_err(|e| format!("ro_later read tx: {e}"))?;
+            let rows = tx
+                .query_typed(
+                    &format!("SELECT label FROM \"{primary_schema}\".later_migration_probe"),
+                    &[],
+                )
+                .await
+                .map_err(|e| format!("ro select from later table: {e}"))?;
+            let label: String = rows
+                .first()
+                .ok_or_else(|| "expected one row in later_migration_probe".to_owned())?
+                .get(0);
+            if label != "from-rw" {
+                return Err(format!("unexpected label in later table: {label:?}"));
+            }
+            tx.commit().await.map_err(|e| format!("commit ro_later read: {e}"))?;
+
+            let mut ro_later_write =
+                PostgresStore::open(&ro_url, &primary_schema, OpenMode::ReadWrite)
+                    .await
+                    .map_err(|e| format!("open ro_later_write: {e}"))?;
+            let tx = ro_later_write
+                .write_transaction("ro_later_insert_probe")
+                .await
+                .map_err(|e| format!("ro_later_write tx: {e}"))?;
+            match tx
+                .query_typed(
+                    &format!(
+                        "INSERT INTO \"{primary_schema}\".later_migration_probe (label) VALUES ($1)"
+                    ),
+                    &[(&"denied", Type::TEXT)],
+                )
+                .await
+            {
+                Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {}
+                other => {
+                    return Err(format!(
+                        "expected SQLSTATE 42501 inserting into later table as ro_role, got {other:?}"
+                    ));
+                }
+            }
+            drop(tx);
+        }
+
+        // 7. Read-only open against a schema that has never been migrated refuses by name and
+        // creates nothing.
+        {
+            let tx = admin
+                .write_transaction("test_create_unmigrated_schema")
+                .await
+                .map_err(|e| format!("create unmigrated schema tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "CREATE SCHEMA \"{unmigrated_schema}\";\n\
+                 GRANT USAGE ON SCHEMA \"{unmigrated_schema}\" TO \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("create unmigrated schema: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit unmigrated schema: {e}"))?;
+        }
+        match PostgresStore::open(&ro_url, &unmigrated_schema, OpenMode::ReadOnly).await {
+            Err(StorageError::Conflict {
+                capability: StorageCapability::Sql,
+                operation,
+                ..
+            }) if operation == "postgres_schema_version" => {}
+            other => {
+                return Err(format!(
+                    "expected postgres_schema_version refusal for unmigrated schema, got {:?}",
+                    other.map(|_| ())
+                ));
+            }
+        }
+        let unmigrated_tables = count(
+            &mut admin,
+            &format!(
+                "SELECT count(*) FROM information_schema.tables \
+                 WHERE table_schema = '{unmigrated_schema}'"
+            ),
+        )
+        .await;
+        if unmigrated_tables != 0 {
+            return Err(format!(
+                "read-only open created {unmigrated_tables} tables in unmigrated schema"
+            ));
+        }
+
+        // Also check an absent schema name refuses by name and creates no schema.
+        match PostgresStore::open(&ro_url, &absent_schema, OpenMode::ReadOnly).await {
+            Err(StorageError::Conflict {
+                capability: StorageCapability::Sql,
+                operation,
+                ..
+            }) if operation == "postgres_schema_version" => {}
+            other => {
+                return Err(format!(
+                    "expected postgres_schema_version refusal for absent schema, got {:?}",
+                    other.map(|_| ())
+                ));
+            }
+        }
+        let absent_exists = count(
+            &mut admin,
+            &format!(
+                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{absent_schema}'"
+            ),
+        )
+        .await;
+        if absent_exists != 0 {
+            return Err("read-only open created absent schema".into());
+        }
+
+        drop(ro_stores);
+        drop(rw_stores);
+        drop(owner_stores);
+        drop(other_stores);
+        drop(owner_check_store);
+        Ok(())
+    }
+    .await;
+
+    // Always clean up schemas (removing ACL & default-privilege dependencies) before dropping roles.
+    drop_schema_by_name(&mut admin, &primary_schema).await;
+    drop_schema_by_name(&mut admin, &other_schema).await;
+    drop_schema_by_name(&mut admin, &unmigrated_schema).await;
+    drop_schema_by_name(&mut admin, &absent_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("role grants and isolation checks passed");
+}
+
+#[tokio::test]
+async fn grant_schema_roles_refuses_invalid_or_duplicate_role_names_before_touching_database() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("roles_invalid");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open schema");
+
+    let outcome: Result<(), String> = async {
+        match grant_schema_roles(&mut store, "Upper", "khive_ro").await {
+            Err(StorageError::InvalidInput { operation, .. })
+                if operation == "postgres_grant_roles" => {}
+            other => return Err(format!("expected InvalidInput for Upper, got {other:?}")),
+        }
+        match grant_schema_roles(&mut store, "khive_rw", "pg_monitor").await {
+            Err(StorageError::InvalidInput { operation, .. })
+                if operation == "postgres_grant_roles" => {}
+            other => {
+                return Err(format!(
+                    "expected InvalidInput for pg_monitor, got {other:?}"
+                ))
+            }
+        }
+        match grant_schema_roles(&mut store, "same_role", "same_role").await {
+            Err(StorageError::InvalidInput { operation, .. })
+                if operation == "postgres_grant_roles" => {}
+            other => {
+                return Err(format!(
+                    "expected InvalidInput for duplicate role, got {other:?}"
+                ))
+            }
+        }
+        match report_role_grants(&mut store, "khive_missing_role_probe").await {
+            Err(StorageError::NotFound {
+                resource: "postgres_role",
+                ..
+            }) => {}
+            other => {
+                return Err(format!(
+                    "expected NotFound for missing role in report, got {other:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    drop_schema(&mut store).await;
+    outcome.expect("invalid role checks passed");
+}

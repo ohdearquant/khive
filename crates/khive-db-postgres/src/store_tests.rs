@@ -100,3 +100,40 @@ async fn a_bad_schema_name_is_refused_before_any_connection() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_missing_or_unparseable_root_cert_is_refused_at_open_before_connecting() {
+    let url =
+        PostgresUrl::parse("postgres://reader:pw@127.0.0.1:1/d?sslmode=verify-full").expect("url");
+    let missing = std::env::temp_dir().join(format!(
+        "khive-pg-open-missing-{}.pem",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let missing_opts = OpenOptions {
+        root_cert_path: Some(missing),
+    };
+    match PostgresStore::open_with_options(&url, "khive", OpenMode::ReadOnly, &missing_opts).await {
+        Err(StorageError::InvalidInput { operation, .. }) => {
+            assert_eq!(operation, "postgres_root_cert");
+        }
+        other => panic!("expected refused missing root cert at open, got {other:?}"),
+    }
+
+    let garbage_path = std::env::temp_dir().join(format!(
+        "khive-pg-open-garbage-{}.pem",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&garbage_path, b"not a pem cert").expect("write garbage pem");
+    let garbage_opts = OpenOptions {
+        root_cert_path: Some(garbage_path.clone()),
+    };
+    let result =
+        PostgresStore::open_with_options(&url, "khive", OpenMode::ReadOnly, &garbage_opts).await;
+    let _ = std::fs::remove_file(&garbage_path);
+    match result {
+        Err(StorageError::InvalidInput { operation, .. }) => {
+            assert_eq!(operation, "postgres_root_cert");
+        }
+        other => panic!("expected refused garbage root cert at open, got {other:?}"),
+    }
+}
