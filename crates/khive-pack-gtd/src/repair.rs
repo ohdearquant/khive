@@ -1,21 +1,22 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::Utc;
 use khive_runtime::gtd_audit::{
     gtd_writer_failure, note_gtd_no_change, prepare_gtd_write, GtdNoChange, GtdWrite,
     PreparedGtdEvent,
 };
-use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
-use khive_storage::{SqlRow, SqlStatement, SqlValue, StorageCapability, StorageError};
+use khive_runtime::{NamespaceToken, RuntimeError};
+use khive_storage::{SqlAccess, SqlRow, SqlStatement, SqlValue, StorageCapability, StorageError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::queries::{adapt_prepared_gtd_event, statement_labeled, Query};
 use crate::schema::TASK_STATUSES;
 use crate::GtdPack;
 
-const SNAPSHOT_SQL: &str = include_str!("../sql/task-repair-snapshot.sql");
-fn checked_update_sql(stored: &SqlValue) -> Result<&'static str, RuntimeError> {
+pub(crate) fn checked_update_sql(stored: &SqlValue) -> Result<&'static str, RuntimeError> {
     let properties = match stored {
         SqlValue::Null => None,
         SqlValue::Text(source) => Some(serde_json::from_str::<Value>(source).map_err(|error| {
@@ -33,7 +34,6 @@ fn checked_update_sql(stored: &SqlValue) -> Result<&'static str, RuntimeError> {
     khive_runtime::secret_gate::reject_reserved_secret_gate_property(properties.as_ref())?;
     Ok(khive_runtime::sql!("task-repair-update"))
 }
-const AUDIT_SQL: &str = khive_runtime::sql!("task-lifecycle-audit-insert");
 const FIELDS: [&str; 3] = ["created_at", "updated_at", "status"];
 
 #[derive(Deserialize)]
@@ -203,11 +203,12 @@ fn repair_history(row: &SqlRow) -> Result<Option<Value>, RuntimeError> {
 }
 
 async fn prepare_row(
-    runtime: &KhiveRuntime,
+    sql: &Arc<dyn SqlAccess>,
     token: &NamespaceToken,
     item: &RepairItem,
 ) -> Result<PreparedRepair, RuntimeError> {
     let actor = token.actor().id.as_str();
+    let dialect = sql.dialect();
     let mut result = json!({
         "id": item.id,
         "accepted": false,
@@ -216,15 +217,15 @@ async fn prepare_row(
         "proposed": item.changes.iter().map(|(field, change)| (field.clone(), change.value.clone())).collect::<Map<_, _>>(),
         "reason": null,
     });
-    let sql = runtime.sql();
     let row = {
         let mut reader = sql.reader().await?;
         reader
-            .query_row(SqlStatement {
-                sql: SNAPSHOT_SQL.into(),
-                params: vec![SqlValue::Text(item.id.clone())],
-                label: Some("gtd_repair_snapshot".into()),
-            })
+            .query_row(statement_labeled(
+                Query::TaskRepairSnapshot,
+                dialect,
+                vec![SqlValue::Text(item.id.clone())],
+                "gtd_repair_snapshot",
+            ))
             .await?
     };
     let Some(row) = row else {
@@ -359,9 +360,11 @@ async fn prepare_row(
         .and_then(|change| change.value.as_str());
     let history_json = serde_json::to_string(&history)
         .map_err(|error| RuntimeError::Internal(format!("gtd.repair history: {error}")))?;
-    let update = SqlStatement {
-        sql: checked_update_sql(column(&row, "properties")?)?.into(),
-        params: vec![
+    let _ = checked_update_sql(column(&row, "properties")?)?;
+    let update = statement_labeled(
+        Query::TaskRepairUpdate,
+        dialect,
+        vec![
             SqlValue::Text(item.id.clone()),
             column(&row, "properties")?.clone(),
             column(&row, "version")?.clone(),
@@ -377,8 +380,8 @@ async fn prepare_row(
             new_status.map_or(SqlValue::Null, |value| SqlValue::Text(value.into())),
             SqlValue::Text(history_json),
         ],
-        label: Some("gtd_repair_update".into()),
-    };
+        "gtd_repair_update",
+    );
     let from = if matches!(column(&row, "stored_status_type")?, SqlValue::Text(kind) if kind == "text")
     {
         serde_json::from_str::<String>(
@@ -390,17 +393,18 @@ async fn prepare_row(
     } else {
         "inbox".into()
     };
-    let audit = SqlStatement {
-        sql: AUDIT_SQL.into(),
-        params: vec![
+    let audit = statement_labeled(
+        Query::TaskLifecycleAuditInsert,
+        dialect,
+        vec![
             SqlValue::Text(item.id.clone()), SqlValue::Text(from.clone()),
             SqlValue::Text(new_status.unwrap_or(&from).into()),
             SqlValue::Text(json!({"operation": "gtd.repair", "at": now, "actor": actor, "stored_status": stored_status, "changes": changes}).to_string()),
             SqlValue::Integer(now), SqlValue::Text(text(&row, "namespace")?.into()),
         ],
-        label: Some("gtd_repair_audit".into()),
-    };
-    let event = prepare_gtd_write(
+        "gtd_repair_audit",
+    );
+    let mut event = prepare_gtd_write(
         token,
         text(&row, "namespace")?,
         item.id
@@ -418,6 +422,7 @@ async fn prepare_row(
         },
         None,
     )?;
+    adapt_prepared_gtd_event(&mut event, dialect)?;
     result["accepted"] = json!(true);
     Ok(PreparedRepair {
         result,
@@ -426,14 +431,13 @@ async fn prepare_row(
 }
 
 async fn commit_prepared(
-    runtime: &KhiveRuntime,
+    sql: &Arc<dyn SqlAccess>,
     update: SqlStatement,
     audit: SqlStatement,
     event: PreparedGtdEvent,
 ) -> Result<bool, RuntimeError> {
     let receipt = event.receipt();
-    let result = runtime
-        .sql()
+    let result = sql
         .atomic_unit(Box::new(move |writer| {
             Box::pin(async move {
                 let affected = writer.execute(update).await?;
@@ -474,16 +478,16 @@ impl GtdPack {
         let mut results = Vec::with_capacity(params.items.len());
         let mut audit_schema_ready = false;
         for item in params.items {
-            let mut plan = prepare_row(self.runtime(), token, &item)
+            let mut plan = prepare_row(self.sql(), token, &item)
                 .await
                 .inspect_err(|_| note_gtd_no_change(GtdNoChange::RefusedAfterHandler))?;
             if params.apply {
                 if let Some((update, audit, event)) = plan.statements {
                     if !audit_schema_ready {
-                        crate::handlers::ensure_audit_schema(self.runtime()).await;
+                        crate::handlers::ensure_audit_schema_with_sql(self.sql().as_ref()).await;
                         audit_schema_ready = true;
                     }
-                    if commit_prepared(self.runtime(), update, audit, event).await? {
+                    if commit_prepared(self.sql(), update, audit, event).await? {
                         plan.result["applied"] = json!(true);
                     } else {
                         plan.result["accepted"] = json!(false);
@@ -510,7 +514,7 @@ impl GtdPack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use khive_runtime::Namespace;
+    use khive_runtime::{KhiveRuntime, Namespace};
     use khive_storage::Note;
 
     async fn snapshot(runtime: &KhiveRuntime, id: &str) -> Value {
@@ -554,7 +558,8 @@ mod tests {
                     },
                 )]),
             };
-            let plan = prepare_row(&runtime, &token, &item)
+            let sql = runtime.sql();
+            let plan = prepare_row(&sql, &token, &item)
                 .await
                 .expect("prepare repair");
             assert_eq!(
@@ -575,7 +580,7 @@ mod tests {
             }
             let before_commit = snapshot(&runtime, &id).await;
             assert!(
-                !commit_prepared(&runtime, update, audit, event)
+                !commit_prepared(&sql, update, audit, event)
                     .await
                     .expect("guarded commit"),
                 "REPAIR_PREPARED_SNAPSHOT_CHANGE_REFUSED: {mutation}"
