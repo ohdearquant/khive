@@ -2,10 +2,9 @@
 //! one schema of one Postgres database. Compiled only with the `postgres` feature.
 //!
 //! [`KhiveRuntime::bind_postgres_project`] opens the schema and returns a runtime whose typed
-//! accessors read it. Only the verbs each bound pack serves on Postgres dispatch; a registry
-//! built for the bound runtime takes the same binding for each of those packs
-//! ([`crate::VerbRegistryBuilder::with_pack_core_stores`]), so every other verb refuses by
-//! name before its handler runs.
+//! accessors read it. Only the verbs each bound pack serves on Postgres dispatch: a pack registered
+//! over the bound runtime through [`crate::PackRegistry::register_packs`] takes the runtime's
+//! binding, so every other verb refuses by name before its handler runs.
 
 use std::sync::Arc;
 
