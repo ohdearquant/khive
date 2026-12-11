@@ -53,6 +53,39 @@ fn the_path_is_one_text_array_parameter() {
 }
 
 #[test]
+fn an_all_digit_segment_steps_only_from_an_object() {
+    let mut params = Params::default();
+    let value = JsonAt::new("n.properties", vec!["a".into(), "0".into()], &mut params);
+    assert_eq!(
+        params.values(),
+        &[
+            Param::TextArray(vec!["a".into()]),
+            Param::TextArray(vec!["a".into(), "0".into()]),
+        ]
+    );
+    assert_eq!(
+        value.is_missing(),
+        "(json_typeof((CASE WHEN json_typeof(n.properties::json #> $1) = 'object' \
+         THEN n.properties::json #> $2 END)) IS NULL)"
+    );
+
+    let mut params = Params::default();
+    let value = JsonAt::new("n.properties", vec!["7".into()], &mut params);
+    assert_eq!(
+        params.values(),
+        &[
+            Param::TextArray(Vec::new()),
+            Param::TextArray(vec!["7".into()]),
+        ]
+    );
+    assert_eq!(
+        value.is_missing(),
+        "(json_typeof((CASE WHEN json_typeof(n.properties::json #> $1) = 'object' \
+         THEN n.properties::json #> $2 END)) IS NULL)"
+    );
+}
+
+#[test]
 fn an_sql_null_compares_as_nothing_and_binds_nothing() {
     let mut params = Params::default();
     let value = at(&mut params);

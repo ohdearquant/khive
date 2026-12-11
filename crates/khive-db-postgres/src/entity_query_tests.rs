@@ -148,6 +148,41 @@ fn numbers_compare_as_numbers_and_booleans_as_zero_and_one() {
 }
 
 #[test]
+fn an_all_digit_segment_steps_only_from_an_object() {
+    let mut params = Params::default();
+    let sql = json_equality("j", "$.a.0", &SqlValue::Integer(5), &mut params);
+    assert_eq!(
+        params.values(),
+        [
+            Param::TextArray(vec!["a".into()]),
+            Param::TextArray(vec!["a".into(), "0".into()]),
+            Param::Int(5)
+        ]
+    );
+    assert!(
+        sql.contains(
+            "WHEN 'number' THEN ((CASE WHEN jsonb_typeof(j #> $1) = 'object' THEN j #> $2 END))::numeric = $3"
+        ),
+        "{sql}"
+    );
+    let mut params = Params::default();
+    let sql = json_prefix("j", "$.7", "x", &mut params);
+    assert_eq!(
+        params.values()[..2],
+        [
+            Param::TextArray(Vec::new()),
+            Param::TextArray(vec!["7".into()])
+        ]
+    );
+    assert!(
+        sql.starts_with(
+            "(jsonb_typeof((CASE WHEN jsonb_typeof(j #> $1) = 'object' THEN j #> $2 END)) = 'string'"
+        ),
+        "{sql}"
+    );
+}
+
+#[test]
 fn text_matches_a_json_string_and_object_text_also_matches_the_same_object() {
     let mut params = Params::default();
     let sql = json_equality("j", "$.a", &SqlValue::Text("plain".into()), &mut params);

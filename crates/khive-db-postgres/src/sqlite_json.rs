@@ -72,8 +72,29 @@ pub(crate) struct JsonAt(String);
 
 impl JsonAt {
     /// The value at `keys`, the keys of a path [`json_path_keys`] accepted.
+    ///
+    /// SQLite reads every segment as an object key, and `#>` reads an all-digit segment as an
+    /// array index when the value it steps into is an array. So each all-digit step is taken only
+    /// from an object; from anything else the path is missing, as in SQLite.
     pub(crate) fn new(column: &str, keys: Vec<String>, params: &mut Params) -> Self {
-        Self(format!("({column}::json #> {})", params.texts(keys)))
+        let guards: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| key.bytes().all(|byte| byte.is_ascii_digit()))
+            .map(|(at, _)| {
+                let parent = params.texts(keys[..at].to_vec());
+                format!("json_typeof({column}::json #> {parent}) = 'object'")
+            })
+            .collect();
+        let value = format!("{column}::json #> {}", params.texts(keys));
+        if guards.is_empty() {
+            Self(format!("({value})"))
+        } else {
+            Self(format!(
+                "(CASE WHEN {} THEN {value} END)",
+                guards.join(" AND ")
+            ))
+        }
     }
 
     /// `json_typeof` of the value: NULL when the path is missing, `'null'` for JSON null.

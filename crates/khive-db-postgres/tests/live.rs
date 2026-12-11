@@ -153,6 +153,80 @@ async fn a_read_only_store_reads_in_read_only_transactions_and_refuses_writes() 
 }
 
 #[tokio::test]
+async fn a_read_transaction_reads_one_snapshot_and_folds_ascii_only() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("snapshot");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("migrate");
+    let mut reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("read-only open");
+    let entities = format!("\"{schema}\".entities");
+    let count_sql = format!("SELECT count(*) FROM {entities}");
+    {
+        let transaction = reader.read_transaction().await.expect("read");
+        let rows = transaction
+            .query_typed("SHOW transaction_isolation", &[])
+            .await
+            .expect("show");
+        let isolation: String = rows[0].get(0);
+        assert_eq!(isolation, "repeatable read");
+        let rows = transaction
+            .query_typed(&count_sql, &[])
+            .await
+            .expect("count");
+        let before: i64 = rows[0].get(0);
+        {
+            let insert = writer
+                .write_transaction("test_insert")
+                .await
+                .expect("write");
+            insert
+                .batch_execute(&format!(
+                    "INSERT INTO {entities} (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('{}', 'local', 'concept', 'ÄBC', 1, 1)",
+                    Uuid::new_v4()
+                ))
+                .await
+                .expect("insert");
+            insert.commit().await.expect("commit the insert");
+        }
+        let rows = transaction
+            .query_typed(&count_sql, &[])
+            .await
+            .expect("count again");
+        let after: i64 = rows[0].get(0);
+        assert_eq!(
+            (before, after),
+            (0, 0),
+            "a commit between two statements of one read is not seen by the second"
+        );
+        transaction.commit().await.expect("commit the read");
+    }
+    assert_eq!(
+        count(&mut reader, &count_sql).await,
+        1,
+        "the next read sees the commit"
+    );
+    {
+        let transaction = reader.read_transaction().await.expect("read");
+        let rows = transaction
+            .query_typed(&format!("SELECT lower(name) FROM {entities}"), &[])
+            .await
+            .expect("lower");
+        let folded: String = rows[0].get(0);
+        assert_eq!(
+            folded, "Äbc",
+            "lower() of a name folds ASCII letters only, as SQLite's LOWER does"
+        );
+        transaction.commit().await.expect("commit");
+    }
+    drop(reader);
+    drop_schema(&mut writer).await;
+}
+
+#[tokio::test]
 async fn a_read_only_open_of_a_schema_with_no_ledger_is_refused_and_creates_nothing() {
     let Some(url) = live_url() else { return };
     let absent = fresh_schema("absent");
@@ -402,11 +476,13 @@ async fn the_shared_stores_page_count_and_seek_entities_with_the_sqlite_filter_m
               deleted_at)
            VALUES
              ('{e1}', 'ns', 'concept', 'term', 'Alpha',
-              '{{"rank":1,"flag":true,"label":"alpha-one","meta":{{"a":1}}}}', '["Red","blue"]',
+              '{{"rank":1,"flag":true,"label":"alpha-one","meta":{{"a":1}},"list":[5]}}',
+              '["Red","blue"]',
               100, 100, NULL),
              ('{e2}', 'ns', 'concept', NULL, 'alpha beta', '{{"type":"term","rank":2.5}}', '[]',
               200, 200, NULL),
-             ('{e3}', 'ns', 'person', 'human', 'Beta', '{{"label":"beta"}}', '["red"]',
+             ('{e3}', 'ns', 'person', 'human', 'Beta', '{{"label":"beta","list":{{"0":5}}}}',
+              '["red"]',
               300, 300, NULL),
              ('{e4}', 'ns', 'concept', 'term', 'alphabet', NULL, '[]', 400, 450, 450),
              ('{e5}', 'ns', 'concept', 'term', 'ALPHA', NULL, '[]', 50, 50, NULL),
@@ -540,6 +616,8 @@ async fn the_shared_stores_page_count_and_seek_entities_with_the_sqlite_filter_m
         ("$.meta", SqlValue::Text("{\"a\": 1}".into()), vec![e1]),
         ("$.rank", SqlValue::Text("1".into()), vec![]),
         ("$.rank", SqlValue::Null, vec![]),
+        // An all-digit segment names an object key, never an array index.
+        ("$.list.0", SqlValue::Integer(5), vec![e3]),
     ] {
         let count = expected.len() as u64;
         let filter = EntityFilter::default().property_eq(path, value.clone());
@@ -1088,6 +1166,64 @@ async fn the_shared_stores_read_notes_with_the_sqlite_filter_meanings() {
         stores.query_notes_filtered("ns", &counted_seek, page).await,
         Err(StorageError::InvalidInput { .. })
     ));
+
+    drop(stores);
+    drop_schema(&mut writer).await;
+}
+
+#[tokio::test]
+async fn an_all_digit_path_segment_names_an_object_key_and_never_an_array_index() {
+    use khive_storage::note::FilterOp;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("digit_keys");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let [in_array, in_object, at_top] = [(); 3].map(|()| Uuid::new_v4());
+    let seed = format!(
+        r#"INSERT INTO "{schema}".notes
+             (id, namespace, kind, status, properties, created_at, updated_at)
+           VALUES
+             ('{in_array}', 'ns', 'observation', 'active', '{{"a":[5]}}', 100, 100),
+             ('{in_object}', 'ns', 'observation', 'active', '{{"a":{{"0":7}}}}', 200, 200),
+             ('{at_top}', 'ns', 'observation', 'active', '{{"7":"x"}}', 300, 300);"#
+    );
+    let transaction = writer.write_transaction("test_seed").await.expect("seed");
+    transaction.batch_execute(&seed).await.expect("seed rows");
+    transaction.commit().await.expect("commit the seed");
+
+    let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    let stores = PostgresStores::new(reader);
+    assert_eq!(
+        notes_listed(
+            &stores,
+            note_property("$.a.0", FilterOp::Eq, SqlValue::Integer(5))
+        )
+        .await,
+        (vec![], Some(0)),
+        "a digit segment does not index into an array"
+    );
+    assert_eq!(
+        notes_listed(
+            &stores,
+            note_property("$.a.0", FilterOp::Eq, SqlValue::Integer(7))
+        )
+        .await,
+        (vec![in_object], Some(1)),
+        "a digit segment reads the object key of that name"
+    );
+    assert_eq!(
+        notes_listed(
+            &stores,
+            note_property("$.7", FilterOp::Eq, SqlValue::Text("x".into()))
+        )
+        .await,
+        (vec![at_top], Some(1)),
+        "a digit segment at the top reads the top-level key"
+    );
 
     drop(stores);
     drop_schema(&mut writer).await;
