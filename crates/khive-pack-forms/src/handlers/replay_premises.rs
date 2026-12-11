@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use super::{document_format, params, premises};
 use crate::store::invalid;
 use crate::text::normalize;
-use crate::vocab::{FIELD, FIELD_VALUE, FORM, FORM_RULE, FORM_SUBJECT};
+use crate::vocab::{FIELD, FIELD_VALUE, FORM, FORM_RULE, FORM_SUBJECT, FORM_TERM};
 
 pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
     let format = params::text(doc, "format")?;
@@ -23,6 +23,7 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
         }
     }
     let index = OnceCell::new();
+    let channels = channel_terms(nodes);
     for node in nodes {
         document_format::check_node(&format, node)?;
         let node = params::entry(node, "node")?;
@@ -49,6 +50,14 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
         let index = index.get_or_init(|| DocumentIndex::build(nodes, edges, &by_key).ok());
         let mut targets = HashSet::new();
         for leaf in groups.iter().flatten() {
+            if let Some(channel) = &leaf.channel {
+                if !channels.contains(&normalize(channel)) {
+                    return Err(invalid(format!(
+                        "grouped premise channel {channel:?} names no channel term of the document by the term's own name"
+                    )));
+                }
+                continue;
+            }
             if let Some(subject) = &leaf.subject {
                 let matches = match index {
                     Some(index) => index
@@ -116,6 +125,21 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
         }
     }
     Ok(())
+}
+
+/// The own names of the document's channel terms, folded (ADR-223 A13.7). A
+/// load stores a channel leaf under its term's own name and a check compares
+/// the leaf with that name, so a leaf naming an alias would never hold.
+fn channel_terms(nodes: &[Value]) -> HashSet<String> {
+    nodes
+        .iter()
+        .filter(|node| {
+            node.get("type").and_then(Value::as_str) == Some(FORM_TERM)
+                && node["properties"]["list"] == "channel"
+        })
+        .filter_map(|node| node.get("name").and_then(Value::as_str))
+        .map(normalize)
+        .collect()
 }
 
 /// One optional, replay-local index. It preserves raw containment comparisons

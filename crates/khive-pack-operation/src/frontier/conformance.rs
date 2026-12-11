@@ -135,7 +135,7 @@ fn matches_unit(unit: &Unit, identity: Option<&Identity>, repeats: bool) -> bool
     match (&unit.identity, identity) {
         (None, _) => !repeats,
         (Some(_), None) => !repeats,
-        (Some(bound), Some(actor)) => bound.reference() == actor.reference(),
+        (Some(bound), Some(actor)) => bound.identity_key() == actor.identity_key(),
     }
 }
 
@@ -184,7 +184,7 @@ fn acting_unit(
         asked,
         act: context
             .state
-            .unit_act(step, identity.map(Identity::reference).as_deref(), repeats)
+            .unit_act(step, identity.map(Identity::identity_key).as_ref(), repeats)
             .map(|act| act.sequence),
         inferred: None,
         activation: None,

@@ -220,6 +220,7 @@
   ],
   "forms.check": [
     ["answers", "object or array of object", false],
+    ["channel", "string", false],
     ["forms", "array of string", true]
   ],
   "forms.export": [],

@@ -51,9 +51,19 @@ pub(crate) struct Identity {
     pub entity_id: Option<String>,
 }
 
+/// The identity of a person or thing, excluding display metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct IdentityKey(String, String);
+
+impl std::fmt::Display for IdentityKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:{}", self.0, self.1)
+    }
+}
+
 impl Identity {
-    pub fn reference(&self) -> String {
-        format!("{}:{}", self.kind, self.key)
+    pub(crate) fn identity_key(&self) -> IdentityKey {
+        IdentityKey(self.kind.clone(), self.key.clone())
     }
 }
 
@@ -367,7 +377,9 @@ impl FormCheck {
             .filter(|item| {
                 item["about"].as_str().map(fold) == Some(fold(subject))
                     && item["state"].is_null()
-                    && item["relation"].as_str() != Some("requires")
+                    // A computed line is never asked (ADR-223 A12.5), and a requiring line
+                    // takes a document, not the field.
+                    && !matches!(item["relation"].as_str(), Some("requires" | "computes"))
             })
             .collect();
         let by_field: Vec<&&Value> = about
@@ -419,7 +431,7 @@ struct ActHeld {
 
 struct ObservationHeld {
     word: String,
-    identity: Option<String>,
+    identity: Option<IdentityKey>,
     by: Option<Identity>,
     check: Option<String>,
     sequence: i64,
@@ -437,7 +449,7 @@ struct DocumentHeld {
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<String, Vec<Identity>>,
-    facts: HashMap<(String, Option<String>), FactHeld>,
+    facts: HashMap<(String, Option<IdentityKey>), FactHeld>,
     acts: HashMap<String, Vec<ActHeld>>,
     observations: Vec<ObservationHeld>,
     /// The `document` records that apply, in the order they apply (A8.3).
@@ -450,7 +462,7 @@ impl State {
     /// naming its identity; a unit of a slot that does not repeat takes an act naming its
     /// identity or none; a unit with no identity takes any act. The frontier and
     /// `operation.check` both match a unit to its act here.
-    fn unit_act(&self, step: &str, unit: Option<&str>, repeats: bool) -> Option<&ActHeld> {
+    fn unit_act(&self, step: &str, unit: Option<&IdentityKey>, repeats: bool) -> Option<&ActHeld> {
         self.acts
             .get(step)
             .into_iter()
@@ -458,7 +470,7 @@ impl State {
             .filter(|act| act.voided_by.is_none())
             .find(|act| match (unit, &act.identity) {
                 (None, _) => true,
-                (Some(unit), Some(acted)) => unit == acted.reference(),
+                (Some(unit), Some(acted)) => *unit == acted.identity_key(),
                 (Some(_), None) => !repeats,
             })
     }
@@ -483,7 +495,7 @@ impl State {
                     let bound = state.bindings.entry(slot.clone()).or_default();
                     if !bound
                         .iter()
-                        .any(|held| held.reference() == identity.reference())
+                        .any(|held| held.identity_key() == identity.identity_key())
                     {
                         bound.push(identity.clone());
                     }
@@ -494,7 +506,7 @@ impl State {
                     identity,
                 } => {
                     state.facts.insert(
-                        (field.clone(), identity.as_ref().map(Identity::reference)),
+                        (field.clone(), identity.as_ref().map(Identity::identity_key)),
                         FactHeld {
                             value: value.clone(),
                             observed_us: *observed_us,
@@ -524,12 +536,12 @@ impl State {
                     check,
                     ..
                 } => {
-                    let about = identity.as_ref().map(Identity::reference);
+                    let about = identity.as_ref().map(Identity::identity_key);
                     for step in reopens.get(word).into_iter().flatten() {
                         for act in state.acts.get_mut(step).into_iter().flatten() {
                             let reached = match (&about, &act.identity) {
                                 (None, _) | (_, None) => true,
-                                (Some(about), Some(acted)) => *about == acted.reference(),
+                                (Some(about), Some(acted)) => *about == acted.identity_key(),
                             };
                             if reached && act.voided_by.is_none() {
                                 act.voided_by = Some(*sequence);
@@ -562,16 +574,16 @@ impl State {
     }
 
     /// Whether the identity `reference` names is bound to `slot`.
-    fn is_bound(&self, slot: &str, reference: &str) -> bool {
+    fn is_bound(&self, slot: &str, reference: &IdentityKey) -> bool {
         self.bindings
             .get(slot)
-            .is_some_and(|bound| bound.iter().any(|held| held.reference() == reference))
+            .is_some_and(|bound| bound.iter().any(|held| held.identity_key() == *reference))
     }
 
     /// The latest result of `check` about `subject`: the last applied observation naming it.
     fn latest_result(&self, check: &str, subject: &Subject) -> Option<&ObservationHeld> {
         self.observations.iter().rev().find(|held| {
-            held.check.as_deref() == Some(check) && subject.matches(held.identity.as_deref())
+            held.check.as_deref() == Some(check) && subject.matches(held.identity.as_ref())
         })
     }
 }
@@ -653,10 +665,10 @@ enum Subject {
 impl Subject {
     /// Whether a record about `about` (an identity reference, or none for the operation) is
     /// about this subject.
-    fn matches(&self, about: Option<&str>) -> bool {
+    fn matches(&self, about: Option<&IdentityKey>) -> bool {
         match self {
             Self::Operation => about.is_none(),
-            Self::Identity { identity, .. } => about == Some(identity.reference().as_str()),
+            Self::Identity { identity, .. } => about == Some(&identity.identity_key()),
             Self::Unbound { .. } => false,
         }
     }
@@ -720,7 +732,7 @@ impl Context<'_> {
     fn fact(&self, field: &str, subject: &Subject) -> Option<&FactHeld> {
         let about = match subject {
             Subject::Operation => None,
-            Subject::Identity { identity, .. } => Some(identity.reference()),
+            Subject::Identity { identity, .. } => Some(identity.identity_key()),
             Subject::Unbound { .. } => return None,
         };
         self.state.facts.get(&(field.to_owned(), about))
@@ -795,7 +807,7 @@ impl Context<'_> {
                     .map(|_| self.subject(&observation.by, asked, unit));
                 let Some(held) = self.state.observations.iter().find(|held| {
                     held.word == observation.word
-                        && subject.matches(held.identity.as_deref())
+                        && subject.matches(held.identity.as_ref())
                         && producer.as_ref().is_none_or(|producer| match producer {
                             Subject::Identity { identity, .. } => {
                                 held.by.as_ref().is_some_and(|by| {
@@ -1168,7 +1180,7 @@ fn missing_inputs(
                 None => state.facts.contains_key(&(sought.to_owned(), None)),
                 Some(Some(identity)) => state
                     .facts
-                    .contains_key(&(sought.to_owned(), Some(identity.reference()))),
+                    .contains_key(&(sought.to_owned(), Some(identity.identity_key()))),
                 Some(None) => false,
             };
             if present {
@@ -1890,7 +1902,7 @@ pub(crate) fn check_operation(
         else {
             continue;
         };
-        let about = identity.as_ref().map(Identity::reference);
+        let about = identity.as_ref().map(Identity::identity_key);
         for entry in &ordered {
             let declared = entry.field == *field
                 && match (&entry.slot, &about) {
@@ -1912,11 +1924,11 @@ pub(crate) fn check_operation(
                 // with that identity's unit alone, any other fact with every asked unit. A unit
                 // a rule skips or does not activate is not compared.
                 let own = about
-                    .as_deref()
+                    .as_ref()
                     .filter(|about| state.is_bound(&step_type.by, about));
                 for unit in eval.units.iter().filter(|unit| unit.asked == Asked::Yes) {
-                    let unit_ref = unit.identity.as_ref().map(Identity::reference);
-                    if own.is_some_and(|own| unit_ref.as_deref() != Some(own)) {
+                    let unit_ref = unit.identity.as_ref().map(Identity::identity_key);
+                    if own.is_some_and(|own| unit_ref.as_ref() != Some(own)) {
                         continue;
                     }
                     // The unit's act, matched to the unit as the frontier matches it.
@@ -1986,3 +1998,7 @@ mod unit_view_tests;
 #[cfg(test)]
 #[path = "frontier/inference_public_tests.rs"]
 mod inference_public_tests;
+
+#[cfg(test)]
+#[path = "frontier/computed_line_tests.rs"]
+mod computed_line_tests;

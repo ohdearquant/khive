@@ -109,8 +109,9 @@ fn a_singleton_later_act_infers_all_earlier_units_but_own_acts_win() {
         &evaluated.selection,
     )
     .unwrap();
+    let identity = IdentityKey("person".into(), "b".into());
     let evidence = index
-        .for_unit("sign", "applicant", Some("person:b"), true)
+        .for_unit("sign", "applicant", Some(&identity), true)
         .unwrap();
     assert_eq!(
         evidence,

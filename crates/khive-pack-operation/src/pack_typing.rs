@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use super::proposing::read_names;
 use super::record_items::{prepare, Prepared};
 use super::{
-    place_act, Applied, Loaded, OperationType, Params, Payload, Placement, Refusal, RuntimeError,
-    Target,
+    place_act, Applied, IdentityKey, Loaded, OperationType, Params, Payload, Placement, Refusal,
+    RuntimeError, Target,
 };
 
 /// The records a frontier or a check reads on an operation typed by a typing record: the typing
@@ -237,8 +237,8 @@ impl EarlierBindings {
     }
 
     /// Each binding of `earlier` that a slot of the version carries, as that slot and the bound
-    /// identity's reference, in order.
-    pub(super) fn slots(&self, earlier: Vec<Applied>) -> Vec<(String, String)> {
+    /// identity's kind and key, in order.
+    pub(super) fn slots(&self, earlier: Vec<Applied>) -> Vec<(String, IdentityKey)> {
         read_names(&self.untyped, &self.version, earlier)
             .into_iter()
             .filter_map(|record| match record.payload {
@@ -247,7 +247,7 @@ impl EarlierBindings {
                     identity,
                     role: None,
                     ..
-                } => Some((slot, identity.reference())),
+                } => Some((slot, identity.identity_key())),
                 _ => None,
             })
             .collect()

@@ -52,9 +52,10 @@ pub(crate) const ALL_TYPES: [&str; 10] = [
 pub(crate) const ORIGINS: [&str; 3] = ["applicant", "third_party", "work"];
 
 /// What a line of a document does with its field: asks for it to be filled,
-/// states it as a value every document of the type carries, or requires a
-/// document of another type to be attached.
-pub(crate) const LINE_RELATIONS: [&str; 3] = ["asks", "states", "requires"];
+/// states it as a value every document of the type carries, requires a
+/// document of another type to be attached, or computes it from other lines of
+/// the same revision (ADR-223 Amendment 12).
+pub(crate) const LINE_RELATIONS: [&str; 4] = ["asks", "states", "requires", "computes"];
 
 /// What an item asks for.
 pub(crate) const ITEM_KINDS: [&str; 4] = ["text", "choice", "signature", "attachment"];
@@ -95,7 +96,7 @@ pub(crate) const MUSTS: [&str; 2] = ["match", "differ"];
 
 /// The term lists a document loads, by the name the document gives each list
 /// and the name a term node carries.
-pub(crate) const TERM_LISTS: [(&str, &str); 5] = [
+pub(crate) const TERM_LISTS: [(&str, &str); 6] = [
     ("kinds", "kind"),
     ("roles", "role"),
     ("relations", "relation"),
@@ -103,6 +104,8 @@ pub(crate) const TERM_LISTS: [(&str, &str); 5] = [
     // qualifier may change what a subject is.
     ("counting_qualifiers", "counting_qualifier"),
     ("purposes", "purpose"),
+    // Submission channels a rule premise may name (ADR-223 A13.2).
+    ("channels", "channel"),
 ];
 
 /// Item kinds that must point at exactly one field.

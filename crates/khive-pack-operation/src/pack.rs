@@ -25,7 +25,8 @@ use crate::definition::{
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
     place_act, read_check_reply, reads_form, subjects_revision, ActPlacement, Applied, FormCheck,
-    Found, GroupBy, Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
+    Found, GroupBy, Identity, IdentityKey, Payload, Placed, Placement, Places, Requiring,
+    RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -1145,7 +1146,7 @@ impl OperationPack {
                 let mut seen = BTreeSet::new();
                 for item in listed {
                     let identity = parse_identity(&params, &format!("bindings.{slot_name}"), item)?;
-                    if seen.insert(identity.reference()) {
+                    if seen.insert(identity.identity_key()) {
                         bindings.push((slot_name.clone(), identity));
                     }
                 }
@@ -2199,7 +2200,7 @@ impl OperationPack {
                         vec![text(&unit_id)],
                     ))
                     .await?;
-                let mut bound: HashMap<String, Vec<String>> = HashMap::new();
+                let mut bound: HashMap<String, Vec<IdentityKey>> = HashMap::new();
                 let mut earlier = Vec::new();
                 let mut later = Vec::new();
                 for row in rows {
@@ -2227,7 +2228,7 @@ impl OperationPack {
                 }
                 for payload in later {
                     if let Payload::Binding { slot, identity, .. } = payload {
-                        bound.entry(slot).or_default().push(identity.reference());
+                        bound.entry(slot).or_default().push(identity.identity_key());
                     }
                 }
                 let Some(SqlValue::Integer(mut next)) = writer
@@ -2325,7 +2326,7 @@ impl OperationPack {
                     }
                     match &item.payload {
                         Payload::Binding { slot, identity, .. } => {
-                            let reference = identity.reference();
+                            let reference = identity.identity_key();
                             let held = bound.entry(slot.clone()).or_default();
                             if held.contains(&reference) {
                                 return Err(refuse(
@@ -2371,7 +2372,7 @@ impl OperationPack {
                                     ));
                                 }
                                 if let Some(identity) = identity {
-                                    let reference = identity.reference();
+                                    let reference = identity.identity_key();
                                     if !held.contains(&reference) {
                                         return Err(refuse(
                                             &unit_verb,
@@ -2426,7 +2427,7 @@ impl OperationPack {
                                     ));
                                 }
                                 if let Some(identity) = identity {
-                                    let reference = identity.reference();
+                                    let reference = identity.identity_key();
                                     // A repeating slot is asked of each identity bound there; a
                                     // slot of one identity is asked of the identity bound there,
                                     // once one is.
@@ -2449,7 +2450,7 @@ impl OperationPack {
                             identity: Some(identity),
                         } => {
                             if let Some(facts) = &facts {
-                                let reference = identity.reference();
+                                let reference = identity.identity_key();
                                 let matched: Vec<&FactField> = facts
                                     .iter()
                                     .filter(|fact| {
