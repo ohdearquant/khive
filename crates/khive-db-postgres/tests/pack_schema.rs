@@ -1,0 +1,471 @@
+//! Live tests for pack-owned Postgres migrations and statement rendering
+//! against Postgres and a transaction-mode pooler.
+
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use common::{count, drop_schema, fresh_schema, live_url};
+use khive_db_postgres::{OpenMode, PostgresStore, PACK_LEDGER_TABLE, PACK_SCHEMA_VERSION_CHECK};
+use khive_storage::{
+    render_sql, PackPostgresMigration, SqlDialect, StorageCapability, StorageError,
+};
+use serde_json::json;
+use tokio_postgres::types::Type;
+
+const ALPHA_V1: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "alpha_init",
+    text: "CREATE TABLE {schema}.alpha_items (id TEXT PRIMARY KEY, label TEXT NOT NULL);",
+}];
+
+const ALPHA_V1_V2: &[PackPostgresMigration] = &[
+    ALPHA_V1[0],
+    PackPostgresMigration {
+        version: 2,
+        name: "alpha_add_weight",
+        text: "ALTER TABLE {schema}.alpha_items ADD COLUMN weight BIGINT NOT NULL DEFAULT 0;",
+    },
+];
+
+const ALPHA_V1_CHANGED: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "alpha_init",
+    text:
+        "CREATE TABLE {schema}.alpha_items (id TEXT PRIMARY KEY, label TEXT NOT NULL, extra TEXT);",
+}];
+
+const BETA_V1: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "beta_init",
+    text: "CREATE TABLE {schema}.beta_events (id BIGINT PRIMARY KEY, body TEXT NOT NULL);",
+}];
+
+#[tokio::test]
+async fn two_packs_apply_to_a_fresh_schema_and_share_one_ledger() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_two");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    store
+        .apply_pack_migrations("alpha", ALPHA_V1)
+        .await
+        .expect("apply alpha");
+    store
+        .apply_pack_migrations("beta", BETA_V1)
+        .await
+        .expect("apply beta");
+
+    let alpha_rows = store
+        .applied_pack_migrations("alpha")
+        .await
+        .expect("alpha ledger");
+    assert_eq!(alpha_rows.len(), 1);
+    assert_eq!(alpha_rows[0].pack, "alpha");
+    assert_eq!(alpha_rows[0].version, 1);
+    assert_eq!(alpha_rows[0].name, "alpha_init");
+    assert_eq!(alpha_rows[0].checksum.len(), 64);
+
+    let beta_rows = store
+        .applied_pack_migrations("beta")
+        .await
+        .expect("beta ledger");
+    assert_eq!(beta_rows.len(), 1);
+    assert_eq!(beta_rows[0].pack, "beta");
+    assert_eq!(beta_rows[0].version, 1);
+    assert_eq!(beta_rows[0].name, "beta_init");
+
+    let total = count(
+        &mut store,
+        &format!("SELECT count(*) FROM \"{schema}\".{PACK_LEDGER_TABLE}"),
+    )
+    .await;
+    assert_eq!(total, 2);
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn reopen_with_same_pack_migrations_is_a_no_op() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_noop");
+    let mut first = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("first open");
+    first
+        .apply_pack_migrations("alpha", ALPHA_V1)
+        .await
+        .expect("first apply");
+
+    let mut second = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("second open");
+    // ALPHA_V1 uses `CREATE TABLE` without `IF NOT EXISTS`, so re-executing it would fail.
+    second
+        .apply_pack_migrations("alpha", ALPHA_V1)
+        .await
+        .expect("re-open apply must be a no-op");
+    drop(second);
+
+    let rows = count(
+        &mut first,
+        &format!("SELECT count(*) FROM \"{schema}\".{PACK_LEDGER_TABLE} WHERE pack = 'alpha'"),
+    )
+    .await;
+    assert_eq!(rows, 1);
+
+    drop_schema(&mut first).await;
+}
+
+#[tokio::test]
+async fn adding_version_two_applies_only_version_two() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_v2");
+    let mut first = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("first open");
+    first
+        .apply_pack_migrations("alpha", ALPHA_V1)
+        .await
+        .expect("apply v1");
+
+    let mut second = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("second open");
+    second
+        .apply_pack_migrations("alpha", ALPHA_V1_V2)
+        .await
+        .expect("apply v1+v2");
+
+    let held = second
+        .applied_pack_migrations("alpha")
+        .await
+        .expect("ledger");
+    let versions: Vec<(u32, &str)> = held
+        .iter()
+        .map(|row| (row.version, row.name.as_str()))
+        .collect();
+    assert_eq!(versions, vec![(1, "alpha_init"), (2, "alpha_add_weight")]);
+
+    let has_weight = count(
+        &mut second,
+        &format!(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_schema = '{schema}' AND table_name = 'alpha_items' \
+             AND column_name = 'weight'"
+        ),
+    )
+    .await;
+    assert_eq!(has_weight, 1);
+
+    drop(second);
+    drop_schema(&mut first).await;
+}
+
+#[tokio::test]
+async fn changed_text_for_version_one_refuses_naming_pack_and_version() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_tamper");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    store
+        .apply_pack_migrations("alpha", ALPHA_V1)
+        .await
+        .expect("apply v1");
+
+    for mode in [OpenMode::ReadWrite, OpenMode::ReadOnly] {
+        let mut reopened = PostgresStore::open(&url, &schema, mode)
+            .await
+            .expect("reopen");
+        match reopened
+            .apply_pack_migrations("alpha", ALPHA_V1_CHANGED)
+            .await
+        {
+            Err(StorageError::Conflict {
+                capability: StorageCapability::Sql,
+                operation,
+                message,
+            }) => {
+                assert_eq!(operation, PACK_SCHEMA_VERSION_CHECK);
+                assert!(message.contains("alpha"), "{message}");
+                assert!(message.contains('1'), "{message}");
+                assert!(message.contains("other text"), "{message}");
+            }
+            other => panic!("expected checksum conflict in {mode:?}, got {other:?}"),
+        }
+    }
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn ledger_row_with_unknown_version_refuses_naming_pack_and_version() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_unknown");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    store
+        .apply_pack_migrations("alpha", ALPHA_V1_V2)
+        .await
+        .expect("apply v1+v2");
+
+    for mode in [OpenMode::ReadWrite, OpenMode::ReadOnly] {
+        let mut reopened = PostgresStore::open(&url, &schema, mode)
+            .await
+            .expect("reopen");
+        match reopened.apply_pack_migrations("alpha", ALPHA_V1).await {
+            Err(StorageError::Conflict {
+                capability: StorageCapability::Sql,
+                operation,
+                message,
+            }) => {
+                assert_eq!(operation, PACK_SCHEMA_VERSION_CHECK);
+                assert!(message.contains("alpha"), "{message}");
+                assert!(message.contains('2'), "{message}");
+                assert!(message.contains("does not know"), "{message}");
+            }
+            other => panic!("expected unknown-version conflict in {mode:?}, got {other:?}"),
+        }
+    }
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn two_concurrent_opens_apply_each_pack_migration_once() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_race");
+
+    let run = || {
+        let url = url.clone();
+        let schema = schema.clone();
+        async move {
+            let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite).await?;
+            store.apply_pack_migrations("alpha", ALPHA_V1_V2).await?;
+            Ok::<PostgresStore, StorageError>(store)
+        }
+    };
+
+    let (first, second) = tokio::join!(run(), run());
+    let mut first = first.expect("first concurrent runner");
+    second.expect("second concurrent runner");
+
+    let rows = count(
+        &mut first,
+        &format!("SELECT count(*) FROM \"{schema}\".{PACK_LEDGER_TABLE} WHERE pack = 'alpha'"),
+    )
+    .await;
+    assert_eq!(rows, 2);
+
+    drop_schema(&mut first).await;
+}
+
+#[tokio::test]
+async fn read_only_open_without_pack_ledger_refuses_and_creates_nothing() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_ro_absent");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open core schema");
+
+    let mut reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("read-only open");
+    match reader.apply_pack_migrations("alpha", ALPHA_V1).await {
+        Err(StorageError::Conflict {
+            capability: StorageCapability::Sql,
+            operation,
+            message,
+        }) => {
+            assert_eq!(operation, PACK_SCHEMA_VERSION_CHECK);
+            assert!(message.contains("alpha"), "{message}");
+            assert!(message.contains('1'), "{message}");
+            assert!(message.contains("open it read-write once"), "{message}");
+        }
+        other => panic!("expected missing-ledger refusal, got {other:?}"),
+    }
+    drop(reader);
+
+    let tables = count(
+        &mut writer,
+        &format!(
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_schema = '{schema}' \
+             AND table_name IN ('{PACK_LEDGER_TABLE}', 'alpha_items')"
+        ),
+    )
+    .await;
+    assert_eq!(
+        tables, 0,
+        "read-only open must not create ledger or pack tables"
+    );
+
+    drop_schema(&mut writer).await;
+}
+
+#[tokio::test]
+async fn read_only_open_after_read_write_open_verifies_and_succeeds() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_ro_ok");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open rw");
+    writer
+        .apply_pack_migrations("alpha", ALPHA_V1_V2)
+        .await
+        .expect("apply rw");
+
+    let mut reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open ro");
+    reader
+        .apply_pack_migrations("alpha", ALPHA_V1_V2)
+        .await
+        .expect("read-only verification must succeed");
+    let held = reader
+        .applied_pack_migrations("alpha")
+        .await
+        .expect("read ledger");
+    assert_eq!(held.len(), 2);
+
+    drop(reader);
+    drop_schema(&mut writer).await;
+}
+
+#[tokio::test]
+async fn round_trip_bigint_bytea_jsonb_through_rendered_pack_statements() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_roundtrip");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    const ROUNDTRIP_MIGRATIONS: &[PackPostgresMigration] = &[PackPostgresMigration {
+        version: 1,
+        name: "create_artifacts",
+        text: "\
+CREATE TABLE {schema}.pack_artifacts (
+    id TEXT PRIMARY KEY,
+    created_at_us BIGINT NOT NULL,
+    raw_bytes BYTEA NOT NULL,
+    metadata JSONB NOT NULL
+);",
+    }];
+
+    store
+        .apply_pack_migrations("artifacts", ROUNDTRIP_MIGRATIONS)
+        .await
+        .expect("apply roundtrip migration");
+
+    let insert_sql = render_sql(
+        "INSERT INTO {schema}.pack_artifacts (id, created_at_us, raw_bytes, metadata) \
+         VALUES (?1, ?2, ?3, ?4)",
+        SqlDialect::Postgres,
+        Some(&schema),
+    )
+    .expect("render insert");
+    let select_sql = render_sql(
+        "SELECT id, created_at_us, raw_bytes, metadata \
+         FROM {schema}.pack_artifacts WHERE id = ?1",
+        SqlDialect::Postgres,
+        Some(&schema),
+    )
+    .expect("render select");
+
+    let id = "art-001".to_owned();
+    let created_at_us: i64 = 1_765_441_234_567_890;
+    let raw_bytes: Vec<u8> = vec![0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff];
+    let metadata = json!({
+        "kind": "snapshot",
+        "version": 3,
+        "tags": ["a", "b"],
+        "nested": { "ok": true }
+    });
+
+    {
+        let tx = store
+            .write_transaction("pack_roundtrip_insert")
+            .await
+            .expect("write tx");
+        tx.query_typed(
+            &insert_sql,
+            &[
+                (&id, Type::TEXT),
+                (&created_at_us, Type::INT8),
+                (&raw_bytes, Type::BYTEA),
+                (&metadata, Type::JSONB),
+            ],
+        )
+        .await
+        .expect("insert row");
+        tx.commit().await.expect("commit insert");
+    }
+
+    {
+        let tx = store.read_transaction().await.expect("read tx");
+        let rows = tx
+            .query_typed(&select_sql, &[(&id, Type::TEXT)])
+            .await
+            .expect("select row");
+        assert_eq!(rows.len(), 1);
+        let got_id: String = rows[0].get(0);
+        let got_ts: i64 = rows[0].get(1);
+        let got_bytes: Vec<u8> = rows[0].get(2);
+        let got_meta: serde_json::Value = rows[0].get(3);
+        assert_eq!(got_id, id);
+        assert_eq!(got_ts, created_at_us);
+        assert_eq!(got_bytes, raw_bytes);
+        assert_eq!(got_meta, metadata);
+        tx.commit().await.expect("commit read");
+    }
+
+    drop_schema(&mut store).await;
+}
+
+const GAMMA_V1: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "gamma_init",
+    text: "CREATE TABLE {schema}.gamma_items (id TEXT PRIMARY KEY);\n\
+           CREATE FUNCTION {schema}.gamma_probe() RETURNS BIGINT LANGUAGE plpgsql AS $body$\n\
+           DECLARE n BIGINT;\n\
+           BEGIN\n\
+             n := 40;\n\
+             n := n + length('?;');\n\
+             RETURN n;\n\
+           END;\n\
+           $body$;\n\
+           CREATE INDEX gamma_items_id ON {schema}.gamma_items (id);",
+}];
+
+#[tokio::test]
+async fn migration_with_a_dollar_quoted_body_reaches_the_server_whole() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_dollar");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    store
+        .apply_pack_migrations("gamma", GAMMA_V1)
+        .await
+        .expect("apply gamma");
+
+    let probe = count(&mut store, &format!("SELECT \"{schema}\".gamma_probe()")).await;
+    assert_eq!(probe, 42, "the body's statements and literal ran unchanged");
+
+    let index = count(
+        &mut store,
+        &format!(
+            "SELECT count(*) FROM pg_indexes \
+             WHERE schemaname = '{schema}' AND indexname = 'gamma_items_id'"
+        ),
+    )
+    .await;
+    assert_eq!(index, 1, "the statement after the body also ran");
+
+    drop_schema(&mut store).await;
+}

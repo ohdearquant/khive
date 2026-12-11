@@ -19,6 +19,7 @@ pub mod request_context;
 pub mod secret_scan;
 pub mod sparse;
 pub mod sql;
+pub mod sql_render;
 pub mod telemetry;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -71,9 +72,11 @@ pub use request_context::{
 };
 pub use sparse::{SparseStore, SparseStoreFactory};
 pub use sql::{
-    AtomicUnitOp, BoxFuture, DatabaseCopy, SqlAccess, SqlDialect, SqlReader, SqlRowConsumer,
-    SqlWriter, TopLevelMaintenance,
+    validate_pack_postgres_migrations, AtomicUnitOp, BoxFuture, DatabaseCopy,
+    PackPostgresMigration, PackPostgresMigrationError, SqlAccess, SqlDialect, SqlReader,
+    SqlRowConsumer, SqlWriter, TopLevelMaintenance,
 };
+pub use sql_render::{quote_postgres_ident, render_sql, SqlRenderError};
 pub use telemetry::{
     ChannelBackoffArmedPayload, ChannelBackoffResetPayload, ChannelHeartbeatPersistFailedPayload,
     ChannelPollFailedPayload, ChannelPollStartedPayload, ChannelPollSucceededPayload,

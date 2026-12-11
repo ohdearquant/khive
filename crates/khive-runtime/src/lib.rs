@@ -298,10 +298,11 @@ pub use pack::{
     resolve_explicit_namespace, CallScope, ChannelIngestCapability, DispatchHook, HandlerDef,
     IdResolutionMode, IngestAuditStore, InterceptedDispatchResult, KindHook, NoteEmbeddingPolicy,
     NoteEmbeddingPolicySpec, NoteKindSpec, NoteLifecycleSpec, NoteUpdateEffect, PackByIdResolver,
-    PackFactory, PackInstall, PackLoadError, PackMetadataRegistry, PackRegistration, PackRegistry,
-    PackRuntime, PackSchemaCollisionError, PackSchemaPlan, ParamDef, RequestIdentity, RequestScope,
-    SchemaPlan, VerbCategory, VerbPresentationPolicy, VerbRegistry, VerbRegistryBuilder,
-    VerifiedActor, Visibility, AUDIT_PERSISTENCE_SKIPPED_READ_ONLY,
+    PackFactory, PackInstall, PackLoadError, PackMetadataRegistry, PackPostgresMigration,
+    PackPostgresMigrationError, PackRegistration, PackRegistry, PackRuntime,
+    PackSchemaCollisionError, PackSchemaPlan, ParamDef, RequestIdentity, RequestScope, SchemaPlan,
+    VerbCategory, VerbPresentationPolicy, VerbRegistry, VerbRegistryBuilder, VerifiedActor,
+    Visibility, AUDIT_PERSISTENCE_SKIPPED_READ_ONLY,
 };
 pub use params::{deser_params, deser_params_ref, integer_params_from_whole_floats};
 pub use phase_events::{emit_phase_event, is_benign_shutdown_cancellation};

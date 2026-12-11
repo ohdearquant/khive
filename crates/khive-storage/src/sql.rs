@@ -69,6 +69,97 @@ pub enum SqlDialect {
     Postgres,
 }
 
+/// One forward-only Postgres migration owned by a pack (ADR-228, R10).
+///
+/// Migrations within a pack are numbered contiguously from `1` (`1, 2, ...`),
+/// carry unique names, and qualify every database object with `{schema}.<name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackPostgresMigration {
+    /// One-based contiguous version number within the owning pack.
+    pub version: u32,
+    /// Stable migration name, unique within the owning pack.
+    pub name: &'static str,
+    /// Forward-only Postgres DDL text naming every object `{schema}.<name>`.
+    pub text: &'static str,
+}
+
+/// Why a pack's Postgres migration list failed validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackPostgresMigrationError {
+    /// Versions must start at 1 and advance by 1 with no gaps or duplicates.
+    #[error(
+        "pack Postgres migration at index {index} has version {found}; expected {expected} (versions must be contiguous starting at 1)"
+    )]
+    NonContiguousVersion {
+        index: usize,
+        expected: u32,
+        found: u32,
+    },
+    /// A migration name was empty or whitespace-only.
+    #[error("pack Postgres migration version {version} has an empty name")]
+    EmptyName { version: u32 },
+    /// Two migrations in the same pack declared the same name.
+    #[error("duplicate pack Postgres migration name {name:?} at version {version}")]
+    DuplicateName { version: u32, name: String },
+    /// A migration's SQL text was empty or whitespace-only.
+    #[error("pack Postgres migration {version} ({name}) has empty SQL text")]
+    EmptyText { version: u32, name: String },
+    /// A migration's SQL text referenced `search_path`, which Postgres stores never alter.
+    #[error("pack Postgres migration {version} ({name}) must not reference search_path")]
+    ContainsSearchPath { version: u32, name: String },
+}
+
+/// Validate a pack's forward-only Postgres migration list.
+///
+/// Checks that versions are contiguous starting at `1`, names are non-empty
+/// and unique within the list, SQL text is non-empty, and SQL text contains
+/// no `search_path` (case-insensitive).
+pub fn validate_pack_postgres_migrations(
+    migrations: &[PackPostgresMigration],
+) -> Result<(), PackPostgresMigrationError> {
+    let mut seen_names = std::collections::HashSet::with_capacity(migrations.len());
+    for (index, migration) in migrations.iter().enumerate() {
+        let expected = u32::try_from(index + 1).map_err(|_| {
+            PackPostgresMigrationError::NonContiguousVersion {
+                index,
+                expected: u32::MAX,
+                found: migration.version,
+            }
+        })?;
+        if migration.version != expected {
+            return Err(PackPostgresMigrationError::NonContiguousVersion {
+                index,
+                expected,
+                found: migration.version,
+            });
+        }
+        if migration.name.trim().is_empty() {
+            return Err(PackPostgresMigrationError::EmptyName {
+                version: migration.version,
+            });
+        }
+        if !seen_names.insert(migration.name) {
+            return Err(PackPostgresMigrationError::DuplicateName {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if migration.text.trim().is_empty() {
+            return Err(PackPostgresMigrationError::EmptyText {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if migration.text.to_ascii_lowercase().contains("search_path") {
+            return Err(PackPostgresMigrationError::ContainsSearchPath {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A completed storage-layer copy (ADR-100, 2026-10-24 amendment).
 ///
 /// Only a successful return establishes completeness; an interrupted process

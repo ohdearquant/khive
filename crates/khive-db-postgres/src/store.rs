@@ -71,16 +71,109 @@ impl fmt::Debug for PostgresStore {
     }
 }
 
-fn driver(operation: &'static str) -> impl Fn(tokio_postgres::Error) -> StorageError {
+pub(crate) fn driver(operation: &'static str) -> impl Fn(tokio_postgres::Error) -> StorageError {
     move |error| StorageError::driver(StorageCapability::Sql, operation, error)
 }
 
-fn schema_refusal(message: String) -> StorageError {
+pub(crate) fn ledger_refusal(operation: &'static str, message: String) -> StorageError {
     StorageError::Conflict {
         capability: StorageCapability::Sql,
-        operation: SCHEMA_VERSION_CHECK.into(),
+        operation: operation.into(),
         message,
     }
+}
+
+fn schema_refusal(message: String) -> StorageError {
+    ledger_refusal(SCHEMA_VERSION_CHECK, message)
+}
+
+/// One expected migration entry for ledger verification.
+pub(crate) struct ExpectedLedgerMigration<'a> {
+    pub version: i64,
+    pub name: &'a str,
+    pub checksum: String,
+}
+
+/// Verify that `held` ledger rows match `expected` exactly: every expected
+/// migration is present with its exact checksum, and no unknown version exists.
+pub(crate) fn check_ledger_versions(
+    operation: &'static str,
+    subject_prefix: &str,
+    expected: &[ExpectedLedgerMigration<'_>],
+    held: &[(i64, String)],
+) -> Result<(), StorageError> {
+    for migration in expected {
+        match held
+            .iter()
+            .find(|(version, _)| *version == migration.version)
+        {
+            None => {
+                return Err(ledger_refusal(
+                    operation,
+                    format!(
+                        "{subject_prefix}migration {} ({}) is not applied to the schema; open it read-write once",
+                        migration.version, migration.name
+                    ),
+                ))
+            }
+            Some((_, checksum)) if *checksum != migration.checksum => {
+                return Err(ledger_refusal(
+                    operation,
+                    format!(
+                        "{subject_prefix}migration {} ({}) was applied from other text than this build holds",
+                        migration.version, migration.name
+                    ),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((version, _)) = held
+        .iter()
+        .find(|(version, _)| !expected.iter().any(|m| m.version == *version))
+    {
+        return Err(ledger_refusal(
+            operation,
+            format!(
+                "the schema holds {subject_prefix}migration {version}, which this build does not know"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Take the transaction-scoped advisory lock for migrations of `schema`.
+pub(crate) async fn acquire_migration_lock(
+    transaction: &Transaction<'_>,
+    schema: &str,
+    operation: &'static str,
+) -> Result<(), StorageError> {
+    let key = advisory_key(schema);
+    transaction
+        .query_typed("SELECT pg_advisory_xact_lock($1)", &[(&key, Type::INT8)])
+        .await
+        .map_err(driver(operation))?;
+    Ok(())
+}
+
+/// Return whether the schema-qualified relation `qualified_name` exists.
+pub(crate) async fn relation_exists(
+    transaction: &Transaction<'_>,
+    qualified_name: &str,
+    operation: &'static str,
+) -> Result<bool, StorageError> {
+    transaction
+        .query_typed(
+            "SELECT to_regclass($1) IS NOT NULL",
+            &[(&qualified_name, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(operation))?
+        .first()
+        .map(|row| row.try_get::<_, bool>(0))
+        .transpose()
+        .map_err(driver(operation))
+        .map(|present| present.unwrap_or(false))
 }
 
 /// The refusal of a write on a store opened read-only, or none.
@@ -98,35 +191,15 @@ pub(crate) fn check_writable(mode: OpenMode, operation: &'static str) -> Result<
 /// Whether the ledger rows a schema holds are exactly this build's migrations: each one
 /// applied, with the checksum of its text, and none this build does not know.
 pub(crate) fn check_versions(held: &[(i64, String)]) -> Result<(), StorageError> {
-    for migration in MIGRATIONS {
-        match held
-            .iter()
-            .find(|(version, _)| *version == migration.version)
-        {
-            None => {
-                return Err(schema_refusal(format!(
-                    "migration {} ({}) is not applied to the schema; open it read-write once",
-                    migration.version, migration.name
-                )))
-            }
-            Some((_, checksum)) if *checksum != migration.checksum() => {
-                return Err(schema_refusal(format!(
-                    "migration {} ({}) was applied from other text than this build holds",
-                    migration.version, migration.name
-                )))
-            }
-            Some(_) => {}
-        }
-    }
-    if let Some((version, _)) = held
+    let expected: Vec<ExpectedLedgerMigration<'_>> = MIGRATIONS
         .iter()
-        .find(|(version, _)| !MIGRATIONS.iter().any(|m| m.version == *version))
-    {
-        return Err(schema_refusal(format!(
-            "the schema holds migration {version}, which this build does not know"
-        )));
-    }
-    Ok(())
+        .map(|migration| ExpectedLedgerMigration {
+            version: migration.version,
+            name: migration.name,
+            checksum: migration.checksum(),
+        })
+        .collect();
+    check_ledger_versions(SCHEMA_VERSION_CHECK, "", &expected, held)
 }
 
 impl PostgresStore {
@@ -202,19 +275,7 @@ impl PostgresStore {
     pub async fn applied_migrations(&mut self) -> Result<Vec<(i64, String)>, StorageError> {
         let ledger = ledger_name(&self.schema);
         let transaction = self.read_transaction().await?;
-        let present = transaction
-            .query_typed(
-                "SELECT to_regclass($1) IS NOT NULL",
-                &[(&ledger, Type::TEXT)],
-            )
-            .await
-            .map_err(driver(SCHEMA_VERSION_CHECK))?;
-        let present = match present.first() {
-            Some(row) => row
-                .try_get::<_, bool>(0)
-                .map_err(driver(SCHEMA_VERSION_CHECK))?,
-            None => false,
-        };
+        let present = relation_exists(&transaction, &ledger, SCHEMA_VERSION_CHECK).await?;
         let mut held = Vec::new();
         if present {
             let rows = transaction
@@ -256,13 +317,9 @@ impl PostgresStore {
     /// can migrate one made for it.
     async fn apply(&mut self, migration: &Migration) -> Result<(), StorageError> {
         let schema = self.schema.clone();
-        let key = advisory_key(&schema);
         let checksum = migration.checksum();
         let transaction = self.client.transaction().await.map_err(driver(MIGRATE))?;
-        transaction
-            .query_typed("SELECT pg_advisory_xact_lock($1)", &[(&key, Type::INT8)])
-            .await
-            .map_err(driver(MIGRATE))?;
+        acquire_migration_lock(&transaction, &schema, MIGRATE).await?;
         let exists = transaction
             .query_typed(
                 "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1",
@@ -277,19 +334,7 @@ impl PostgresStore {
                 .map_err(driver(MIGRATE))?;
         }
         let ledger = ledger_name(&schema);
-        let has_ledger = transaction
-            .query_typed(
-                "SELECT to_regclass($1) IS NOT NULL",
-                &[(&ledger, Type::TEXT)],
-            )
-            .await
-            .map_err(driver(MIGRATE))?
-            .first()
-            .map(|row| row.try_get::<_, bool>(0))
-            .transpose()
-            .map_err(driver(MIGRATE))?
-            .unwrap_or(false);
-        if !has_ledger {
+        if !relation_exists(&transaction, &ledger, MIGRATE).await? {
             transaction
                 .batch_execute(&ledger_ddl(&schema))
                 .await

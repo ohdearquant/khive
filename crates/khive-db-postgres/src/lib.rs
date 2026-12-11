@@ -19,6 +19,8 @@ mod graph;
 #[cfg(feature = "postgres")]
 mod note;
 #[cfg(feature = "postgres")]
+mod pack_schema;
+#[cfg(feature = "postgres")]
 mod pg_error;
 #[cfg(feature = "postgres")]
 mod schema;
@@ -29,6 +31,10 @@ mod stores;
 #[cfg(feature = "postgres")]
 mod transfer;
 
+#[cfg(feature = "postgres")]
+pub use pack_schema::{
+    AppliedPackMigration, PACK_LEDGER_TABLE, PACK_MIGRATE, PACK_SCHEMA_VERSION_CHECK,
+};
 #[cfg(feature = "postgres")]
 pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, NOTE_EXTERNAL_ID_INDEX, SCHEMA_VERSION};
 #[cfg(feature = "postgres")]

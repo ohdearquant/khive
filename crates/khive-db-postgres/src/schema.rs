@@ -40,14 +40,24 @@ pub const LEDGER_TABLE: &str = "khive_schema_migrations";
 impl Migration {
     /// The migration's text with the quoted schema in place of `{schema}`.
     pub fn render(&self, schema: &str) -> String {
-        self.sql.replace("{schema}", &quote_ident(schema))
+        render_schema_sql(self.sql, schema)
     }
 
     /// The hex SHA-256 of the migration's text as written, before the schema is put in, so a
     /// migration has one checksum in every schema.
     pub fn checksum(&self) -> String {
-        format!("{:x}", Sha256::digest(self.sql.as_bytes()))
+        checksum_sql(self.sql)
     }
+}
+
+/// Put the quoted schema name in place of `{schema}` in a Postgres DDL script.
+pub(crate) fn render_schema_sql(sql: &str, schema: &str) -> String {
+    sql.replace("{schema}", &quote_ident(schema))
+}
+
+/// The hex SHA-256 of migration SQL as written, before the schema is substituted.
+pub(crate) fn checksum_sql(sql: &str) -> String {
+    format!("{:x}", Sha256::digest(sql.as_bytes()))
 }
 
 /// A Postgres identifier in double quotes, with each quote inside it doubled.
@@ -55,9 +65,14 @@ pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Qualify `table` with the quoted `schema`.
+pub(crate) fn qualified_table(schema: &str, table: &str) -> String {
+    format!("{}.{table}", quote_ident(schema))
+}
+
 /// The ledger table's name, qualified with the schema.
 pub(crate) fn ledger_name(schema: &str) -> String {
-    format!("{}.{LEDGER_TABLE}", quote_ident(schema))
+    qualified_table(schema, LEDGER_TABLE)
 }
 
 /// The statement that creates the ledger table when the schema has none.

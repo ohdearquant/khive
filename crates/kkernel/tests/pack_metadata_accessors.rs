@@ -454,6 +454,7 @@ impl PackRuntime for InstalledProbe {
         SchemaPlan {
             pack: Self::NAME,
             statements: Self::SCHEMA_PLAN.expect("probe schema").statements,
+            postgres: &[],
         }
     }
 
