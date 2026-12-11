@@ -241,10 +241,11 @@ mod postgres_section {
             parsed.postgres["main"].root_cert_path.as_deref(),
             Some(std::path::Path::new("/etc/khive/ca.pem"))
         );
-        match load_result(&with_ca) {
-            Ok(_) => assert!(cfg!(feature = "postgres")),
-            Err(err) => assert!(
-                !cfg!(feature = "postgres")
+        match (load_result(&with_ca), cfg!(feature = "postgres")) {
+            (Ok(_), true) => {}
+            (Ok(_), false) => panic!("a build without the postgres feature refuses the backend"),
+            (Err(err), served) => assert!(
+                !served
                     && matches!(config_error_root(&err), ConfigError::PostgresBackendNotServed { name } if name == "main"),
                 "{err:?}"
             ),
