@@ -145,13 +145,13 @@ No slice changes khive-db's stores, pool, SQL files, WAL handling or the SQLite 
 
 - **Status:** Accepted 2026-12-11 (#7735)
 
-The first production use is a host application that embeds khive behind its own MCP server, with several people on one shared project, most of them reading. This amendment records the decisions that use needs, under *Decisions*, and the design each one implies in the sections after it. A paragraph marked *proposed* is a shape that its first change may still revise, stating the revision here.
+The first production use is a host application that embeds khive behind its own MCP server, with several people on one shared project, most of them reading. This amendment records the decisions that use needs, under _Decisions_, and the design each one implies in the sections after it. A paragraph marked _proposed_ is a shape that its first change may still revise, stating the revision here.
 
 ### Decisions
 
 1. **Packs are backend-agnostic, and each pack binds to its own backend.** The binding is the existing per-pack setting: `[packs.<pack>] backend` names a `[[backends]]` entry (ADR-028, `PackConfig::backend` in [`engine_config.rs`](../../crates/khive-runtime/src/engine_config.rs)). One runtime can hold `kg` on a Postgres project and other packs on SQLite.
 2. **A project can be shared.** A project is one database and one schema. Several khive runtimes on different machines can bind to the same project, and each binding is either read-only or read-write.
-3. **One writer per project, for now.** A project admits exactly one read-write khive runtime; every other binding to it is read-only. The concurrent-writer work of R6 stays underneath as the safety net. The list under *Before the one-writer rule lifts* is what must change before a second writer is admitted.
+3. **One writer per project, for now.** A project admits exactly one read-write khive runtime; every other binding to it is read-only. The concurrent-writer work of R6 stays underneath as the safety net. The list under _Before the one-writer rule lifts_ is what must change before a second writer is admitted.
 4. **Namespaces are enforced from now on**, at the three layers stated below.
 5. **A tenant is one Postgres schema.** The `namespace` column stays, for divisions inside a tenant. Scale beyond what one schema per tenant carries (sharding) is out of scope.
 6. **The multi-tenant base moves into this repository**, in the shape proposed below, once this amendment is accepted.
@@ -163,7 +163,7 @@ A binding's access is `read_only` on its `[[backends]]` entry. A read-only bindi
 
 A read-only open runs no DDL and creates nothing. It checks the core ledger and the pack ledger with reads alone. A missing ledger where migrations are declared refuses with the core path's wording: open it read-write once.
 
-Readers and caches. A runtime bound read-only to a project shares it with a writer on another machine, so nothing it holds in memory is current. A read-only binding serves committed state read from the database on every read. Any cache on a Postgres binding, read-only or read-write, is either off or checked against the database on each read before it answers. The inventory of the runtime's and the packs' caches in front of a Postgres binding is a slice 1 item, done before readers are served; the list under *Before the one-writer rule lifts* keeps only the caches on the writer's side.
+Readers and caches. A runtime bound read-only to a project shares it with a writer on another machine, so nothing it holds in memory is current. A read-only binding serves committed state read from the database on every read. Any cache on a Postgres binding, read-only or read-write, is either off or checked against the database on each read before it answers. The inventory of the runtime's and the packs' caches in front of a Postgres binding is a slice 1 item, done before readers are served; the list under _Before the one-writer rule lifts_ keeps only the caches on the writer's side.
 
 Audit rows (proposed). A dispatch on a runtime with no writable main backend cannot write its audit row to the shared project. The row goes to the runtime's own writable backend when it has one. When it has none, the row is emitted as a structured log record with the same fields, and the runtime reports its audit as not durable. A read is never refused for lack of an audit sink.
 
@@ -195,9 +195,9 @@ A pack crate reaches storage only through the store traits and the `SqlAccess` o
 
 `SchemaPlan` gains a `postgres` list of versioned migrations beside its SQLite statements: `(version, name, text)`, forward-only, every object named `{schema}.<name>`. The migration struct lives in `khive-storage`, so `khive-db-postgres` does not depend on `khive-runtime`.
 
-The runtime applies the list through the core-store binding, never through the SQLite backend. The binding's store renders `{schema}` as the quoted schema and takes the schema's transaction-scoped advisory lock. It sends each migration text whole, never split on `;`, so a dollar-quoted function body arrives intact. It records each migration in one ledger table, `{schema}.khive_pack_migrations`, with rows keyed `(pack, version)` and carrying the name and a checksum. The core ledger's rules apply per pack: a missing migration, changed text or an unknown version refuses by name.
+The runtime applies the list through the core-store binding, never through the SQLite backend. The binding's store renders `{schema}` as the quoted schema and takes the schema's transaction-scoped advisory lock. It sends each migration text whole, never split on `;`, so a dollar-quoted function body arrives intact. Migration text has every `{schema}` replaced, function bodies and literals included, which is safe because the schema name is validated before the open, and the lexical rule under _Statement text_ applies to run-time statements only. It records each migration in one ledger table, `{schema}.khive_pack_migrations`, with rows keyed `(pack, version)` and carrying the name and a checksum. The core ledger's rules apply per pack: a missing migration, changed text or an unknown version refuses by name.
 
-A read-only open checks that ledger with reads alone and never creates it. An absent ledger with declared migrations refuses with *open it read-write once*. SQLite column additions and table replacements have no Postgres form: on Postgres, a change to a pack table is its next migration. A pack bound to a Postgres store whose plan has SQLite statements and no `postgres` list refuses at boot, naming the pack.
+A read-only open checks that ledger with reads alone and never creates it. An absent ledger with declared migrations refuses with _open it read-write once_. SQLite column additions and table replacements have no Postgres form: on Postgres, a change to a pack table is its next migration. A pack bound to a Postgres store whose plan has SQLite statements and no `postgres` list refuses at boot, naming the pack.
 
 When a migration is asked to apply and the ledger already holds that `(pack, version)` with the same checksum, the store returns a typed already-applied result, which callers match instead of parsing text.
 
@@ -233,7 +233,7 @@ Each of these is correct today only because a project has one writer:
 - `brain` profile snapshots and implicit mass ([`persist.rs`](../../crates/khive-pack-brain/src/persist.rs) lines 418 to 578, [`fold_gate.rs`](../../crates/khive-pack-brain/src/fold_gate.rs) lines 368 to 436) read, fold and write back with no conflict check.
 - A namespace move counts, moves and recounts in one transaction. Under `READ COMMITTED` a second writer can land a row in the source between the last count and the commit. The move primitive takes a lock on the moved tables itself.
 - A host's tenancy layer holds in-process locks: the deletion barrier, the eviction lease and the maintenance hold. Each becomes a database lock or a claim row.
-- Caches on the writer's side that assume they are the only writer: a value read once, changed in memory and written back, such as a cached sequence, count or folded state. They are inventoried before the rule lifts. Caches on the reader's side are settled under *Read-only bindings*.
+- Caches on the writer's side that assume they are the only writer: a value read once, changed in memory and written back, such as a cached sequence, count or folded state. They are inventoried before the rule lifts. Caches on the reader's side are settled under _Read-only bindings_.
 
 ### The multi-tenant base (proposed)
 
