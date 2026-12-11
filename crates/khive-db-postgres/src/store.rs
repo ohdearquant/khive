@@ -276,11 +276,25 @@ impl PostgresStore {
                 .await
                 .map_err(driver(MIGRATE))?;
         }
-        transaction
-            .batch_execute(&ledger_ddl(&schema))
-            .await
-            .map_err(driver(MIGRATE))?;
         let ledger = ledger_name(&schema);
+        let has_ledger = transaction
+            .query_typed(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&ledger, Type::TEXT)],
+            )
+            .await
+            .map_err(driver(MIGRATE))?
+            .first()
+            .map(|row| row.try_get::<_, bool>(0))
+            .transpose()
+            .map_err(driver(MIGRATE))?
+            .unwrap_or(false);
+        if !has_ledger {
+            transaction
+                .batch_execute(&ledger_ddl(&schema))
+                .await
+                .map_err(driver(MIGRATE))?;
+        }
         let held = transaction
             .query_typed(
                 &format!("SELECT checksum FROM {ledger} WHERE version = $1"),

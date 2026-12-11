@@ -8,6 +8,7 @@ use khive_storage::{
     GraphPath, GraphStore, LinkId, NeighborHit, NeighborQuery, Page, PageRequest, SortOrder,
     StorageCapability, StorageError, StorageResult, TraversalRequest,
 };
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
@@ -28,10 +29,20 @@ fn resurrection_required_error(operation: &'static str, edge_id: &str) -> Storag
     }
 }
 
+fn is_edge_id_unique_violation(error: &tokio_postgres::Error) -> bool {
+    error.as_db_error().is_some_and(|db| {
+        *db.code() == SqlState::UNIQUE_VIOLATION
+            && matches!(
+                db.constraint(),
+                Some("graph_edges_pkey" | "idx_graph_edges_id_unique")
+            )
+    })
+}
+
 impl PostgresStores {
     async fn execute_edge_upsert(
         &self,
-        transaction: &Transaction<'_>,
+        transaction: &mut Transaction<'_>,
         operation: &'static str,
         edge: &Edge,
     ) -> StorageResult<()> {
@@ -56,46 +67,13 @@ impl PostgresStores {
              WHERE namespace = $1 AND id = $2 \
              FOR UPDATE"
         );
-        let by_id = transaction
-            .query_typed(
-                &by_id_sql,
-                &[(&edge.namespace, Type::TEXT), (&id, Type::TEXT)],
-            )
-            .await
-            .map_err(failed(operation))?;
-        if let Some(row) = by_id.first() {
-            let existing_id: String = row.try_get(0).map_err(failed(operation))?;
-            let existing_deleted: Option<i64> = row.try_get(1).map_err(failed(operation))?;
-            if existing_deleted.is_some() {
-                return Err(resurrection_required_error(operation, &existing_id));
-            }
-            let update_sql = format!(
-                "UPDATE {edges} SET \
-                   source_id = $3, target_id = $4, relation = $5, weight = $6, \
-                   updated_at = $7, metadata = $8, target_backend = $9 \
-                 WHERE namespace = $1 AND id = $2 AND deleted_at IS NULL \
-                 RETURNING 1"
-            );
-            transaction
-                .query_typed(
-                    &update_sql,
-                    &[
-                        (&edge.namespace, Type::TEXT),
-                        (&id, Type::TEXT),
-                        (&source_id, Type::TEXT),
-                        (&target_id, Type::TEXT),
-                        (&relation, Type::TEXT),
-                        (&edge.weight, Type::FLOAT8),
-                        (&updated_at, Type::INT8),
-                        (&metadata, Type::TEXT),
-                        (&edge.target_backend, Type::TEXT),
-                    ],
-                )
-                .await
-                .map_err(failed(operation))?;
-            return Ok(());
-        }
-
+        let update_sql = format!(
+            "UPDATE {edges} SET \
+               source_id = $3, target_id = $4, relation = $5, weight = $6, \
+               updated_at = $7, metadata = $8, target_backend = $9 \
+             WHERE namespace = $1 AND id = $2 AND deleted_at IS NULL \
+             RETURNING 1"
+        );
         let insert_sql = format!(
             "INSERT INTO {edges} AS e \
                (namespace, id, source_id, target_id, relation, weight, \
@@ -110,51 +88,118 @@ impl PostgresStores {
              WHERE e.deleted_at IS NULL \
              RETURNING id"
         );
-        let written = transaction
-            .query_typed(
-                &insert_sql,
-                &[
-                    (&edge.namespace, Type::TEXT),
-                    (&id, Type::TEXT),
-                    (&source_id, Type::TEXT),
-                    (&target_id, Type::TEXT),
-                    (&relation, Type::TEXT),
-                    (&edge.weight, Type::FLOAT8),
-                    (&created_at, Type::INT8),
-                    (&updated_at, Type::INT8),
-                    (&deleted_at, Type::INT8),
-                    (&metadata, Type::TEXT),
-                    (&edge.target_backend, Type::TEXT),
-                ],
-            )
-            .await
-            .map_err(failed(operation))?;
-        if written.is_empty() {
-            let tomb_sql = format!(
-                "SELECT id FROM {edges} \
-                 WHERE namespace = $1 AND source_id = $2 AND target_id = $3 AND relation = $4"
-            );
-            let rows = transaction
+
+        let mut last_id_conflict: Option<tokio_postgres::Error> = None;
+        for _ in 0..4 {
+            let by_id = transaction
                 .query_typed(
-                    &tomb_sql,
-                    &[
-                        (&edge.namespace, Type::TEXT),
-                        (&source_id, Type::TEXT),
-                        (&target_id, Type::TEXT),
-                        (&relation, Type::TEXT),
-                    ],
+                    &by_id_sql,
+                    &[(&edge.namespace, Type::TEXT), (&id, Type::TEXT)],
                 )
                 .await
                 .map_err(failed(operation))?;
-            let existing_id = rows
-                .first()
-                .map(|row| row.try_get::<_, String>(0))
-                .transpose()
-                .map_err(failed(operation))?
-                .unwrap_or(id);
-            return Err(resurrection_required_error(operation, &existing_id));
+            if let Some(row) = by_id.first() {
+                let existing_id: String = row.try_get(0).map_err(failed(operation))?;
+                let existing_deleted: Option<i64> = row.try_get(1).map_err(failed(operation))?;
+                if existing_deleted.is_some() {
+                    return Err(resurrection_required_error(operation, &existing_id));
+                }
+                transaction
+                    .query_typed(
+                        &update_sql,
+                        &[
+                            (&edge.namespace, Type::TEXT),
+                            (&id, Type::TEXT),
+                            (&source_id, Type::TEXT),
+                            (&target_id, Type::TEXT),
+                            (&relation, Type::TEXT),
+                            (&edge.weight, Type::FLOAT8),
+                            (&updated_at, Type::INT8),
+                            (&metadata, Type::TEXT),
+                            (&edge.target_backend, Type::TEXT),
+                        ],
+                    )
+                    .await
+                    .map_err(failed(operation))?;
+                return Ok(());
+            }
+            if let Some(previous) = last_id_conflict.take() {
+                // If an earlier conflict hit idx_graph_edges_id_unique and no row exists in this
+                // namespace, the id belongs to another namespace; propagate the unique error.
+                if previous
+                    .as_db_error()
+                    .is_some_and(|db| db.constraint() == Some("idx_graph_edges_id_unique"))
+                {
+                    return Err(failed(operation)(previous));
+                }
+            }
+
+            let savepoint = transaction
+                .savepoint("edge_upsert_insert")
+                .await
+                .map_err(failed(operation))?;
+            match savepoint
+                .query_typed(
+                    &insert_sql,
+                    &[
+                        (&edge.namespace, Type::TEXT),
+                        (&id, Type::TEXT),
+                        (&source_id, Type::TEXT),
+                        (&target_id, Type::TEXT),
+                        (&relation, Type::TEXT),
+                        (&edge.weight, Type::FLOAT8),
+                        (&created_at, Type::INT8),
+                        (&updated_at, Type::INT8),
+                        (&deleted_at, Type::INT8),
+                        (&metadata, Type::TEXT),
+                        (&edge.target_backend, Type::TEXT),
+                    ],
+                )
+                .await
+            {
+                Ok(written) => {
+                    savepoint.commit().await.map_err(failed(operation))?;
+                    if written.is_empty() {
+                        let tomb_sql = format!(
+                            "SELECT id FROM {edges} \
+                             WHERE namespace = $1 AND source_id = $2 AND target_id = $3 \
+                               AND relation = $4"
+                        );
+                        let rows = transaction
+                            .query_typed(
+                                &tomb_sql,
+                                &[
+                                    (&edge.namespace, Type::TEXT),
+                                    (&source_id, Type::TEXT),
+                                    (&target_id, Type::TEXT),
+                                    (&relation, Type::TEXT),
+                                ],
+                            )
+                            .await
+                            .map_err(failed(operation))?;
+                        let existing_id = rows
+                            .first()
+                            .map(|row| row.try_get::<_, String>(0))
+                            .transpose()
+                            .map_err(failed(operation))?
+                            .unwrap_or(id);
+                        return Err(resurrection_required_error(operation, &existing_id));
+                    }
+                    return Ok(());
+                }
+                Err(error) if is_edge_id_unique_violation(&error) => {
+                    savepoint.rollback().await.map_err(failed(operation))?;
+                    last_id_conflict = Some(error);
+                }
+                Err(error) => {
+                    let _ = savepoint.rollback().await;
+                    return Err(failed(operation)(error));
+                }
+            }
         }
-        Ok(())
+        Err(failed(operation)(
+            last_id_conflict.expect("retry loop exhausted after edge id conflict"),
+        ))
     }
 }
 
@@ -163,8 +208,9 @@ impl GraphStore for PostgresStores {
     async fn upsert_edge(&self, edge: Edge) -> StorageResult<()> {
         const OP: &str = "upsert_edge";
         let mut store = self.store().await;
-        let transaction = store.write_transaction(OP).await?;
-        self.execute_edge_upsert(&transaction, OP, &edge).await?;
+        let mut transaction = store.write_transaction(OP).await?;
+        self.execute_edge_upsert(&mut transaction, OP, &edge)
+            .await?;
         transaction.commit().await.map_err(failed(OP))?;
         Ok(())
     }
@@ -281,9 +327,9 @@ impl GraphStore for PostgresStores {
         let attempted = edges.len() as u64;
         let mut affected = 0u64;
         let mut store = self.store().await;
-        let transaction = store.write_transaction(OP).await?;
+        let mut transaction = store.write_transaction(OP).await?;
         for edge in &edges {
-            self.execute_edge_upsert(&transaction, OP, edge).await?;
+            self.execute_edge_upsert(&mut transaction, OP, edge).await?;
             affected += 1;
         }
         transaction.commit().await.map_err(failed(OP))?;

@@ -6,62 +6,12 @@
 
 #![cfg(feature = "postgres")]
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
 
+use common::{count, drop_schema, fresh_schema, live_url};
 use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
-use khive_storage::{EntityAliasOrigin, EntityFilter, EntityStore, PostgresUrl, StorageError};
+use khive_storage::{EntityAliasOrigin, EntityFilter, EntityStore, StorageError};
 use uuid::Uuid;
-
-fn live_url() -> Option<PostgresUrl> {
-    match std::env::var("KHIVE_TEST_POSTGRES_URL") {
-        Ok(text) if !text.is_empty() => {
-            Some(PostgresUrl::parse(&text).expect("KHIVE_TEST_POSTGRES_URL is a Postgres URL"))
-        }
-        _ => {
-            assert!(
-                std::env::var("KHIVE_TEST_POSTGRES_REQUIRED").as_deref() != Ok("1"),
-                "KHIVE_TEST_POSTGRES_REQUIRED=1 is set and KHIVE_TEST_POSTGRES_URL is not"
-            );
-            None
-        }
-    }
-}
-
-/// A schema name no other test or run uses.
-fn fresh_schema(label: &str) -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos())
-        .unwrap_or(0);
-    format!(
-        "khive_test_{label}_{}_{nanos}_{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-async fn drop_schema(store: &mut PostgresStore) {
-    let statement = format!("DROP SCHEMA \"{}\" CASCADE", store.schema());
-    let transaction = store
-        .write_transaction("test_cleanup")
-        .await
-        .expect("cleanup");
-    transaction
-        .batch_execute(&statement)
-        .await
-        .expect("drop the schema");
-    transaction.commit().await.expect("commit the drop");
-}
-
-async fn count(store: &mut PostgresStore, query: &str) -> i64 {
-    let transaction = store.read_transaction().await.expect("read");
-    let rows = transaction.query_typed(query, &[]).await.expect(query);
-    let value: i64 = rows[0].get(0);
-    transaction.commit().await.expect("commit the read");
-    value
-}
 
 #[tokio::test]
 async fn a_migration_applies_once_and_the_ledger_records_it() {
