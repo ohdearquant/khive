@@ -235,6 +235,214 @@ pub(crate) fn lock_tables_sql(schema: &str, tables: &[String]) -> Option<String>
     ))
 }
 
+/// Build a `DROP <kind> <schema>.<name>, ... RESTRICT` statement quoting every identifier.
+/// Returns `None` when `names` is empty.
+pub(crate) fn drop_qualified_sql(kind: &str, schema: &str, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let quoted_schema = quote_ident(schema);
+    let targets: Vec<String> = names
+        .iter()
+        .map(|name| format!("{quoted_schema}.{}", quote_ident(name)))
+        .collect();
+    Some(format!("DROP {kind} {} RESTRICT", targets.join(", ")))
+}
+
+/// Build a `DROP ROUTINE <schema>.<name>(<identity_args>), ... RESTRICT` statement quoting every
+/// schema and routine identifier. Returns `None` when `routines` is empty.
+pub(crate) fn drop_routines_sql(schema: &str, routines: &[(String, String)]) -> Option<String> {
+    if routines.is_empty() {
+        return None;
+    }
+    let quoted_schema = quote_ident(schema);
+    let targets: Vec<String> = routines
+        .iter()
+        .map(|(name, args)| format!("{quoted_schema}.{}({args})", quote_ident(name)))
+        .collect();
+    Some(format!("DROP ROUTINE {} RESTRICT", targets.join(", ")))
+}
+
+/// Drop a schema's contents by kind with `RESTRICT` semantics inside an open transaction, then
+/// drop the schema itself with `RESTRICT`. Never issues `CASCADE`.
+async fn drop_schema_contents_restrict(
+    transaction: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), StorageError> {
+    // 1. Views and materialized views.
+    let view_rows = transaction
+        .query_typed(
+            "SELECT c.relkind::text, c.relname::text \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+             WHERE n.nspname = $1 \
+               AND c.relkind IN ('v', 'm') \
+             ORDER BY c.relname::text COLLATE \"C\"",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut views = Vec::new();
+    let mut matviews = Vec::new();
+    for row in view_rows {
+        let kind = row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?;
+        let name = row.try_get::<_, String>(1).map_err(driver(DROP_SCHEMA))?;
+        if kind == "m" {
+            matviews.push(name);
+        } else {
+            views.push(name);
+        }
+    }
+    if let Some(sql) = drop_qualified_sql("VIEW", schema, &views) {
+        transaction
+            .batch_execute(&sql)
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+    }
+    if let Some(sql) = drop_qualified_sql("MATERIALIZED VIEW", schema, &matviews) {
+        transaction
+            .batch_execute(&sql)
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+    }
+
+    // 2. Ordinary and partitioned tables in one statement so mutual foreign keys go together
+    //    (partitions go with their parents), then any remaining foreign tables.
+    let table_rows = transaction
+        .query_typed(
+            "SELECT c.relname::text \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+             WHERE n.nspname = $1 \
+               AND c.relkind IN ('r', 'p') \
+             ORDER BY c.relname::text COLLATE \"C\"",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut tables = Vec::with_capacity(table_rows.len());
+    for row in table_rows {
+        tables.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+    }
+    if let Some(sql) = drop_qualified_sql("TABLE", schema, &tables) {
+        transaction
+            .batch_execute(&sql)
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+    }
+
+    let foreign_rows = transaction
+        .query_typed(
+            "SELECT c.relname::text \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+             WHERE n.nspname = $1 \
+               AND c.relkind = 'f' \
+             ORDER BY c.relname::text COLLATE \"C\"",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut foreign_tables = Vec::with_capacity(foreign_rows.len());
+    for row in foreign_rows {
+        foreign_tables.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+    }
+    if let Some(sql) = drop_qualified_sql("FOREIGN TABLE", schema, &foreign_tables) {
+        transaction
+            .batch_execute(&sql)
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+    }
+
+    // 3. Functions, procedures, aggregates, and window functions.
+    let routine_rows = transaction
+        .query_typed(
+            "SELECT p.proname::text, pg_catalog.pg_get_function_identity_arguments(p.oid) \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid \
+             WHERE n.nspname = $1 \
+               AND p.prokind IN ('f', 'p', 'a', 'w') \
+             ORDER BY p.proname::text COLLATE \"C\", p.oid",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut routines = Vec::with_capacity(routine_rows.len());
+    for row in routine_rows {
+        let name = row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?;
+        let args = row.try_get::<_, String>(1).map_err(driver(DROP_SCHEMA))?;
+        routines.push((name, args));
+    }
+    if let Some(sql) = drop_routines_sql(schema, &routines) {
+        transaction
+            .batch_execute(&sql)
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+    }
+
+    // 4. Types and domains that are not the row type of a relation, not an auto-created array
+    //    type, and not an auto-created multirange type.
+    let type_rows = transaction
+        .query_typed(
+            "SELECT t.typname::text \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_type t ON t.typnamespace = n.oid \
+             LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+             WHERE n.nspname = $1 \
+               AND (t.typrelid = 0 OR c.relkind = 'c') \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_type elem WHERE elem.typarray = t.oid \
+               ) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_range r WHERE r.rngmultitypid = t.oid \
+               ) \
+             ORDER BY t.typname::text COLLATE \"C\"",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut types = Vec::with_capacity(type_rows.len());
+    for row in type_rows {
+        types.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+    }
+    if let Some(sql) = drop_qualified_sql("TYPE", schema, &types) {
+        transaction
+            .batch_execute(&sql)
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+    }
+
+    // 5. Standalone sequences that remain (owned sequences went with their tables).
+    let seq_rows = transaction
+        .query_typed(
+            "SELECT c.relname::text \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+             WHERE n.nspname = $1 \
+               AND c.relkind = 'S' \
+             ORDER BY c.relname::text COLLATE \"C\"",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut sequences = Vec::with_capacity(seq_rows.len());
+    for row in seq_rows {
+        sequences.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+    }
+    if let Some(sql) = drop_qualified_sql("SEQUENCE", schema, &sequences) {
+        transaction
+            .batch_execute(&sql)
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+    }
+
+    // 6. The schema itself, refusing if anything remains.
+    transaction
+        .batch_execute(&format!("DROP SCHEMA {} RESTRICT", quote_ident(schema)))
+        .await
+        .map_err(driver(DROP_SCHEMA))
+}
+
 /// Whether the ledger rows a schema holds are exactly this build's migrations: each one
 /// applied, with the checksum of its text, and none this build does not know.
 pub(crate) fn check_versions(held: &[(i64, String)]) -> Result<(), StorageError> {
@@ -474,7 +682,24 @@ impl PostgresStore {
     /// Inside one `READ COMMITTED` transaction, this takes the same transaction-scoped advisory
     /// lock the migrator takes, verifies the ledger table, locks every ordinary and partitioned
     /// table in the schema `IN ACCESS EXCLUSIVE MODE` in name order, checks `pg_depend` for
-    /// external dependents, and only then runs `DROP SCHEMA <schema> CASCADE`.
+    /// external dependents, and then drops the schema's contents by kind with `RESTRICT`
+    /// semantics, never a schema-level `CASCADE`:
+    ///
+    /// 1. views and materialized views (`DROP VIEW` / `DROP MATERIALIZED VIEW ... RESTRICT`);
+    /// 2. ordinary, partitioned, and foreign tables (`DROP TABLE` / `DROP FOREIGN TABLE ...
+    ///    RESTRICT`);
+    /// 3. functions, procedures, aggregates, and window functions (`DROP ROUTINE ... RESTRICT`);
+    /// 4. standalone types and domains (`DROP TYPE ... RESTRICT`);
+    /// 5. remaining sequences (`DROP SEQUENCE ... RESTRICT`; owned sequences go with their
+    ///    tables);
+    /// 6. the schema itself (`DROP SCHEMA <schema> RESTRICT`).
+    ///
+    /// Because every `DROP` statement uses `RESTRICT`, an external dependent on a function, type,
+    /// or sequence committed after the up-front dependency check makes the corresponding `DROP`
+    /// statement fail, rolling back the whole transaction with nothing dropped. Likewise, an
+    /// object kind this six-step order does not handle, or an ordering it cannot satisfy (for
+    /// example, a function whose argument is a table's row type), fails closed as a driver error
+    /// from the failing `RESTRICT` statement with nothing dropped.
     ///
     /// Locking every table before the dependency check closes the race for external dependents
     /// on tables (such as views, materialized views, foreign keys, and SQL-standard functions
@@ -489,11 +714,29 @@ impl PostgresStore {
     /// deadlock with a writer that holds row locks in another order, the call returns a driver
     /// error and nothing is dropped; calling it again is the remedy.
     ///
-    /// This does not close two narrow cases: an outside object that depends only on a function,
-    /// type, or sequence in the schema can still be created between the dependency check and the
-    /// drop, and an outside function whose string body names an object in this schema is never
+    /// Note that an outside function whose string body names an object in this schema is never
     /// recorded as a dependent by Postgres.
     pub async fn drop_schema_checked(&mut self, confirm: &str) -> Result<(), StorageError> {
+        self.drop_schema_checked_inner(confirm, true).await
+    }
+
+    /// Runs `drop_schema_checked` without the up-front `pg_depend` external-dependents check.
+    ///
+    /// Exists only so integration tests can show that the final `RESTRICT` drop statements refuse
+    /// external dependents on their own without relying on a timing race.
+    #[doc(hidden)]
+    pub async fn drop_schema_checked_skipping_dependents_check_for_tests(
+        &mut self,
+        confirm: &str,
+    ) -> Result<(), StorageError> {
+        self.drop_schema_checked_inner(confirm, false).await
+    }
+
+    async fn drop_schema_checked_inner(
+        &mut self,
+        confirm: &str,
+        check_external_dependents: bool,
+    ) -> Result<(), StorageError> {
         check_writable(self.mode, DROP_SCHEMA)?;
         check_drop_confirmation(&self.schema, confirm)?;
 
@@ -529,8 +772,7 @@ impl PostgresStore {
         }
 
         // Lock every ordinary and partitioned table in name order before reading pg_depend so
-        // no concurrent session can commit a new external dependent on a table between the
-        // dependency check and DROP SCHEMA CASCADE.
+        // no concurrent session can commit a new external dependent on a table before the drop.
         let table_rows = transaction
             .query_typed(
                 "SELECT c.relname::text \
@@ -558,29 +800,31 @@ impl PostgresStore {
                 .map_err(driver(DROP_SCHEMA))?;
         }
 
-        let dependent_rows = transaction
-            .query_typed(EXTERNAL_DEPENDENTS_SQL, &[(&schema, Type::TEXT)])
-            .await
-            .map_err(driver(DROP_SCHEMA))?;
-        if !dependent_rows.is_empty() {
-            let mut dependents = Vec::with_capacity(dependent_rows.len());
-            for row in dependent_rows {
-                dependents.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+        if check_external_dependents {
+            let dependent_rows = transaction
+                .query_typed(EXTERNAL_DEPENDENTS_SQL, &[(&schema, Type::TEXT)])
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
+            if !dependent_rows.is_empty() {
+                let mut dependents = Vec::with_capacity(dependent_rows.len());
+                for row in dependent_rows {
+                    dependents.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+                }
+                return Err(StorageError::Conflict {
+                    capability: StorageCapability::Sql,
+                    operation: DROP_SCHEMA.into(),
+                    message: format!(
+                        "schema {schema:?} has external dependents: {}",
+                        dependents.join(", ")
+                    ),
+                });
             }
-            return Err(StorageError::Conflict {
-                capability: StorageCapability::Sql,
-                operation: DROP_SCHEMA.into(),
-                message: format!(
-                    "schema {schema:?} has external dependents: {}",
-                    dependents.join(", ")
-                ),
-            });
         }
 
-        transaction
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", quote_ident(&schema)))
-            .await
-            .map_err(driver(DROP_SCHEMA))?;
+        if let Err(err) = drop_schema_contents_restrict(&transaction, &schema).await {
+            let _ = transaction.rollback().await;
+            return Err(err);
+        }
         transaction.commit().await.map_err(driver(DROP_SCHEMA))
     }
 }

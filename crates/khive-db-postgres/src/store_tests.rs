@@ -132,3 +132,37 @@ fn lock_tables_sql_quotes_identifiers_and_preserves_name_order() {
         )
     );
 }
+
+#[test]
+fn drop_qualified_sql_quotes_identifiers_and_uses_restrict() {
+    assert_eq!(drop_qualified_sql("TABLE", "tenant_a", &[]), None);
+    let names = vec!["entities".to_owned(), "odd \"name\"".to_owned()];
+    assert_eq!(
+        drop_qualified_sql("TABLE", "tenant_a", &names).as_deref(),
+        Some("DROP TABLE \"tenant_a\".\"entities\", \"tenant_a\".\"odd \"\"name\"\"\" RESTRICT")
+    );
+    assert_eq!(
+        drop_qualified_sql("MATERIALIZED VIEW", "tenant_a", &["mv".to_owned()]).as_deref(),
+        Some("DROP MATERIALIZED VIEW \"tenant_a\".\"mv\" RESTRICT")
+    );
+    assert_eq!(
+        drop_qualified_sql("SEQUENCE", "tenant_a", &["seq_a".to_owned()]).as_deref(),
+        Some("DROP SEQUENCE \"tenant_a\".\"seq_a\" RESTRICT")
+    );
+}
+
+#[test]
+fn drop_routines_sql_quotes_names_and_preserves_identity_arguments() {
+    assert_eq!(drop_routines_sql("tenant_a", &[]), None);
+    let routines = vec![
+        ("noop_trigger".to_owned(), String::new()),
+        ("odd \"fn\"".to_owned(), "x integer, OUT y text".to_owned()),
+    ];
+    assert_eq!(
+        drop_routines_sql("tenant_a", &routines).as_deref(),
+        Some(
+            "DROP ROUTINE \"tenant_a\".\"noop_trigger\"(), \
+             \"tenant_a\".\"odd \"\"fn\"\"\"(x integer, OUT y text) RESTRICT"
+        )
+    );
+}
