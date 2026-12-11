@@ -2189,39 +2189,6 @@ async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
     drop_schema(&mut witness).await;
 }
 
-fn url_for_role(
-    base: &khive_storage::PostgresUrl,
-    role: &str,
-    password: &str,
-) -> khive_storage::PostgresUrl {
-    let login_user = match base.user().and_then(|user| user.split_once('.')) {
-        Some((_, tenant)) => format!("{role}.{tenant}"),
-        None => role.to_owned(),
-    };
-    let host = if base.host().contains(':') {
-        format!("[{}]", base.host())
-    } else {
-        base.host().to_owned()
-    };
-    let mut text = format!("postgres://{login_user}:{password}@{host}:{}", base.port());
-    if let Some(db) = base.database() {
-        text.push('/');
-        text.push_str(db);
-    }
-    if !base.params().is_empty() {
-        text.push('?');
-        for (index, (name, value)) in base.params().iter().enumerate() {
-            if index > 0 {
-                text.push('&');
-            }
-            text.push_str(name);
-            text.push('=');
-            text.push_str(value);
-        }
-    }
-    khive_storage::PostgresUrl::parse(&text).expect("valid role Postgres URL")
-}
-
 #[tokio::test]
 async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
     use khive_db_postgres::import_ndjson;
@@ -2230,7 +2197,6 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
     let schema = fresh_schema("vguard_role");
     let owner_dst_schema = fresh_schema("vguard_owner_dst");
     let writer_role = fresh_schema("vguard_writer");
-    let writer_password = "khive_vguard_writer_pw";
 
     let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
         .await
@@ -2245,8 +2211,8 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
             .await
             .expect("create role tx");
         tx.batch_execute(&format!(
-            "CREATE ROLE \"{writer_role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
-             PASSWORD '{writer_password}';"
+            "CREATE ROLE \"{writer_role}\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT; \
+             GRANT \"{writer_role}\" TO CURRENT_USER;"
         ))
         .await
         .expect("create writer role");
@@ -2271,22 +2237,22 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
                 .map_err(|error| format!("commit writer grants: {error}"))?;
         }
 
-        let writer_url = url_for_role(&url, &writer_role, writer_password);
-        let mut writer = PostgresStore::open(&writer_url, &schema, OpenMode::ReadWrite)
-            .await
-            .map_err(|error| format!("open store as writer role: {error}"))?;
-
+        // The writer role is taken with SET LOCAL ROLE inside the owner's transaction, so the
+        // test needs no second login and runs the same on the server's port and through a
+        // transaction pooler.
         // (a) Non-owner role with khive.import_versions = 'on' inserting version 7 is refused
         // with the version-1 message.
         let v7_id = Uuid::new_v4();
         {
-            let tx = writer
+            let tx = admin
                 .write_transaction("writer_insert_v7")
                 .await
                 .map_err(|error| format!("writer v7 tx: {error}"))?;
-            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
-                .await
-                .map_err(|error| format!("set local import_versions: {error}"))?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE \"{writer_role}\"; SET LOCAL khive.import_versions = 'on'"
+            ))
+            .await
+            .map_err(|error| format!("set local role and import_versions: {error}"))?;
             let outcome = tx
                 .batch_execute(&format!(
                     "INSERT INTO \"{schema}\".entities \
@@ -2328,13 +2294,15 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
         // (b) Same non-owner role with khive.import_versions = 'on' inserting version 1 succeeds.
         let v1_id = Uuid::new_v4();
         {
-            let tx = writer
+            let tx = admin
                 .write_transaction("writer_insert_v1")
                 .await
                 .map_err(|error| format!("writer v1 tx: {error}"))?;
-            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
-                .await
-                .map_err(|error| format!("set local import_versions for v1: {error}"))?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE \"{writer_role}\"; SET LOCAL khive.import_versions = 'on'"
+            ))
+            .await
+            .map_err(|error| format!("set local role and import_versions for v1: {error}"))?;
             tx.batch_execute(&format!(
                 "INSERT INTO \"{schema}\".entities \
                    (id, namespace, kind, name, created_at, updated_at, version) \
@@ -2357,8 +2325,6 @@ async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
                 "version 1 entity inserted by writer role must be stored at version 1".to_owned(),
             );
         }
-        drop(writer);
-
         // (c) The table owner importing through import_ndjson still preserves high versions.
         let owner_v7_id = Uuid::new_v4();
         let ndjson = format!(
@@ -5244,4 +5210,128 @@ async fn write_unit_commit_and_pooled_tx_dropped_after_one_poll_heal_and_recover
 
     drop(stores);
     drop_schema(&mut admin).await;
+}
+
+/// The import is a restore path into an empty schema only: one row in entities,
+/// in notes or in graph_edges is enough to refuse it, and the refusal comes
+/// before any row of the stream lands.
+#[tokio::test]
+async fn ndjson_import_refuses_a_schema_holding_one_entity_note_or_edge_before_inserting() {
+    use chrono::{TimeZone, Utc};
+    use khive_db_postgres::export_ndjson;
+    use khive_storage::{Edge, EdgeRelation, Entity, GraphStore, LinkId, Note, NoteStore};
+
+    let Some(url) = live_url() else { return };
+    let stream = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": Uuid::new_v4().to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": null,
+            "name": "Entity",
+            "description": null,
+            "properties": null,
+            "tags": [],
+            "created_at": 10,
+            "updated_at": 20,
+            "version": 1,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": null
+        })
+    );
+    let core = [
+        "entities",
+        "entity_keys",
+        "entity_aliases",
+        "graph_edges",
+        "notes",
+        "events",
+        "event_observations",
+    ];
+    for held in ["entities", "notes", "graph_edges"] {
+        let schema = fresh_schema("xfer_held");
+        let stores = PostgresStores::new(
+            PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                .await
+                .expect("open stores"),
+        );
+        take_test_claim(&stores, "xfer-held", "holder").await;
+        match held {
+            "entities" => {
+                stores
+                    .upsert_entity(Entity::minimal(
+                        Uuid::new_v4(),
+                        "ns",
+                        "concept",
+                        "Held",
+                        1,
+                        1,
+                    ))
+                    .await
+                    .expect("one entity");
+            }
+            "notes" => {
+                stores
+                    .upsert_note(Note::new("ns", "observation", "held"))
+                    .await
+                    .expect("one note");
+            }
+            _ => {
+                let at = Utc.timestamp_micros(1).unwrap();
+                stores
+                    .upsert_edge(Edge {
+                        id: LinkId::from(Uuid::new_v4()),
+                        namespace: "ns".to_owned(),
+                        source_id: Uuid::new_v4(),
+                        target_id: Uuid::new_v4(),
+                        relation: EdgeRelation::Supports,
+                        weight: 1.0,
+                        created_at: at,
+                        updated_at: at,
+                        deleted_at: None,
+                        metadata: None,
+                        target_backend: None,
+                    })
+                    .await
+                    .expect("one edge");
+            }
+        }
+        let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("raw open");
+        for table in core {
+            assert_eq!(
+                count(
+                    &mut raw,
+                    &format!("SELECT count(*) FROM \"{schema}\".{table}")
+                )
+                .await,
+                i64::from(table == held),
+                "{held}: the schema must hold that one row alone, {table} differs"
+            );
+        }
+        let before = export_ndjson(&mut raw).await.expect("export before");
+
+        match stores.import_ndjson(&stream).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) => {
+                assert_eq!(operation, "import_ndjson");
+                assert_eq!(message, "cannot import into a non-empty schema");
+            }
+            other => panic!("{held}: expected the non-empty refusal, got {other:?}"),
+        }
+        assert_eq!(
+            export_ndjson(&mut raw).await.expect("export after"),
+            before,
+            "{held}: a refused import must leave the schema as it was"
+        );
+
+        drop(stores);
+        drop_schema(&mut raw).await;
+    }
 }

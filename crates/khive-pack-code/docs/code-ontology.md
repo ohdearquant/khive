@@ -84,6 +84,12 @@ source ownership for the sweep, so files in one package do not reopen the same m
 Both the project and module endpoints of `project contains module` carry the same
 `source_project`, so either endpoint supports ownership aggregation.
 
+## Map analysis
+
+`code.coupling`, `code.health`, and `code.cycles` analyze one operator-registered map,
+named by `map`, through the same read-only registry as the reads below. See [analysis parameters and results](api/analysis.md)
+for degree ranking, coherent health snapshots, cyclic components and bounded responses.
+
 ## Registered map reads
 
 `code.list(map, kind?, project_id?, cursor?, limit?)`,
@@ -114,7 +120,7 @@ edge between returned nodes, including cross and back edges.
 
 ## Runtime surface
 
-The pack depends on `kg`, registers the finding hook and vocabulary, and contributes four verbs.
+The pack depends on `kg`, registers the finding hook and vocabulary, and contributes seven verbs.
 
 `code.ingest` is the L1 manifest + L1.5 import-scan source ingester targeting a dedicated map
 database, with an opt-in L2 Rust symbol tier. Its optional `tiers` array accepts `l1`, `l1.5`, and

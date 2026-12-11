@@ -14,9 +14,24 @@ use super::{
     Applied, BTreeMap, HashMap, NamespaceToken, OperationPack, OperationType, Params, Refusal,
     RuntimeError, StepType, Target, Value, VerbRegistry,
 };
+use crate::trace::TraceRecord;
 
 /// The most operations one call reads (A38.5).
 pub(super) const POPULATION_LIMIT: usize = 10_000;
+
+/// The most records one `conform` or `replay` call over a list of operations reads before it is
+/// cut (A41.1): each record the call reads of an operation counts once, whatever the operation
+/// comes to, and for `replay` each record of each moment's prefix once more. Set from `tests/call_budget_measure.rs`: conform reads about 2.4 us per
+/// record and a moment's frontier about 13 us plus 0.24 us per prefix record, so a call reads for
+/// about two and a half seconds at most on the machine measured. At least [`RECORD_LIMIT_READ`], so a call
+/// naming one operation is never cut by it.
+pub(super) const CALL_RECORD_BUDGET: usize = 1_048_576;
+
+/// The records the read of an operation past [`CONFORM_RECORD_LIMIT`] takes to find it past,
+/// each drawn from the budget (A41.1).
+pub(super) const RECORD_LIMIT_READ: usize = CONFORM_RECORD_LIMIT + 1;
+
+const _: () = assert!(CALL_RECORD_BUDGET >= RECORD_LIMIT_READ);
 
 /// The version a conform call reads, as the reply names it.
 pub(super) struct Version {
@@ -96,6 +111,22 @@ impl OperationPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
+        self.conform_within(params, registry, token, CALL_RECORD_BUDGET)
+            .await
+    }
+
+    /// `conform` over a list of operations reading at most `limit` records and the one read
+    /// that crosses it (A41.1): every read is charged, whatever the operation comes to. The
+    /// operations are read in the order of their ids, and the first whose read takes the call
+    /// past `limit` is counted under `call_limit`, as is every one after it, and no later
+    /// operation's records are read (A41.2).
+    pub(super) async fn conform_within(
+        &self,
+        params: Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        limit: usize,
+    ) -> Result<Value, RuntimeError> {
         let ids = population(&params)?;
         let Some(version) = self.named_version(&params, registry, token).await? else {
             return Err(params.invalid("operations is given with type and version, or proposal"));
@@ -104,18 +135,30 @@ impl OperationPack {
         for id in &ids {
             targets.push(self.load_target(id, token).await?);
         }
+        targets.sort_by(|left, right| left.operation_id().cmp(right.operation_id()));
         let mut tally = Tally::default();
+        let mut budget = Budget::new(limit);
         for target in &targets {
+            if budget.is_cut() {
+                tally.skip(call_limit(limit));
+                continue;
+            }
             let own = match target {
                 Target::Typed(loaded) => Some(loaded.type_view()),
                 Target::Untyped { .. } => None,
             };
             let pinned = pins(own.as_ref(), &version.read);
-            match self
-                .conform_reading(&params, target, &version, pinned)
-                .await?
-            {
-                Reading::Departures(departures) => tally.add(&departures),
+            let applied = self.version_records(target, &version, pinned).await?;
+            if !budget.spend(applied.as_ref().map_or(RECORD_LIMIT_READ, Vec::len)) {
+                tally.skip(call_limit(limit));
+                continue;
+            }
+            let Some(applied) = applied else {
+                tally.skip(record_limit());
+                continue;
+            };
+            match departures(&params, &version, &applied, pinned)? {
+                Reading::Departures(found) => tally.add(&found),
                 skipped @ Reading::NotMeasured { .. } => tally.skip(skipped),
             }
         }
@@ -192,19 +235,104 @@ impl OperationPack {
         version: &Version,
         pinned: bool,
     ) -> Result<Option<Vec<Applied>>, RuntimeError> {
+        Ok(self.version_read(target, version, pinned).await?.0)
+    }
+
+    /// `version_records` beside the operation's highest record sequence, taken in the same read
+    /// as its records (A41.3).
+    pub(super) async fn version_read(
+        &self,
+        target: &Target,
+        version: &Version,
+        pinned: bool,
+    ) -> Result<(Option<Vec<Applied>>, i64), RuntimeError> {
         let operation_id = target.operation_id();
-        let Some(applied) = self.bounded_measure_records(operation_id, i64::MAX).await? else {
-            return Ok(None);
+        let (applied, highest) = self.records_and_highest(operation_id).await?;
+        let Some(applied) = applied else {
+            return Ok((None, highest));
         };
         let records = self.trace_records(operation_id).await?;
-        let applied = in_change_order(&records, applied);
-        // An operation typed by a typing record reads its earlier records in the names of the
-        // version (A15.9, A27.2).
-        conform_names(target, &version.definition, applied, pinned)
-            .map(Some)
-            .map_err(|message| {
-                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-            })
+        let applied = in_read(target, version, pinned, applied, records, highest)?;
+        Ok((Some(applied), highest))
+    }
+}
+
+/// The records one read took, in the order conform reads them. The change groups come from the
+/// records at or below `highest` alone, so a record appended after that read, which it did not
+/// take, moves none of them.
+pub(super) fn in_read(
+    target: &Target,
+    version: &Version,
+    pinned: bool,
+    applied: Vec<Applied>,
+    mut records: Vec<TraceRecord>,
+    highest: i64,
+) -> Result<Vec<Applied>, RuntimeError> {
+    records.retain(|record| record.sequence <= highest);
+    in_version(target, version, pinned, applied, &records)
+}
+
+/// The records one read took, in the order conform reads them against `version`, from `records`
+/// already cut at the read's highest sequence. Two versions read over one read take the same
+/// records in the same groups.
+pub(super) fn in_version(
+    target: &Target,
+    version: &Version,
+    pinned: bool,
+    applied: Vec<Applied>,
+    records: &[TraceRecord],
+) -> Result<Vec<Applied>, RuntimeError> {
+    let applied = in_change_order(records, applied);
+    // An operation typed by a typing record reads its earlier records in the names of the
+    // version (A15.9, A27.2).
+    conform_names(target, &version.definition, applied, pinned).map_err(|message| {
+        RuntimeError::Internal(format!("operation {}: {message}", target.operation_id()))
+    })
+}
+
+/// The records a call over a list of operations has read of its budget (A41.1). Every read is
+/// charged, whatever the operation it reads comes to; once a read would take the call past the
+/// budget, that operation and every later one are left out, and no later operation's records are
+/// read (A41.2).
+pub(super) struct Budget {
+    limit: usize,
+    spent: usize,
+    cut: bool,
+}
+
+impl Budget {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            spent: 0,
+            cut: false,
+        }
+    }
+
+    /// Whether an earlier operation took the call past its budget.
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut
+    }
+
+    /// Draws `cost` records read from what is left, or, when they do not fit, cuts the call; a
+    /// call already cut draws nothing.
+    pub(super) fn spend(&mut self, cost: usize) -> bool {
+        if !self.cut {
+            match self.spent.checked_add(cost) {
+                Some(spent) if spent <= self.limit => self.spent = spent,
+                _ => self.cut = true,
+            }
+        }
+        !self.cut
+    }
+}
+
+/// An operation past the call's record budget (A41.2), which a population read counts as not
+/// measured.
+pub(super) fn call_limit(limit: usize) -> Reading {
+    Reading::NotMeasured {
+        reason: "call_limit",
+        message: format!("call record budget reached: at most {limit} records in one call"),
     }
 }
 

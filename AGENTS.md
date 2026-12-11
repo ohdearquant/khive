@@ -22,7 +22,8 @@ and a batch ingester, and four write verbs, `git.commit` / `git.branch` / `git.u
 (ADR-108), that shell to system git with hardened, allowlisted argv construction — no
 tag/merge/checkout/pull/fetch, no force-push under any argument combination; the `code`
 pack contributes `code.list`, `code.search`, and `code.deps` for registered-map reads
-(ADR-139), plus `code.ingest` (L1 manifest + L1.5 import-scan source ingestion
+(ADR-139), `code.coupling`, `code.health`, and `code.cycles` for analysis of a registered
+map (ADR-085 Amendment 4, ADR-139), plus `code.ingest` (L1 manifest + L1.5 import-scan source ingestion
 into a dedicated map database, ADR-085 Amendment 2); its `finding` note kind is still
 written only through the `kkernel code-ingest` admin CLI path (ADR-085 D1, Amendment 3);
 the `workspace` pack contributes zero verbs, adding only the `workspace` entity kind and
