@@ -173,11 +173,15 @@ impl PostgresStore {
         &self.identity
     }
 
-    /// A `READ ONLY` transaction, in either mode.
+    /// A `READ ONLY`, `REPEATABLE READ` transaction, in either mode. Every statement in it reads
+    /// the snapshot its first statement took, so a page and its total agree. A read-only
+    /// transaction at this level never fails serialization, and the level lasts the
+    /// transaction only, so a transaction-mode pooler serves it.
     pub async fn read_transaction(&mut self) -> Result<Transaction<'_>, StorageError> {
         self.client
             .build_transaction()
             .read_only(true)
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
             .start()
             .await
             .map_err(driver("postgres_read"))

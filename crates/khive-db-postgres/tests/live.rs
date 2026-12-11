@@ -153,6 +153,80 @@ async fn a_read_only_store_reads_in_read_only_transactions_and_refuses_writes() 
 }
 
 #[tokio::test]
+async fn a_read_transaction_reads_one_snapshot_and_folds_ascii_only() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("snapshot");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("migrate");
+    let mut reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("read-only open");
+    let entities = format!("\"{schema}\".entities");
+    let count_sql = format!("SELECT count(*) FROM {entities}");
+    {
+        let transaction = reader.read_transaction().await.expect("read");
+        let rows = transaction
+            .query_typed("SHOW transaction_isolation", &[])
+            .await
+            .expect("show");
+        let isolation: String = rows[0].get(0);
+        assert_eq!(isolation, "repeatable read");
+        let rows = transaction
+            .query_typed(&count_sql, &[])
+            .await
+            .expect("count");
+        let before: i64 = rows[0].get(0);
+        {
+            let insert = writer
+                .write_transaction("test_insert")
+                .await
+                .expect("write");
+            insert
+                .batch_execute(&format!(
+                    "INSERT INTO {entities} (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('{}', 'local', 'concept', 'ÄBC', 1, 1)",
+                    Uuid::new_v4()
+                ))
+                .await
+                .expect("insert");
+            insert.commit().await.expect("commit the insert");
+        }
+        let rows = transaction
+            .query_typed(&count_sql, &[])
+            .await
+            .expect("count again");
+        let after: i64 = rows[0].get(0);
+        assert_eq!(
+            (before, after),
+            (0, 0),
+            "a commit between two statements of one read is not seen by the second"
+        );
+        transaction.commit().await.expect("commit the read");
+    }
+    assert_eq!(
+        count(&mut reader, &count_sql).await,
+        1,
+        "the next read sees the commit"
+    );
+    {
+        let transaction = reader.read_transaction().await.expect("read");
+        let rows = transaction
+            .query_typed(&format!("SELECT lower(name) FROM {entities}"), &[])
+            .await
+            .expect("lower");
+        let folded: String = rows[0].get(0);
+        assert_eq!(
+            folded, "Äbc",
+            "lower() of a name folds ASCII letters only, as SQLite's LOWER does"
+        );
+        transaction.commit().await.expect("commit");
+    }
+    drop(reader);
+    drop_schema(&mut writer).await;
+}
+
+#[tokio::test]
 async fn a_read_only_open_of_a_schema_with_no_ledger_is_refused_and_creates_nothing() {
     let Some(url) = live_url() else { return };
     let absent = fresh_schema("absent");
