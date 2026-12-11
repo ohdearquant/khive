@@ -1,13 +1,15 @@
-//! [`EntityStore`] on Postgres. Reads by id are served; every other operation refuses by name
-//! until the change that serves it.
+//! [`EntityStore`] on Postgres. Reads by id and write operations are served; read queries and
+//! counts refuse by name until the change that serves them.
 
 use async_trait::async_trait;
 use khive_storage::{
-    BatchWriteSummary, DeleteMode, Entity, EntityAlias, EntityAliasOrigin, EntityFilter,
-    EntityStore, Page, PageRequest, StorageCapability, StorageError, StorageResult,
+    BatchWriteErrorClass, BatchWriteRetryability, BatchWriteSummary, DeleteMode, Entity,
+    EntityAlias, EntityAliasOrigin, EntityFilter, EntityStore, Page, PageRequest,
+    StorageCapability, StorageError, StorageResult,
 };
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
-use tokio_postgres::Row;
+use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 
 use crate::stores::{unserved, PostgresStores};
@@ -111,6 +113,63 @@ fn read_entity(row: &Row, operation: &'static str) -> StorageResult<Entity> {
 }
 
 impl PostgresStores {
+    async fn execute_entity_upsert(
+        &self,
+        transaction: &Transaction<'_>,
+        entity: &Entity,
+    ) -> Result<(), tokio_postgres::Error> {
+        let sql = format!(
+            "INSERT INTO {entities} AS e \
+               (id, namespace, kind, entity_type, name, description, properties, tags, \
+                created_at, updated_at, deleted_at, merged_into, merge_event_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+             ON CONFLICT (id) DO UPDATE SET \
+               namespace = excluded.namespace, \
+               kind = excluded.kind, \
+               entity_type = excluded.entity_type, \
+               name = excluded.name, \
+               description = excluded.description, \
+               properties = excluded.properties, \
+               tags = excluded.tags, \
+               created_at = excluded.created_at, \
+               updated_at = excluded.updated_at, \
+               deleted_at = excluded.deleted_at, \
+               merged_into = excluded.merged_into, \
+               merge_event_id = excluded.merge_event_id, \
+               version = e.version + 1",
+            entities = self.table("entities")
+        );
+        let id = entity.id.to_string();
+        let properties = entity
+            .properties
+            .as_ref()
+            .map(|value| serde_json::to_string(value).unwrap_or_default());
+        let tags = serde_json::to_string(&entity.tags).unwrap_or_else(|_| "[]".to_owned());
+        let merged_into = entity.merged_into.map(|value| value.to_string());
+        let merge_event_id = entity.merge_event_id.map(|value| value.to_string());
+        transaction
+            .query_typed(
+                &sql,
+                &[
+                    (&id, Type::TEXT),
+                    (&entity.namespace, Type::TEXT),
+                    (&entity.kind, Type::TEXT),
+                    (&entity.entity_type, Type::TEXT),
+                    (&entity.name, Type::TEXT),
+                    (&entity.description, Type::TEXT),
+                    (&properties, Type::TEXT),
+                    (&tags, Type::TEXT),
+                    (&entity.created_at, Type::INT8),
+                    (&entity.updated_at, Type::INT8),
+                    (&entity.deleted_at, Type::INT8),
+                    (&merged_into, Type::TEXT),
+                    (&merge_event_id, Type::TEXT),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The entity `id` names, live only or whatever its deletion state.
     async fn entity_by_id(
         &self,
@@ -144,22 +203,247 @@ impl PostgresStores {
     }
 }
 
+fn classify_batch_pg_error(
+    error: &tokio_postgres::Error,
+) -> (BatchWriteErrorClass, BatchWriteRetryability) {
+    match error.code() {
+        Some(code) if code.code().starts_with("23") || *code == SqlState::RAISE_EXCEPTION => (
+            BatchWriteErrorClass::Constraint,
+            BatchWriteRetryability::Permanent,
+        ),
+        Some(code)
+            if *code == SqlState::T_R_SERIALIZATION_FAILURE
+                || *code == SqlState::T_R_DEADLOCK_DETECTED
+                || *code == SqlState::LOCK_NOT_AVAILABLE =>
+        {
+            (
+                BatchWriteErrorClass::Busy,
+                BatchWriteRetryability::Transient,
+            )
+        }
+        Some(code) if *code == SqlState::QUERY_CANCELED => (
+            BatchWriteErrorClass::Cancelled,
+            BatchWriteRetryability::Transient,
+        ),
+        Some(_) => (
+            BatchWriteErrorClass::Driver,
+            BatchWriteRetryability::Unknown,
+        ),
+        None => (
+            BatchWriteErrorClass::Unknown,
+            BatchWriteRetryability::Unknown,
+        ),
+    }
+}
+
 #[async_trait]
 impl EntityStore for PostgresStores {
-    async fn upsert_entity(&self, _entity: Entity) -> StorageResult<()> {
-        Err(unserved(CAPABILITY, "upsert_entity"))
+    async fn upsert_entity(&self, entity: Entity) -> StorageResult<()> {
+        let mut store = self.store().await;
+        let transaction = store.write_transaction("upsert_entity").await?;
+        self.execute_entity_upsert(&transaction, &entity)
+            .await
+            .map_err(failed("upsert_entity"))?;
+        transaction
+            .commit()
+            .await
+            .map_err(failed("upsert_entity"))?;
+        Ok(())
     }
 
-    async fn upsert_entities(&self, _entities: Vec<Entity>) -> StorageResult<BatchWriteSummary> {
-        Err(unserved(CAPABILITY, "upsert_entities"))
+    async fn insert_entity_if_absent(&self, entity: Entity) -> StorageResult<bool> {
+        let sql = format!(
+            "INSERT INTO {entities} \
+               (id, namespace, kind, entity_type, name, description, properties, tags, \
+                created_at, updated_at, deleted_at, merged_into, merge_event_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+             ON CONFLICT DO NOTHING \
+             RETURNING 1",
+            entities = self.table("entities")
+        );
+        let id = entity.id.to_string();
+        let properties = entity
+            .properties
+            .as_ref()
+            .map(|value| serde_json::to_string(value).unwrap_or_default());
+        let tags = serde_json::to_string(&entity.tags).unwrap_or_else(|_| "[]".to_owned());
+        let merged_into = entity.merged_into.map(|value| value.to_string());
+        let merge_event_id = entity.merge_event_id.map(|value| value.to_string());
+        let mut store = self.store().await;
+        let transaction = store.write_transaction("insert_entity_if_absent").await?;
+        let rows = transaction
+            .query_typed(
+                &sql,
+                &[
+                    (&id, Type::TEXT),
+                    (&entity.namespace, Type::TEXT),
+                    (&entity.kind, Type::TEXT),
+                    (&entity.entity_type, Type::TEXT),
+                    (&entity.name, Type::TEXT),
+                    (&entity.description, Type::TEXT),
+                    (&properties, Type::TEXT),
+                    (&tags, Type::TEXT),
+                    (&entity.created_at, Type::INT8),
+                    (&entity.updated_at, Type::INT8),
+                    (&entity.deleted_at, Type::INT8),
+                    (&merged_into, Type::TEXT),
+                    (&merge_event_id, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(failed("insert_entity_if_absent"))?;
+        transaction
+            .commit()
+            .await
+            .map_err(failed("insert_entity_if_absent"))?;
+        Ok(!rows.is_empty())
+    }
+
+    async fn upsert_entities(&self, entities: Vec<Entity>) -> StorageResult<BatchWriteSummary> {
+        let attempted = entities.len() as u64;
+        let mut summary = BatchWriteSummary {
+            attempted,
+            ..BatchWriteSummary::default()
+        };
+        let mut store = self.store().await;
+        let mut transaction = store.write_transaction("upsert_entities").await?;
+        for (index, entity) in entities.iter().enumerate() {
+            let savepoint = transaction
+                .savepoint("entity_batch_item")
+                .await
+                .map_err(failed("upsert_entities"))?;
+            match self.execute_entity_upsert(&savepoint, entity).await {
+                Ok(()) => {
+                    savepoint
+                        .commit()
+                        .await
+                        .map_err(failed("upsert_entities"))?;
+                    summary.affected = summary.affected.saturating_add(1);
+                }
+                Err(error) => {
+                    let (class, retryability) = classify_batch_pg_error(&error);
+                    let message = error.to_string();
+                    savepoint
+                        .rollback()
+                        .await
+                        .map_err(failed("upsert_entities"))?;
+                    summary.record_failure(
+                        index,
+                        Some(entity.id.to_string()),
+                        class,
+                        retryability,
+                        message,
+                    );
+                }
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(failed("upsert_entities"))?;
+        Ok(summary)
+    }
+
+    async fn replace_entity_if_unchanged(
+        &self,
+        entity: Entity,
+        expected_updated_at: i64,
+        expected_deleted_at: Option<i64>,
+    ) -> StorageResult<bool> {
+        let sql = format!(
+            "UPDATE {entities} SET \
+               namespace = $1, kind = $2, entity_type = $3, name = $4, description = $5, \
+               properties = $6, tags = $7, updated_at = $8, deleted_at = $9, \
+               merged_into = $10, merge_event_id = $11, version = version + 1 \
+             WHERE id = $12 AND updated_at = $13 AND deleted_at IS NOT DISTINCT FROM $14 \
+               AND $8 > updated_at AND version = $15 \
+             RETURNING 1",
+            entities = self.table("entities")
+        );
+        let id = entity.id.to_string();
+        let properties = entity
+            .properties
+            .as_ref()
+            .map(|value| serde_json::to_string(value).unwrap_or_default());
+        let tags = serde_json::to_string(&entity.tags).unwrap_or_else(|_| "[]".to_owned());
+        let merged_into = entity.merged_into.map(|value| value.to_string());
+        let merge_event_id = entity.merge_event_id.map(|value| value.to_string());
+        let mut store = self.store().await;
+        let transaction = store
+            .write_transaction("replace_entity_if_unchanged")
+            .await?;
+        let rows = transaction
+            .query_typed(
+                &sql,
+                &[
+                    (&entity.namespace, Type::TEXT),
+                    (&entity.kind, Type::TEXT),
+                    (&entity.entity_type, Type::TEXT),
+                    (&entity.name, Type::TEXT),
+                    (&entity.description, Type::TEXT),
+                    (&properties, Type::TEXT),
+                    (&tags, Type::TEXT),
+                    (&entity.updated_at, Type::INT8),
+                    (&entity.deleted_at, Type::INT8),
+                    (&merged_into, Type::TEXT),
+                    (&merge_event_id, Type::TEXT),
+                    (&id, Type::TEXT),
+                    (&expected_updated_at, Type::INT8),
+                    (&expected_deleted_at, Type::INT8),
+                    (&entity.version, Type::INT8),
+                ],
+            )
+            .await
+            .map_err(failed("replace_entity_if_unchanged"))?;
+        transaction
+            .commit()
+            .await
+            .map_err(failed("replace_entity_if_unchanged"))?;
+        Ok(!rows.is_empty())
     }
 
     async fn get_entity(&self, id: Uuid) -> StorageResult<Option<Entity>> {
         self.entity_by_id("get_entity", id, true).await
     }
 
-    async fn delete_entity(&self, _id: Uuid, _mode: DeleteMode) -> StorageResult<bool> {
-        Err(unserved(CAPABILITY, "delete_entity"))
+    async fn delete_entity(&self, id: Uuid, mode: DeleteMode) -> StorageResult<bool> {
+        let id = id.to_string();
+        let mut store = self.store().await;
+        let (operation, rows) = match mode {
+            DeleteMode::Soft => {
+                let operation = "delete_entity";
+                let now = khive_storage::now_micros();
+                let sql = format!(
+                    "UPDATE {entities} SET deleted_at = $1, version = version + 1 \
+                     WHERE id = $2 AND deleted_at IS NULL \
+                     RETURNING 1",
+                    entities = self.table("entities")
+                );
+                let transaction = store.write_transaction(operation).await?;
+                let rows = transaction
+                    .query_typed(&sql, &[(&now, Type::INT8), (&id, Type::TEXT)])
+                    .await
+                    .map_err(failed(operation))?;
+                transaction.commit().await.map_err(failed(operation))?;
+                (operation, rows)
+            }
+            DeleteMode::Hard => {
+                let operation = "delete_entity";
+                let sql = format!(
+                    "DELETE FROM {entities} WHERE id = $1 RETURNING 1",
+                    entities = self.table("entities")
+                );
+                let transaction = store.write_transaction(operation).await?;
+                let rows = transaction
+                    .query_typed(&sql, &[(&id, Type::TEXT)])
+                    .await
+                    .map_err(failed(operation))?;
+                transaction.commit().await.map_err(failed(operation))?;
+                (operation, rows)
+            }
+        };
+        let _ = operation;
+        Ok(!rows.is_empty())
     }
 
     async fn query_entities(
