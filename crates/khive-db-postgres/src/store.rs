@@ -829,7 +829,9 @@ impl PostgresStore {
         true
     }
 
-    /// A `READ ONLY` transaction guarded by this store's abandoned-transaction flag.
+    /// A `REPEATABLE READ`, `READ ONLY` transaction guarded by this store's abandoned-transaction
+    /// flag. Every statement of the transaction reads the one snapshot its first statement takes,
+    /// so a commit made between two statements of one read is not seen by the second.
     pub(crate) async fn begin_read_transaction(
         &mut self,
     ) -> Result<GuardedTransaction<'_>, StorageError> {
@@ -837,6 +839,7 @@ impl PostgresStore {
         let transaction = self
             .client
             .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()
             .await
@@ -847,7 +850,8 @@ impl PostgresStore {
         })
     }
 
-    /// A `READ ONLY` transaction, in either mode. For tests only: the abandoned-transaction flag
+    /// A `REPEATABLE READ`, `READ ONLY` transaction, in either mode, as
+    /// [`Self::begin_read_transaction`] opens it. For tests only: the abandoned-transaction flag
     /// is cleared before the caller's statements run, so a cancelled caller leaves the
     /// connection's transaction unseen by the pool.
     #[cfg(any(test, feature = "test-support"))]
@@ -856,6 +860,7 @@ impl PostgresStore {
         let transaction = self
             .client
             .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()
             .await

@@ -638,6 +638,73 @@ async fn guarded_read_tx_commit_dropped_after_one_poll_marks_connection_and_reco
 }
 
 #[tokio::test]
+async fn a_pooled_read_transaction_reads_one_repeatable_read_snapshot() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("read_snapshot");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open read-only stores"),
+    );
+    let count_sql = format!("SELECT count(*) FROM \"{schema}\".entities");
+
+    {
+        let mut store = stores.store().await.expect("checkout for read");
+        let tx = store
+            .begin_read_transaction()
+            .await
+            .expect("begin guarded read tx");
+        let isolation: String = tx
+            .query_typed("SHOW transaction_isolation", &[])
+            .await
+            .expect("show isolation")[0]
+            .get(0);
+        assert_eq!(isolation, "repeatable read");
+        let read_only: String = tx
+            .query_typed("SHOW transaction_read_only", &[])
+            .await
+            .expect("show read only")[0]
+            .get(0);
+        assert_eq!(read_only, "on");
+        let before: i64 = tx.query_typed(&count_sql, &[]).await.expect("count before")[0].get(0);
+        {
+            let insert = admin
+                .write_transaction("test_insert")
+                .await
+                .expect("admin write");
+            insert
+                .batch_execute(&format!(
+                    "INSERT INTO \"{schema}\".entities \
+                     (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('{}', 'local', 'concept', 'snapshot', 1, 1)",
+                    Uuid::new_v4()
+                ))
+                .await
+                .expect("insert");
+            insert.commit().await.expect("commit the insert");
+        }
+        let after: i64 = tx.query_typed(&count_sql, &[]).await.expect("count after")[0].get(0);
+        assert_eq!(
+            (before, after),
+            (0, 0),
+            "a commit between two statements of one read is not seen by the second"
+        );
+        tx.commit().await.expect("commit the read");
+    }
+    assert_eq!(
+        count_rows(&mut admin, &count_sql).await,
+        1,
+        "the next read sees the commit"
+    );
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
 async fn writer_claim_take_renew_release_dropped_after_one_poll_mark_and_recover() {
     let Some(url) = live_url() else { return };
     let schema = fresh_schema("cancel_claim");
