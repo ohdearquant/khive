@@ -267,6 +267,51 @@ pub(super) fn build_pack_runtime(
     })
 }
 
+/// Bind `runtime` to the project of `backend` when it is `kind = "postgres"`, serving
+/// `pack` there (ADR-228). The runtime keeps the in-memory store the topology opened
+/// as its own backend. A runtime on any other backend is returned as it is.
+#[cfg(feature = "postgres")]
+pub(super) async fn bind_declared_postgres_backend(
+    runtime: KhiveRuntime,
+    khive_cfg: &KhiveConfig,
+    backend: &BackendConfig,
+    pack: &str,
+) -> anyhow::Result<KhiveRuntime> {
+    if backend.kind != BackendKind::Postgres {
+        return Ok(runtime);
+    }
+    let settings = khive_cfg.postgres.get(&backend.name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "backend {:?}: no [postgres.<name>] table gives its url_env and schema",
+            backend.name
+        )
+    })?;
+    let project = settings.project(backend)?;
+    runtime
+        .bind_postgres_project(&[pack], project)
+        .await
+        .with_context(|| format!("bind pack {pack:?} to Postgres backend {:?}", backend.name))
+}
+
+/// A build without the `postgres` feature opens no Postgres project: a `kind = "postgres"`
+/// backend is refused by name.
+#[cfg(not(feature = "postgres"))]
+pub(super) async fn bind_declared_postgres_backend(
+    runtime: KhiveRuntime,
+    _khive_cfg: &KhiveConfig,
+    backend: &BackendConfig,
+    _pack: &str,
+) -> anyhow::Result<KhiveRuntime> {
+    if backend.kind == BackendKind::Postgres {
+        return Err(anyhow::Error::new(
+            khive_runtime::ConfigError::PostgresBackendNotServed {
+                name: backend.name.clone(),
+            },
+        ));
+    }
+    Ok(runtime)
+}
+
 /// Resolve the `--db`/`KHIVE_DB` value into the anchor used for tier-3
 /// project-local `.khive/config.toml` DISCOVERY — as distinct from
 /// [`khive_runtime::resolve_db_anchor`], which always materializes a concrete

@@ -33,6 +33,55 @@ mod postgres_section {
         assert_eq!(settings.schema, "khive");
     }
 
+    fn load_result(content: &str) -> Result<Option<KhiveConfig>, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_toml(&dir, content);
+        KhiveConfig::load(Some(&path))
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_valid_postgres_backend_loads_in_a_build_that_serves_it() {
+        let config = load_result(&format!("{BACKEND}\n{SETTINGS}"))
+            .expect("a valid Postgres backend loads")
+            .expect("the file is read");
+        assert_eq!(config.backends[0].kind, BackendKind::Postgres);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_project_reads_its_url_from_the_variable_url_env_names() {
+        let config: KhiveConfig = toml::from_str(&format!("{BACKEND}\n{SETTINGS}")).unwrap();
+        let settings = &config.postgres["main"];
+        let backend = &config.backends[0];
+
+        let unset = settings
+            .project_from(backend, |_| None)
+            .expect_err("an unset variable is refused");
+        assert!(invalid_reason(&unset, "main").contains("KHIVE_POSTGRES_URL"));
+
+        let marker = ["redact", "probe", "env"].join("-");
+        let wrong = settings
+            .project_from(backend, |_| Some(format!("mysql://app:{marker}@db.example.net/graph")))
+            .expect_err("a URL that is not a Postgres URL is refused");
+        assert!(invalid_reason(&wrong, "main").contains("KHIVE_POSTGRES_URL"));
+        for shown in [wrong.to_string(), format!("{wrong:?}")] {
+            assert!(!shown.contains(&marker), "{shown}");
+        }
+
+        let lookup = |name: &str| {
+            (name == "KHIVE_POSTGRES_URL").then(|| "postgres://app@db.example.net/graph".to_owned())
+        };
+        let project = settings.project_from(backend, lookup).expect("project");
+        assert_eq!(project.schema, "khive");
+        assert_eq!(project.access, crate::PostgresOpenMode::ReadOnly);
+        let mut writable = backend.clone();
+        writable.read_only = false;
+        let project = settings.project_from(&writable, lookup).expect("project");
+        assert_eq!(project.access, crate::PostgresOpenMode::ReadWrite);
+    }
+
+    #[cfg(not(feature = "postgres"))]
     #[test]
     fn a_valid_postgres_backend_is_refused_by_name_at_load() {
         let err = load_err(&format!("{BACKEND}\n{SETTINGS}"));
@@ -107,14 +156,20 @@ mod postgres_section {
             ("url_env = \"PG URL\"", false),
             ("", false),
         ] {
-            let err = load_err(&format!("{BACKEND}\n[postgres.main]\n{line}\nschema = \"khive\"\n"));
-            if accepted {
-                assert!(
-                    matches!(config_error_root(&err), ConfigError::PostgresBackendNotServed { .. }),
+            let result = load_result(&format!(
+                "{BACKEND}\n[postgres.main]\n{line}\nschema = \"khive\"\n"
+            ));
+            match result {
+                Ok(_) => assert!(accepted && cfg!(feature = "postgres"), "{line}"),
+                Err(err) if accepted => assert!(
+                    !cfg!(feature = "postgres")
+                        && matches!(
+                            config_error_root(&err),
+                            ConfigError::PostgresBackendNotServed { .. }
+                        ),
                     "{line}: {err:?}"
-                );
-            } else {
-                assert!(invalid_reason(&err, "main").contains("url_env"), "{line}");
+                ),
+                Err(err) => assert!(invalid_reason(&err, "main").contains("url_env"), "{line}"),
             }
         }
     }

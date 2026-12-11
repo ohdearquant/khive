@@ -1021,8 +1021,10 @@ pub fn normalize_redundant_db_override_with_source(
 
 /// Apply the declared main choice without re-reading CLI or environment inputs.
 ///
-/// A Postgres main is refused by name: no database path describes it, and an
-/// absent path would read as an in-memory store.
+/// A Postgres main has no database path: in a build with the `postgres` feature
+/// its runtime's own backend is an in-memory store and its core stores are the
+/// project (ADR-228 Amendment 2). A build without that feature refuses it by
+/// name, because an absent path would read as an in-memory store.
 pub(super) fn select_declared_main_db_path(
     config: &mut RuntimeConfig,
     backends: &[BackendConfig],
@@ -1037,6 +1039,7 @@ pub(super) fn select_declared_main_db_path(
                 .as_ref()
                 .map(|path| khive_runtime::expand_tilde(path)),
             BackendKind::Memory => None,
+            BackendKind::Postgres if cfg!(feature = "postgres") => None,
             BackendKind::Postgres => {
                 return Err(anyhow::Error::new(
                     khive_runtime::ConfigError::PostgresBackendNotServed {
@@ -1119,6 +1122,8 @@ pub(super) struct PreparedStorageTopology {
     pub(super) backends: HashMap<String, Arc<StorageBackend>>,
     pub(super) main_backend: Arc<StorageBackend>,
     pub(super) shared_hydrator: Option<Arc<BlobHydrator>>,
+    /// The backends as opened: a `:memory:` override has made every one in-memory.
+    pub(super) effective_backends: Vec<BackendConfig>,
 }
 
 pub(super) fn declared_backend_db_paths(config: &KhiveConfig) -> Arc<[PathBuf]> {
@@ -1350,6 +1355,7 @@ pub(super) async fn prepare_configured_storage_topology(
         backends,
         main_backend,
         shared_hydrator,
+        effective_backends,
     })
 }
 

@@ -97,6 +97,8 @@ blake3 = { workspace = true, features = ["std"] }
 
 [features]
 blob-s3 = ["khive-runtime/blob-s3", "khive-mcp/blob-s3"]
+# Serve `[[backends]]` entries with kind = "postgres" (ADR-228).
+postgres = ["khive-mcp/postgres"]
 # The default set links only the core KG pack; other packs are selected as features.
 default = []
 
