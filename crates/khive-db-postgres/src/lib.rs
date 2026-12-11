@@ -21,9 +21,13 @@ mod graph;
 #[cfg(feature = "postgres")]
 mod note;
 #[cfg(feature = "postgres")]
+mod note_query;
+#[cfg(feature = "postgres")]
 mod params;
 #[cfg(feature = "postgres")]
 mod schema;
+#[cfg(feature = "postgres")]
+mod sqlite_json;
 #[cfg(feature = "postgres")]
 mod store;
 #[cfg(feature = "postgres")]

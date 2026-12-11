@@ -672,3 +672,423 @@ async fn the_shared_stores_page_count_and_seek_entities_with_the_sqlite_filter_m
     drop(stores);
     drop_schema(&mut writer).await;
 }
+
+fn note_property(
+    path: &str,
+    op: khive_storage::note::FilterOp,
+    value: SqlValue,
+) -> khive_storage::NoteFilter {
+    khive_storage::NoteFilter {
+        property_filters: vec![khive_storage::note::PropertyFilter {
+            json_path: path.into(),
+            op,
+            value,
+        }],
+        ..Default::default()
+    }
+}
+
+/// The ids of the first ten notes `filter` selects in `ns`, and the total.
+async fn notes_listed(
+    stores: &PostgresStores,
+    filter: khive_storage::NoteFilter,
+) -> (Vec<Uuid>, Option<u64>) {
+    use khive_storage::NoteStore;
+    let page = stores
+        .query_notes_filtered(
+            "ns",
+            &filter,
+            PageRequest {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("filtered page");
+    (page.items.iter().map(|note| note.id).collect(), page.total)
+}
+
+#[tokio::test]
+async fn the_shared_stores_read_notes_with_the_sqlite_filter_meanings() {
+    use khive_storage::note::{
+        FilterOp, NoteMailboxScope, NoteSeekAfter, NoteStatusSelector, NoteTagMode, NoteTimeOrder,
+    };
+    use khive_storage::{NoteFilter, NoteStore, SortDir};
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("note_reads");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let [n1, n2, n3, n4, n5, n6, n7, anchor, e1, e2] = [(); 10].map(|()| Uuid::new_v4());
+    let seed = format!(
+        r#"INSERT INTO "{schema}".notes
+             (id, namespace, kind, status, properties, created_at, updated_at, deleted_at,
+              expires_at, key)
+           VALUES
+             ('{n1}', 'ns', 'observation', 'active',
+              '{{"rank":1,"flag":true,"label":"alpha-one","tags":["Red","blue"]}}',
+              100, 100, NULL, NULL, 'k1'),
+             ('{n2}', 'ns', 'observation', 'active',
+              '{{"rank":2.5,"label":"beta","tags":["red"]}}', 200, 200, NULL, NULL, NULL),
+             ('{n3}', 'ns', 'message', 'active',
+              '{{"direction":"inbound","to_actor":"me","label":"  "}}',
+              300, 300, NULL, NULL, NULL),
+             ('{n4}', 'ns', 'message', 'active',
+              '{{"direction":"outbound","from_actor":"other"}}', 310, 310, NULL, NULL, NULL),
+             ('{n5}', 'ns', 'insight', 'archived', NULL, 50, 50, NULL, 70, NULL),
+             ('{n6}', 'ns', 'observation', 'active', '{{}}', 400, 450, 450, NULL, NULL),
+             ('{n7}', 'other', 'observation', 'active', '{{"label":"Alpha-two"}}',
+              500, 500, NULL, NULL, NULL);
+           INSERT INTO "{schema}".graph_edges
+             (namespace, id, source_id, target_id, relation, created_at, updated_at, deleted_at)
+           VALUES ('ns', '{e1}', '{n1}', '{anchor}', 'annotates', 100, 100, NULL),
+                  ('ns', '{e2}', '{n2}', '{anchor}', 'annotates', 200, 200, 210);"#
+    );
+    let transaction = writer.write_transaction("test_seed").await.expect("seed");
+    transaction.batch_execute(&seed).await.expect("seed rows");
+    transaction.commit().await.expect("commit the seed");
+
+    let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    let stores = PostgresStores::new(reader);
+    let ids = |notes: &[khive_storage::Note]| notes.iter().map(|n| n.id).collect::<Vec<_>>();
+    let page = PageRequest {
+        offset: 0,
+        limit: 10,
+    };
+
+    // Newest first, live rows of the one namespace, the total from the same snapshot.
+    let all = stores
+        .query_notes("ns", None, page.clone())
+        .await
+        .expect("page");
+    assert_eq!(
+        (ids(&all.items), all.total),
+        (vec![n4, n3, n2, n1, n5], Some(5))
+    );
+    let messages = stores
+        .query_notes("ns", Some("message"), page.clone())
+        .await
+        .expect("kind page");
+    assert_eq!(
+        (ids(&messages.items), messages.total),
+        (vec![n4, n3], Some(2))
+    );
+    let free = stores
+        .query_notes_count_free("ns", None, page.clone())
+        .await
+        .expect("count-free page");
+    assert_eq!(
+        (ids(&free.items), free.total),
+        (vec![n4, n3, n2, n1, n5], None)
+    );
+    assert_eq!(stores.count_notes("ns", None).await.expect("count"), 5);
+    assert_eq!(
+        stores
+            .count_notes_in_namespaces(&["ns".into(), "other".into(), "ns".into()], None)
+            .await
+            .expect("count across namespaces"),
+        6
+    );
+    let mut by_kind = stores
+        .count_notes_by_kind(&["ns".into()], None)
+        .await
+        .expect("by kind")
+        .expect("served");
+    by_kind.sort();
+    assert_eq!(
+        by_kind,
+        vec![("insight".to_owned(), 1), ("observation".to_owned(), 2)]
+    );
+    assert_eq!(
+        stores
+            .count_notes_by_kind(&["ns".into()], Some(anchor))
+            .await
+            .expect("annotating"),
+        Some(vec![("observation".to_owned(), 1)])
+    );
+
+    // Reads by id, with and without tombstones.
+    assert!(stores.get_note(n6).await.expect("get").is_none());
+    let tombstone = stores
+        .get_note_including_deleted(n6)
+        .await
+        .expect("get including deleted")
+        .expect("present");
+    assert_eq!(tombstone.deleted_at, Some(450));
+    let missing = Uuid::new_v4();
+    assert_eq!(
+        ids(&stores
+            .get_notes_batch(&[n1, n6, missing])
+            .await
+            .expect("batch")),
+        vec![n1]
+    );
+    let mut both = ids(&stores
+        .get_notes_batch_including_deleted(&[n1, n6, missing])
+        .await
+        .expect("batch including deleted"));
+    both.sort();
+    let mut expected = vec![n1, n6];
+    expected.sort();
+    assert_eq!(both, expected);
+    let visibility = stores
+        .get_note_visibility_batch(&[n6, missing])
+        .await
+        .expect("visibility");
+    assert_eq!(visibility.len(), 1);
+    assert_eq!(
+        (
+            visibility[0].id,
+            visibility[0].namespace.as_str(),
+            visibility[0].deleted_at
+        ),
+        (n6, "ns", Some(450))
+    );
+    assert!(stores.note_sequence(n1).await.expect("sequence").is_some());
+    assert_eq!(stores.note_sequence(missing).await.expect("sequence"), None);
+    assert_eq!(
+        ids(&stores
+            .get_live_notes_by_key("ns", "k1", None)
+            .await
+            .expect("by key")),
+        vec![n1]
+    );
+
+    // Property predicates keep the comparison SQLite's json_extract gives.
+    let text = |value: &str| SqlValue::Text(value.into());
+    for (path, op, value, expected) in [
+        ("$.rank", FilterOp::Eq, SqlValue::Integer(1), vec![n1]),
+        ("$.flag", FilterOp::Eq, SqlValue::Bool(true), vec![n1]),
+        ("$.rank", FilterOp::Eq, SqlValue::Float(2.5), vec![n2]),
+        ("$.rank", FilterOp::Eq, text("1"), vec![]),
+        ("$.rank", FilterOp::Gt, SqlValue::Integer(1), vec![n2]),
+        ("$.label", FilterOp::Lt, SqlValue::Integer(5), vec![]),
+        (
+            "$.label",
+            FilterOp::Gt,
+            SqlValue::Integer(5),
+            vec![n3, n2, n1],
+        ),
+        ("$.rank", FilterOp::Ne, SqlValue::Integer(1), vec![n2]),
+        (
+            "$.rank",
+            FilterOp::EqOrMissing,
+            SqlValue::Integer(1),
+            vec![n4, n3, n1, n5],
+        ),
+        (
+            "$.label",
+            FilterOp::In(vec![text("beta"), text("alpha-one")]),
+            SqlValue::Null,
+            vec![n2, n1],
+        ),
+        (
+            "$.label",
+            FilterOp::NotInOrMissing(vec![text("beta")]),
+            SqlValue::Null,
+            vec![n4, n3, n1, n5],
+        ),
+        ("$.rank", FilterOp::JsonTypeEq, text("real"), vec![n2]),
+        ("$.rank", FilterOp::JsonTypeEq, text("integer"), vec![n1]),
+        ("$.flag", FilterOp::JsonTypeEq, text("true"), vec![n1]),
+        (
+            "$.rank",
+            FilterOp::JsonTypeMissing,
+            SqlValue::Null,
+            vec![n4, n3, n5],
+        ),
+        (
+            "$.label",
+            FilterOp::MissingNullOrSpaceEmptyText,
+            SqlValue::Null,
+            vec![n4, n3, n5],
+        ),
+        (
+            "$.label",
+            FilterOp::TextStartsWithIndexed,
+            text("alpha"),
+            vec![n1],
+        ),
+        ("$.flag", FilterOp::TrueOrTextTrue, SqlValue::Null, vec![n1]),
+    ] {
+        let label = format!("{path} {op:?} {value:?}");
+        let total = Some(expected.len() as u64);
+        assert_eq!(
+            notes_listed(&stores, note_property(path, op, value)).await,
+            (expected, total),
+            "{label}"
+        );
+    }
+
+    // Tags fold ASCII case; status, tombstones, namespaces and the mailbox narrow or widen.
+    let tags = |tags: &[&str], tag_mode| NoteFilter {
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        tag_mode,
+        ..Default::default()
+    };
+    assert_eq!(
+        notes_listed(&stores, tags(&["RED"], NoteTagMode::Any)).await,
+        (vec![n2, n1], Some(2))
+    );
+    assert_eq!(
+        notes_listed(&stores, tags(&["red", "BLUE"], NoteTagMode::All)).await,
+        (vec![n1], Some(1))
+    );
+    let status = |status| NoteFilter {
+        note_status: Some(status),
+        ..Default::default()
+    };
+    assert_eq!(
+        notes_listed(&stores, status(NoteStatusSelector::Archived)).await,
+        (vec![n5], Some(1))
+    );
+    assert_eq!(
+        notes_listed(&stores, status(NoteStatusSelector::Active)).await,
+        (vec![n4, n3, n2, n1], Some(4))
+    );
+    assert_eq!(
+        notes_listed(&stores, NoteFilter::default().include_deleted()).await,
+        (vec![n6, n4, n3, n2, n1, n5], Some(6))
+    );
+    let across = NoteFilter {
+        namespaces: vec!["ns".into(), "other".into()],
+        kind: Some("observation".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        notes_listed(&stores, across).await,
+        (vec![n7, n2, n1], Some(3))
+    );
+    let mailbox = NoteFilter {
+        mailbox: Some(NoteMailboxScope {
+            actor_id: "me".into(),
+            legacy_local: false,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        notes_listed(&stores, mailbox).await,
+        (vec![n3, n2, n1, n5], Some(4))
+    );
+
+    // Orders: a property order puts the missing values last when descending; an expiry
+    // order puts the missing expiries first.
+    let by_rank = NoteFilter {
+        order_by: Some(("$.rank".into(), SortDir::Desc)),
+        ..Default::default()
+    };
+    assert_eq!(notes_listed(&stores, by_rank).await.0[..2], [n2, n1]);
+    let by_expiry = NoteFilter {
+        time_order: Some(NoteTimeOrder::ExpiresAt),
+        ..Default::default()
+    };
+    assert_eq!(notes_listed(&stores, by_expiry).await.0.last(), Some(&n5));
+
+    // Bounded, counted in one snapshot, seeking past a boundary, and by insertion sequence.
+    assert_eq!(
+        ids(&stores
+            .query_notes_filtered_bounded("ns", &NoteFilter::default(), 2)
+            .await
+            .expect("bounded")),
+        vec![n4, n3, n2]
+    );
+    let message_filter = NoteFilter {
+        kind: Some("message".into()),
+        ..Default::default()
+    };
+    let filters = [NoteFilter::default(), message_filter];
+    assert_eq!(
+        stores
+            .count_notes_filtered_in_snapshot("ns", &filters)
+            .await
+            .expect("counts"),
+        vec![5, 2]
+    );
+    let bounded = stores
+        .count_notes_filtered_bounded_in_snapshot("ns", &filters, 3)
+        .await
+        .expect("bounded counts");
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|count| (count.count, count.cap, count.saturated))
+            .collect::<Vec<_>>(),
+        vec![(3, 3, true), (2, 3, false)]
+    );
+    let after = NoteFilter {
+        after: Some(NoteSeekAfter {
+            created_at: 300,
+            id: n3,
+        }),
+        ..Default::default()
+    };
+    let seek = stores
+        .query_notes_filtered_count_free("ns", &after, page.clone())
+        .await
+        .expect("seek");
+    assert_eq!((ids(&seek.items), seek.total), (vec![n2, n1, n5], None));
+
+    let mut by_sequence = Vec::new();
+    for id in [n1, n2, n3, n4, n5] {
+        let sequence = stores.note_sequence(id).await.expect("sequence");
+        by_sequence.push((sequence.expect("assigned"), id));
+    }
+    by_sequence.sort();
+    let mut walked = Vec::new();
+    let mut cursor = None;
+    loop {
+        let step = stores
+            .query_notes_filtered_after("ns", &NoteFilter::default(), cursor, 2)
+            .await
+            .expect("sequence page");
+        assert!(step.items.len() <= 2);
+        walked.extend(ids(&step.items));
+        match step.next_after {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        walked,
+        by_sequence.iter().map(|(_, id)| *id).collect::<Vec<_>>()
+    );
+
+    // Refusals keep SQLite's kinds.
+    assert!(matches!(
+        stores
+            .query_notes_filtered(
+                "ns",
+                &note_property("$.a-b", FilterOp::Eq, SqlValue::Integer(1)),
+                page.clone()
+            )
+            .await,
+        Err(StorageError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        stores
+            .query_notes_filtered(
+                "ns",
+                &note_property("$.due", FilterOp::Rfc3339Valid, SqlValue::Null),
+                page.clone()
+            )
+            .await,
+        Err(StorageError::Unsupported { .. })
+    ));
+    let counted_seek = NoteFilter {
+        after: Some(NoteSeekAfter {
+            created_at: 300,
+            id: n3,
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        stores.query_notes_filtered("ns", &counted_seek, page).await,
+        Err(StorageError::InvalidInput { .. })
+    ));
+
+    drop(stores);
+    drop_schema(&mut writer).await;
+}
