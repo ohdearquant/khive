@@ -143,7 +143,7 @@ No slice changes khive-db's stores, pool, SQL files, WAL handling or the SQLite 
 
 ## Amendment 2 (2026-12-11): a bound runtime keeps an in-memory SQLite store
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-11 (#7737)
 
 Slice 1 pull request 4 read:
 
@@ -153,4 +153,4 @@ It now reads:
 
 > Runtime composition: a runtime bound to a Postgres project keeps an in-memory SQLite store with no file as its own backend, and a served verb that reaches that store is refused by name. It runs no DDL against the project in read-only mode, `kg` reads are served from the project, and unserved verbs refuse by name.
 
-Reason: the instance this serves has no shared local disk and needs every verb to work or refuse by name (R1); an in-memory store with no file behind that refusal meets both, and a runtime with no SQLite store at all is tracked in #7731.
+Reason: the instance this serves has no shared local disk and needs every verb to work or refuse by name (R1); an in-memory store with no file behind that refusal meets both, and a runtime with no SQLite store at all is tracked in #7731. The in-memory store's startup DDL measured 19.8 ms of a 20.2 ms cold open to the first served read (median of 25 rounds, #7737).
