@@ -1,0 +1,102 @@
+use super::*;
+
+fn held_by_this_build() -> Vec<(i64, String)> {
+    MIGRATIONS
+        .iter()
+        .map(|migration| (migration.version, migration.checksum()))
+        .collect()
+}
+
+fn refusal_message(error: StorageError) -> String {
+    match error {
+        StorageError::Conflict {
+            capability: StorageCapability::Sql,
+            operation,
+            message,
+        } => {
+            assert_eq!(operation, SCHEMA_VERSION_CHECK);
+            message
+        }
+        other => panic!("expected a schema version refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_schema_holding_every_migration_of_this_build_passes() {
+    check_versions(&held_by_this_build()).expect("the same migrations");
+}
+
+#[test]
+fn a_schema_missing_a_migration_is_refused() {
+    let mut held = held_by_this_build();
+    held.pop();
+    let message = refusal_message(check_versions(&held).expect_err("missing"));
+    assert!(message.contains("is not applied"), "{message}");
+}
+
+#[test]
+fn a_migration_applied_from_other_text_is_refused() {
+    let mut held = held_by_this_build();
+    held[0].1 = "0".repeat(64);
+    let message = refusal_message(check_versions(&held).expect_err("other text"));
+    assert!(message.contains("other text"), "{message}");
+}
+
+#[test]
+fn a_schema_newer_than_this_build_is_refused() {
+    let mut held = held_by_this_build();
+    held.push((MIGRATIONS.len() as i64 + 1, "f".repeat(64)));
+    let message = refusal_message(check_versions(&held).expect_err("newer"));
+    assert!(message.contains("does not know"), "{message}");
+}
+
+#[test]
+fn a_read_only_store_refuses_a_write_by_name() {
+    check_writable(OpenMode::ReadWrite, "entity_upsert").expect("writable");
+    match check_writable(OpenMode::ReadOnly, "entity_upsert") {
+        Err(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation,
+            message,
+        }) => {
+            assert_eq!(operation, "entity_upsert");
+            assert_eq!(message, "the store is open read-only");
+        }
+        other => panic!("expected a read-only refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn each_maintenance_operation_is_refused_by_its_name() {
+    let names = [
+        (Maintenance::CopyDatabase, "copy_database"),
+        (Maintenance::WalPin, "wal_pin"),
+        (Maintenance::Checkpoint, "checkpoint"),
+        (Maintenance::VacuumCapacity, "vacuum_capacity"),
+    ];
+    for (maintenance, name) in names {
+        match maintenance.refusal() {
+            StorageError::Unsupported {
+                capability: StorageCapability::Sql,
+                operation,
+                ..
+            } => assert_eq!(operation, name),
+            other => panic!("expected an unsupported refusal, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bad_schema_name_is_refused_before_any_connection() {
+    // Port 1 on the loopback address: nothing is reached, because the name is checked first.
+    let url =
+        PostgresUrl::parse("postgres://reader:pw@127.0.0.1:1/d?sslmode=disable").expect("url");
+    for name in ["", "Upper", "pg_catalog", "a-b"] {
+        match PostgresStore::open(&url, name, OpenMode::ReadOnly).await {
+            Err(StorageError::InvalidInput { operation, .. }) => {
+                assert_eq!(operation, "postgres_open")
+            }
+            other => panic!("expected a refused schema name for {name:?}, got {other:?}"),
+        }
+    }
+}
