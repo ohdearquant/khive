@@ -1449,3 +1449,612 @@ async fn read_only_verdict_fails_on_public_and_inherited_default_privileges_and_
 
     outcome.expect("default privilege and schema CREATE checks passed");
 }
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_column_update_grant() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_col_anchor");
+    let test_schema = fresh_schema("roles_col");
+    let rw_role = random_role_name("col_rw");
+    let ro_role = random_role_name("col_ro");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_col")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';"
+        ))
+        .await
+        .expect("create roles");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        if !baseline.has_expected_read_only_grants()
+            || !baseline.effective_writable_tables.is_empty()
+            || !baseline.effective_writable_column_tables.is_empty()
+            || !baseline.effective_write_roles.is_empty()
+        {
+            return Err(format!(
+                "expected clean read-only baseline, got {baseline:?}"
+            ));
+        }
+
+        // Grant UPDATE on one column of one table directly to the read-only role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_column_update")
+                .await
+                .map_err(|e| format!("grant column update tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "GRANT UPDATE (name) ON \"{test_schema}\".entities TO \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant column update: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit column update: {e}"))?;
+        }
+
+        let report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after column update: {e}"))?;
+        if report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false after column UPDATE grant, got {report:?}"
+            ));
+        }
+        if !report.effective_writable_tables.contains("entities")
+            || report.effective_writable_tables.len() != 1
+        {
+            return Err(format!(
+                "expected effective_writable_tables to name only entities, got {:?}",
+                report.effective_writable_tables
+            ));
+        }
+        if !report.effective_writable_column_tables.contains("entities")
+            || report.effective_writable_column_tables.len() != 1
+        {
+            return Err(format!(
+                "expected effective_writable_column_tables to name only entities, got {:?}",
+                report.effective_writable_column_tables
+            ));
+        }
+        let ro_writes = report.effective_write_roles.get(&ro_role).ok_or_else(|| {
+            format!(
+                "expected effective_write_roles to name {ro_role}, got {:?}",
+                report.effective_write_roles
+            )
+        })?;
+        if !ro_writes.writable_column_tables.contains("entities") {
+            return Err(format!(
+                "expected {ro_role} writable_column_tables to name entities, got {ro_writes:?}"
+            ));
+        }
+
+        let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open ro_store: {e}"))?;
+        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+            .await
+            .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
+        if ro_report != report {
+            return Err(format!(
+                "report mismatch on ro connection: {ro_report:?} vs {report:?}"
+            ));
+        }
+        drop(ro_store);
+
+        // Revoking the column UPDATE grant restores the read-only verdict.
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_column_update")
+                .await
+                .map_err(|e| format!("revoke column update tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE UPDATE (name) ON \"{test_schema}\".entities FROM \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke column update: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit revoke column update: {e}"))?;
+        }
+        let restored = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("restored report: {e}"))?;
+        if !restored.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict restored after column revoke, got {restored:?}"
+            ));
+        }
+
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("column UPDATE grant check passed");
+}
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_noinh_anchor");
+    let test_schema = fresh_schema("roles_noinh");
+    let rw_role = random_role_name("noinh_rw");
+    let ro_role = random_role_name("noinh_ro");
+    let parent_role = random_role_name("noinh_par");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_noinh")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN NOINHERIT PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{parent_role}\" NOLOGIN;\n\
+             GRANT \"{parent_role}\" TO \"{ro_role}\";"
+        ))
+        .await
+        .expect("create NOINHERIT role and parent membership");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        let owner = baseline.schema_owner.clone();
+        if !baseline.has_expected_read_only_grants()
+            || !baseline.effective_writable_tables.is_empty()
+            || !baseline.effective_write_roles.is_empty()
+        {
+            return Err(format!("expected clean read-only baseline, got {baseline:?}"));
+        }
+
+        // 1. Table INSERT on the non-inherited parent role fails the verdict and names parent_role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_noinh_parent_insert")
+                .await
+                .map_err(|e| format!("grant parent insert tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "GRANT INSERT ON \"{test_schema}\".entities TO \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant insert to parent role: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit parent insert: {e}"))?;
+        }
+        let insert_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after parent insert: {e}"))?;
+        if insert_report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false for NOINHERIT member of writer, got {insert_report:?}"
+            ));
+        }
+        if !insert_report.effective_writable_tables.contains("entities")
+            || insert_report.effective_writable_tables.len() != 1
+        {
+            return Err(format!(
+                "expected effective_writable_tables to name only entities, got {:?}",
+                insert_report.effective_writable_tables
+            ));
+        }
+        if insert_report.effective_write_roles.contains_key(&ro_role) {
+            return Err(format!(
+                "NOINHERIT role {ro_role} should not carry inherited writes directly: {:?}",
+                insert_report.effective_write_roles
+            ));
+        }
+        let parent_writes = insert_report
+            .effective_write_roles
+            .get(&parent_role)
+            .ok_or_else(|| {
+                format!(
+                    "expected effective_write_roles to name {parent_role}, got {:?}",
+                    insert_report.effective_write_roles
+                )
+            })?;
+        if !parent_writes.writable_tables.contains("entities") {
+            return Err(format!(
+                "expected {parent_role} writable_tables to name entities, got {parent_writes:?}"
+            ));
+        }
+
+        let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open ro_store: {e}"))?;
+        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+            .await
+            .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
+        if ro_report != insert_report {
+            return Err(format!(
+                "report mismatch on ro connection: {ro_report:?} vs {insert_report:?}"
+            ));
+        }
+        drop(ro_store);
+
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_noinh_parent_insert")
+                .await
+                .map_err(|e| format!("revoke parent insert tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE INSERT ON \"{test_schema}\".entities FROM \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke parent insert: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        // 2. Column UPDATE on the non-inherited parent role fails the verdict and names parent_role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_noinh_parent_col")
+                .await
+                .map_err(|e| format!("grant parent col tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "GRANT UPDATE (name) ON \"{test_schema}\".entities TO \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant parent col update: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+        let col_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after parent col update: {e}"))?;
+        if col_report.has_expected_read_only_grants()
+            || !col_report
+                .effective_write_roles
+                .get(&parent_role)
+                .is_some_and(|w| w.writable_column_tables.contains("entities"))
+        {
+            return Err(format!(
+                "expected parent column UPDATE to fail verdict and name {parent_role}, got {col_report:?}"
+            ));
+        }
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_noinh_parent_col")
+                .await
+                .map_err(|e| format!("revoke parent col tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE UPDATE (name) ON \"{test_schema}\".entities FROM \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke parent col update: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        // 3. Schema CREATE on the non-inherited parent role fails the verdict and names parent_role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_noinh_parent_create")
+                .await
+                .map_err(|e| format!("grant parent create tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "GRANT CREATE ON SCHEMA \"{test_schema}\" TO \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant parent schema create: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+        let create_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after parent schema create: {e}"))?;
+        if create_report.has_expected_read_only_grants()
+            || !create_report.effective_schema_create
+            || !create_report
+                .effective_write_roles
+                .get(&parent_role)
+                .is_some_and(|w| w.schema_create)
+        {
+            return Err(format!(
+                "expected parent schema CREATE to fail verdict and name {parent_role}, got {create_report:?}"
+            ));
+        }
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_noinh_parent_create")
+                .await
+                .map_err(|e| format!("revoke parent create tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE CREATE ON SCHEMA \"{test_schema}\" FROM \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke parent schema create: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        // 4. Sequence USAGE on the non-inherited parent role fails the verdict and names parent_role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_noinh_parent_seq")
+                .await
+                .map_err(|e| format!("grant parent seq tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "CREATE SEQUENCE \"{test_schema}\".noinh_probe_seq;\n\
+                 GRANT USAGE ON SEQUENCE \"{test_schema}\".noinh_probe_seq TO \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant parent seq usage: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+        let seq_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after parent seq usage: {e}"))?;
+        if seq_report.has_expected_read_only_grants()
+            || !seq_report
+                .effective_write_roles
+                .get(&parent_role)
+                .is_some_and(|w| w.writable_sequences.contains("noinh_probe_seq"))
+        {
+            return Err(format!(
+                "expected parent sequence USAGE to fail verdict and name {parent_role}, got {seq_report:?}"
+            ));
+        }
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_noinh_parent_seq")
+                .await
+                .map_err(|e| format!("revoke parent seq tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE USAGE ON SEQUENCE \"{test_schema}\".noinh_probe_seq FROM \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke parent seq usage: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        // 5. Default table INSERT on the non-inherited parent role fails the verdict and names parent_role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_noinh_parent_def")
+                .await
+                .map_err(|e| format!("grant parent default tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA \"{test_schema}\" \
+                 GRANT INSERT ON TABLES TO \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant parent default table insert: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+        let def_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after parent default table insert: {e}"))?;
+        if def_report.has_expected_read_only_grants()
+            || !def_report
+                .effective_write_roles
+                .get(&parent_role)
+                .is_some_and(|w| w.default_table_writes.contains("INSERT"))
+        {
+            return Err(format!(
+                "expected parent default INSERT to fail verdict and name {parent_role}, got {def_report:?}"
+            ));
+        }
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_noinh_parent_def")
+                .await
+                .map_err(|e| format!("revoke parent default tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA \"{test_schema}\" \
+                 REVOKE INSERT ON TABLES FROM \"{parent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke parent default table insert: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        let restored = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("restored report: {e}"))?;
+        if !restored.has_expected_read_only_grants() || !restored.effective_write_roles.is_empty() {
+            return Err(format!(
+                "expected clean read-only verdict restored after revokes, got {restored:?}"
+            ));
+        }
+
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role, &parent_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("NOINHERIT member role write checks passed");
+}
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_table_trigger_grant() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_trg_anchor");
+    let test_schema = fresh_schema("roles_trg");
+    let rw_role = random_role_name("trg_rw");
+    let ro_role = random_role_name("trg_ro");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_trg")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';"
+        ))
+        .await
+        .expect("create roles");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        if !baseline.has_expected_read_only_grants()
+            || !baseline.effective_writable_tables.is_empty()
+            || !baseline.effective_write_roles.is_empty()
+        {
+            return Err(format!(
+                "expected clean read-only baseline, got {baseline:?}"
+            ));
+        }
+
+        // Grant TRIGGER on one table directly to the read-only role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_table_trigger")
+                .await
+                .map_err(|e| format!("grant table trigger tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "GRANT TRIGGER ON \"{test_schema}\".entities TO \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant trigger: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit trigger grant: {e}"))?;
+        }
+
+        let report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after trigger grant: {e}"))?;
+        if report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false after TRIGGER grant, got {report:?}"
+            ));
+        }
+        if !report.effective_writable_tables.contains("entities")
+            || report.effective_writable_tables.len() != 1
+        {
+            return Err(format!(
+                "expected effective_writable_tables to name only entities, got {:?}",
+                report.effective_writable_tables
+            ));
+        }
+        if !report.effective_writable_column_tables.is_empty() {
+            return Err(format!(
+                "TRIGGER grant should not report column write privileges, got {:?}",
+                report.effective_writable_column_tables
+            ));
+        }
+        let ro_writes = report.effective_write_roles.get(&ro_role).ok_or_else(|| {
+            format!(
+                "expected effective_write_roles to name {ro_role}, got {:?}",
+                report.effective_write_roles
+            )
+        })?;
+        if !ro_writes.writable_tables.contains("entities") {
+            return Err(format!(
+                "expected {ro_role} writable_tables to name entities, got {ro_writes:?}"
+            ));
+        }
+
+        let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open ro_store: {e}"))?;
+        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+            .await
+            .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
+        if ro_report != report {
+            return Err(format!(
+                "report mismatch on ro connection: {ro_report:?} vs {report:?}"
+            ));
+        }
+        drop(ro_store);
+
+        // Revoking TRIGGER restores the read-only verdict.
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_table_trigger")
+                .await
+                .map_err(|e| format!("revoke trigger tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE TRIGGER ON \"{test_schema}\".entities FROM \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke trigger: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit revoke trigger: {e}"))?;
+        }
+        let restored = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("restored report: {e}"))?;
+        if !restored.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict restored after trigger revoke, got {restored:?}"
+            ));
+        }
+
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("table TRIGGER grant check passed");
+}

@@ -34,6 +34,8 @@ mod transfer;
 #[cfg(feature = "postgres")]
 pub use connect::OpenOptions;
 #[cfg(feature = "postgres")]
+pub use roles::RoleWritePrivileges;
+#[cfg(feature = "postgres")]
 pub use roles::{
     grant_schema_roles, report_role_grants, report_schema_role_grants, RoleGrantReport,
     SchemaRolesReport,

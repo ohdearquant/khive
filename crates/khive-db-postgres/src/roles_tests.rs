@@ -101,7 +101,19 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         effective_schema_create: false,
         effective_readable_tables: set(&["entities"]),
         effective_writable_tables: set(&["entities"]),
+        effective_writable_column_tables: set(&["entities"]),
         effective_writable_sequences: set(&["entities_seq_seq_seq"]),
+        effective_write_roles: BTreeMap::from([(
+            "khive_rw".to_owned(),
+            RoleWritePrivileges {
+                schema_create: false,
+                writable_tables: set(&["entities"]),
+                writable_column_tables: set(&["entities"]),
+                writable_sequences: set(&["entities_seq_seq_seq"]),
+                default_table_writes: set(&["INSERT", "UPDATE", "DELETE"]),
+                default_sequence_writes: set(&["USAGE"]),
+            },
+        )]),
     };
     assert!(rw.has_expected_read_write_grants());
     assert!(!rw.has_expected_read_only_grants());
@@ -119,7 +131,9 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         effective_schema_create: false,
         effective_readable_tables: set(&["entities"]),
         effective_writable_tables: set(&[]),
+        effective_writable_column_tables: set(&[]),
         effective_writable_sequences: set(&[]),
+        effective_write_roles: BTreeMap::new(),
     };
     assert!(ro.has_expected_read_only_grants());
     assert!(!ro.has_expected_read_write_grants());
@@ -178,4 +192,30 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         .default_sequence_privileges
         .insert("SELECT".to_owned());
     assert!(select_only_default_seq.has_expected_read_only_grants());
+
+    // Effective column-level write privilege on any table breaks the read-only verdict.
+    let mut leaked_col = ro.clone();
+    leaked_col
+        .effective_writable_column_tables
+        .insert("entities".to_owned());
+    assert!(!leaked_col.has_expected_read_only_grants());
+
+    // A reachable member role carrying any write privilege breaks the read-only verdict.
+    let mut leaked_member = ro.clone();
+    leaked_member.effective_write_roles.insert(
+        "khive_writer_parent".to_owned(),
+        RoleWritePrivileges {
+            writable_tables: set(&["entities"]),
+            ..RoleWritePrivileges::default()
+        },
+    );
+    assert!(!leaked_member.has_expected_read_only_grants());
+
+    // An empty RoleWritePrivileges entry does not break the read-only verdict.
+    assert!(RoleWritePrivileges::default().is_empty());
+    let mut empty_member = ro.clone();
+    empty_member
+        .effective_write_roles
+        .insert("khive_ro_parent".to_owned(), RoleWritePrivileges::default());
+    assert!(empty_member.has_expected_read_only_grants());
 }
