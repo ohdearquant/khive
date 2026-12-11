@@ -3,7 +3,9 @@
 //! This index follows the selected graph, including rule-skipped intermediate steps. Rules
 //! still decide whether a target unit is asked; only that evaluator may use an inferred act.
 
-use super::{variants, ActHeld, Applied, Identity, OperationType, Payload, State, StepType};
+use super::{
+    variants, ActHeld, Applied, Identity, IdentityKey, OperationType, Payload, State, StepType,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Conformance-only roots that were not asked when their actual act occurred.
@@ -29,7 +31,7 @@ struct Candidate {
 
 struct Reopen {
     position: usize,
-    identity: Option<String>,
+    identity: Option<IdentityKey>,
 }
 
 pub(super) struct Index {
@@ -38,13 +40,13 @@ pub(super) struct Index {
     reopens: HashMap<String, Vec<Reopen>>,
     /// A reopening may void an identity-less own act of a singleton even when it names a
     /// different identity. That actual void must also block inference from before the reopen.
-    voids: HashMap<String, Vec<(Option<String>, usize)>>,
+    voids: HashMap<String, Vec<(Option<IdentityKey>, usize)>>,
 }
 
-fn matches_unit(act: &ActHeld, identity: Option<&str>, repeats: bool) -> bool {
+fn matches_unit(act: &ActHeld, identity: Option<&IdentityKey>, repeats: bool) -> bool {
     match (identity, &act.identity) {
         (None, _) => true,
-        (Some(wanted), Some(held)) => wanted == held.reference(),
+        (Some(wanted), Some(held)) => *wanted == held.identity_key(),
         (Some(_), None) => !repeats,
     }
 }
@@ -69,7 +71,7 @@ impl Index {
             .collect();
         let mut candidates = Vec::new();
         let mut all_ancestors = HashMap::new();
-        let mut voids: HashMap<String, Vec<(Option<String>, usize)>> = HashMap::new();
+        let mut voids: HashMap<String, Vec<(Option<IdentityKey>, usize)>> = HashMap::new();
         for step in definition
             .steps
             .iter()
@@ -117,18 +119,18 @@ impl Index {
                     voids
                         .entry(step.name.clone())
                         .or_default()
-                        .push((act.identity.as_ref().map(Identity::reference), position));
+                        .push((act.identity.as_ref().map(Identity::identity_key), position));
                     continue;
                 }
                 let belongs = if slot.repeats {
                     act.identity.as_ref().is_some_and(|identity| {
                         bound
                             .iter()
-                            .any(|held| held.reference() == identity.reference())
+                            .any(|held| held.identity_key() == identity.identity_key())
                     })
                 } else {
-                    let identity = bound.first().map(Identity::reference);
-                    matches_unit(act, identity.as_deref(), false)
+                    let identity = bound.first().map(Identity::identity_key);
+                    matches_unit(act, identity.as_ref(), false)
                 };
                 if !belongs {
                     continue;
@@ -156,7 +158,7 @@ impl Index {
                 for step in definition.reopens.get(word).into_iter().flatten() {
                     reopens.entry(step.clone()).or_default().push(Reopen {
                         position,
-                        identity: identity.as_ref().map(Identity::reference),
+                        identity: identity.as_ref().map(Identity::identity_key),
                     });
                 }
             }
@@ -185,7 +187,7 @@ impl Index {
         &self,
         step: &str,
         by: &str,
-        identity: Option<&str>,
+        identity: Option<&IdentityKey>,
         repeats: bool,
     ) -> Option<Evidence> {
         let reopened = self
@@ -193,7 +195,7 @@ impl Index {
             .get(step)
             .into_iter()
             .flatten()
-            .filter(|reopen| match (reopen.identity.as_deref(), identity) {
+            .filter(|reopen| match (reopen.identity.as_ref(), identity) {
                 (None, _) | (_, None) => true,
                 (Some(about), Some(wanted)) => about == wanted,
             })
@@ -203,7 +205,7 @@ impl Index {
             .get(step)
             .into_iter()
             .flatten()
-            .filter(|(acted, _)| match (identity, acted.as_deref()) {
+            .filter(|(acted, _)| match (identity, acted.as_ref()) {
                 (None, _) => true,
                 (Some(wanted), Some(acted)) => wanted == acted,
                 (Some(_), None) => !repeats,
@@ -224,8 +226,8 @@ impl Index {
                                 .evidence
                                 .identity
                                 .as_ref()
-                                .map(Identity::reference)
-                                .as_deref()
+                                .map(Identity::identity_key)
+                                .as_ref()
                                 == identity))
             })
             .map(|candidate| candidate.evidence.clone())

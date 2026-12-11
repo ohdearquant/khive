@@ -235,6 +235,37 @@ fn a_fact_about_an_unbound_identity_is_listed_and_one_about_a_bound_one_names_it
 }
 
 #[test]
+fn a_fact_does_not_choose_a_binding_with_a_colliding_colon_spelling() {
+    let records = vec![
+        record(
+            1,
+            10,
+            None,
+            binding("me", "person:dept", "boss", "applicant"),
+        ),
+        record(2, 20, Some("c"), act("submit", "me", "app")),
+        record(3, 20, Some("c"), fact_about("age", "person:dept", "boss")),
+        record(
+            4,
+            20,
+            Some("c"),
+            fact_about("income", "person", "dept:boss"),
+        ),
+    ];
+    let op = traced(records, &[]);
+    let built = build("key", &[member(&op, "op-1", &forms(), Some((30, 9)))]).expect("built");
+    assert_eq!(
+        step(&built, "submit").produces,
+        [("age".to_owned(), Some("applicant".to_owned()), "stated")]
+    );
+    assert!(step(&built, "submit").requires.is_empty());
+    assert_eq!(
+        built.unbound,
+        [json!({"field":"income", "kind":"person", "count":1, "of":1})]
+    );
+}
+
+#[test]
 fn two_acts_of_one_act_type_on_two_document_types_take_their_document_types() {
     let records = vec![
         record(1, 10, None, binding("me", "person", "a", "applicant")),
