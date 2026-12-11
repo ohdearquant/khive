@@ -6,7 +6,7 @@ use khive_runtime::RuntimeError;
 use serde_json::Value;
 
 use super::super::document_format::{
-    self, ROLE_ISSUER_CLASSES_FORMAT, SEMANTIC_FORMAT, VALUE_TYPES_FORMAT,
+    self, COMPUTED_FORMAT, ROLE_ISSUER_CLASSES_FORMAT, SEMANTIC_FORMAT, VALUE_TYPES_FORMAT,
 };
 use super::{params, FORMAT};
 use crate::store::invalid;
@@ -19,9 +19,10 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
         && format != SEMANTIC_FORMAT
         && format != VALUE_TYPES_FORMAT
         && format != ROLE_ISSUER_CLASSES_FORMAT
+        && format != COMPUTED_FORMAT
     {
         return Err(invalid(format!(
-            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\", \"{SEMANTIC_FORMAT}\", \"{VALUE_TYPES_FORMAT}\" or \"{ROLE_ISSUER_CLASSES_FORMAT}\""
+            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\", \"{SEMANTIC_FORMAT}\", \"{VALUE_TYPES_FORMAT}\", \"{ROLE_ISSUER_CLASSES_FORMAT}\" or \"{COMPUTED_FORMAT}\""
         )));
     }
     let nodes = params::list(doc, "nodes")?;
@@ -88,6 +89,7 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
                     params::opt_text(item, "relation")?.unwrap_or_else(|| "asks".to_owned());
                 let item_kind = params::text(item, "item_kind")?;
                 if relation == "states"
+                    || relation == "computes"
                     || (relation != "requires" && !vocab::item_needs_field(&item_kind))
                 {
                     return Err(invalid(
@@ -132,6 +134,9 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
         )?;
         if necessity.is_some() && relation == "states" {
             return Err(invalid("a replayed stating line has no necessity"));
+        }
+        if necessity.is_some() && relation == "computes" {
+            return Err(invalid("a replayed computing line has no necessity"));
         }
         if necessity.is_some() && relation == "asks" {
             let kind = params::text(properties, "item_kind")?;

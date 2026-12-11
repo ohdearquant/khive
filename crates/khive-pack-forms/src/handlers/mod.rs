@@ -1,12 +1,14 @@
 //! The forms verbs.
 
 mod check;
+mod computed;
 mod document_format;
 mod fields;
 mod lines;
 mod params;
 mod premises;
 mod read;
+mod replay_computed;
 mod replay_premises;
 mod resolve;
 mod rule_origin;

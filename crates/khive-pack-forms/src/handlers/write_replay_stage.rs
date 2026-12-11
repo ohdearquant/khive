@@ -149,6 +149,12 @@ pub(super) fn stage_replay(
             })?;
             properties.insert("premise_groups".to_owned(), mapped);
         }
+        if let Some(sources) = properties.get("computed_from") {
+            let mapped = crate::handlers::computed::map_fields(sources, |key| {
+                id_of(key).map(|id| id.to_string())
+            })?;
+            properties.insert("computed_from".to_owned(), mapped);
+        }
         // A field's names in vocabularies are keys as well as a property.
         if entity_type == FIELD {
             for (vocabulary, name) in known_as_pairs(properties.get("known_as")) {

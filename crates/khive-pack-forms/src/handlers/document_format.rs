@@ -10,6 +10,20 @@ use crate::vocab::{FIELD, FORM_ITEM, FORM_RULE};
 pub(super) const SEMANTIC_FORMAT: &str = "khive.forms/2";
 pub(super) const VALUE_TYPES_FORMAT: &str = "khive.forms/3";
 pub(super) const ROLE_ISSUER_CLASSES_FORMAT: &str = "khive.forms/4";
+pub(super) const COMPUTED_FORMAT: &str = "khive.forms/5";
+
+/// A computing line, or a `computed_from` on any node (ADR-223 A12.6). Presence decides, so a
+/// malformed member cannot pass an earlier format.
+fn v5_requirement(node: &Value) -> bool {
+    let kind = node.get("type").and_then(Value::as_str).map(str::trim);
+    node.get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| {
+            properties.contains_key("computed_from")
+                || (kind == Some(FORM_ITEM)
+                    && properties.get("relation").is_some_and(|r| r == "computes"))
+        })
+}
 
 fn v4_requirement(node: &Value) -> bool {
     node.get("properties")
@@ -68,7 +82,9 @@ fn v2_requirement(node: &Value) -> Option<&'static str> {
 }
 
 pub(super) fn export_format(nodes: &[Value]) -> &'static str {
-    if nodes.iter().any(v4_requirement) {
+    if nodes.iter().any(v5_requirement) {
+        COMPUTED_FORMAT
+    } else if nodes.iter().any(v4_requirement) {
         ROLE_ISSUER_CLASSES_FORMAT
     } else if nodes.iter().any(v3_requirement) {
         VALUE_TYPES_FORMAT
@@ -80,12 +96,20 @@ pub(super) fn export_format(nodes: &[Value]) -> &'static str {
 }
 
 pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError> {
-    if format != ROLE_ISSUER_CLASSES_FORMAT && v4_requirement(node) {
+    if format != COMPUTED_FORMAT && v5_requirement(node) {
+        return Err(invalid(
+            "computed lines require document format khive.forms/5",
+        ));
+    }
+    if format != ROLE_ISSUER_CLASSES_FORMAT && format != COMPUTED_FORMAT && v4_requirement(node) {
         return Err(invalid(
             "role issuer classes require document format khive.forms/4",
         ));
     }
-    if format != VALUE_TYPES_FORMAT && format != ROLE_ISSUER_CLASSES_FORMAT && v3_requirement(node)
+    if format != VALUE_TYPES_FORMAT
+        && format != ROLE_ISSUER_CLASSES_FORMAT
+        && format != COMPUTED_FORMAT
+        && v3_requirement(node)
     {
         return Err(invalid(
             "boolean and list fields and field proposals require document format khive.forms/3",

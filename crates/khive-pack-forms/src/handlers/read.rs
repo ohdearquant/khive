@@ -8,6 +8,7 @@ use khive_types::EdgeRelation;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::computed;
 use super::document_format;
 use super::views::{field_reply, usage};
 use super::write::{DECISION, LOG_KEYS};
@@ -138,6 +139,9 @@ fn item_view(graph: &Graph, item: &Entity) -> Value {
         if let Some(value) = prop(item, key) {
             view[key] = value.clone();
         }
+    }
+    if let Some(sources) = computed::view(graph, item) {
+        view["computed_from"] = sources;
     }
     view
 }
@@ -857,11 +861,15 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     let mut missing_source = Vec::new();
     for entity_type in ALL_TYPES {
         for node in graph.of_type(entity_type) {
-            // A stating line has nobody who fills it in, and a system has no origin.
+            // A stating or computing line has nobody who fills it in, and a
+            // system has no origin.
             let mut missing: Vec<&str> = vocab::required_properties(entity_type)
                 .iter()
                 .copied()
-                .filter(|key| !(*key == "filled_by" && is_stating(node)))
+                .filter(|key| {
+                    !(*key == "filled_by"
+                        && (is_stating(node) || line_relation(node) == computed::COMPUTES))
+                })
                 .filter(|key| {
                     !(*key == "origin" && entity_type == DOCUMENT_TYPE && is_system(node))
                 })
@@ -930,7 +938,38 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
         .map(cite)
         .collect();
 
+    // Each revision's computed lines, checked as forms.load checks them: a
+    // malformed computed_from, a subject the form does not declare, a source
+    // no line carries, a collision or a cycle (ADR-223 A12.5).
+    let mut computed_lines = Vec::new();
+    for form in graph.of_type(FORM) {
+        let Some(key) = graph.key(form.id) else {
+            continue;
+        };
+        let checked = computed::stored_lines(&graph, &key).and_then(|lines| {
+            if !lines.iter().any(|l| l.relation == computed::COMPUTES) {
+                return Ok(());
+            }
+            let subjects = graph.subjects_of(&key);
+            for line in &lines {
+                for source in &line.computed_from {
+                    if !subjects.contains_key(&normalize(&source.subject)) {
+                        return Err(invalid(format!(
+                            "computed_subject_missing: item \"{}\" computes from subject \"{}\", which its form does not declare",
+                            line.label, source.subject
+                        )));
+                    }
+                }
+            }
+            computed::check_revision(&lines)
+        });
+        if let Err(problem) = checked {
+            computed_lines.push(json!({"form": key, "problem": problem.to_string()}));
+        }
+    }
+
     let report = json!({
+        "computed_lines": computed_lines,
         "unbound_items": unbound_items,
         "malformed_bindings": malformed_bindings,
         "fields_without_definition": without_definition,
@@ -1011,6 +1050,19 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
                         })
                 })?;
                 properties.insert("premise_groups".to_owned(), mapped);
+            }
+            if let Some(sources) = properties.get("computed_from") {
+                let mapped = computed::map_fields(sources, |id| {
+                    Uuid::parse_str(id)
+                        .ok()
+                        .and_then(|id| keys.get(&id).cloned())
+                        .ok_or_else(|| {
+                            invalid(
+                                "a computed line's source field cannot be exported without loss",
+                            )
+                        })
+                })?;
+                properties.insert("computed_from".to_owned(), mapped);
             }
             Ok(json!({
                 "key": key,

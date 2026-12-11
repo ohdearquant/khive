@@ -52,9 +52,10 @@ pub(crate) const ALL_TYPES: [&str; 10] = [
 pub(crate) const ORIGINS: [&str; 3] = ["applicant", "third_party", "work"];
 
 /// What a line of a document does with its field: asks for it to be filled,
-/// states it as a value every document of the type carries, or requires a
-/// document of another type to be attached.
-pub(crate) const LINE_RELATIONS: [&str; 3] = ["asks", "states", "requires"];
+/// states it as a value every document of the type carries, requires a
+/// document of another type to be attached, or computes it from other lines of
+/// the same revision (ADR-223 Amendment 12).
+pub(crate) const LINE_RELATIONS: [&str; 4] = ["asks", "states", "requires", "computes"];
 
 /// What an item asks for.
 pub(crate) const ITEM_KINDS: [&str; 4] = ["text", "choice", "signature", "attachment"];

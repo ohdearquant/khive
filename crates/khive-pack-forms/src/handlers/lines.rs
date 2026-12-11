@@ -289,7 +289,7 @@ pub(super) fn subject_props(spec: &SubjectSpec, form_key: &str) -> Map<String, V
 /// relation.
 #[derive(Clone)]
 pub(super) struct DeclaredSubject {
-    id: String,
+    pub(super) id: String,
     role: String,
     rows: Option<u64>,
     relations: Vec<(String, String)>,
@@ -433,8 +433,8 @@ pub(super) fn line_props(
     let asks = vocab::item_needs_field(item_kind);
     let requires = relation == "requires";
     // A line someone writes: one that asks for a field, or one that takes an
-    // attached document.
-    let written = (asks && relation != "states") || requires;
+    // attached document. A stating or computing line has no writer.
+    let written = (asks && relation != "states" && relation != "computes") || requires;
     let with_subjects = !declared.is_empty();
 
     let subject = |id: &str, role: &str| -> Result<DeclaredSubject, RuntimeError> {

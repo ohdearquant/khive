@@ -272,7 +272,7 @@ async fn replay_rejects_version_one_semantics_unknown_enum_and_relation_group_mi
             2 => item_mut(&mut bad, "Question")["properties"]["necessity"] = json!(7),
             3 => item_mut(&mut bad, "Question")["properties"]["relation"] = json!("states"),
             4 => item_mut(&mut bad, "Question")["properties"]["group"] = json!("a group"),
-            5 => bad["format"] = json!("khive.forms/5"),
+            5 => bad["format"] = json!("khive.forms/99"),
             6 => {
                 bad["format"] = json!("khive.forms/1");
                 for node in bad["nodes"].as_array_mut().unwrap() {
