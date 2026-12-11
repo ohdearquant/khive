@@ -26,6 +26,7 @@ pub struct PostgresStores {
     schema: Arc<str>,
     mode: OpenMode,
     identity: Arc<str>,
+    namespace: Option<Arc<str>>,
 }
 
 impl fmt::Debug for PostgresStores {
@@ -45,7 +46,20 @@ impl PostgresStores {
             mode: store.mode(),
             identity: store.identity().into(),
             store: Arc::new(Mutex::new(store)),
+            namespace: None,
         }
+    }
+
+    /// A clone sharing the same store, scoped to `namespace`.
+    pub fn scoped(&self, namespace: &str) -> Self {
+        let mut clone = self.clone();
+        clone.namespace = Some(namespace.into());
+        clone
+    }
+
+    /// The namespace scope on this handle, if set.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
     }
 
     pub fn mode(&self) -> OpenMode {

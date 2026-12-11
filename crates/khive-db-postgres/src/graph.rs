@@ -152,15 +152,35 @@ fn edge_order_clause(sort: &[SortOrder<EdgeSortField>]) -> String {
     format!(" ORDER BY {}", parts.join(", "))
 }
 
+#[derive(Clone, Copy)]
+enum NamespaceScope<'a> {
+    All,
+    One(&'a str),
+    Many(&'a [String]),
+}
+
+impl NamespaceScope<'_> {
+    fn is_empty(self) -> bool {
+        matches!(self, Self::Many([]))
+    }
+}
+
 fn build_edge_filter_clause(
-    namespaces: Option<&[String]>,
+    namespaces: NamespaceScope<'_>,
     filter: &EdgeFilter,
     params: &mut Vec<Param>,
 ) -> String {
     let mut conditions = Vec::new();
-    if let Some(namespaces) = namespaces {
-        let p = push_param(params, Param::TextArray(namespaces.to_vec()));
-        conditions.push(format!("ge.namespace = ANY({p})"));
+    match namespaces {
+        NamespaceScope::All => {}
+        NamespaceScope::One(namespace) => {
+            let p = push_param(params, Param::Text(namespace.to_owned()));
+            conditions.push(format!("ge.namespace = {p}"));
+        }
+        NamespaceScope::Many(namespaces) => {
+            let p = push_param(params, Param::TextArray(namespaces.to_vec()));
+            conditions.push(format!("ge.namespace = ANY({p})"));
+        }
     }
     conditions.push("ge.deleted_at IS NULL".to_owned());
 
@@ -257,11 +277,16 @@ fn traversal_work_error(budget: &TraversalExecutionBudget) -> StorageError {
 fn build_traverse_cte_sql(
     edges_table: &str,
     opts: &TraversalOptions,
+    has_namespace: bool,
     has_relations: bool,
     has_min_weight: bool,
 ) -> String {
     let mut edge_filters = vec!["e.deleted_at IS NULL".to_owned()];
     let mut next_param = 4usize;
+    if has_namespace {
+        edge_filters.push(format!("e.namespace = ${next_param}"));
+        next_param += 1;
+    }
     if has_relations {
         edge_filters.push(format!("e.relation = ANY(${next_param})"));
         next_param += 1;
@@ -311,6 +336,13 @@ fn build_traverse_cte_sql(
 }
 
 impl PostgresStores {
+    fn ambient_namespace_scope(&self) -> NamespaceScope<'_> {
+        match self.namespace() {
+            Some(namespace) => NamespaceScope::One(namespace),
+            None => NamespaceScope::All,
+        }
+    }
+
     async fn read_rows(
         &self,
         operation: &'static str,
@@ -379,13 +411,13 @@ impl PostgresStores {
     async fn query_edges_scoped(
         &self,
         operation: &'static str,
-        namespaces: Option<&[String]>,
+        namespaces: NamespaceScope<'_>,
         filter: EdgeFilter,
         sort: Vec<SortOrder<EdgeSortField>>,
         page: PageRequest,
     ) -> StorageResult<Page<Edge>> {
         let offset_i64 = page_offset_i64(operation, &page)?;
-        if namespaces.is_some_and(<[String]>::is_empty) {
+        if namespaces.is_empty() {
             return Ok(Page {
                 items: Vec::new(),
                 total: None,
@@ -412,10 +444,10 @@ impl PostgresStores {
     async fn count_edges_scoped(
         &self,
         operation: &'static str,
-        namespaces: Option<&[String]>,
+        namespaces: NamespaceScope<'_>,
         filter: EdgeFilter,
     ) -> StorageResult<u64> {
-        if namespaces.is_some_and(<[String]>::is_empty) {
+        if namespaces.is_empty() {
             return Ok(0);
         }
         let mut params = Vec::new();
@@ -433,9 +465,9 @@ impl PostgresStores {
     async fn count_edges_by_relation_scoped(
         &self,
         operation: &'static str,
-        namespaces: Option<&[String]>,
+        namespaces: NamespaceScope<'_>,
     ) -> StorageResult<Vec<(EdgeRelation, u64)>> {
-        if namespaces.is_some_and(<[String]>::is_empty) {
+        if namespaces.is_empty() {
             return Ok(Vec::new());
         }
         let mut params = Vec::new();
@@ -460,9 +492,9 @@ impl PostgresStores {
     async fn count_edges_by_endpoint_base_scoped(
         &self,
         operation: &'static str,
-        namespaces: Option<&[String]>,
+        namespaces: NamespaceScope<'_>,
     ) -> StorageResult<EdgeEndpointBaseCounts> {
-        if namespaces.is_some_and(<[String]>::is_empty) {
+        if namespaces.is_empty() {
             return Ok(EdgeEndpointBaseCounts::default());
         }
         let mut params = Vec::new();
@@ -553,20 +585,26 @@ impl PostgresStores {
         neighbor_kinds: Option<Vec<String>>,
     ) -> StorageResult<Vec<NeighborHit>> {
         let edges = self.table("graph_edges");
+        let mut params = vec![Param::Text(node_id.to_string())];
+        let ns_filter = if let Some(namespace) = self.namespace() {
+            let p = push_param(&mut params, Param::Text(namespace.to_owned()));
+            format!("namespace = {p} AND ")
+        } else {
+            String::new()
+        };
         let base_out = format!(
             "SELECT target_id AS node_id, id AS edge_id, relation, weight, namespace \
-             FROM {edges} WHERE source_id = $1 AND deleted_at IS NULL"
+             FROM {edges} WHERE {ns_filter}source_id = $1 AND deleted_at IS NULL"
         );
         let base_in = format!(
             "SELECT source_id AS node_id, id AS edge_id, relation, weight, namespace \
-             FROM {edges} WHERE target_id = $1 AND deleted_at IS NULL"
+             FROM {edges} WHERE {ns_filter}target_id = $1 AND deleted_at IS NULL"
         );
         let inner = match query.direction {
             Direction::Out => base_out,
             Direction::In => base_in,
             Direction::Both => format!("{base_out} UNION ALL {base_in}"),
         };
-        let mut params = vec![Param::Text(node_id.to_string())];
         let (where_extra, limit_clause) = self.build_neighbor_extra_clause(
             &query,
             after.as_ref(),
@@ -616,6 +654,12 @@ impl PostgresStores {
             Param::Text(kind.to_owned()),
             Param::Text(tag.to_owned()),
         ];
+        let ns_clause = if let Some(namespace) = self.namespace() {
+            let p = push_param(&mut params, Param::Text(namespace.to_owned()));
+            format!(" AND e.namespace = {p}")
+        } else {
+            String::new()
+        };
         let property_clause = if let Some((key, value)) = property {
             let k_p = push_param(&mut params, Param::Text(key.to_owned()));
             let v_p = push_param(&mut params, Param::Text(value.to_owned()));
@@ -633,7 +677,7 @@ impl PostgresStores {
              JOIN {notes} AS n ON n.id = e.source_id \
              WHERE e.target_id = $1 \
                AND e.relation = 'annotates' \
-               AND e.deleted_at IS NULL \
+               AND e.deleted_at IS NULL{ns_clause} \
                AND n.deleted_at IS NULL \
                AND n.kind = $2 \
                AND n.properties IS NOT NULL \
@@ -811,8 +855,14 @@ impl GraphStore for PostgresStores {
         sort: Vec<SortOrder<EdgeSortField>>,
         page: PageRequest,
     ) -> StorageResult<Page<Edge>> {
-        self.query_edges_scoped("query_edges", None, filter, sort, page)
-            .await
+        self.query_edges_scoped(
+            "query_edges",
+            self.ambient_namespace_scope(),
+            filter,
+            sort,
+            page,
+        )
+        .await
     }
 
     async fn query_edges_in_namespaces(
@@ -824,7 +874,7 @@ impl GraphStore for PostgresStores {
     ) -> StorageResult<Page<Edge>> {
         self.query_edges_scoped(
             "query_edges_in_namespaces",
-            Some(namespaces),
+            NamespaceScope::Many(namespaces),
             filter,
             sort,
             page,
@@ -833,7 +883,8 @@ impl GraphStore for PostgresStores {
     }
 
     async fn count_edges(&self, filter: EdgeFilter) -> StorageResult<u64> {
-        self.count_edges_scoped("count_edges", None, filter).await
+        self.count_edges_scoped("count_edges", self.ambient_namespace_scope(), filter)
+            .await
     }
 
     async fn count_edges_in_namespaces(
@@ -841,8 +892,12 @@ impl GraphStore for PostgresStores {
         namespaces: &[String],
         filter: EdgeFilter,
     ) -> StorageResult<u64> {
-        self.count_edges_scoped("count_edges_in_namespaces", Some(namespaces), filter)
-            .await
+        self.count_edges_scoped(
+            "count_edges_in_namespaces",
+            NamespaceScope::Many(namespaces),
+            filter,
+        )
+        .await
     }
 
     async fn count_hidden_incoming_memory_edges(
@@ -892,8 +947,11 @@ impl GraphStore for PostgresStores {
     }
 
     async fn count_edges_by_relation(&self) -> StorageResult<Vec<(EdgeRelation, u64)>> {
-        self.count_edges_by_relation_scoped("count_edges_by_relation", None)
-            .await
+        self.count_edges_by_relation_scoped(
+            "count_edges_by_relation",
+            self.ambient_namespace_scope(),
+        )
+        .await
     }
 
     async fn count_edges_by_relation_in_namespaces(
@@ -902,14 +960,17 @@ impl GraphStore for PostgresStores {
     ) -> StorageResult<Vec<(EdgeRelation, u64)>> {
         self.count_edges_by_relation_scoped(
             "count_edges_by_relation_in_namespaces",
-            Some(namespaces),
+            NamespaceScope::Many(namespaces),
         )
         .await
     }
 
     async fn count_edges_by_endpoint_base(&self) -> StorageResult<EdgeEndpointBaseCounts> {
-        self.count_edges_by_endpoint_base_scoped("count_edges_by_endpoint_base", None)
-            .await
+        self.count_edges_by_endpoint_base_scoped(
+            "count_edges_by_endpoint_base",
+            self.ambient_namespace_scope(),
+        )
+        .await
     }
 
     async fn count_edges_by_endpoint_base_in_namespaces(
@@ -918,7 +979,7 @@ impl GraphStore for PostgresStores {
     ) -> StorageResult<EdgeEndpointBaseCounts> {
         self.count_edges_by_endpoint_base_scoped(
             "count_edges_by_endpoint_base_in_namespaces",
-            Some(namespaces),
+            NamespaceScope::Many(namespaces),
         )
         .await
     }
@@ -982,7 +1043,8 @@ impl GraphStore for PostgresStores {
         let limit_usize = limit as usize;
         let probe_limit = i64::from(limit) + 1;
         let mut params = Vec::new();
-        let mut where_clause = build_edge_filter_clause(None, &filter, &mut params);
+        let mut where_clause =
+            build_edge_filter_clause(self.ambient_namespace_scope(), &filter, &mut params);
         if let Some(cursor) = after {
             let p = push_param(&mut params, Param::Text(cursor.to_string()));
             where_clause.push_str(&format!(" AND ge.id > {p}"));
@@ -1023,7 +1085,8 @@ impl GraphStore for PostgresStores {
         let limit_usize = limit as usize;
         let probe_limit = i64::from(limit) + 1;
         let mut params = Vec::new();
-        let mut where_clause = build_edge_filter_clause(None, &filter, &mut params);
+        let mut where_clause =
+            build_edge_filter_clause(self.ambient_namespace_scope(), &filter, &mut params);
         if let Some(cursor) = after {
             let p = push_param(&mut params, Param::Int8(cursor.sequence));
             where_clause.push_str(&format!(" AND s.seq > {p}"));
@@ -1087,15 +1150,21 @@ impl GraphStore for PostgresStores {
     ) -> StorageResult<Vec<DirectedNeighborHit>> {
         let operation = "neighbors_both_directions";
         let edges = self.table("graph_edges");
+        let mut params = vec![Param::Text(node_id.to_string())];
+        let ns_filter = if let Some(namespace) = self.namespace() {
+            let p = push_param(&mut params, Param::Text(namespace.to_owned()));
+            format!("namespace = {p} AND ")
+        } else {
+            String::new()
+        };
         let base_out = format!(
             "SELECT target_id AS node_id, id AS edge_id, relation, weight, 'out'::text AS dir \
-             FROM {edges} WHERE source_id = $1 AND deleted_at IS NULL"
+             FROM {edges} WHERE {ns_filter}source_id = $1 AND deleted_at IS NULL"
         );
         let base_in = format!(
             "SELECT source_id AS node_id, id AS edge_id, relation, weight, 'in'::text AS dir \
-             FROM {edges} WHERE target_id = $1 AND deleted_at IS NULL"
+             FROM {edges} WHERE {ns_filter}target_id = $1 AND deleted_at IS NULL"
         );
-        let mut params = vec![Param::Text(node_id.to_string())];
         let (where_extra, limit_clause) =
             self.build_neighbor_extra_clause(&query, None, None, &mut params);
         let sql = format!(
@@ -1155,6 +1224,10 @@ impl GraphStore for PostgresStores {
 
         let mut params = vec![Param::TextArray(source_strs)];
         let mut extra_conditions = Vec::new();
+        if let Some(namespace) = self.namespace() {
+            let p = push_param(&mut params, Param::Text(namespace.to_owned()));
+            extra_conditions.push(format!("edges.namespace = {p}"));
+        }
         if let Some(ref rels) = query.relations {
             if !rels.is_empty() {
                 let rel_strs: Vec<String> = rels.iter().map(ToString::to_string).collect();
@@ -1354,9 +1427,11 @@ impl GraphStore for PostgresStores {
             .as_ref()
             .filter(|rels| !rels.is_empty())
             .map(|rels| rels.iter().map(ToString::to_string).collect());
+        let scope_namespace = self.namespace();
         let sql = build_traverse_cte_sql(
             &self.table("graph_edges"),
             &opts,
+            scope_namespace.is_some(),
             relation_strs.is_some(),
             opts.min_weight.is_some(),
         );
@@ -1397,6 +1472,9 @@ impl GraphStore for PostgresStores {
                     Param::Int8(opts.max_depth as i64),
                     Param::Int8(i64::try_from(row_cap).unwrap_or(i64::MAX)),
                 ];
+                if let Some(namespace) = scope_namespace {
+                    params.push(Param::Text(namespace.to_owned()));
+                }
                 if let Some(ref rels) = relation_strs {
                     params.push(Param::TextArray(rels.clone()));
                 }

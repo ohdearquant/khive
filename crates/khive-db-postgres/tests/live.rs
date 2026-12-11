@@ -1723,4 +1723,782 @@ mod graph_reads {
         drop(stores);
         drop_schema(&mut writer).await;
     }
+
+    #[tokio::test]
+    async fn namespace_scoped_handles_isolate_unqualified_graph_reads() {
+        let Some(url) = live_url() else { return };
+        let schema = fresh_schema("graph_ns_scope");
+        let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write");
+
+        let hub = Uuid::from_u128(1);
+        let mid = Uuid::from_u128(2);
+        let leaf_a = Uuid::from_u128(3);
+        let leaf_b = Uuid::from_u128(4);
+        let deep_a = Uuid::from_u128(5);
+        let deep_b = Uuid::from_u128(6);
+        let cross_leaf = Uuid::from_u128(7);
+        let in_a = Uuid::from_u128(8);
+        let in_b = Uuid::from_u128(9);
+        let deep_in_a = Uuid::from_u128(10);
+        let deep_in_b = Uuid::from_u128(11);
+        let annotated = Uuid::from_u128(12);
+        let note_a = Uuid::from_u128(13);
+        let note_b = Uuid::from_u128(14);
+
+        let e_a_overlap = LinkId(Uuid::from_u128(101));
+        let e_b_overlap = LinkId(Uuid::from_u128(102));
+        let e_a_out = LinkId(Uuid::from_u128(103));
+        let e_b_out = LinkId(Uuid::from_u128(104));
+        let e_a_in = LinkId(Uuid::from_u128(105));
+        let e_b_in = LinkId(Uuid::from_u128(106));
+        let e_a_hop2 = LinkId(Uuid::from_u128(107));
+        let e_b_hop2 = LinkId(Uuid::from_u128(108));
+        let e_a_in2 = LinkId(Uuid::from_u128(109));
+        let e_b_in2 = LinkId(Uuid::from_u128(110));
+        let e_b_cross = LinkId(Uuid::from_u128(111));
+        let e_a_ann = LinkId(Uuid::from_u128(112));
+        let e_b_ann = LinkId(Uuid::from_u128(113));
+
+        exec_seed(
+            &mut writer,
+            &format!(
+                r#"INSERT INTO "{schema}".entities (id, namespace, kind, name, created_at, updated_at)
+                   VALUES
+                     ('{hub}',        'ns-a', 'concept',  'Hub',       1, 1),
+                     ('{mid}',        'ns-a', 'concept',  'Mid',       1, 1),
+                     ('{leaf_a}',     'ns-a', 'concept',  'LeafA',     1, 1),
+                     ('{leaf_b}',     'ns-b', 'document', 'LeafB',     1, 1),
+                     ('{deep_a}',     'ns-a', 'concept',  'DeepA',     1, 1),
+                     ('{deep_b}',     'ns-b', 'document', 'DeepB',     1, 1),
+                     ('{cross_leaf}', 'ns-b', 'document', 'CrossLeaf', 1, 1),
+                     ('{in_a}',       'ns-a', 'concept',  'InA',       1, 1),
+                     ('{in_b}',       'ns-b', 'document', 'InB',       1, 1),
+                     ('{deep_in_a}',  'ns-a', 'concept',  'DeepInA',   1, 1),
+                     ('{deep_in_b}',  'ns-b', 'document', 'DeepInB',   1, 1),
+                     ('{annotated}',  'ns-a', 'concept',  'Annotated', 1, 1);
+                   INSERT INTO "{schema}".notes
+                     (id, namespace, kind, properties, created_at, updated_at, deleted_at)
+                   VALUES
+                     ('{note_a}', 'note-owner', 'observation',
+                      '{{"tags":["receipt"],"khive:v":"a"}}', 100, 100, NULL),
+                     ('{note_b}', 'note-owner', 'observation',
+                      '{{"tags":["receipt"],"khive:v":"b"}}', 200, 200, NULL);
+                   INSERT INTO "{schema}".graph_edges
+                     (namespace, id, source_id, target_id, relation, weight,
+                      created_at, updated_at, deleted_at)
+                   VALUES
+                     ('ns-a', '{e_a_overlap}', '{hub}',       '{mid}',        'extends',    0.9, 1000, 1000, NULL),
+                     ('ns-b', '{e_b_overlap}', '{hub}',       '{mid}',        'extends',    0.8, 1100, 1100, NULL),
+                     ('ns-a', '{e_a_out}',     '{hub}',       '{leaf_a}',     'part_of',    0.7, 1200, 1200, NULL),
+                     ('ns-b', '{e_b_out}',     '{hub}',       '{leaf_b}',     'supports',   0.6, 1300, 1300, NULL),
+                     ('ns-a', '{e_a_in}',      '{in_a}',      '{hub}',        'depends_on', 0.5, 1400, 1400, NULL),
+                     ('ns-b', '{e_b_in}',      '{in_b}',      '{hub}',        'depends_on', 0.4, 1500, 1500, NULL),
+                     ('ns-a', '{e_a_hop2}',    '{mid}',       '{deep_a}',     'extends',    0.3, 1600, 1600, NULL),
+                     ('ns-b', '{e_b_hop2}',    '{mid}',       '{deep_b}',     'supports',   0.2, 1700, 1700, NULL),
+                     ('ns-a', '{e_a_in2}',     '{deep_in_a}', '{in_a}',       'part_of',    0.2, 1800, 1800, NULL),
+                     ('ns-b', '{e_b_in2}',     '{deep_in_b}', '{in_b}',       'supports',   0.2, 1900, 1900, NULL),
+                     ('ns-b', '{e_b_cross}',   '{deep_a}',    '{cross_leaf}', 'extends',    0.1, 2000, 2000, NULL),
+                     ('ns-a', '{e_a_ann}',     '{note_a}',    '{annotated}',  'annotates',  1.0, 2100, 2100, NULL),
+                     ('ns-b', '{e_b_ann}',     '{note_b}',    '{annotated}',  'annotates',  1.0, 2200, 2200, NULL);"#
+            ),
+        )
+        .await;
+
+        let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open read-only");
+        let stores = PostgresStores::new(reader);
+        let scoped_a = stores.scoped("ns-a");
+        let scoped_b = stores.scoped("ns-b");
+
+        assert_eq!(stores.namespace(), None);
+        assert_eq!(scoped_a.namespace(), Some("ns-a"));
+        assert_eq!(scoped_b.namespace(), Some("ns-b"));
+        assert_eq!(scoped_a.scoped("ns-b").namespace(), Some("ns-b"));
+        assert_eq!(scoped_a.identity(), stores.identity());
+        assert_eq!(scoped_b.identity(), stores.identity());
+
+        let expected_a = vec![e_a_overlap, e_a_out, e_a_in, e_a_hop2, e_a_in2, e_a_ann];
+        let expected_b = vec![
+            e_b_overlap,
+            e_b_out,
+            e_b_in,
+            e_b_hop2,
+            e_b_in2,
+            e_b_cross,
+            e_b_ann,
+        ];
+        let mut expected_all = expected_a.clone();
+        expected_all.extend(expected_b.iter().copied());
+        expected_all.sort_by_key(|id| Uuid::from(*id));
+
+        // query_edges, query_edges_after, query_edges_sequence_after
+        let page_req = khive_storage::PageRequest {
+            offset: 0,
+            limit: 50,
+        };
+        let all_q = stores
+            .query_edges(
+                khive_storage::EdgeFilter::default(),
+                vec![],
+                page_req.clone(),
+            )
+            .await
+            .expect("unscoped query_edges");
+        let a_q = scoped_a
+            .query_edges(
+                khive_storage::EdgeFilter::default(),
+                vec![],
+                page_req.clone(),
+            )
+            .await
+            .expect("scoped_a query_edges");
+        let b_q = scoped_b
+            .query_edges(
+                khive_storage::EdgeFilter::default(),
+                vec![],
+                page_req.clone(),
+            )
+            .await
+            .expect("scoped_b query_edges");
+        assert_eq!(all_q.items.len(), 13);
+        assert!(a_q.items.iter().all(|e| e.namespace == "ns-a"));
+        assert!(b_q.items.iter().all(|e| e.namespace == "ns-b"));
+        assert_eq!(a_q.items.len(), expected_a.len());
+        assert_eq!(b_q.items.len(), expected_b.len());
+
+        let all_seek = stores
+            .query_edges_after(khive_storage::EdgeFilter::default(), None, 50)
+            .await
+            .expect("unscoped query_edges_after");
+        let a_seek = scoped_a
+            .query_edges_after(khive_storage::EdgeFilter::default(), None, 50)
+            .await
+            .expect("scoped_a query_edges_after");
+        let b_seek = scoped_b
+            .query_edges_after(khive_storage::EdgeFilter::default(), None, 50)
+            .await
+            .expect("scoped_b query_edges_after");
+        assert_eq!(
+            all_seek.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+            expected_all
+        );
+        assert_eq!(
+            a_seek.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+            expected_a
+        );
+        assert_eq!(
+            b_seek.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+            expected_b
+        );
+
+        let all_seq = stores
+            .query_edges_sequence_after(khive_storage::EdgeFilter::default(), None, 50)
+            .await
+            .expect("unscoped query_edges_sequence_after");
+        let a_seq = scoped_a
+            .query_edges_sequence_after(khive_storage::EdgeFilter::default(), None, 50)
+            .await
+            .expect("scoped_a query_edges_sequence_after");
+        let b_seq = scoped_b
+            .query_edges_sequence_after(khive_storage::EdgeFilter::default(), None, 50)
+            .await
+            .expect("scoped_b query_edges_sequence_after");
+        assert_eq!(all_seq.items.len(), 13);
+        assert_eq!(
+            a_seq.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+            expected_a
+        );
+        assert_eq!(
+            b_seq.items.iter().map(|e| e.id).collect::<Vec<_>>(),
+            expected_b
+        );
+
+        // count_edges, count_edges_by_relation, count_edges_by_endpoint_base
+        assert_eq!(
+            stores
+                .count_edges(khive_storage::EdgeFilter::default())
+                .await
+                .expect("unscoped count_edges"),
+            13
+        );
+        assert_eq!(
+            scoped_a
+                .count_edges(khive_storage::EdgeFilter::default())
+                .await
+                .expect("scoped_a count_edges"),
+            6
+        );
+        assert_eq!(
+            scoped_b
+                .count_edges(khive_storage::EdgeFilter::default())
+                .await
+                .expect("scoped_b count_edges"),
+            7
+        );
+
+        let rel_all: std::collections::HashMap<_, _> = stores
+            .count_edges_by_relation()
+            .await
+            .expect("unscoped count_edges_by_relation")
+            .into_iter()
+            .collect();
+        let rel_a: std::collections::HashMap<_, _> = scoped_a
+            .count_edges_by_relation()
+            .await
+            .expect("scoped_a count_edges_by_relation")
+            .into_iter()
+            .collect();
+        let rel_b: std::collections::HashMap<_, _> = scoped_b
+            .count_edges_by_relation()
+            .await
+            .expect("scoped_b count_edges_by_relation")
+            .into_iter()
+            .collect();
+        assert_eq!(rel_all[&EdgeRelation::Extends], 4);
+        assert_eq!(rel_a[&EdgeRelation::Extends], 2);
+        assert_eq!(rel_b[&EdgeRelation::Extends], 2);
+        assert_eq!(rel_a.get(&EdgeRelation::Supports), None);
+        assert_eq!(rel_b[&EdgeRelation::Supports], 3);
+        assert_eq!(rel_a[&EdgeRelation::PartOf], 2);
+        assert_eq!(rel_b.get(&EdgeRelation::PartOf), None);
+
+        let base_all = stores
+            .count_edges_by_endpoint_base()
+            .await
+            .expect("unscoped count_edges_by_endpoint_base");
+        let base_a = scoped_a
+            .count_edges_by_endpoint_base()
+            .await
+            .expect("scoped_a count_edges_by_endpoint_base");
+        let base_b = scoped_b
+            .count_edges_by_endpoint_base()
+            .await
+            .expect("scoped_b count_edges_by_endpoint_base");
+        assert_eq!((base_all.entity_entity, base_all.note_entity), (11, 2));
+        assert_eq!((base_a.entity_entity, base_a.note_entity), (5, 1));
+        assert_eq!((base_b.entity_entity, base_b.note_entity), (6, 1));
+
+        // neighbors in Out, In, Both
+        let out_query = khive_storage::NeighborQuery {
+            direction: khive_storage::Direction::Out,
+            relations: None,
+            min_weight: None,
+            limit: None,
+        };
+        let in_query = khive_storage::NeighborQuery {
+            direction: khive_storage::Direction::In,
+            relations: None,
+            min_weight: None,
+            limit: None,
+        };
+        let both_query = khive_storage::NeighborQuery {
+            direction: khive_storage::Direction::Both,
+            relations: None,
+            min_weight: None,
+            limit: None,
+        };
+
+        let edge_ids = |hits: &[khive_storage::NeighborHit]| -> Vec<LinkId> {
+            hits.iter().map(|h| LinkId(h.edge_id)).collect()
+        };
+        assert_eq!(
+            edge_ids(
+                &stores
+                    .neighbors(hub, out_query.clone())
+                    .await
+                    .expect("unscoped out")
+            ),
+            vec![e_a_overlap, e_b_overlap, e_a_out, e_b_out]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_a
+                    .neighbors(hub, out_query.clone())
+                    .await
+                    .expect("scoped_a out")
+            ),
+            vec![e_a_overlap, e_a_out]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_b
+                    .neighbors(hub, out_query.clone())
+                    .await
+                    .expect("scoped_b out")
+            ),
+            vec![e_b_overlap, e_b_out]
+        );
+
+        assert_eq!(
+            edge_ids(
+                &stores
+                    .neighbors(hub, in_query.clone())
+                    .await
+                    .expect("unscoped in")
+            ),
+            vec![e_a_in, e_b_in]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_a
+                    .neighbors(hub, in_query.clone())
+                    .await
+                    .expect("scoped_a in")
+            ),
+            vec![e_a_in]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_b
+                    .neighbors(hub, in_query.clone())
+                    .await
+                    .expect("scoped_b in")
+            ),
+            vec![e_b_in]
+        );
+
+        assert_eq!(
+            edge_ids(
+                &stores
+                    .neighbors(hub, both_query.clone())
+                    .await
+                    .expect("unscoped both")
+            ),
+            vec![e_a_overlap, e_b_overlap, e_a_out, e_b_out, e_a_in, e_b_in]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_a
+                    .neighbors(hub, both_query.clone())
+                    .await
+                    .expect("scoped_a both")
+            ),
+            vec![e_a_overlap, e_a_out, e_a_in]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_b
+                    .neighbors(hub, both_query.clone())
+                    .await
+                    .expect("scoped_b both")
+            ),
+            vec![e_b_overlap, e_b_out, e_b_in]
+        );
+
+        // neighbors_page with neighbor_kinds and neighbors_both_directions
+        let kinds = Some(vec!["concept".to_owned(), "document".to_owned()]);
+        assert_eq!(
+            edge_ids(
+                &stores
+                    .neighbors_page(hub, out_query.clone(), None, kinds.clone())
+                    .await
+                    .expect("unscoped neighbors_page")
+            ),
+            vec![e_a_overlap, e_a_out, e_b_out]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_a
+                    .neighbors_page(hub, out_query.clone(), None, kinds.clone())
+                    .await
+                    .expect("scoped_a neighbors_page")
+            ),
+            vec![e_a_overlap, e_a_out]
+        );
+        assert_eq!(
+            edge_ids(
+                &scoped_b
+                    .neighbors_page(hub, out_query.clone(), None, kinds)
+                    .await
+                    .expect("scoped_b neighbors_page")
+            ),
+            vec![e_b_out]
+        );
+
+        let dir_edges = |hits: &[khive_storage::DirectedNeighborHit]| -> Vec<(LinkId, khive_storage::Direction)> {
+            hits.iter()
+                .map(|h| (LinkId(h.hit.edge_id), h.direction.clone()))
+                .collect()
+        };
+        assert_eq!(
+            dir_edges(
+                &stores
+                    .neighbors_both_directions(hub, out_query.clone())
+                    .await
+                    .expect("unscoped both_directions")
+            ),
+            vec![
+                (e_a_overlap, khive_storage::Direction::Out),
+                (e_b_overlap, khive_storage::Direction::Out),
+                (e_a_out, khive_storage::Direction::Out),
+                (e_b_out, khive_storage::Direction::Out),
+                (e_a_in, khive_storage::Direction::In),
+                (e_b_in, khive_storage::Direction::In),
+            ]
+        );
+        assert_eq!(
+            dir_edges(
+                &scoped_a
+                    .neighbors_both_directions(hub, out_query.clone())
+                    .await
+                    .expect("scoped_a both_directions")
+            ),
+            vec![
+                (e_a_overlap, khive_storage::Direction::Out),
+                (e_a_out, khive_storage::Direction::Out),
+                (e_a_in, khive_storage::Direction::In),
+            ]
+        );
+        assert_eq!(
+            dir_edges(
+                &scoped_b
+                    .neighbors_both_directions(hub, out_query.clone())
+                    .await
+                    .expect("scoped_b both_directions")
+            ),
+            vec![
+                (e_b_overlap, khive_storage::Direction::Out),
+                (e_b_out, khive_storage::Direction::Out),
+                (e_b_in, khive_storage::Direction::In),
+            ]
+        );
+
+        // batch_neighbors in Out, In, Both (and with per-source limit)
+        let batch_pairs = |rows: &[(Uuid, khive_storage::NeighborHit)]| -> Vec<(Uuid, LinkId)> {
+            rows.iter().map(|(s, h)| (*s, LinkId(h.edge_id))).collect()
+        };
+        assert_eq!(
+            batch_pairs(
+                &stores
+                    .batch_neighbors(&[hub, mid], out_query.clone())
+                    .await
+                    .expect("unscoped batch out")
+            ),
+            vec![
+                (hub, e_a_overlap),
+                (hub, e_b_overlap),
+                (hub, e_a_out),
+                (hub, e_b_out),
+                (mid, e_a_hop2),
+                (mid, e_b_hop2),
+            ]
+        );
+        assert_eq!(
+            batch_pairs(
+                &scoped_a
+                    .batch_neighbors(&[hub, mid], out_query.clone())
+                    .await
+                    .expect("scoped_a batch out")
+            ),
+            vec![(hub, e_a_overlap), (hub, e_a_out), (mid, e_a_hop2)]
+        );
+        assert_eq!(
+            batch_pairs(
+                &scoped_b
+                    .batch_neighbors(&[hub, mid], out_query.clone())
+                    .await
+                    .expect("scoped_b batch out")
+            ),
+            vec![(hub, e_b_overlap), (hub, e_b_out), (mid, e_b_hop2)]
+        );
+        assert_eq!(
+            batch_pairs(
+                &scoped_a
+                    .batch_neighbors(&[hub, mid], in_query.clone())
+                    .await
+                    .expect("scoped_a batch in")
+            ),
+            vec![(hub, e_a_in), (mid, e_a_overlap)]
+        );
+        assert_eq!(
+            batch_pairs(
+                &scoped_b
+                    .batch_neighbors(&[hub, mid], in_query.clone())
+                    .await
+                    .expect("scoped_b batch in")
+            ),
+            vec![(hub, e_b_in), (mid, e_b_overlap)]
+        );
+        let limited_both = khive_storage::NeighborQuery {
+            direction: khive_storage::Direction::Both,
+            relations: None,
+            min_weight: None,
+            limit: Some(2),
+        };
+        assert_eq!(
+            batch_pairs(
+                &scoped_a
+                    .batch_neighbors(&[hub, mid], limited_both.clone())
+                    .await
+                    .expect("scoped_a batch limited both")
+            ),
+            vec![
+                (hub, e_a_overlap),
+                (hub, e_a_out),
+                (mid, e_a_overlap),
+                (mid, e_a_hop2),
+            ]
+        );
+        assert_eq!(
+            batch_pairs(
+                &scoped_b
+                    .batch_neighbors(&[hub, mid], limited_both)
+                    .await
+                    .expect("scoped_b batch limited both")
+            ),
+            vec![
+                (hub, e_b_overlap),
+                (hub, e_b_out),
+                (mid, e_b_overlap),
+                (mid, e_b_hop2),
+            ]
+        );
+
+        // traverse in Out, In, Both
+        let traverse_nodes =
+            |paths: &[khive_storage::GraphPath]| -> std::collections::HashMap<Uuid, usize> {
+                paths
+                    .iter()
+                    .flat_map(|p| p.nodes.iter())
+                    .map(|n| (n.node_id, n.depth))
+                    .collect()
+            };
+        let req = |direction: khive_storage::Direction, max_depth: usize| {
+            khive_storage::TraversalRequest {
+                roots: vec![hub],
+                options: khive_storage::TraversalOptions {
+                    max_depth,
+                    direction,
+                    relations: None,
+                    min_weight: None,
+                    limit: None,
+                },
+                include_roots: false,
+                include_properties: false,
+                execution_budget: Default::default(),
+            }
+        };
+
+        let all_t_out = traverse_nodes(
+            &stores
+                .traverse(req(khive_storage::Direction::Out, 3))
+                .await
+                .expect("unscoped traverse out"),
+        );
+        let a_t_out = traverse_nodes(
+            &scoped_a
+                .traverse(req(khive_storage::Direction::Out, 3))
+                .await
+                .expect("scoped_a traverse out"),
+        );
+        let b_t_out = traverse_nodes(
+            &scoped_b
+                .traverse(req(khive_storage::Direction::Out, 3))
+                .await
+                .expect("scoped_b traverse out"),
+        );
+        assert_eq!(
+            all_t_out,
+            std::collections::HashMap::from([
+                (mid, 1),
+                (leaf_a, 1),
+                (leaf_b, 1),
+                (deep_a, 2),
+                (deep_b, 2),
+                (cross_leaf, 3),
+            ])
+        );
+        assert_eq!(
+            a_t_out,
+            std::collections::HashMap::from([(mid, 1), (leaf_a, 1), (deep_a, 2)])
+        );
+        assert_eq!(
+            b_t_out,
+            std::collections::HashMap::from([(mid, 1), (leaf_b, 1), (deep_b, 2)])
+        );
+
+        let all_t_in = traverse_nodes(
+            &stores
+                .traverse(req(khive_storage::Direction::In, 2))
+                .await
+                .expect("unscoped traverse in"),
+        );
+        let a_t_in = traverse_nodes(
+            &scoped_a
+                .traverse(req(khive_storage::Direction::In, 2))
+                .await
+                .expect("scoped_a traverse in"),
+        );
+        let b_t_in = traverse_nodes(
+            &scoped_b
+                .traverse(req(khive_storage::Direction::In, 2))
+                .await
+                .expect("scoped_b traverse in"),
+        );
+        assert_eq!(
+            all_t_in,
+            std::collections::HashMap::from(
+                [(in_a, 1), (in_b, 1), (deep_in_a, 2), (deep_in_b, 2),]
+            )
+        );
+        assert_eq!(
+            a_t_in,
+            std::collections::HashMap::from([(in_a, 1), (deep_in_a, 2)])
+        );
+        assert_eq!(
+            b_t_in,
+            std::collections::HashMap::from([(in_b, 1), (deep_in_b, 2)])
+        );
+
+        let all_t_both = traverse_nodes(
+            &stores
+                .traverse(req(khive_storage::Direction::Both, 1))
+                .await
+                .expect("unscoped traverse both"),
+        );
+        let a_t_both = traverse_nodes(
+            &scoped_a
+                .traverse(req(khive_storage::Direction::Both, 1))
+                .await
+                .expect("scoped_a traverse both"),
+        );
+        let b_t_both = traverse_nodes(
+            &scoped_b
+                .traverse(req(khive_storage::Direction::Both, 1))
+                .await
+                .expect("scoped_b traverse both"),
+        );
+        assert_eq!(
+            all_t_both,
+            std::collections::HashMap::from([
+                (mid, 1),
+                (leaf_a, 1),
+                (leaf_b, 1),
+                (in_a, 1),
+                (in_b, 1),
+            ])
+        );
+        assert_eq!(
+            a_t_both,
+            std::collections::HashMap::from([(mid, 1), (leaf_a, 1), (in_a, 1)])
+        );
+        assert_eq!(
+            b_t_both,
+            std::collections::HashMap::from([(mid, 1), (leaf_b, 1), (in_b, 1)])
+        );
+
+        // latest_annotating_note and latest_annotating_note_with_property
+        assert_eq!(
+            stores
+                .latest_annotating_note(annotated, "observation", "receipt")
+                .await
+                .expect("unscoped latest_annotating_note"),
+            Some((note_b, 200))
+        );
+        assert_eq!(
+            scoped_a
+                .latest_annotating_note(annotated, "observation", "receipt")
+                .await
+                .expect("scoped_a latest_annotating_note"),
+            Some((note_a, 100))
+        );
+        assert_eq!(
+            scoped_b
+                .latest_annotating_note(annotated, "observation", "receipt")
+                .await
+                .expect("scoped_b latest_annotating_note"),
+            Some((note_b, 200))
+        );
+        assert_eq!(
+            scoped_a
+                .latest_annotating_note_with_property(
+                    annotated,
+                    "observation",
+                    "receipt",
+                    "khive:v",
+                    "a"
+                )
+                .await
+                .expect("scoped_a property a"),
+            Some((note_a, 100))
+        );
+        assert_eq!(
+            scoped_a
+                .latest_annotating_note_with_property(
+                    annotated,
+                    "observation",
+                    "receipt",
+                    "khive:v",
+                    "b"
+                )
+                .await
+                .expect("scoped_a property b"),
+            None
+        );
+        assert_eq!(
+            scoped_b
+                .latest_annotating_note_with_property(
+                    annotated,
+                    "observation",
+                    "receipt",
+                    "khive:v",
+                    "b"
+                )
+                .await
+                .expect("scoped_b property b"),
+            Some((note_b, 200))
+        );
+
+        // Explicit-namespace methods and by-ID reads ignore the ambient scope.
+        assert_eq!(
+            scoped_a
+                .count_edges_in_namespaces(
+                    &["ns-b".to_owned()],
+                    khive_storage::EdgeFilter::default()
+                )
+                .await
+                .expect("explicit namespaces ignore ambient scope"),
+            7
+        );
+        assert_eq!(
+            scoped_a
+                .query_edges_in_namespaces(
+                    &["ns-b".to_owned()],
+                    khive_storage::EdgeFilter::default(),
+                    vec![],
+                    page_req,
+                )
+                .await
+                .expect("explicit query ignores ambient scope")
+                .items
+                .len(),
+            7
+        );
+        assert_eq!(
+            scoped_a
+                .get_edge_by_natural_key_including_deleted("ns-b", hub, mid, EdgeRelation::Extends)
+                .await
+                .expect("explicit natural key")
+                .expect("ns-b edge")
+                .id,
+            e_b_overlap
+        );
+        assert_eq!(
+            scoped_a
+                .get_edge(e_b_overlap)
+                .await
+                .expect("by-id across namespace")
+                .expect("ns-b edge by id")
+                .id,
+            e_b_overlap
+        );
+
+        drop(scoped_a);
+        drop(scoped_b);
+        drop(stores);
+        drop_schema(&mut writer).await;
+    }
 }
