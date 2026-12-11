@@ -108,7 +108,8 @@ impl RuntimeError {
             Self::CanonicalUnsupportedOperation { .. }
             | Self::CrossBackendMergeUnsupported { .. }
             | Self::BackendUnserved { .. }
-            | Self::BackendTouched { .. } => C::Unsupported,
+            | Self::BackendTouched { .. }
+            | Self::ShapeUnserved { .. } => C::Unsupported,
             Self::PermissionDenied { .. }
             | Self::SecretDetected(_)
             | Self::CrossNamespaceWrite { .. }

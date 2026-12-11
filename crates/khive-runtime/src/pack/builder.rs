@@ -771,6 +771,7 @@ impl VerbRegistryBuilder {
         }
         let core_stores =
             crate::core_stores::RegistryBindings::new(core_stores, self.pack_core_stores);
+        core_stores.seal_all();
 
         Ok(VerbRegistry {
             packs: Arc::new(ordered_packs),

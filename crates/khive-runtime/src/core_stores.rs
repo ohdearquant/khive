@@ -23,7 +23,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use khive_storage::{EntityStore, EventStore, GraphStore, NoteStore, SqlAccess, StorageResult};
@@ -54,6 +54,11 @@ pub struct CoreStoreBinding {
     stores: Arc<dyn CoreStores>,
     served_verbs: Arc<HashSet<String>>,
     touches_outside_dispatch: Arc<AtomicU64>,
+    /// Every touch, from any task or thread.
+    touches_total: Arc<AtomicU64>,
+    /// Touches made since sealing that no dispatch has yet refused for.
+    touches_held: Arc<AtomicU64>,
+    sealed: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for CoreStoreBinding {
@@ -83,6 +88,9 @@ impl CoreStoreBinding {
             stores,
             served_verbs: Arc::new(served_verbs.into_iter().map(Into::into).collect()),
             touches_outside_dispatch: Arc::new(AtomicU64::new(0)),
+            touches_total: Arc::new(AtomicU64::new(0)),
+            touches_held: Arc::new(AtomicU64::new(0)),
+            sealed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -114,6 +122,18 @@ impl CoreStoreBinding {
         self.touches_outside_dispatch.load(Ordering::Relaxed)
     }
 
+    /// Seal the binding once boot is done; a registry seals the bindings it is built with.
+    /// From then on every touch logs at error and is held until a dispatch on this binding
+    /// refuses for it, whichever task or thread made it.
+    pub fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::seal`] has run on this binding or a clone of it.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn stores(&self) -> &Arc<dyn CoreStores> {
         &self.stores
     }
@@ -122,22 +142,30 @@ impl CoreStoreBinding {
     /// is in place. Inside a bound dispatch it counts against that dispatch, which then refuses;
     /// outside one it counts on the binding.
     pub(crate) fn record_local_touch(&self, site: &'static str) {
+        self.touches_total.fetch_add(1, Ordering::SeqCst);
+        let sealed = self.is_sealed();
+        if sealed {
+            self.touches_held.fetch_add(1, Ordering::SeqCst);
+        }
         let in_dispatch = DISPATCH_TOUCHES
             .try_with(|touches| touches.set(touches.get().saturating_add(1)))
             .is_ok();
-        if in_dispatch {
+        if !in_dispatch {
+            self.touches_outside_dispatch
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if in_dispatch || sealed {
             tracing::error!(
                 backend = self.backend,
                 site,
-                "a served verb reached the runtime's own SQLite backend"
+                in_dispatch,
+                "the runtime's own SQLite backend was reached while a core store was bound"
             );
         } else {
-            self.touches_outside_dispatch
-                .fetch_add(1, Ordering::Relaxed);
             tracing::debug!(
                 backend = self.backend,
                 site,
-                "the runtime's own SQLite backend was reached outside a dispatch"
+                "the runtime's own SQLite backend was reached before the binding was sealed"
             );
         }
     }
@@ -165,6 +193,17 @@ impl RegistryBindings {
         }
     }
 
+    /// Seal every binding this registry applies.
+    pub(crate) fn seal_all(&self) {
+        for binding in self
+            .every_pack
+            .iter()
+            .chain(self.by_pack.values().flatten())
+        {
+            binding.seal();
+        }
+    }
+
     /// Whether no binding governs any pack.
     pub(crate) fn is_unbound(&self) -> bool {
         self.every_pack.is_none() && self.by_pack.values().all(Option::is_none)
@@ -179,18 +218,65 @@ impl RegistryBindings {
     }
 }
 
-/// Run `future` as one bound dispatch and return its output with the number of touches of the
-/// runtime's own SQLite backend it made. A dispatch nested inside another adds its touches to the
-/// outer one as well, so a handler that swallows a nested refusal still refuses.
-pub(crate) async fn count_local_touches<F: Future>(future: F) -> (F::Output, u64) {
-    let (output, touches) = DISPATCH_TOUCHES
+/// The touches of the runtime's own SQLite backend one bound dispatch has to answer for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DispatchTouches {
+    /// Touches on the binding while the dispatch ran, plus those held from before it.
+    touches: u64,
+    /// Of those, the ones made on the dispatch's own task.
+    attributed: u64,
+}
+
+impl DispatchTouches {
+    /// The refusal that replaces the dispatch's outcome, if it has any touch to answer for.
+    pub(crate) fn refusal(
+        &self,
+        binding: &CoreStoreBinding,
+        verb: &str,
+    ) -> Option<crate::RuntimeError> {
+        (self.touches > 0).then(|| crate::RuntimeError::BackendTouched {
+            backend: binding.backend().to_owned(),
+            verb: verb.to_owned(),
+            touches: self.touches,
+            attributed: self.attributed,
+        })
+    }
+}
+
+/// Run `future` as one dispatch on `binding` and return its output with the touches it has to
+/// answer for. Two counts decide it. The task-local count takes the touches made on the
+/// dispatch's own task; the binding's own counter takes every touch from any task or thread
+/// while the dispatch ran, so a handler that reaches the backend inside `tokio::spawn` or
+/// `spawn_blocking` is caught too. A touch on a sealed binding made between dispatches (a
+/// detached task finishing late) is held and refused by the next dispatch on the binding. A
+/// concurrent dispatch on the same binding is refused as well when another dispatch touches
+/// during its run; the refusal says so. A dispatch nested inside another adds its own-task
+/// touches to the outer one, so a handler that swallows a nested refusal still refuses.
+pub(crate) async fn watch_local_touches<F: Future>(
+    binding: &CoreStoreBinding,
+    future: F,
+) -> (F::Output, DispatchTouches) {
+    let before = binding.touches_total.load(Ordering::SeqCst);
+    let (output, attributed) = DISPATCH_TOUCHES
         .scope(Cell::new(0), async move {
             let output = future.await;
             (output, DISPATCH_TOUCHES.with(Cell::get))
         })
         .await;
-    let _ = DISPATCH_TOUCHES.try_with(|outer| outer.set(outer.get().saturating_add(touches)));
-    (output, touches)
+    let _ = DISPATCH_TOUCHES.try_with(|outer| outer.set(outer.get().saturating_add(attributed)));
+    let during = binding
+        .touches_total
+        .load(Ordering::SeqCst)
+        .saturating_sub(before);
+    let held = binding.touches_held.swap(0, Ordering::SeqCst);
+    let touches = during.max(held).max(attributed);
+    (
+        output,
+        DispatchTouches {
+            touches,
+            attributed,
+        },
+    )
 }
 
 #[cfg(test)]

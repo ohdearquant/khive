@@ -982,16 +982,28 @@ pub enum RuntimeError {
     #[error("{verb} is not served on the {backend} backend")]
     BackendUnserved { backend: String, verb: String },
 
-    /// A served verb reached the runtime's own SQLite backend while a core store was bound
-    /// (ADR-228, R1). The handler ran, so a read's reply is withheld; the served list names a
-    /// verb whose paths are not all served by the bound backend.
+    /// The runtime's own SQLite backend was reached while a served verb ran on a bound core
+    /// store (ADR-228, R1), so its outcome is withheld. `attributed` counts the touches made on
+    /// the dispatch's own task; any others came from a task it spawned, a task left running by
+    /// an earlier dispatch, or a concurrent dispatch on the same binding.
     #[error(
-        "{verb} reached the SQLite backend {touches} time(s) while the {backend} backend was bound"
+        "{verb} was withheld: the SQLite backend was reached {touches} time(s) while the {backend} backend was bound, {attributed} on this dispatch's own task (any others came from a task it spawned, a task left running by an earlier dispatch, or a concurrent dispatch on the same binding)"
     )]
     BackendTouched {
         backend: String,
         verb: String,
         touches: u64,
+        attributed: u64,
+    },
+
+    /// An argument shape of a served verb needs storage the bound core backend does not hold
+    /// (ADR-228, R1). Refused before that storage is reached.
+    #[error("{verb} with {shape} is not served on the {backend} backend, which has no {needs}")]
+    ShapeUnserved {
+        backend: String,
+        verb: String,
+        shape: String,
+        needs: String,
     },
 
     // ── Remote Resolution and Content-Hash Verification ──────────────────────
@@ -1395,6 +1407,7 @@ impl RuntimeError {
             Self::CrossBackendMergeUnsupported { .. } => "CrossBackendMergeUnsupported",
             Self::BackendUnserved { .. } => "BackendUnserved",
             Self::BackendTouched { .. } => "BackendTouched",
+            Self::ShapeUnserved { .. } => "ShapeUnserved",
             Self::UnknownRemote { .. } => "UnknownRemote",
             Self::RemoteCacheMissing { .. } => "RemoteCacheMissing",
             Self::AmbiguousId { .. } => "AmbiguousId",

@@ -295,7 +295,8 @@ impl VerbRegistry {
         Fut: std::future::Future<Output = Result<InterceptedDispatchResult<M>, RuntimeError>>,
     {
         // The served-verb check of `dispatch_with_authority`, on the intercepted path too.
-        if let Some(binding) = self.binding_for_verb(verb) {
+        let binding = self.binding_for_verb(verb);
+        if let Some(binding) = binding {
             if !binding.serves(verb) {
                 return Err(DispatchError::before_dispatch(
                     RuntimeError::BackendUnserved {
@@ -371,7 +372,7 @@ impl VerbRegistry {
 
         let started = Instant::now();
         let (mut result, search_arms) = crate::search_audit::capture(verb == "search", async {
-            self.bound_handler(verb, dispatch(token)).await
+            Self::bound_handler(binding, verb, dispatch(token)).await
         })
         .await;
         let domain_succeeded = result.is_ok();
@@ -847,25 +848,31 @@ impl VerbRegistry {
         actor_verified: bool,
         scope: Option<&'a NamespaceToken>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, DispatchError>> + Send + 'a>> {
-        let dispatch = self.dispatch_with_authority(verb, params, identity, actor_verified, scope);
-        let Some(binding) = self.binding_for_verb(verb) else {
+        // The binding is resolved once per dispatch and handed to every step that needs it.
+        let binding = self.binding_for_verb(verb);
+        let dispatch =
+            self.dispatch_with_authority(verb, params, identity, actor_verified, scope, binding);
+        let Some(binding) = binding else {
             return Box::pin(dispatch);
         };
-        // The handler's own touches already refused it (`bound_handler`). This count also takes
+        // The handler's own touches already refused it (`bound_handler`). This watch also takes
         // the steps before and after the handler, so a reply none of whose touches the handler
-        // made is withheld too.
+        // made is withheld too. An error computed after a touch may rest on what the SQLite
+        // backend held, so it is withheld like a reply.
         Box::pin(async move {
-            let (result, touches) = crate::core_stores::count_local_touches(dispatch).await;
-            match result {
-                Ok(_) if touches > 0 => Err(DispatchError::after_handler(
-                    RuntimeError::BackendTouched {
-                        backend: binding.backend().to_owned(),
-                        verb: verb.to_owned(),
-                        touches,
-                    },
-                    true,
-                )),
-                other => other,
+            let (result, touches) =
+                crate::core_stores::watch_local_touches(binding, dispatch).await;
+            match (result, touches.refusal(binding, verb)) {
+                (Err(error), _)
+                    if matches!(error.source(), RuntimeError::BackendTouched { .. }) =>
+                {
+                    Err(error)
+                }
+                (Ok(_), Some(refusal)) => Err(DispatchError::after_handler(refusal, true)),
+                (Err(error), Some(refusal)) => {
+                    Err(DispatchError::new(refusal, error.disposition()))
+                }
+                (result, None) => result,
             }
         })
     }
@@ -886,24 +893,26 @@ impl VerbRegistry {
         self.core_stores.for_pack(owner.map(|pack| pack.name()))
     }
 
-    /// Run one handler under a bound core store's touch count. A handler that reached the
-    /// runtime's own SQLite backend refuses with [`RuntimeError::BackendTouched`] in place of its
-    /// reply, before the dispatch's audit row is written. Without a binding the handler runs as is.
-    async fn bound_handler<T, F>(&self, verb: &str, handler: F) -> Result<T, RuntimeError>
+    /// Run one handler under a bound core store's touch watch. A handler that reached the
+    /// runtime's own SQLite backend, from its own task or any other, refuses with
+    /// [`RuntimeError::BackendTouched`] in place of its outcome, before the dispatch's audit row
+    /// is written. Without a binding the handler runs as is.
+    async fn bound_handler<T, F>(
+        binding: Option<&crate::core_stores::CoreStoreBinding>,
+        verb: &str,
+        handler: F,
+    ) -> Result<T, RuntimeError>
     where
         F: Future<Output = Result<T, RuntimeError>>,
     {
-        let Some(binding) = self.binding_for_verb(verb) else {
+        let Some(binding) = binding else {
             return handler.await;
         };
-        let (result, touches) = crate::core_stores::count_local_touches(handler).await;
-        match result {
-            Ok(_) if touches > 0 => Err(RuntimeError::BackendTouched {
-                backend: binding.backend().to_owned(),
-                verb: verb.to_owned(),
-                touches,
-            }),
-            other => other,
+        let (result, touches) = crate::core_stores::watch_local_touches(binding, handler).await;
+        match (result, touches.refusal(binding, verb)) {
+            (Err(error @ RuntimeError::BackendTouched { .. }), _) => Err(error),
+            (_, Some(refusal)) => Err(refusal),
+            (result, None) => result,
         }
     }
 
@@ -914,6 +923,7 @@ impl VerbRegistry {
         identity: Option<RequestIdentity>,
         actor_verified: bool,
         scope: Option<&NamespaceToken>,
+        binding: Option<&crate::core_stores::CoreStoreBinding>,
     ) -> Result<Value, DispatchError> {
         // help=true interception: short-circuit before gate/pack.
         if params.get("help").and_then(Value::as_bool) == Some(true) {
@@ -931,7 +941,7 @@ impl VerbRegistry {
         }
         // A bound core store serves some verbs only; every other verb would reach the SQLite
         // backend this deployment did not choose, so it refuses before the gate and the handler.
-        if let Some(binding) = self.binding_for_verb(verb) {
+        if let Some(binding) = binding {
             if !binding.serves(verb) {
                 return Err(DispatchError::before_dispatch(
                     RuntimeError::BackendUnserved {
@@ -1292,7 +1302,7 @@ impl VerbRegistry {
                 let ((result, recall_evidence), search_arms) = crate::search_audit::capture(
                     verb == "search",
                     crate::recall_hook::capture(capture_recall_hook, async {
-                        let handler = self.bound_handler(verb, async {
+                        let handler = Self::bound_handler(binding, verb, async {
                             match definition {
                                 Ok(Some(definition)) => {
                                     pack.dispatch_mounted(&definition, verb, params, self, &token)
@@ -1713,7 +1723,7 @@ impl VerbRegistry {
             request_id: None,
             scope: None,
         };
-        self.dispatch_with_authority(verb, params, Some(identity), true, None)
+        self.dispatch_with_authority_boxed(verb, params, Some(identity), true, None)
             .await
             .map_err(DispatchError::into_source)
     }

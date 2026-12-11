@@ -199,9 +199,13 @@ impl CoreStores for ReadOnlyStores {
 }
 
 /// A pack over one runtime: `touch.local` reaches that runtime's SQLite backend through
-/// `backend()`, `touch.clean` reaches no storage.
+/// `backend()`, `touch.clean` reaches no storage. `touch.spawn` and `touch.blocking` reach it
+/// from a spawned task and a blocking thread the handler awaits; `touch.detach` leaves a task
+/// behind that reaches it once `release` is notified, after the reply.
 struct TouchPack {
     runtime: KhiveRuntime,
+    release: Arc<tokio::sync::Notify>,
+    detached: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 const TOUCH_HANDLERS: &[HandlerDef] = &[
@@ -215,6 +219,34 @@ const TOUCH_HANDLERS: &[HandlerDef] = &[
     HandlerDef {
         name: "touch.clean",
         description: "reach no storage",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[],
+    },
+    HandlerDef {
+        name: "touch.fail",
+        description: "reach the runtime's SQLite backend, then fail",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[],
+    },
+    HandlerDef {
+        name: "touch.spawn",
+        description: "reach the runtime's SQLite backend from a spawned task",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[],
+    },
+    HandlerDef {
+        name: "touch.blocking",
+        description: "reach the runtime's SQLite backend from a blocking thread",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[],
+    },
+    HandlerDef {
+        name: "touch.detach",
+        description: "leave a task that reaches the runtime's SQLite backend after the reply",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[],
@@ -249,45 +281,118 @@ impl PackRuntime for TouchPack {
         _registry: &VerbRegistry,
         _token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
-        if verb == "touch.local" {
+        if verb == "touch.local" || verb == "touch.fail" {
             let _ = self.runtime.backend().is_file_backed();
+        }
+        if verb == "touch.fail" {
+            return Err(RuntimeError::InvalidInput(
+                "an answer read from the SQLite backend".into(),
+            ));
+        }
+        if verb == "touch.spawn" {
+            let runtime = self.runtime.clone();
+            tokio::spawn(async move {
+                let _ = runtime.backend().is_file_backed();
+            })
+            .await
+            .expect("spawned touch");
+        }
+        if verb == "touch.blocking" {
+            let runtime = self.runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = runtime.backend().is_file_backed();
+            })
+            .await
+            .expect("blocking touch");
+        }
+        if verb == "touch.detach" {
+            let runtime = self.runtime.clone();
+            let release = Arc::clone(&self.release);
+            let task = tokio::spawn(async move {
+                release.notified().await;
+                let _ = runtime.backend().is_file_backed();
+            });
+            *self.detached.lock().expect("detached slot") = Some(task);
         }
         Ok(json!({ "verb": verb }))
     }
 }
 
-fn bound_touch_registry() -> (KhiveRuntime, CoreStoreBinding, VerbRegistry) {
+struct TouchRegistry {
+    bound: KhiveRuntime,
+    binding: CoreStoreBinding,
+    reg: VerbRegistry,
+    release: Arc<tokio::sync::Notify>,
+    detached: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+/// A registry over a runtime bound to a second backend. `before_build` runs on the bound
+/// runtime before the registry is built, while the binding is not yet sealed.
+fn bound_touch_registry_with(before_build: impl FnOnce(&KhiveRuntime)) -> TouchRegistry {
     let second = Arc::new(StorageBackend::memory().expect("second backend"));
     let binding = CoreStoreBinding::new(
         "second",
         Arc::new(SecondBackend(second)),
-        ["touch.local", "touch.clean"],
+        [
+            "touch.local",
+            "touch.clean",
+            "touch.fail",
+            "touch.spawn",
+            "touch.blocking",
+            "touch.detach",
+        ],
     );
     let bound = KhiveRuntime::memory()
         .expect("runtime")
         .with_core_stores(binding.clone());
+    before_build(&bound);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let detached = Arc::new(std::sync::Mutex::new(None));
     let mut builder = VerbRegistryBuilder::new();
     builder.register(TouchPack {
         runtime: bound.clone(),
+        release: Arc::clone(&release),
+        detached: Arc::clone(&detached),
     });
     builder.with_core_stores(binding.clone());
     let reg = builder.build().expect("registry over the bound runtime");
-    (bound, binding, reg)
+    TouchRegistry {
+        bound,
+        binding,
+        reg,
+        release,
+        detached,
+    }
 }
 
-fn assert_touched(error: RuntimeError, backend: &str, verb: &str, touches: u64) {
+fn bound_touch_registry() -> (KhiveRuntime, CoreStoreBinding, VerbRegistry) {
+    let touch = bound_touch_registry_with(|_| {});
+    (touch.bound, touch.binding, touch.reg)
+}
+
+fn assert_touched(error: RuntimeError, backend: &str, verb: &str, touches: u64, attributed: u64) {
+    let message = error.to_string();
     match error {
         RuntimeError::BackendTouched {
             backend: bound_to,
             verb: refused,
             touches: counted,
+            attributed: own_task,
         } => {
             assert_eq!(bound_to, backend);
             assert_eq!(refused, verb);
-            assert_eq!(counted, touches);
+            assert_eq!(counted, touches, "{verb}: touches");
+            assert_eq!(
+                own_task, attributed,
+                "{verb}: touches on the dispatch's own task"
+            );
         }
         other => panic!("{verb}: expected BackendTouched, got {other:?}"),
     }
+    assert!(
+        message.contains(&format!("{attributed} on this dispatch's own task")),
+        "the refusal says how many touches were its own: {message}"
+    );
 }
 
 #[tokio::test]
@@ -305,10 +410,107 @@ async fn a_served_verb_that_reaches_the_sqlite_backend_refuses_in_place_of_its_r
         .dispatch("touch.local", Value::Null)
         .await
         .expect_err("a served verb that reaches the SQLite backend refuses");
-    assert_touched(error, "second", "touch.local", 1);
+    assert_touched(error, "second", "touch.local", 1, 1);
+
+    // An error computed after a touch is withheld too.
+    let error = reg
+        .dispatch("touch.fail", Value::Null)
+        .await
+        .expect_err("a served verb that fails after a touch refuses");
+    assert_touched(error, "second", "touch.fail", 1, 1);
 
     // A touch inside a dispatch counts against the dispatch, not on the binding.
     assert_eq!(binding.local_touches_outside_dispatch(), outside_before);
+}
+
+#[tokio::test]
+async fn a_touch_from_a_spawned_task_or_a_blocking_thread_refuses_the_dispatch() {
+    let (_bound, _binding, reg) = bound_touch_registry();
+
+    for verb in ["touch.spawn", "touch.blocking"] {
+        let error = reg
+            .dispatch(verb, Value::Null)
+            .await
+            .expect_err("a touch off the dispatch's own task refuses it");
+        // The touch was made on another task, so none of it is the dispatch's own.
+        assert_touched(error, "second", verb, 1, 0);
+    }
+
+    // A verified actor's dispatch takes the same watch.
+    let error = reg
+        .dispatch_as(
+            "touch.spawn",
+            Value::Null,
+            crate::VerifiedActor::new("host:principal").expect("verified actor"),
+        )
+        .await
+        .expect_err("a verified actor's dispatch refuses for a spawned touch too");
+    assert_touched(error, "second", "touch.spawn", 1, 0);
+
+    // Nothing is left held: the next clean dispatch answers.
+    reg.dispatch("touch.clean", Value::Null)
+        .await
+        .expect("a clean dispatch after the refusals answers");
+}
+
+#[tokio::test]
+async fn a_detached_touch_after_the_reply_refuses_the_next_dispatch_on_the_binding() {
+    let touch = bound_touch_registry_with(|_| {});
+
+    // The reply leaves before the detached task touches, so this dispatch answers.
+    touch
+        .reg
+        .dispatch("touch.detach", Value::Null)
+        .await
+        .expect("the reply is sent before the detached touch");
+
+    touch.release.notify_one();
+    let task = touch
+        .detached
+        .lock()
+        .expect("detached slot")
+        .take()
+        .expect("the detached task was left behind");
+    task.await.expect("the detached task touched and ended");
+
+    // The binding is sealed, so the late touch is held and the next dispatch on the binding
+    // answers for it, naming that the touch was not its own.
+    assert!(touch.binding.is_sealed());
+    let error = touch
+        .reg
+        .dispatch("touch.clean", Value::Null)
+        .await
+        .expect_err("the next dispatch on the binding refuses for the late touch");
+    assert_touched(error, "second", "touch.clean", 1, 0);
+
+    // The held touch is answered once: the dispatch after that answers.
+    touch
+        .reg
+        .dispatch("touch.clean", Value::Null)
+        .await
+        .expect("a held touch refuses one dispatch, not every later one");
+}
+
+#[tokio::test]
+async fn a_touch_before_the_registry_seals_the_binding_is_not_held() {
+    let touch = bound_touch_registry_with(|bound| {
+        let _ = bound.backend().is_file_backed();
+    });
+    assert_eq!(touch.binding.local_touches_outside_dispatch(), 1);
+    touch
+        .reg
+        .dispatch("touch.clean", Value::Null)
+        .await
+        .expect("a boot-time touch does not refuse the first dispatch");
+
+    // After the seal, a touch outside any dispatch is held.
+    let _ = touch.bound.backend().is_file_backed();
+    let error = touch
+        .reg
+        .dispatch("touch.clean", Value::Null)
+        .await
+        .expect_err("a sealed binding holds a touch outside any dispatch");
+    assert_touched(error, "second", "touch.clean", 1, 0);
 }
 
 #[tokio::test]
@@ -352,7 +554,7 @@ async fn the_intercepted_path_refuses_unserved_and_touching_verbs_too() {
         )
         .await
         .expect_err("an intercepted operation that reaches the SQLite backend refuses");
-    assert_touched(touching.into_source(), "second", "touch.clean", 1);
+    assert_touched(touching.into_source(), "second", "touch.clean", 1, 1);
 }
 
 #[tokio::test]
