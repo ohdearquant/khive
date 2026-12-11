@@ -100,3 +100,18 @@ async fn a_bad_schema_name_is_refused_before_any_connection() {
         }
     }
 }
+
+#[test]
+fn drop_confirmation_requires_an_exact_schema_name_match() {
+    check_drop_confirmation("tenant_a", "tenant_a").expect("exact match");
+    for wrong in ["", "tenant_b", "TENANT_A", "tenant_a ", " tenant_a"] {
+        match check_drop_confirmation("tenant_a", wrong) {
+            Err(StorageError::InvalidInput {
+                capability: StorageCapability::Sql,
+                operation,
+                ..
+            }) => assert_eq!(operation, DROP_SCHEMA),
+            other => panic!("expected InvalidInput for confirmation {wrong:?}, got {other:?}"),
+        }
+    }
+}

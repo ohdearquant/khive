@@ -7,10 +7,117 @@ use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Transaction};
 
 use crate::connect::{connect, settings};
-use crate::schema::{advisory_key, ledger_ddl, ledger_name, quote_ident, Migration, MIGRATIONS};
+use crate::schema::{
+    advisory_key, ledger_ddl, ledger_name, quote_ident, Migration, LEDGER_TABLE, MIGRATIONS,
+};
 
 const MIGRATE: &str = "postgres_migrate";
 const SCHEMA_VERSION_CHECK: &str = "postgres_schema_version";
+const DROP_SCHEMA: &str = "drop_schema_checked";
+
+/// Find any object outside schema `$1` that depends on an object inside schema `$1`,
+/// excluding Postgres's internal `pg_toast` tables owned by tables in `$1`.
+const EXTERNAL_DEPENDENTS_SQL: &str = "\
+WITH target AS ( \
+    SELECT oid AS nsp_oid FROM pg_catalog.pg_namespace WHERE nspname = $1 \
+), \
+owned AS ( \
+    SELECT 'pg_catalog.pg_namespace'::regclass AS classid, nsp_oid AS objid FROM target \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_class'::regclass, c.oid \
+    FROM pg_catalog.pg_class c, target WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_proc'::regclass, p.oid \
+    FROM pg_catalog.pg_proc p, target WHERE p.pronamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_type'::regclass, t.oid \
+    FROM pg_catalog.pg_type t, target WHERE t.typnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_constraint'::regclass, c.oid \
+    FROM pg_catalog.pg_constraint c, target WHERE c.connamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_rewrite'::regclass, r.oid \
+    FROM pg_catalog.pg_rewrite r \
+    JOIN pg_catalog.pg_class c ON c.oid = r.ev_class, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_attrdef'::regclass, a.oid \
+    FROM pg_catalog.pg_attrdef a \
+    JOIN pg_catalog.pg_class c ON c.oid = a.adrelid, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_trigger'::regclass, tg.oid \
+    FROM pg_catalog.pg_trigger tg \
+    JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_policy'::regclass, pol.oid \
+    FROM pg_catalog.pg_policy pol \
+    JOIN pg_catalog.pg_class c ON c.oid = pol.polrelid, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_default_acl'::regclass, a.oid \
+    FROM pg_catalog.pg_default_acl a, target WHERE a.defaclnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_extension'::regclass, e.oid \
+    FROM pg_catalog.pg_extension e, target WHERE e.extnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_operator'::regclass, o.oid \
+    FROM pg_catalog.pg_operator o, target WHERE o.oprnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_opclass'::regclass, o.oid \
+    FROM pg_catalog.pg_opclass o, target WHERE o.opcnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_opfamily'::regclass, o.oid \
+    FROM pg_catalog.pg_opfamily o, target WHERE o.opfnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_collation'::regclass, c.oid \
+    FROM pg_catalog.pg_collation c, target WHERE c.collnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_conversion'::regclass, c.oid \
+    FROM pg_catalog.pg_conversion c, target WHERE c.connamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_config'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_config c, target WHERE c.cfgnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_dict'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_dict c, target WHERE c.dictnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_parser'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_parser c, target WHERE c.prsnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_template'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_template c, target WHERE c.tmplnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_statistic_ext'::regclass, s.oid \
+    FROM pg_catalog.pg_statistic_ext s, target WHERE s.stxnamespace = target.nsp_oid \
+) \
+SELECT DISTINCT \
+    COALESCE( \
+        pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid), \
+        d.classid::regclass::text || ':' || d.objid::text \
+    ) AS dependent \
+FROM pg_catalog.pg_depend d \
+JOIN owned o \
+  ON d.refclassid = o.classid \
+ AND d.refobjid = o.objid \
+WHERE NOT EXISTS ( \
+    SELECT 1 FROM owned dep \
+    WHERE dep.classid = d.classid \
+      AND dep.objid = d.objid \
+) \
+AND NOT ( \
+    d.deptype = 'i' \
+    AND d.classid = 'pg_catalog.pg_class'::regclass \
+    AND EXISTS ( \
+        SELECT 1 FROM pg_catalog.pg_class tc \
+        WHERE tc.oid = d.objid \
+          AND tc.relkind = 't' \
+          AND tc.relnamespace = 'pg_toast'::regnamespace \
+    ) \
+) \
+ORDER BY dependent \
+LIMIT 10";
 
 /// How a store is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +199,19 @@ pub(crate) fn check_writable(mode: OpenMode, operation: &'static str) -> Result<
             operation: operation.into(),
             message: "the store is open read-only".to_owned(),
         }),
+    }
+}
+
+/// The refusal when the drop confirmation string is not exactly the store's schema name.
+pub(crate) fn check_drop_confirmation(schema: &str, confirm: &str) -> Result<(), StorageError> {
+    if confirm == schema {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            operation: DROP_SCHEMA.into(),
+            message: format!("confirmation must exactly match schema name {schema:?}"),
+        })
     }
 }
 
@@ -320,6 +440,79 @@ impl PostgresStore {
                 .map_err(driver(MIGRATE))?;
         }
         transaction.commit().await.map_err(driver(MIGRATE))
+    }
+
+    /// Drop this store's schema safely, for deleting one tenant.
+    ///
+    /// Refuses before making any change when:
+    /// - the store was opened read-only (`StorageError::Unsupported`);
+    /// - `confirm` is not exactly this store's schema name (`StorageError::InvalidInput`);
+    /// - the schema does not exist or does not hold the khive migration ledger table
+    ///   (`StorageError::Conflict`);
+    /// - any object outside the schema depends on an object inside it (`StorageError::Conflict`).
+    ///
+    /// The ledger check, external dependency check, and `DROP SCHEMA <schema> CASCADE` run in one
+    /// transaction under the same transaction-scoped advisory lock the migrator takes, so a
+    /// migration and a drop cannot interleave.
+    pub async fn drop_schema_checked(&mut self, confirm: &str) -> Result<(), StorageError> {
+        check_writable(self.mode, DROP_SCHEMA)?;
+        check_drop_confirmation(&self.schema, confirm)?;
+
+        let schema = self.schema.clone();
+        let key = advisory_key(&schema);
+        let transaction = self.write_transaction(DROP_SCHEMA).await?;
+        transaction
+            .query_typed("SELECT pg_advisory_xact_lock($1)", &[(&key, Type::INT8)])
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+
+        let ledger_rows = transaction
+            .query_typed(
+                "SELECT 1 \
+                 FROM pg_catalog.pg_namespace n \
+                 JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+                 WHERE n.nspname = $1 \
+                   AND c.relname = $2 \
+                   AND c.relkind IN ('r', 'p')",
+                &[(&schema, Type::TEXT), (&LEDGER_TABLE, Type::TEXT)],
+            )
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+        if ledger_rows.is_empty() {
+            return Err(StorageError::Conflict {
+                capability: StorageCapability::Sql,
+                operation: DROP_SCHEMA.into(),
+                message: format!(
+                    "schema {schema:?} does not hold the khive migration ledger table \
+                     ({LEDGER_TABLE})"
+                ),
+            });
+        }
+
+        let dependent_rows = transaction
+            .query_typed(EXTERNAL_DEPENDENTS_SQL, &[(&schema, Type::TEXT)])
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+        if !dependent_rows.is_empty() {
+            let mut dependents = Vec::with_capacity(dependent_rows.len());
+            for row in dependent_rows {
+                dependents.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+            }
+            return Err(StorageError::Conflict {
+                capability: StorageCapability::Sql,
+                operation: DROP_SCHEMA.into(),
+                message: format!(
+                    "schema {schema:?} has external dependents: {}",
+                    dependents.join(", ")
+                ),
+            });
+        }
+
+        transaction
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", quote_ident(&schema)))
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+        transaction.commit().await.map_err(driver(DROP_SCHEMA))
     }
 }
 

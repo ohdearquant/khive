@@ -2171,3 +2171,650 @@ async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
     drop_schema(&mut upgraded).await;
     drop_schema(&mut witness).await;
 }
+
+fn url_for_role(
+    base: &khive_storage::PostgresUrl,
+    role: &str,
+    password: &str,
+) -> khive_storage::PostgresUrl {
+    let login_user = match base.user().and_then(|user| user.split_once('.')) {
+        Some((_, tenant)) => format!("{role}.{tenant}"),
+        None => role.to_owned(),
+    };
+    let host = if base.host().contains(':') {
+        format!("[{}]", base.host())
+    } else {
+        base.host().to_owned()
+    };
+    let mut text = format!("postgres://{login_user}:{password}@{host}:{}", base.port());
+    if let Some(db) = base.database() {
+        text.push('/');
+        text.push_str(db);
+    }
+    if !base.params().is_empty() {
+        text.push('?');
+        for (index, (name, value)) in base.params().iter().enumerate() {
+            if index > 0 {
+                text.push('&');
+            }
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+        }
+    }
+    khive_storage::PostgresUrl::parse(&text).expect("valid role Postgres URL")
+}
+
+#[tokio::test]
+async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
+    use khive_db_postgres::import_ndjson;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("vguard_role");
+    let owner_dst_schema = fresh_schema("vguard_owner_dst");
+    let writer_role = fresh_schema("vguard_writer");
+    let writer_password = "khive_vguard_writer_pw";
+
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open schema");
+    let mut owner_dst = PostgresStore::open(&url, &owner_dst_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open owner destination schema");
+
+    {
+        let tx = admin
+            .write_transaction("create_vguard_writer_role")
+            .await
+            .expect("create role tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{writer_role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
+             PASSWORD '{writer_password}';"
+        ))
+        .await
+        .expect("create writer role");
+        tx.commit().await.expect("commit role creation");
+    }
+
+    let check: Result<(), String> = async {
+        {
+            let tx = admin
+                .write_transaction("grant_vguard_writer_role")
+                .await
+                .map_err(|error| format!("grant tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "GRANT USAGE ON SCHEMA \"{schema}\" TO \"{writer_role}\"; \
+                 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA \"{schema}\" TO \"{writer_role}\"; \
+                 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA \"{schema}\" TO \"{writer_role}\";"
+            ))
+            .await
+            .map_err(|error| format!("grant writer privileges: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit writer grants: {error}"))?;
+        }
+
+        let writer_url = url_for_role(&url, &writer_role, writer_password);
+        let mut writer = PostgresStore::open(&writer_url, &schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|error| format!("open store as writer role: {error}"))?;
+
+        // (a) Non-owner role with khive.import_versions = 'on' inserting version 7 is refused
+        // with the version-1 message.
+        let v7_id = Uuid::new_v4();
+        {
+            let tx = writer
+                .write_transaction("writer_insert_v7")
+                .await
+                .map_err(|error| format!("writer v7 tx: {error}"))?;
+            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
+                .await
+                .map_err(|error| format!("set local import_versions: {error}"))?;
+            let outcome = tx
+                .batch_execute(&format!(
+                    "INSERT INTO \"{schema}\".entities \
+                       (id, namespace, kind, name, created_at, updated_at, version) \
+                     VALUES ('{v7_id}', 'ns', 'concept', 'BypassAttempt', 10, 10, 7)"
+                ))
+                .await;
+            match outcome {
+                Err(error) => {
+                    let message = error
+                        .as_db_error()
+                        .map(|db| db.message().to_owned())
+                        .unwrap_or_else(|| error.to_string());
+                    if message != "entity insert version must be 1" {
+                        return Err(format!(
+                            "expected version-1 refusal message, got {message:?}"
+                        ));
+                    }
+                }
+                Ok(()) => {
+                    return Err(
+                        "non-owner insert with version 7 and import_versions=on must be refused"
+                            .to_owned(),
+                    );
+                }
+            }
+            drop(tx);
+        }
+        if count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{v7_id}'"),
+        )
+        .await
+            != 0
+        {
+            return Err("refused version 7 entity must not exist".to_owned());
+        }
+
+        // (b) Same non-owner role with khive.import_versions = 'on' inserting version 1 succeeds.
+        let v1_id = Uuid::new_v4();
+        {
+            let tx = writer
+                .write_transaction("writer_insert_v1")
+                .await
+                .map_err(|error| format!("writer v1 tx: {error}"))?;
+            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
+                .await
+                .map_err(|error| format!("set local import_versions for v1: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{schema}\".entities \
+                   (id, namespace, kind, name, created_at, updated_at, version) \
+                 VALUES ('{v1_id}', 'ns', 'concept', 'AllowedV1', 20, 20, 1)"
+            ))
+            .await
+            .map_err(|error| format!("writer insert version 1 failed: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit writer v1: {error}"))?;
+        }
+        if count(
+            &mut admin,
+            &format!("SELECT version FROM \"{schema}\".entities WHERE id = '{v1_id}'"),
+        )
+        .await
+            != 1
+        {
+            return Err(
+                "version 1 entity inserted by writer role must be stored at version 1".to_owned(),
+            );
+        }
+        drop(writer);
+
+        // (c) The table owner importing through import_ndjson still preserves high versions.
+        let owner_v7_id = Uuid::new_v4();
+        let ndjson = format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "entity",
+                "id": owner_v7_id.to_string(),
+                "namespace": "ns",
+                "entity_kind": "concept",
+                "entity_type": null,
+                "name": "OwnerImportedV7",
+                "description": null,
+                "properties": null,
+                "tags": [],
+                "created_at": 30,
+                "updated_at": 37,
+                "version": 7,
+                "deleted_at": null,
+                "merged_into": null,
+                "merge_event_id": null,
+                "content_ref": null
+            })
+        );
+        let summary = import_ndjson(&mut owner_dst, &ndjson)
+            .await
+            .map_err(|error| format!("owner import_ndjson failed: {error}"))?;
+        if summary.entities != 1 {
+            return Err(format!(
+                "expected 1 imported entity, got {}",
+                summary.entities
+            ));
+        }
+        if count(
+            &mut owner_dst,
+            &format!(
+                "SELECT version FROM \"{owner_dst_schema}\".entities WHERE id = '{owner_v7_id}'"
+            ),
+        )
+        .await
+            != 7
+        {
+            return Err("owner import_ndjson must preserve version 7".to_owned());
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Always clean up schemas (removing all ACL grants on the role) and drop the role, even on
+    // test failure.
+    drop_schema(&mut owner_dst).await;
+    drop_schema(&mut admin).await;
+    {
+        let tx = admin
+            .write_transaction("drop_vguard_writer_role")
+            .await
+            .expect("drop role tx");
+        tx.batch_execute(&format!("DROP ROLE IF EXISTS \"{writer_role}\""))
+            .await
+            .expect("drop writer role");
+        tx.commit().await.expect("commit drop writer role");
+    }
+
+    check.expect("entities_version_guard owner-role assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_migrated_schema_and_refuses_bad_confirmation_or_read_only() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("drop_ok");
+    let witness_schema = fresh_schema("drop_witness");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    {
+        let tx = store.write_transaction("seed_drop_ok").await.expect("tx");
+        tx.batch_execute(&format!(
+            "INSERT INTO \"{schema}\".entities \
+               (id, namespace, kind, name, created_at, updated_at) \
+             VALUES ('e-keep', 'ns', 'concept', 'Keep', 1, 1)"
+        ))
+        .await
+        .expect("seed entity");
+        tx.commit().await.expect("commit seed");
+    }
+
+    // 1. Read-only store is refused before any change.
+    let mut ro = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    match ro.drop_schema_checked(&schema).await {
+        Err(StorageError::Unsupported { operation, .. }) => {
+            assert_eq!(operation, "drop_schema_checked");
+        }
+        other => panic!("expected read-only refusal, got {other:?}"),
+    }
+    drop(ro);
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        1
+    );
+
+    // 2. Wrong confirmation is refused and leaves the schema intact.
+    for wrong in ["", "wrong_schema", &format!("{schema}_extra")] {
+        match store.drop_schema_checked(wrong).await {
+            Err(StorageError::InvalidInput { operation, .. }) => {
+                assert_eq!(operation, "drop_schema_checked");
+            }
+            other => panic!("expected InvalidInput for confirmation {wrong:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        1
+    );
+
+    // 3. Exact confirmation drops the migrated schema and removes the namespace.
+    store
+        .drop_schema_checked(&schema)
+        .await
+        .expect("drop migrated schema");
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'")
+        )
+        .await,
+        0,
+        "dropped namespace must no longer exist"
+    );
+
+    // 4. Calling drop_schema_checked again on the now-absent schema refuses (no ledger).
+    match store.drop_schema_checked(&schema).await {
+        Err(StorageError::Conflict { operation, .. }) => {
+            assert_eq!(operation, "drop_schema_checked");
+        }
+        other => panic!("expected missing-ledger refusal after drop, got {other:?}"),
+    }
+
+    witness
+        .drop_schema_checked(&witness_schema)
+        .await
+        .expect("drop witness schema");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_refuses_schema_without_ledger() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("drop_noledger");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = store
+                .write_transaction("strip_ledger")
+                .await
+                .map_err(|error| format!("strip ledger tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "DROP TABLE \"{schema}\".{LEDGER_TABLE}; \
+                 CREATE TABLE \"{schema}\".unrelated (id BIGINT PRIMARY KEY); \
+                 INSERT INTO \"{schema}\".unrelated VALUES (99);"
+            ))
+            .await
+            .map_err(|error| format!("strip ledger sql: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit strip ledger: {error}"))?;
+        }
+
+        match store.drop_schema_checked(&schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                if !message.contains(LEDGER_TABLE) {
+                    return Err(format!("expected ledger name in message, got {message:?}"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "expected Conflict refusal for schema without ledger, got {other:?}"
+                ));
+            }
+        }
+
+        if count(
+            &mut store,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'"),
+        )
+        .await
+            != 1
+        {
+            return Err("schema without ledger must remain intact".to_owned());
+        }
+        if count(
+            &mut store,
+            &format!("SELECT count(*) FROM \"{schema}\".unrelated"),
+        )
+        .await
+            != 1
+        {
+            return Err("non-khive table must remain intact after refusal".to_owned());
+        }
+        Ok(())
+    }
+    .await;
+
+    drop_schema(&mut store).await;
+    check.expect("missing-ledger refusal assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_refuses_external_dependents_and_keeps_both_schemas_intact() {
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("drop_dep_tgt");
+    let other_schema = fresh_schema("drop_dep_ext");
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_dep_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{target_schema}\".entities \
+                   (id, namespace, kind, name, created_at, updated_at) \
+                 VALUES ('e-parent', 'ns', 'concept', 'Parent', 1, 1)"
+            ))
+            .await
+            .map_err(|error| format!("seed target entity: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target seed: {error}"))?;
+        }
+
+        // 1. Foreign key from a table in the second schema referencing target.entities(id).
+        {
+            let tx = other
+                .write_transaction("create_ext_fk")
+                .await
+                .map_err(|error| format!("create fk tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TABLE \"{other_schema}\".ext_child ( \
+                     entity_id TEXT COLLATE \"C\" REFERENCES \"{target_schema}\".entities(id) \
+                 ); \
+                 INSERT INTO \"{other_schema}\".ext_child VALUES ('e-parent');"
+            ))
+            .await
+            .map_err(|error| format!("create external fk: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external fk: {error}"))?;
+        }
+        match target.drop_schema_checked(&target_schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                if !message.contains("external dependents") {
+                    return Err(format!(
+                        "expected external dependents message, got {message:?}"
+                    ));
+                }
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Conflict refusal for external FK, got {other_res:?}"
+                ));
+            }
+        }
+        for (label, query, expected) in [
+            (
+                "target schema intact after FK refusal",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                ),
+                1,
+            ),
+            (
+                "other schema intact after FK refusal",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+                ),
+                1,
+            ),
+            (
+                "target entity row intact",
+                format!("SELECT count(*) FROM \"{target_schema}\".entities"),
+                1,
+            ),
+            (
+                "other child row intact",
+                format!("SELECT count(*) FROM \"{other_schema}\".ext_child"),
+                1,
+            ),
+        ] {
+            if count(&mut other, &query).await != expected {
+                return Err(format!("{label}: query {query} did not return {expected}"));
+            }
+        }
+        {
+            let tx = other
+                .write_transaction("drop_ext_fk")
+                .await
+                .map_err(|error| format!("drop fk tx: {error}"))?;
+            tx.batch_execute(&format!("DROP TABLE \"{other_schema}\".ext_child"))
+                .await
+                .map_err(|error| format!("drop ext_child: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit drop fk: {error}"))?;
+        }
+
+        // 2. View in the second schema selecting from target.entities.
+        {
+            let tx = other
+                .write_transaction("create_ext_view")
+                .await
+                .map_err(|error| format!("create view tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE VIEW \"{other_schema}\".ext_view AS \
+                 SELECT id, name FROM \"{target_schema}\".entities"
+            ))
+            .await
+            .map_err(|error| format!("create external view: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external view: {error}"))?;
+        }
+        match target.drop_schema_checked(&target_schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) if operation == "drop_schema_checked" && message.contains("external dependents") => {
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Conflict refusal for external view, got {other_res:?}"
+                ));
+            }
+        }
+        {
+            let tx = other
+                .write_transaction("drop_ext_view")
+                .await
+                .map_err(|error| format!("drop view tx: {error}"))?;
+            tx.batch_execute(&format!("DROP VIEW \"{other_schema}\".ext_view"))
+                .await
+                .map_err(|error| format!("drop ext_view: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit drop view: {error}"))?;
+        }
+
+        // 3. SQL-standard function in the second schema referencing target.entities.
+        {
+            let tx = other
+                .write_transaction("create_ext_fn")
+                .await
+                .map_err(|error| format!("create fn tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE FUNCTION \"{other_schema}\".ext_count() RETURNS BIGINT \
+                 LANGUAGE sql BEGIN ATOMIC \
+                     SELECT count(*) FROM \"{target_schema}\".entities; \
+                 END"
+            ))
+            .await
+            .map_err(|error| format!("create external function: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external function: {error}"))?;
+        }
+        match target.drop_schema_checked(&target_schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) if operation == "drop_schema_checked" && message.contains("external dependents") => {
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Conflict refusal for external function, got {other_res:?}"
+                ));
+            }
+        }
+        {
+            let tx = other
+                .write_transaction("drop_ext_fn")
+                .await
+                .map_err(|error| format!("drop fn tx: {error}"))?;
+            tx.batch_execute(&format!("DROP FUNCTION \"{other_schema}\".ext_count()"))
+                .await
+                .map_err(|error| format!("drop ext_count: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit drop fn: {error}"))?;
+        }
+
+        // 4. With all external dependents removed, drop_schema_checked succeeds and leaves the
+        // second schema intact.
+        target
+            .drop_schema_checked(&target_schema)
+            .await
+            .map_err(|error| format!("drop target after clearing dependents: {error}"))?;
+        if count(
+            &mut other,
+            &format!(
+                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+            ),
+        )
+        .await
+            != 0
+        {
+            return Err("target schema must be gone after drop".to_owned());
+        }
+        if count(
+            &mut other,
+            &format!(
+                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+            ),
+        )
+        .await
+            != 1
+        {
+            return Err("other schema must remain intact after dropping target".to_owned());
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Clean up other_schema first (dropping any lingering external dependents), then target_schema.
+    drop_schema(&mut other).await;
+    drop_schema(&mut target).await;
+    check.expect("external-dependent refusal assertions passed");
+}
