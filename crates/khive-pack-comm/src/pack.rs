@@ -1,5 +1,7 @@
 //! `CommPack` struct, `Pack` impl, `PackRuntime` impl, and self-registration.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -8,6 +10,7 @@ use khive_runtime::{
     EmailMessageIdDomains, KhiveRuntime, KindHook, NamespaceToken, NoteEmbeddingPolicy,
     NoteEmbeddingPolicySpec, RuntimeError, VerbRegistry,
 };
+use khive_storage::{SqlAccess, StorageCapability, StorageError};
 use khive_types::{HandlerDef, NotePropertyPolicySpec, Pack, PropertyPolicy};
 
 use crate::handlers;
@@ -20,6 +23,9 @@ use crate::vocab::{COMM_HANDLERS, COMM_POSTGRES_MIGRATIONS, COMM_SCHEMA_PLAN_STM
 /// metadata lives in the `properties` JSON column.
 pub struct CommPack {
     runtime: KhiveRuntime,
+    sql: Arc<dyn SqlAccess>,
+    /// True only when `sql` was taken directly from `runtime.sql()` by `CommPack::new`.
+    sql_from_runtime: bool,
     inbox_signal: InboxSignal,
     quarantine_retention: std::time::Duration,
     /// Instance-bound trusted channel-ingest grant (khive #1839 round 3).
@@ -111,9 +117,22 @@ impl CommPack {
     /// [`Self::new_with_channel_ingest_capability`] or
     /// [`khive_runtime::PackRuntime::accept_channel_ingest_capability`]).
     pub fn new(runtime: KhiveRuntime) -> Self {
+        let sql = runtime.sql();
+        Self::from_parts(runtime, sql, true)
+    }
+
+    /// Construct a comm pack backed by an explicit [`SqlAccess`] handle for its own SQL statements
+    /// while retaining `runtime` for core note, attachment, and event operations.
+    pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
+        Self::from_parts(runtime, sql, false)
+    }
+
+    fn from_parts(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>, sql_from_runtime: bool) -> Self {
         runtime.install_note_embedding_policies(<Self as Pack>::NOTE_EMBEDDING_POLICIES);
         Self {
             runtime,
+            sql,
+            sql_from_runtime,
             inbox_signal: InboxSignal::new(),
             quarantine_retention: std::time::Duration::from_secs(14 * 24 * 60 * 60),
             channel_ingest: std::sync::OnceLock::new(),
@@ -155,6 +174,42 @@ impl CommPack {
 
     pub(crate) fn runtime(&self) -> &KhiveRuntime {
         &self.runtime
+    }
+
+    pub(crate) fn sql(&self) -> &dyn SqlAccess {
+        self.sql.as_ref()
+    }
+
+    /// True when `self.sql` is known to be `self.runtime`'s own SQL store.
+    pub(crate) fn sql_matches_runtime(&self) -> bool {
+        if self.sql_from_runtime {
+            return true;
+        }
+        let runtime_sql = self.runtime.sql();
+        if Arc::ptr_eq(&self.sql, &runtime_sql) {
+            return true;
+        }
+        self.sql.dialect() == runtime_sql.dialect()
+            && self
+                .sql
+                .database_path()
+                .zip(runtime_sql.database_path())
+                .is_some_and(|(pack_path, runtime_path)| pack_path == runtime_path)
+    }
+
+    fn require_matching_sql(&self, operation: &'static str) -> Result<(), RuntimeError> {
+        if self.sql_matches_runtime() {
+            return Ok(());
+        }
+        Err(RuntimeError::Storage(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation: operation.into(),
+            message: format!(
+                "{operation}: the comm pack's SQL store ({:?}) and the runtime's SQL store ({:?}) differ",
+                self.sql.dialect(),
+                self.runtime.sql().dialect(),
+            ),
+        }))
     }
 
     pub(crate) fn channel_ingest_capability(
@@ -480,19 +535,41 @@ impl PackRuntime for CommPack {
     ) -> Result<Value, RuntimeError> {
         match verb {
             "comm.suppression_add" => {
-                handlers::handle_suppression_add(self.runtime(), token, params).await
+                handlers::handle_suppression_add_with_sql(self.runtime(), self.sql(), token, params)
+                    .await
             }
             "comm.suppression_list" => {
-                handlers::handle_suppression_list(self.runtime(), token, params).await
+                handlers::handle_suppression_list_with_sql(
+                    self.runtime(),
+                    self.sql(),
+                    token,
+                    params,
+                )
+                .await
             }
             "comm.suppression_remove" => {
-                handlers::handle_suppression_remove(self.runtime(), token, params).await
+                self.require_matching_sql("comm_suppression_remove_split_store")?;
+                handlers::handle_suppression_remove_with_sql(
+                    self.runtime(),
+                    self.sql(),
+                    token,
+                    params,
+                )
+                .await
             }
             "comm.withheld_body" => {
                 handlers::handle_withheld_body(self.runtime(), token, params).await
             }
             "comm.send" => {
-                handlers::handle_send(self.runtime(), &self.inbox_signal, token, params).await
+                self.require_matching_sql("comm_send_split_store")?;
+                handlers::handle_send_with_sql(
+                    self.runtime(),
+                    self.sql(),
+                    &self.inbox_signal,
+                    token,
+                    params,
+                )
+                .await
             }
             "comm.delivered" => handlers::handle_delivered(self.runtime(), token, params).await,
             "comm.transport_status" => {
@@ -501,12 +578,20 @@ impl PackRuntime for CommPack {
             "comm.inbox" => {
                 handlers::handle_inbox(self.runtime(), &self.inbox_signal, token, params).await
             }
-            "comm.read" => handlers::handle_read(self.runtime(), token, params).await,
-            "comm.mark_read" => handlers::handle_mark_read(self.runtime(), token, params).await,
+            "comm.read" => {
+                self.require_matching_sql("comm_read_split_store")?;
+                handlers::handle_read(self.runtime(), token, params).await
+            }
+            "comm.mark_read" => {
+                self.require_matching_sql("comm_mark_read_split_store")?;
+                handlers::handle_mark_read(self.runtime(), token, params).await
+            }
             "comm.unread" => handlers::handle_unread(self.runtime(), token, params).await,
             "comm.reply" => {
-                handlers::handle_reply(
+                self.require_matching_sql("comm_reply_split_store")?;
+                handlers::handle_reply_with_sql(
                     self.runtime(),
+                    self.sql(),
                     &self.inbox_signal,
                     &self.email_message_id_domains,
                     token,
@@ -514,18 +599,42 @@ impl PackRuntime for CommPack {
                 )
                 .await
             }
-            "comm.thread" => handlers::handle_thread(self.runtime(), token, params).await,
+            "comm.thread" => {
+                self.require_matching_sql("comm_thread_split_store")?;
+                handlers::handle_thread_with_sql(self.runtime(), self.sql(), token, params).await
+            }
             "comm.topic_open" => {
-                handlers::handle_topic_open(self.runtime(), &self.inbox_signal, token, params).await
+                self.require_matching_sql("comm_topic_open_split_store")?;
+                handlers::handle_topic_open_with_sql(
+                    self.runtime(),
+                    self.sql(),
+                    &self.inbox_signal,
+                    token,
+                    params,
+                )
+                .await
             }
             "comm.post" => {
-                handlers::handle_post(self.runtime(), &self.inbox_signal, token, params).await
+                self.require_matching_sql("comm_post_split_store")?;
+                handlers::handle_post_with_sql(
+                    self.runtime(),
+                    self.sql(),
+                    &self.inbox_signal,
+                    token,
+                    params,
+                )
+                .await
             }
             "comm.topic_members" => {
-                handlers::handle_topic_members(self.runtime(), token, params).await
+                handlers::handle_topic_members_with_sql(self.runtime(), self.sql(), token, params)
+                    .await
             }
-            "comm.topics" => handlers::handle_topics(self.runtime(), token, params).await,
+            "comm.topics" => {
+                self.require_matching_sql("comm_topics_split_store")?;
+                handlers::handle_topics_with_sql(self.runtime(), self.sql(), token, params).await
+            }
             "comm.ingest" => {
+                self.require_matching_sql("comm_ingest_split_store")?;
                 handlers::handle_ingest(
                     self.runtime(),
                     &self.inbox_signal,
@@ -547,11 +656,19 @@ impl PackRuntime for CommPack {
                 .await
             }
             "comm.heartbeat" => handlers::handle_heartbeat(self.runtime(), token, params).await,
-            "comm.health" => handlers::handle_health(self.runtime(), token, params).await,
+            "comm.health" => {
+                self.require_matching_sql("comm_health_split_store")?;
+                handlers::handle_health_with_sql(self.runtime(), self.sql(), token, params).await
+            }
             "comm.quiet" => handlers::handle_quiet(self.runtime(), token, params),
-            "comm.probe" => handlers::handle_probe(self.runtime(), token, params).await,
-            "comm.cursor_get" => handlers::handle_cursor_get(self.runtime(), params).await,
-            "comm.cursor_commit" => handlers::handle_cursor_commit(self.runtime(), params).await,
+            "comm.probe" => {
+                self.require_matching_sql("comm_probe_split_store")?;
+                handlers::handle_probe_with_sql(self.runtime(), self.sql(), token, params).await
+            }
+            "comm.cursor_get" => handlers::handle_cursor_get_with_sql(self.sql(), params).await,
+            "comm.cursor_commit" => {
+                handlers::handle_cursor_commit_with_sql(self.sql(), params).await
+            }
             _ => Err(RuntimeError::InvalidInput(format!(
                 "comm pack does not handle verb {verb:?}"
             ))),
@@ -710,5 +827,192 @@ mod channel_config_tests {
             ["comm"],
             "multi-backend comm activation must use its selected runtime, not the default"
         );
+    }
+}
+
+#[cfg(test)]
+mod split_store_tests {
+    use khive_runtime::{
+        KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, RuntimeError,
+        VerbRegistryBuilder,
+    };
+    use khive_storage::{SqlStatement, StorageCapability, StorageError};
+    use serde_json::json;
+
+    use super::CommPack;
+
+    fn memory_runtime(actor: &str) -> KhiveRuntime {
+        KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            packs: vec!["kg".into(), "comm".into()],
+            actor_id: Some(actor.into()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("in-memory SQLite runtime")
+    }
+
+    fn file_runtime(path: &std::path::Path, actor: &str) -> KhiveRuntime {
+        KhiveRuntime::new(RuntimeConfig {
+            db_path: Some(path.to_path_buf()),
+            packs: vec!["kg".into(), "comm".into()],
+            actor_id: Some(actor.into()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("file-backed SQLite runtime")
+    }
+
+    #[test]
+    fn sql_matches_runtime_distinguishes_same_and_different_stores() {
+        let mem_a = memory_runtime("maintainer");
+        let mem_b = memory_runtime("maintainer");
+
+        // CommPack::new records that its handle came from runtime.sql(), even in memory.
+        assert!(CommPack::new(mem_a.clone()).sql_matches_runtime());
+
+        // Two pathless in-memory handles supplied via with_sql cannot be told apart from here,
+        // even when the second handle came from calling mem_a.sql() separately (each call to
+        // StorageBackend::sql() allocates a fresh Arc).
+        assert!(!CommPack::with_sql(mem_a.clone(), mem_a.sql()).sql_matches_runtime());
+        assert!(!CommPack::with_sql(mem_a.clone(), mem_b.sql()).sql_matches_runtime());
+
+        // File-backed SQLite stores expose their canonical database_path().
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_a = dir.path().join("a.db");
+        let path_b = dir.path().join("b.db");
+        let file_a = file_runtime(&path_a, "maintainer");
+        let file_b = file_runtime(&path_b, "maintainer");
+
+        assert!(CommPack::new(file_a.clone()).sql_matches_runtime());
+        assert!(CommPack::with_sql(file_a.clone(), file_a.sql()).sql_matches_runtime());
+        assert!(!CommPack::with_sql(file_a, file_b.sql()).sql_matches_runtime());
+    }
+
+    #[tokio::test]
+    async fn file_backed_with_sql_same_path_keeps_existing_behavior_and_different_path_refuses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_a = file_runtime(&dir.path().join("a.db"), "maintainer");
+        let file_b = file_runtime(&dir.path().join("b.db"), "maintainer");
+
+        // Same file via with_sql: comm.send and comm.probe work as today.
+        let mut same_builder = VerbRegistryBuilder::new();
+        same_builder.with_actor_id(Some("maintainer".into()));
+        PackRegistry::register_packs(&["kg".into()], file_a.clone(), &mut same_builder).unwrap();
+        same_builder.register(CommPack::with_sql(file_a.clone(), file_a.sql()));
+        let same_registry = same_builder.build().unwrap();
+        same_registry
+            .apply_schema_plans_with_map(&Default::default(), file_a.backend())
+            .unwrap();
+
+        let id = RequestIdentity {
+            namespace: "local".into(),
+            actor_id: Some("alice".into()),
+            ..Default::default()
+        };
+        let sent = same_registry
+            .dispatch_with_identity(
+                "comm.send",
+                json!({"to": "bob", "subject": "Hi", "content": "same store"}),
+                Some(id.clone()),
+            )
+            .await
+            .expect("same-path file-backed with_sql serves comm.send");
+        assert!(sent["full_id"].is_string());
+
+        let bob = RequestIdentity {
+            namespace: "local".into(),
+            actor_id: Some("bob".into()),
+            ..Default::default()
+        };
+        let probed = same_registry
+            .dispatch_with_identity("comm.probe", json!({"actor": "bob"}), Some(bob.clone()))
+            .await
+            .expect("same-path file-backed with_sql serves comm.probe");
+        assert_eq!(probed["new_messages"].as_array().unwrap().len(), 1);
+
+        // Different file via with_sql: comm.send and comm.probe refuse by name without writing.
+        let mut split_builder = VerbRegistryBuilder::new();
+        split_builder.with_actor_id(Some("maintainer".into()));
+        PackRegistry::register_packs(&["kg".into()], file_a.clone(), &mut split_builder).unwrap();
+        split_builder.register(CommPack::with_sql(file_a.clone(), file_b.sql()));
+        let split_registry = split_builder.build().unwrap();
+        split_registry
+            .apply_schema_plans_with_map(&Default::default(), file_b.backend())
+            .unwrap();
+
+        let err = split_registry
+            .dispatch_with_identity("comm.probe", json!({"actor": "bob"}), Some(bob))
+            .await
+            .expect_err("split SQLite stores must refuse comm.probe");
+        assert!(
+            matches!(
+                err,
+                RuntimeError::Storage(StorageError::Unsupported {
+                    capability: StorageCapability::Sql,
+                    ref operation,
+                    ..
+                }) if operation == "comm_probe_split_store"
+            ),
+            "expected comm_probe_split_store refusal, got {err:?}"
+        );
+
+        let before_notes = {
+            let mut r = file_a.sql().reader().await.unwrap();
+            r.query_row(SqlStatement::new("SELECT COUNT(*) AS n FROM notes", vec![]))
+                .await
+                .unwrap()
+                .unwrap()
+                .i64("n")
+                .unwrap()
+        };
+        let send_err = split_registry
+            .dispatch_with_identity(
+                "comm.send",
+                json!({"to": "bob", "subject": "Blocked", "content": "should not write"}),
+                Some(id),
+            )
+            .await
+            .expect_err("split SQLite stores must refuse comm.send");
+        assert!(
+            matches!(
+                send_err,
+                RuntimeError::Storage(StorageError::Unsupported {
+                    capability: StorageCapability::Sql,
+                    ref operation,
+                    ..
+                }) if operation == "comm_send_split_store"
+            ),
+            "expected comm_send_split_store refusal, got {send_err:?}"
+        );
+        let after_notes = {
+            let mut r = file_a.sql().reader().await.unwrap();
+            r.query_row(SqlStatement::new("SELECT COUNT(*) AS n FROM notes", vec![]))
+                .await
+                .unwrap()
+                .unwrap()
+                .i64("n")
+                .unwrap()
+        };
+        assert_eq!(before_notes, after_notes);
+
+        // Pack-table-only cursor verbs keep working across the split.
+        let cursor = split_registry
+            .dispatch_with_identity(
+                "comm.cursor_commit",
+                json!({
+                    "channel_kind": "email",
+                    "channel_slug": "support",
+                    "source": "imap",
+                    "generation": 1,
+                    "high_water": 7
+                }),
+                Some(RequestIdentity {
+                    namespace: "local".into(),
+                    actor_id: Some("maintainer".into()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("pack-table-only cursor_commit still works in split");
+        assert_eq!(cursor["high_water"], 7);
     }
 }

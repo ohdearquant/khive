@@ -10,7 +10,9 @@ use khive_runtime::{
 };
 use khive_storage::note::{FilterOp, Note, NoteFilter, PropertyFilter};
 use khive_storage::types::{SqlStatement, SqlValue};
-use khive_storage::{StorageCapability, StorageError};
+use khive_storage::{SqlDialect, StorageCapability, StorageError};
+
+use crate::queries::{self, Query};
 
 #[cfg(test)]
 use super::read_cluster_tests;
@@ -213,9 +215,10 @@ pub(super) async fn mark_read_targets_atomic(
     let ids: Vec<Uuid> = targets.iter().map(|(id, _)| *id).collect();
     let filter = read_recheck_filter(token);
     let updated_at = Utc::now().timestamp_micros();
+    let dialect = runtime.sql().dialect();
     let seen: Vec<SqlStatement> = targets
         .iter()
-        .filter_map(|(id, note)| topic_seen_statement(token, *id, note))
+        .filter_map(|(id, note)| topic_seen_statement_for_dialect(dialect, token, *id, note))
         .collect();
     if seen.is_empty() {
         store
@@ -429,7 +432,17 @@ pub(super) fn read_recheck_filter(token: &NamespaceToken) -> NoteFilter {
 /// that post's inbound copy commits. It runs in the mark's atomic unit, ahead of the mark, and
 /// changes a row only while the copy is still the caller's unread inbound copy of that post, a
 /// condition the mark's own row guard covers. `None` for any other message.
+#[cfg(test)]
 pub(super) fn topic_seen_statement(
+    token: &NamespaceToken,
+    id: Uuid,
+    note: &Note,
+) -> Option<SqlStatement> {
+    topic_seen_statement_for_dialect(SqlDialect::Sqlite, token, id, note)
+}
+
+pub(super) fn topic_seen_statement_for_dialect(
+    dialect: SqlDialect,
     token: &NamespaceToken,
     id: Uuid,
     note: &Note,
@@ -441,17 +454,18 @@ pub(super) fn topic_seen_statement(
     let topic = properties.get("topic")?;
     let topic_id = topic.get("id").and_then(Value::as_str)?;
     let number = topic.get("number").and_then(Value::as_i64)?;
-    Some(SqlStatement {
-        sql: khive_runtime::sql!("topic_seen_on_mark").to_string(),
-        params: vec![
+    Some(queries::labeled_statement(
+        Query::TopicSeenOnMark,
+        dialect,
+        "comm_topic_seen_on_mark",
+        vec![
             SqlValue::Text(id.to_string()),
             SqlValue::Text(topic_id.to_string()),
             SqlValue::Integer(number),
             SqlValue::Text(token.actor().id.clone()),
             SqlValue::Text(token.namespace().as_str().to_string()),
         ],
-        label: Some("comm_topic_seen_on_mark".to_string()),
-    })
+    ))
 }
 
 /// Whether a mark-read write error means the patch definitely did not apply,
@@ -535,36 +549,37 @@ pub(super) async fn mark_read_target(
     //
     // A forum post's inbound copy moves the reader's `seen_number` in the same atomic unit as
     // the mark (ADR-040, forum topics amendment); every other message is marked alone.
-    let patch_result = match topic_seen_statement(token, id, &note) {
-        Some(seen) => match runtime
-            .patch_note_property_with_statements(
-                token,
-                vec![id],
-                &recheck_filter,
-                "$.read",
-                json!(true),
-                updated_at,
-                vec![seen],
-            )
-            .await
-        {
-            Ok(outcome) => Ok(outcome == NotePatchOutcome::Applied),
-            Err(RuntimeError::Storage(error)) => Err(error),
-            Err(error) => return Err(error),
-        },
-        None => {
-            store
-                .try_patch_note_property(
-                    id,
-                    token.namespace().as_str(),
+    let patch_result =
+        match topic_seen_statement_for_dialect(runtime.sql().dialect(), token, id, &note) {
+            Some(seen) => match runtime
+                .patch_note_property_with_statements(
+                    token,
+                    vec![id],
                     &recheck_filter,
                     "$.read",
                     json!(true),
                     updated_at,
+                    vec![seen],
                 )
                 .await
-        }
-    };
+            {
+                Ok(outcome) => Ok(outcome == NotePatchOutcome::Applied),
+                Err(RuntimeError::Storage(error)) => Err(error),
+                Err(error) => return Err(error),
+            },
+            None => {
+                store
+                    .try_patch_note_property(
+                        id,
+                        token.namespace().as_str(),
+                        &recheck_filter,
+                        "$.read",
+                        json!(true),
+                        updated_at,
+                    )
+                    .await
+            }
+        };
 
     // Only a successful patch needs the fresh row: `read_response`'s
     // `Ok(false)`/`Err` arms report `orig_props` (what is still stored), not
