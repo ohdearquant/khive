@@ -5,7 +5,7 @@
 //! read-only open. A store is one schema of one database: every table is qualified with the
 //! schema and the search path is never changed. Each statement is prepared unnamed inside the
 //! transaction that runs it and no session state is kept, so a store works through a
-//! transaction-mode pooler. [`PostgresStores`] serves the storage traits over one store; an
+//! transaction-mode pooler. `PostgresStores` serves the storage traits over one store; an
 //! operation it does not serve yet refuses by name.
 
 #[cfg(feature = "postgres")]
