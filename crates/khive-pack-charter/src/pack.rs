@@ -684,10 +684,60 @@ fn visible_namespaces_json(token: &NamespaceToken) -> String {
     json!(token.visible_namespace_strs()).to_string()
 }
 
-fn parse_waiting_cursor(cursor: &str) -> Option<i64> {
-    let hex = cursor.strip_prefix("cc1:")?;
+const WAITING_CURSOR_DIGEST_LEN: usize = 16;
+
+fn waiting_scope_digest(domain: &str, visible_namespaces: &[&str]) -> String {
+    let mut sorted = visible_namespaces.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"khive-pack-charter/waiting-cursor/v2\0");
+    hasher.update(&(domain.len() as u64).to_le_bytes());
+    hasher.update(domain.as_bytes());
+    hasher.update(&(sorted.len() as u64).to_le_bytes());
+    for namespace in sorted {
+        hasher.update(&(namespace.len() as u64).to_le_bytes());
+        hasher.update(namespace.as_bytes());
+    }
+    hasher.finalize().to_hex()[..WAITING_CURSOR_DIGEST_LEN].to_owned()
+}
+
+fn format_waiting_cursor(sequence: i64, scope_digest: &str) -> String {
+    format!("cc2:{sequence:x}:{scope_digest}")
+}
+
+enum ParsedWaitingCursor<'a> {
+    Scoped { sequence: i64, digest: &'a str },
+    LegacyV1,
+}
+
+fn parse_canonical_hex_sequence(hex: &str) -> Option<i64> {
     let sequence = i64::from_str_radix(hex, 16).ok()?;
-    (sequence >= 0 && cursor == format!("cc1:{sequence:x}")).then_some(sequence)
+    (sequence >= 0 && hex == format!("{sequence:x}")).then_some(sequence)
+}
+
+fn is_valid_waiting_cursor_digest(digest: &str) -> bool {
+    digest.len() == WAITING_CURSOR_DIGEST_LEN
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_waiting_cursor(cursor: &str) -> Option<ParsedWaitingCursor<'_>> {
+    if let Some(rest) = cursor.strip_prefix("cc2:") {
+        let (hex, digest) = rest.split_once(':')?;
+        let sequence = parse_canonical_hex_sequence(hex)?;
+        if !is_valid_waiting_cursor_digest(digest) {
+            return None;
+        }
+        return Some(ParsedWaitingCursor::Scoped { sequence, digest });
+    }
+    if let Some(hex) = cursor.strip_prefix("cc1:") {
+        let _ = parse_canonical_hex_sequence(hex)?;
+        return Some(ParsedWaitingCursor::LegacyV1);
+    }
+    None
 }
 
 fn opt_text(value: &Option<String>) -> SqlValue {
@@ -2169,13 +2219,28 @@ impl CharterPack {
     }
 
     async fn waiting(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
+        let domain = params.domain()?;
+        let scope_digest = waiting_scope_digest(&domain, &token.visible_namespace_strs());
         let role = params.opt_str("role")?;
         let actor = params.opt_str("actor")?;
         let changed_since = params.opt_str("changed_since")?;
         let sequence = match changed_since.as_deref() {
-            Some(cursor) => Some(parse_waiting_cursor(cursor).ok_or_else(|| {
-                params.invalid("changed_since must be a cursor returned by charter.waiting")
-            })?),
+            Some(cursor) => match parse_waiting_cursor(cursor) {
+                Some(ParsedWaitingCursor::Scoped { sequence, digest })
+                    if digest == scope_digest =>
+                {
+                    Some(sequence)
+                }
+                Some(ParsedWaitingCursor::Scoped { .. } | ParsedWaitingCursor::LegacyV1) => {
+                    return Err(params.invalid(
+                        "changed_since was issued for another visible set; read without it",
+                    ));
+                }
+                None => {
+                    return Err(params
+                        .invalid("changed_since must be a cursor returned by charter.waiting"));
+                }
+            },
             None => None,
         };
         let rows = self
@@ -2186,7 +2251,7 @@ impl CharterPack {
                 Query::Waiting,
                 self.dialect(),
                 vec![
-                    text(&params.domain()?),
+                    text(&domain),
                     text(&visible_namespaces_json(token)),
                     opt_text(&params.opt_str("charter")?),
                     opt_text(&params.opt_str("subject_kind")?),
@@ -2252,7 +2317,7 @@ impl CharterPack {
         Ok(json!({
             "count": items.len(),
             "waiting": items,
-            "cursor": format!("cc1:{cursor_order:x}"),
+            "cursor": format_waiting_cursor(cursor_order, &scope_digest),
         }))
     }
 

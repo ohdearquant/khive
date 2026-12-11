@@ -205,26 +205,35 @@ impl BackendInstance {
         }
     }
 
-    async fn refused_as(
+    async fn refused_as_visible(
         &self,
         actor: &str,
         namespace: &str,
+        extra_visible: &[&str],
         verb: &str,
         mut params: Value,
     ) -> String {
-        if namespace != "local" {
-            params
-                .as_object_mut()
-                .expect("verb params must be an object")
-                .insert("namespace".to_owned(), json!(namespace));
+        let mut identity = identity_for(namespace, actor);
+        if extra_visible.is_empty() {
+            if namespace != "local" {
+                params
+                    .as_object_mut()
+                    .expect("verb params must be an object")
+                    .insert("namespace".to_owned(), json!(namespace));
+            }
+        } else {
+            identity.visible_namespaces = std::iter::once(namespace)
+                .chain(extra_visible.iter().copied())
+                .map(str::to_owned)
+                .collect();
         }
         match self
             .registry
-            .dispatch_with_identity(verb, params.clone(), Some(identity_for(namespace, actor)))
+            .dispatch_with_identity(verb, params.clone(), Some(identity))
             .await
         {
             Ok(v) => panic!(
-                "[{:?}] ({actor}@{namespace}) {verb} {params} unexpectedly succeeded: {v}",
+                "[{:?}] ({actor}@{namespace}+{extra_visible:?}) {verb} {params} unexpectedly succeeded: {v}",
                 self.sql.dialect()
             ),
             Err(e) => error_text(&e),
@@ -314,11 +323,26 @@ impl ParityFixture {
         verb: &str,
         params: Value,
     ) -> (String, String) {
+        self.refused_both_as_visible(actor, namespace, &[], verb, params)
+            .await
+    }
+
+    async fn refused_both_as_visible(
+        &self,
+        actor: &str,
+        namespace: &str,
+        extra_visible: &[&str],
+        verb: &str,
+        params: Value,
+    ) -> (String, String) {
         let sq = self
             .sqlite
-            .refused_as(actor, namespace, verb, params.clone())
+            .refused_as_visible(actor, namespace, extra_visible, verb, params.clone())
             .await;
-        let pg = self.pg.refused_as(actor, namespace, verb, params).await;
+        let pg = self
+            .pg
+            .refused_as_visible(actor, namespace, extra_visible, verb, params)
+            .await;
         (sq, pg)
     }
 }
@@ -1387,12 +1411,12 @@ workflow:
     f.call_both("charter.publish", json!({"source": gated}))
         .await;
 
-    // Empty waiting view returns cursor cc1:0 and count 0.
+    // Empty waiting view returns a sequence-0 cc2 cursor and count 0.
     let (sq_empty, pg_empty) = f
         .call_both_as("alice", "local", "charter.waiting", json!({}))
         .await;
     assert_eq!(sq_empty["count"], 0);
-    assert_eq!(sq_empty["cursor"], "cc1:0");
+    assert_eq!(waiting_cursor_seq(sq_empty["cursor"].as_str().unwrap()), 0);
     assert_json_parity("waiting empty", &sq_empty, &pg_empty);
 
     let (sq_start, pg_start) = f
@@ -1505,22 +1529,54 @@ workflow:
     assert_json_parity("waiting cancelled delta", &sq_cancelled, &pg_cancelled);
 
     // Future cursor is refused identically.
-    let future = format!("cc1:{:x}", i64::MAX);
+    let future = waiting_cursor_with_seq(&sq_cursor2, i64::MAX);
     let (sq_err, pg_err) = f
-        .refused_both("charter.waiting", json!({"changed_since": future}))
+        .refused_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"changed_since": future}),
+        )
         .await;
-    assert!(sq_err.contains("changed_since"), "{sq_err}");
+    assert!(
+        sq_err.contains("changed_since is not a cursor issued by this store"),
+        "{sq_err}"
+    );
     assert_eq!(sq_err, pg_err);
 
     f.cleanup().await;
 }
 
+fn waiting_cursor_parts(cursor: &str) -> (i64, &str) {
+    let rest = cursor
+        .strip_prefix("cc2:")
+        .unwrap_or_else(|| panic!("expected cc2: cursor, got {cursor:?}"));
+    let (hex, digest) = rest
+        .split_once(':')
+        .unwrap_or_else(|| panic!("expected cc2:<seq>:<digest> cursor, got {cursor:?}"));
+    assert_eq!(
+        digest.len(),
+        16,
+        "expected 16-hex-char digest in cursor {cursor:?}"
+    );
+    assert!(
+        digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected lowercase hex digest in cursor {cursor:?}"
+    );
+    let seq = i64::from_str_radix(hex, 16)
+        .unwrap_or_else(|e| panic!("expected hex sequence in cursor {cursor:?}: {e}"));
+    (seq, digest)
+}
+
 fn waiting_cursor_seq(cursor: &str) -> i64 {
-    let hex = cursor
-        .strip_prefix("cc1:")
-        .unwrap_or_else(|| panic!("expected cc1: cursor, got {cursor:?}"));
-    i64::from_str_radix(hex, 16)
-        .unwrap_or_else(|e| panic!("expected hex sequence in cursor {cursor:?}: {e}"))
+    waiting_cursor_parts(cursor).0
+}
+
+fn waiting_cursor_with_seq(cursor: &str, seq: i64) -> String {
+    let (_, digest) = waiting_cursor_parts(cursor);
+    format!("cc2:{seq:x}:{digest}")
 }
 
 #[tokio::test]
@@ -1561,10 +1617,11 @@ workflow:
         .call_both_as("alice", "team_a", "charter.waiting", json!({}))
         .await;
     assert_eq!(sq_empty["count"], 0);
-    assert_eq!(sq_empty["cursor"], "cc1:0");
+    let empty_cursor = sq_empty["cursor"].as_str().unwrap().to_owned();
+    assert_eq!(waiting_cursor_seq(&empty_cursor), 0);
     assert_json_parity("waiting empty team_a", &sq_empty, &pg_empty);
 
-    // A write in hidden namespace team_b leaves team_a's empty cursor at cc1:0.
+    // A write in hidden namespace team_b leaves team_a's empty cursor at sequence 0.
     let (sq_hidden, pg_hidden) = f
         .call_both(
             "charter.start",
@@ -1586,8 +1643,8 @@ workflow:
     let (sq_still_empty, pg_still_empty) = f
         .call_both_as("alice", "team_a", "charter.waiting", json!({}))
         .await;
-    assert_eq!(sq_still_empty["cursor"], "cc1:0", "{sq_still_empty}");
-    assert_eq!(pg_still_empty["cursor"], "cc1:0", "{pg_still_empty}");
+    assert_eq!(sq_still_empty["cursor"], empty_cursor, "{sq_still_empty}");
+    assert_eq!(pg_still_empty["cursor"], empty_cursor, "{pg_still_empty}");
     assert_json_parity(
         "waiting team_a still empty after hidden write",
         &sq_still_empty,
@@ -1804,7 +1861,7 @@ async fn waiting_cursor_is_scoped_to_policy_domain_parity() {
     assert!(waiting_cursor_seq(&cursor_alpha_1) > 0);
     assert_json_parity("waiting alpha after start", &sq_alpha_1, &pg_alpha_1);
 
-    // Another policy domain with no changes stays at cc1:0.
+    // Another policy domain with no changes stays at sequence 0.
     let (sq_beta_empty, pg_beta_empty) = f
         .call_both_as(
             "alice",
@@ -1814,8 +1871,16 @@ async fn waiting_cursor_is_scoped_to_policy_domain_parity() {
         )
         .await;
     assert_eq!(sq_beta_empty["count"], 0);
-    assert_eq!(sq_beta_empty["cursor"], "cc1:0", "{sq_beta_empty}");
-    assert_eq!(pg_beta_empty["cursor"], "cc1:0", "{pg_beta_empty}");
+    assert_eq!(
+        waiting_cursor_seq(sq_beta_empty["cursor"].as_str().unwrap()),
+        0,
+        "{sq_beta_empty}"
+    );
+    assert_eq!(
+        waiting_cursor_seq(pg_beta_empty["cursor"].as_str().unwrap()),
+        0,
+        "{pg_beta_empty}"
+    );
     assert_json_parity("waiting beta empty", &sq_beta_empty, &pg_beta_empty);
 
     // A write in domain beta advances beta's cursor without changing alpha's cursor.
@@ -1971,17 +2036,26 @@ async fn waiting_refuses_changed_since_above_scoped_cursor_parity() {
     assert!(waiting_cursor_seq(&hidden_cursor) > 0);
     assert_json_parity("waiting team_b probe setup", &sq_hidden_w, &pg_hidden_w);
 
-    // team_a (empty scope) refuses probes above 0 even though global max > 0, and accepts cc1:0.
+    // team_a (empty scope) refuses same-scope probes above 0 even though global max > 0,
+    // refuses another namespace's cursor by population mismatch, and accepts its own sequence-0 cursor.
+    let (sq_empty_a, pg_empty_a) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    let empty_cursor = sq_empty_a["cursor"].as_str().unwrap().to_owned();
+    assert_eq!(waiting_cursor_seq(&empty_cursor), 0);
+    assert_json_parity("waiting team_a empty baseline", &sq_empty_a, &pg_empty_a);
+
+    let probe_one = waiting_cursor_with_seq(&empty_cursor, 1);
     let (sq_err_one, pg_err_one) = f
         .refused_both_as(
             "alice",
             "team_a",
             "charter.waiting",
-            json!({"changed_since": "cc1:1"}),
+            json!({"changed_since": probe_one}),
         )
         .await;
     assert_refusal_parity(
-        "waiting probe cc1:1 on empty scope",
+        "waiting probe seq 1 on empty scope",
         &sq_err_one,
         &pg_err_one,
         "changed_since is not a cursor issued by this store",
@@ -1998,7 +2072,7 @@ async fn waiting_refuses_changed_since_above_scoped_cursor_parity() {
         "waiting probe hidden cursor on empty scope",
         &sq_err_hidden,
         &pg_err_hidden,
-        "changed_since is not a cursor issued by this store",
+        "changed_since was issued for another visible set; read without it",
     );
 
     let (sq_zero, pg_zero) = f
@@ -2006,13 +2080,13 @@ async fn waiting_refuses_changed_since_above_scoped_cursor_parity() {
             "alice",
             "team_a",
             "charter.waiting",
-            json!({"changed_since": "cc1:0"}),
+            json!({"changed_since": empty_cursor}),
         )
         .await;
     assert_eq!(sq_zero["waiting"], json!([]));
-    assert_eq!(sq_zero["cursor"], "cc1:0");
+    assert_eq!(sq_zero["cursor"], empty_cursor);
     assert_json_parity(
-        "waiting team_a empty changed_since cc1:0",
+        "waiting team_a empty changed_since own sequence 0",
         &sq_zero,
         &pg_zero,
     );
@@ -2090,8 +2164,9 @@ async fn waiting_refuses_changed_since_above_scoped_cursor_parity() {
     assert_eq!(sq_ok["cursor"], scoped_cursor);
     assert_json_parity("waiting team_a own cursor accepted", &sq_ok, &pg_ok);
 
-    // Probing scoped_seq + 1 or the higher global cursor is refused identically on both backends.
-    let probe_next = format!("cc1:{:x}", scoped_seq + 1);
+    // Probing scoped_seq + 1 or the higher global sequence with team_a's own digest is refused
+    // as out-of-range; presenting another domain's cursor is refused by population mismatch.
+    let probe_next = waiting_cursor_with_seq(&scoped_cursor, scoped_seq + 1);
     let (sq_err_next, pg_err_next) = f
         .refused_both_as(
             "alice",
@@ -2106,7 +2181,23 @@ async fn waiting_refuses_changed_since_above_scoped_cursor_parity() {
         &pg_err_next,
         "changed_since is not a cursor issued by this store",
     );
-    let (sq_err_global, pg_err_global) = f
+    let probe_global_seq =
+        waiting_cursor_with_seq(&scoped_cursor, waiting_cursor_seq(&other_domain_cursor));
+    let (sq_err_global_seq, pg_err_global_seq) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": probe_global_seq}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting probe global sequence with own digest",
+        &sq_err_global_seq,
+        &pg_err_global_seq,
+        "changed_since is not a cursor issued by this store",
+    );
+    let (sq_err_other_domain, pg_err_other_domain) = f
         .refused_both_as(
             "alice",
             "team_a",
@@ -2115,13 +2206,485 @@ async fn waiting_refuses_changed_since_above_scoped_cursor_parity() {
         )
         .await;
     assert_refusal_parity(
-        "waiting probe global cursor",
-        &sq_err_global,
-        &pg_err_global,
-        "changed_since is not a cursor issued by this store",
+        "waiting probe other domain cursor",
+        &sq_err_other_domain,
+        &pg_err_other_domain,
+        "changed_since was issued for another visible set; read without it",
     );
 
     f.cleanup().await;
+}
+
+#[tokio::test]
+async fn waiting_cursor_is_bound_to_visible_population_parity() {
+    let Some(f) = ParityFixture::open("wait_pop").await else {
+        return;
+    };
+
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_SPLIT, "namespace": "team_b"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a", "domain": "alpha"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a", "domain": "beta"}),
+    )
+    .await;
+
+    // Seed team_b first (lower commit_order), then team_a (higher commit_order).
+    let (sq_run_b, pg_run_b) = f
+        .call_both(
+            "charter.start",
+            json!({
+                "charter": "pr_split",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#pop-b1",
+                "bindings": {"author": "alice"},
+                "namespace": "team_b",
+            }),
+        )
+        .await;
+    let (sq_run_a, pg_run_a) = f
+        .call_both(
+            "charter.start",
+            json!({
+                "charter": "pr_fix",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#pop-a1",
+                "bindings": {"author": "alice"},
+                "namespace": "team_a",
+            }),
+        )
+        .await;
+
+    let (sq_only_a, pg_only_a) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    let cursor_a = sq_only_a["cursor"].as_str().unwrap().to_owned();
+    assert!(
+        cursor_a.starts_with("cc2:"),
+        "expected cc2 cursor: {cursor_a}"
+    );
+    assert_json_parity("waiting only team_a", &sq_only_a, &pg_only_a);
+
+    // Growing the visible set ({team_a} -> {team_a, team_b}) refuses cursor_a by name.
+    let (sq_grow, pg_grow) = f
+        .refused_both_as_visible(
+            "alice",
+            "team_a",
+            &["team_b"],
+            "charter.waiting",
+            json!({"changed_since": cursor_a}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting grow visible set",
+        &sq_grow,
+        &pg_grow,
+        "changed_since was issued for another visible set; read without it",
+    );
+
+    // Advance team_b so {team_a, team_b} has a higher cursor than {team_a}.
+    f.sqlite
+        .call(
+            "charter.cancel",
+            json!({"run_id": sq_run_b["run_id"], "namespace": "team_b"}),
+        )
+        .await;
+    f.pg.call(
+        "charter.cancel",
+        json!({"run_id": pg_run_b["run_id"], "namespace": "team_b"}),
+    )
+    .await;
+
+    let (sq_both_ab, pg_both_ab) = f
+        .call_both_as_visible("alice", "team_a", &["team_b"], "charter.waiting", json!({}))
+        .await;
+    let cursor_ab = sq_both_ab["cursor"].as_str().unwrap().to_owned();
+    assert!(
+        cursor_ab.starts_with("cc2:"),
+        "expected cc2 cursor: {cursor_ab}"
+    );
+    assert_json_parity("waiting team_a + team_b", &sq_both_ab, &pg_both_ab);
+
+    // Shrinking ({team_a, team_b} -> {team_a}) refuses cursor_ab by name.
+    let (sq_shrink, pg_shrink) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": cursor_ab}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting shrink visible set",
+        &sq_shrink,
+        &pg_shrink,
+        "changed_since was issued for another visible set; read without it",
+    );
+
+    // Same visible set (even in reversed order / with duplicates) accepts cursor_ab and returns
+    // deltas after a change in scope.
+    let (sq_same, pg_same) = f
+        .call_both_as_visible(
+            "alice",
+            "team_b",
+            &["team_a", "team_b"],
+            "charter.waiting",
+            json!({"changed_since": cursor_ab}),
+        )
+        .await;
+    assert_eq!(sq_same["waiting"], json!([]));
+    assert_eq!(sq_same["cursor"], cursor_ab);
+    assert_json_parity("waiting same set reversed order", &sq_same, &pg_same);
+
+    // Optional charter and subject_kind filters keep the exact cursor and digest.
+    let (sq_filtered, pg_filtered) = f
+        .call_both_as_visible(
+            "alice",
+            "team_a",
+            &["team_b"],
+            "charter.waiting",
+            json!({"charter": "pr_split", "subject_kind": "task"}),
+        )
+        .await;
+    assert_eq!(sq_filtered["cursor"], cursor_ab);
+    assert_json_parity(
+        "waiting optional filters keep digest",
+        &sq_filtered,
+        &pg_filtered,
+    );
+
+    f.sqlite
+        .call(
+            "charter.cancel",
+            json!({"run_id": sq_run_a["run_id"], "namespace": "team_a"}),
+        )
+        .await;
+    f.pg.call(
+        "charter.cancel",
+        json!({"run_id": pg_run_a["run_id"], "namespace": "team_a"}),
+    )
+    .await;
+    let (sq_delta, pg_delta) = f
+        .call_both_as_visible(
+            "alice",
+            "team_a",
+            &["team_b"],
+            "charter.waiting",
+            json!({"changed_since": cursor_ab}),
+        )
+        .await;
+    assert_eq!(sq_delta["count"], 1);
+    assert_eq!(sq_delta["waiting"][0]["state"], "cancelled");
+    assert_json_parity("waiting same set delta", &sq_delta, &pg_delta);
+
+    // Shrinking after team_a advances above cursor_ab's commit_order still refuses by name.
+    let (sq_shrink_after, pg_shrink_after) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": cursor_ab}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting shrink after own advance",
+        &sq_shrink_after,
+        &pg_shrink_after,
+        "changed_since was issued for another visible set; read without it",
+    );
+
+    // Legacy cc1 cursors are refused with the population-mismatch message.
+    for legacy in ["cc1:0", "cc1:1"] {
+        let (sq_cc1, pg_cc1) = f
+            .refused_both_as(
+                "alice",
+                "team_a",
+                "charter.waiting",
+                json!({"changed_since": legacy}),
+            )
+            .await;
+        assert_refusal_parity(
+            &format!("waiting legacy {legacy}"),
+            &sq_cc1,
+            &pg_cc1,
+            "changed_since was issued for another visible set; read without it",
+        );
+    }
+
+    // Cursor issued in policy domain alpha is refused in policy domain beta.
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "pr_fix",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#pop-alpha",
+            "bindings": {"author": "alice"},
+            "namespace": "team_a",
+            "domain": "alpha",
+        }),
+    )
+    .await;
+    let (sq_alpha, pg_alpha) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"domain": "alpha"}),
+        )
+        .await;
+    let cursor_alpha = sq_alpha["cursor"].as_str().unwrap().to_owned();
+    assert_json_parity("waiting domain alpha cursor", &sq_alpha, &pg_alpha);
+
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "pr_fix",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#pop-beta",
+            "bindings": {"author": "alice"},
+            "namespace": "team_a",
+            "domain": "beta",
+        }),
+    )
+    .await;
+    let (sq_dom_err, pg_dom_err) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"domain": "beta", "changed_since": cursor_alpha}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting cross-domain cursor",
+        &sq_dom_err,
+        &pg_dom_err,
+        "changed_since was issued for another visible set; read without it",
+    );
+
+    // Malformed cursors keep the syntax refusal identically on both backends.
+    for malformed in [
+        "not-a-cursor",
+        "cc1:xyz",
+        "cc2:0",
+        "cc2:0:",
+        "cc2:0:nothex0000000000",
+        "cc2:01:0123456789abcdef",
+        "cc2:0:0123456789ABCDEF",
+        "cc2:0:0123456789abcde",
+    ] {
+        let (sq_bad, pg_bad) = f
+            .refused_both_as(
+                "alice",
+                "team_a",
+                "charter.waiting",
+                json!({"changed_since": malformed}),
+            )
+            .await;
+        assert_refusal_parity(
+            &format!("waiting malformed {malformed}"),
+            &sq_bad,
+            &pg_bad,
+            "changed_since must be a cursor returned by charter.waiting",
+        );
+    }
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_waiting_changes_serialize_concurrent_commit_order() {
+    let Some(url) = live_url() else {
+        return;
+    };
+    let schema = fresh_schema("wait_ord");
+    let pg = BackendInstance::new_postgres(&url, &schema).await;
+
+    pg.call("charter.publish", json!({"source": PR_FIX})).await;
+    let run_1 = pg
+        .call(
+            "charter.start",
+            json!({
+                "charter": "pr_fix",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#ord-1",
+                "bindings": {"author": "alice"},
+            }),
+        )
+        .await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_2 = pg
+        .call(
+            "charter.start",
+            json!({
+                "charter": "pr_fix",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#ord-2",
+                "bindings": {"author": "alice"},
+            }),
+        )
+        .await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let baseline = pg
+        .call_as("alice", "local", "charter.waiting", json!({}))
+        .await;
+    assert_eq!(baseline["count"], 2, "{baseline}");
+    let cursor_0 = baseline["cursor"].as_str().unwrap().to_owned();
+
+    let mut conn1 = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open conn1");
+    let mut conn2 = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open conn2");
+
+    let update_run_sql = |run_id: &str| {
+        format!(
+            "UPDATE \"{schema}\".charter_runs \
+             SET state = 'cancelled', terminal_outcome = 'cancelled', \
+                 revision = revision + 1, updated_at_us = updated_at_us + 1 \
+             WHERE policy_domain = 'default' AND run_id = '{run_id}'"
+        )
+    };
+    let max_order_sql = |run_id: &str| {
+        format!(
+            "SELECT max(commit_order) FROM \"{schema}\".charter_waiting_changes \
+             WHERE run_id = '{run_id}'"
+        )
+    };
+
+    // Transaction 1 updates run_1 (inserting into charter_waiting_changes via trigger) and stays open.
+    let tx1 = conn1
+        .write_transaction("waiting_order_tx1")
+        .await
+        .expect("start tx1");
+    tx1.batch_execute(&update_run_sql(&run_1))
+        .await
+        .expect("tx1 update run_1");
+    let tx1_order: i64 = tx1
+        .query_typed(&max_order_sql(&run_1), &[])
+        .await
+        .expect("read tx1 commit_order")[0]
+        .get(0);
+
+    // Transaction 2 on a separate connection must wait rather than take and commit a higher
+    // commit_order while transaction 1 is still open.
+    let tx2 = conn2
+        .write_transaction("waiting_order_tx2_blocked")
+        .await
+        .expect("start tx2");
+    tx2.batch_execute("SET LOCAL lock_timeout = '150ms'")
+        .await
+        .expect("set lock_timeout on tx2");
+    let tx2_err = tx2
+        .batch_execute(&update_run_sql(&run_2))
+        .await
+        .expect_err("tx2 must block on waiting-changes lock while tx1 is open");
+    let db_err = tx2_err
+        .as_db_error()
+        .unwrap_or_else(|| panic!("expected Postgres lock timeout error, got {tx2_err}"));
+    assert_eq!(
+        db_err.code().code(),
+        "55P03",
+        "expected lock_not_available (55P03), got {db_err}"
+    );
+    assert!(
+        db_err.message().contains("lock timeout"),
+        "expected lock timeout message, got {db_err}"
+    );
+    tx2.rollback().await.expect("rollback timed-out tx2");
+
+    // While tx1 is still open, a reader sees no change above cursor_0 and cannot receive a cursor
+    // above tx1's uncommitted commit_order.
+    let mid_read = pg
+        .call_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"changed_since": cursor_0}),
+        )
+        .await;
+    assert_eq!(mid_read["count"], 0, "{mid_read}");
+    assert_eq!(mid_read["cursor"], cursor_0, "{mid_read}");
+
+    // Commit tx1; tx2 now succeeds and receives the next commit_order.
+    tx1.commit().await.expect("commit tx1");
+
+    let tx2_retry = conn2
+        .write_transaction("waiting_order_tx2_retry")
+        .await
+        .expect("start tx2 retry");
+    tx2_retry
+        .batch_execute("SET LOCAL lock_timeout = '5s'")
+        .await
+        .expect("set lock_timeout on tx2 retry");
+    tx2_retry
+        .batch_execute(&update_run_sql(&run_2))
+        .await
+        .expect("tx2 retry update run_2 succeeds after tx1 commits");
+    let tx2_order: i64 = tx2_retry
+        .query_typed(&max_order_sql(&run_2), &[])
+        .await
+        .expect("read tx2 commit_order")[0]
+        .get(0);
+    tx2_retry.commit().await.expect("commit tx2 retry");
+
+    assert_eq!(
+        tx2_order,
+        tx1_order + 1,
+        "tx2 must allocate commit_order only after acquiring the lock (tx1={tx1_order}, tx2={tx2_order})"
+    );
+
+    // A delta read from cursor_0 after both commit sees both cancelled runs and advances to tx2_order.
+    let after_both = pg
+        .call_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"changed_since": cursor_0}),
+        )
+        .await;
+    assert_eq!(after_both["count"], 2, "{after_both}");
+    let seen_ids: BTreeSet<String> = after_both["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            assert_eq!(row["state"], "cancelled", "{row}");
+            row["run_id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        seen_ids,
+        BTreeSet::from([run_1, run_2]),
+        "reader after both commits must see both changes"
+    );
+    let final_cursor = after_both["cursor"].as_str().unwrap();
+    let final_seq = waiting_cursor_seq(final_cursor);
+    assert_eq!(final_seq, tx2_order, "{after_both}");
+
+    drop(conn2);
+    drop(conn1);
+    drop(pg);
+    drop_schema(&url, &schema).await;
 }
 
 // =============================================================================

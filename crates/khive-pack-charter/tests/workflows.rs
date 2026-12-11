@@ -2701,16 +2701,25 @@ async fn waiting_as_ns(
         .unwrap()
 }
 
-async fn waiting_refused_as_ns(
+async fn waiting_refused_as_ns_visible(
     f: &Fixture,
     actor: &str,
     namespace: &str,
+    extra_visible: &[&str],
     mut params: Value,
 ) -> String {
-    params
-        .as_object_mut()
-        .expect("waiting params must be an object")
-        .insert("namespace".to_owned(), json!(namespace));
+    let visible_namespaces = if extra_visible.is_empty() {
+        params
+            .as_object_mut()
+            .expect("waiting params must be an object")
+            .insert("namespace".to_owned(), json!(namespace));
+        Vec::new()
+    } else {
+        std::iter::once(namespace)
+            .chain(extra_visible.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
     match f
         .registry
         .dispatch_with_identity(
@@ -2719,22 +2728,53 @@ async fn waiting_refused_as_ns(
             Some(khive_runtime::RequestIdentity {
                 namespace: namespace.to_owned(),
                 actor_id: Some(actor.to_owned()),
+                visible_namespaces,
                 ..Default::default()
             }),
         )
         .await
     {
-        Ok(v) => panic!("charter.waiting {params} ({actor}@{namespace}) was accepted: {v}"),
+        Ok(v) => panic!(
+            "charter.waiting {params} ({actor}@{namespace}+{extra_visible:?}) was accepted: {v}"
+        ),
         Err(e) => error_text(&e),
     }
 }
 
+async fn waiting_refused_as_ns(f: &Fixture, actor: &str, namespace: &str, params: Value) -> String {
+    waiting_refused_as_ns_visible(f, actor, namespace, &[], params).await
+}
+
+fn waiting_cursor_parts(cursor: &str) -> (i64, &str) {
+    let rest = cursor
+        .strip_prefix("cc2:")
+        .unwrap_or_else(|| panic!("expected cc2: cursor, got {cursor:?}"));
+    let (hex, digest) = rest
+        .split_once(':')
+        .unwrap_or_else(|| panic!("expected cc2:<seq>:<digest> cursor, got {cursor:?}"));
+    assert_eq!(
+        digest.len(),
+        16,
+        "expected 16-hex-char digest in cursor {cursor:?}"
+    );
+    assert!(
+        digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected lowercase hex digest in cursor {cursor:?}"
+    );
+    let seq = i64::from_str_radix(hex, 16)
+        .unwrap_or_else(|e| panic!("expected hex sequence in cursor {cursor:?}: {e}"));
+    (seq, digest)
+}
+
 fn waiting_cursor_seq(cursor: &str) -> i64 {
-    let hex = cursor
-        .strip_prefix("cc1:")
-        .unwrap_or_else(|| panic!("expected cc1: cursor, got {cursor:?}"));
-    i64::from_str_radix(hex, 16)
-        .unwrap_or_else(|e| panic!("expected hex sequence in cursor {cursor:?}: {e}"))
+    waiting_cursor_parts(cursor).0
+}
+
+fn waiting_cursor_with_seq(cursor: &str, seq: i64) -> String {
+    let (_, digest) = waiting_cursor_parts(cursor);
+    format!("cc2:{seq:x}:{digest}")
 }
 
 #[tokio::test]
@@ -2841,11 +2881,13 @@ async fn charter_waiting_cursor_tracks_run_changes_and_validates_inputs() {
     assert_eq!(changed["waiting"][0]["evaluation"]["status"], "cancelled");
     assert!(changed["waiting"][0]["evaluation"]["failing_gate_ids"].is_array());
 
-    let future = format!("cc1:{:x}", i64::MAX);
-    let error = f
-        .refused("charter.waiting", json!({"changed_since": future}))
-        .await;
-    assert!(error.contains("changed_since"), "{error}");
+    let future = waiting_cursor_with_seq(&cursor, i64::MAX);
+    let error =
+        waiting_refused_as_ns(&f, "actor-1", "local", json!({"changed_since": future})).await;
+    assert!(
+        error.contains("changed_since is not a cursor issued by this store"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -2970,9 +3012,10 @@ workflow:
 
     let empty = waiting_as_ns(&f, "alice", "team_a", &[], json!({})).await;
     assert_eq!(empty["count"], 0, "{empty}");
-    assert_eq!(empty["cursor"], "cc1:0", "{empty}");
+    let empty_cursor = empty["cursor"].as_str().unwrap().to_owned();
+    assert_eq!(waiting_cursor_seq(&empty_cursor), 0, "{empty}");
 
-    // A write in a hidden namespace leaves team_a's empty cursor at cc1:0.
+    // A write in a hidden namespace leaves team_a's empty cursor at sequence 0.
     let hidden_run = f
         .call(
             "charter.start",
@@ -2993,7 +3036,7 @@ workflow:
 
     let still_empty = waiting_as_ns(&f, "alice", "team_a", &[], json!({})).await;
     assert_eq!(still_empty["count"], 0, "{still_empty}");
-    assert_eq!(still_empty["cursor"], "cc1:0", "{still_empty}");
+    assert_eq!(still_empty["cursor"], empty_cursor, "{still_empty}");
 
     // A write in team_a advances team_a's cursor.
     let run_a = f
@@ -3131,10 +3174,14 @@ async fn charter_waiting_cursor_is_scoped_to_policy_domain() {
     let cursor_alpha_1 = alpha_first["cursor"].as_str().unwrap().to_owned();
     assert!(waiting_cursor_seq(&cursor_alpha_1) > 0, "{alpha_first}");
 
-    // Another domain with no changes stays at cc1:0.
+    // Another domain with no changes stays at sequence 0.
     let beta_empty = waiting_as(&f, "alice", json!({"domain": "beta"})).await;
     assert_eq!(beta_empty["count"], 0, "{beta_empty}");
-    assert_eq!(beta_empty["cursor"], "cc1:0", "{beta_empty}");
+    assert_eq!(
+        waiting_cursor_seq(beta_empty["cursor"].as_str().unwrap()),
+        0,
+        "{beta_empty}"
+    );
 
     // A write in domain beta advances beta's cursor without changing alpha's cursor.
     f.call(
@@ -3237,9 +3284,21 @@ async fn charter_waiting_refuses_changed_since_above_scoped_cursor() {
         .to_owned();
     assert!(waiting_cursor_seq(&hidden_cursor) > 0, "{hidden_cursor}");
 
-    // team_a (empty scope) refuses probes above 0 even though global max > 0, and accepts cc1:0.
-    let probe_one =
-        waiting_refused_as_ns(&f, "alice", "team_a", json!({"changed_since": "cc1:1"})).await;
+    // team_a (empty scope) refuses same-scope probes above 0 even though global max > 0,
+    // refuses another namespace's cursor by population mismatch, and accepts its own sequence-0 cursor.
+    let empty_cursor = waiting_as_ns(&f, "alice", "team_a", &[], json!({})).await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(waiting_cursor_seq(&empty_cursor), 0, "{empty_cursor}");
+    let probe_one_cursor = waiting_cursor_with_seq(&empty_cursor, 1);
+    let probe_one = waiting_refused_as_ns(
+        &f,
+        "alice",
+        "team_a",
+        json!({"changed_since": probe_one_cursor}),
+    )
+    .await;
     assert!(
         probe_one.contains("changed_since is not a cursor issued by this store"),
         "{probe_one}"
@@ -3252,7 +3311,7 @@ async fn charter_waiting_refuses_changed_since_above_scoped_cursor() {
     )
     .await;
     assert!(
-        probe_hidden.contains("changed_since is not a cursor issued by this store"),
+        probe_hidden.contains("changed_since was issued for another visible set; read without it"),
         "{probe_hidden}"
     );
 
@@ -3261,11 +3320,14 @@ async fn charter_waiting_refuses_changed_since_above_scoped_cursor() {
         "alice",
         "team_a",
         &[],
-        json!({"changed_since": "cc1:0"}),
+        json!({"changed_since": empty_cursor}),
     )
     .await;
     assert_eq!(empty_since_zero["waiting"], json!([]), "{empty_since_zero}");
-    assert_eq!(empty_since_zero["cursor"], "cc1:0", "{empty_since_zero}");
+    assert_eq!(
+        empty_since_zero["cursor"], empty_cursor,
+        "{empty_since_zero}"
+    );
 
     // Now advance team_a's scope, then write in both another namespace and another domain so
     // global max exceeds team_a's scoped max.
@@ -3338,15 +3400,29 @@ async fn charter_waiting_refuses_changed_since_above_scoped_cursor() {
     assert_eq!(accepted["waiting"], json!([]), "{accepted}");
     assert_eq!(accepted["cursor"], scoped_cursor, "{accepted}");
 
-    // Probing scoped_seq + 1 or the higher global cursor is refused.
-    let probe_next = format!("cc1:{:x}", scoped_seq + 1);
+    // Probing scoped_seq + 1 or the higher global sequence with team_a's own digest is refused
+    // as out-of-range; presenting another domain's cursor is refused by population mismatch.
+    let probe_next = waiting_cursor_with_seq(&scoped_cursor, scoped_seq + 1);
     let err_next =
         waiting_refused_as_ns(&f, "alice", "team_a", json!({"changed_since": probe_next})).await;
     assert!(
         err_next.contains("changed_since is not a cursor issued by this store"),
         "{err_next}"
     );
-    let err_global = waiting_refused_as_ns(
+    let probe_global_seq =
+        waiting_cursor_with_seq(&scoped_cursor, waiting_cursor_seq(&other_domain_cursor));
+    let err_global_seq = waiting_refused_as_ns(
+        &f,
+        "alice",
+        "team_a",
+        json!({"changed_since": probe_global_seq}),
+    )
+    .await;
+    assert!(
+        err_global_seq.contains("changed_since is not a cursor issued by this store"),
+        "{err_global_seq}"
+    );
+    let err_other_domain = waiting_refused_as_ns(
         &f,
         "alice",
         "team_a",
@@ -3354,7 +3430,257 @@ async fn charter_waiting_refuses_changed_since_above_scoped_cursor() {
     )
     .await;
     assert!(
-        err_global.contains("changed_since is not a cursor issued by this store"),
-        "{err_global}"
+        err_other_domain
+            .contains("changed_since was issued for another visible set; read without it"),
+        "{err_other_domain}"
     );
+}
+
+#[tokio::test]
+async fn charter_waiting_cursor_is_bound_to_visible_population() {
+    let f = Fixture::new();
+    f.call(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a"}),
+    )
+    .await;
+    f.call(
+        "charter.publish",
+        json!({"source": PR_SPLIT, "namespace": "team_b"}),
+    )
+    .await;
+    f.call(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a", "domain": "alpha"}),
+    )
+    .await;
+    f.call(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a", "domain": "beta"}),
+    )
+    .await;
+
+    // Seed team_b first (lower commit_order), then team_a (higher commit_order).
+    let run_b = f
+        .call(
+            "charter.start",
+            json!({
+                "charter": "pr_split",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#pop-b1",
+                "bindings": {"author": "alice"},
+                "namespace": "team_b",
+            }),
+        )
+        .await;
+    let run_b_id = run_b["run_id"].as_str().unwrap().to_owned();
+
+    let run_a = f
+        .call(
+            "charter.start",
+            json!({
+                "charter": "pr_fix",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#pop-a1",
+                "bindings": {"author": "alice"},
+                "namespace": "team_a",
+            }),
+        )
+        .await;
+    let run_a_id = run_a["run_id"].as_str().unwrap().to_owned();
+
+    let only_a = waiting_as_ns(&f, "alice", "team_a", &[], json!({})).await;
+    let cursor_a = only_a["cursor"].as_str().unwrap().to_owned();
+    assert!(
+        cursor_a.starts_with("cc2:"),
+        "expected cc2 cursor: {cursor_a}"
+    );
+
+    // Growing the visible set ({team_a} -> {team_a, team_b}) must refuse cursor_a by name
+    // instead of silently missing the older waiting run in team_b.
+    let grow_err = waiting_refused_as_ns_visible(
+        &f,
+        "alice",
+        "team_a",
+        &["team_b"],
+        json!({"changed_since": cursor_a}),
+    )
+    .await;
+    assert!(
+        grow_err.contains("changed_since was issued for another visible set; read without it"),
+        "{grow_err}"
+    );
+
+    // Advance team_b so {team_a, team_b}'s scoped cursor exceeds {team_a}'s scoped cursor.
+    f.call(
+        "charter.cancel",
+        json!({"run_id": run_b_id, "namespace": "team_b"}),
+    )
+    .await;
+    let both_ab = waiting_as_ns(&f, "alice", "team_a", &["team_b"], json!({})).await;
+    let cursor_ab = both_ab["cursor"].as_str().unwrap().to_owned();
+    assert!(
+        cursor_ab.starts_with("cc2:"),
+        "expected cc2 cursor: {cursor_ab}"
+    );
+
+    // Shrinking the visible set ({team_a, team_b} -> {team_a}) must refuse cursor_ab by name,
+    // not with "not a cursor issued by this store".
+    let shrink_err = waiting_refused_as_ns_visible(
+        &f,
+        "alice",
+        "team_a",
+        &[],
+        json!({"changed_since": cursor_ab}),
+    )
+    .await;
+    assert!(
+        shrink_err.contains("changed_since was issued for another visible set; read without it"),
+        "{shrink_err}"
+    );
+
+    // Same visible set (even in reversed order or with duplicate entries) accepts cursor_ab
+    // and delivers deltas after an in-scope change.
+    let same_unchanged = waiting_as_ns(
+        &f,
+        "alice",
+        "team_b",
+        &["team_a", "team_b"],
+        json!({"changed_since": cursor_ab}),
+    )
+    .await;
+    assert_eq!(same_unchanged["waiting"], json!([]), "{same_unchanged}");
+    assert_eq!(same_unchanged["cursor"], cursor_ab, "{same_unchanged}");
+
+    // Optional charter and subject_kind filters do not change the cursor or digest.
+    let filtered = waiting_as_ns(
+        &f,
+        "alice",
+        "team_a",
+        &["team_b"],
+        json!({"charter": "pr_split", "subject_kind": "task"}),
+    )
+    .await;
+    assert_eq!(filtered["cursor"], cursor_ab, "{filtered}");
+
+    f.call(
+        "charter.cancel",
+        json!({"run_id": run_a_id, "namespace": "team_a"}),
+    )
+    .await;
+    let same_delta = waiting_as_ns(
+        &f,
+        "alice",
+        "team_a",
+        &["team_b"],
+        json!({"changed_since": cursor_ab}),
+    )
+    .await;
+    assert_eq!(same_delta["count"], 1, "{same_delta}");
+    assert_eq!(same_delta["waiting"][0]["run_id"], run_a_id, "{same_delta}");
+    assert_eq!(
+        same_delta["waiting"][0]["state"], "cancelled",
+        "{same_delta}"
+    );
+
+    // Even after team_a advances above cursor_ab's commit_order, shrinking to {team_a} still
+    // refuses cursor_ab by population mismatch.
+    let shrink_after_advance = waiting_refused_as_ns_visible(
+        &f,
+        "alice",
+        "team_a",
+        &[],
+        json!({"changed_since": cursor_ab}),
+    )
+    .await;
+    assert!(
+        shrink_after_advance
+            .contains("changed_since was issued for another visible set; read without it"),
+        "{shrink_after_advance}"
+    );
+
+    // Legacy cc1 cursors are refused with the same population-mismatch message.
+    for legacy in ["cc1:0", "cc1:1"] {
+        let cc1_err = waiting_refused_as_ns_visible(
+            &f,
+            "alice",
+            "team_a",
+            &[],
+            json!({"changed_since": legacy}),
+        )
+        .await;
+        assert!(
+            cc1_err.contains("changed_since was issued for another visible set; read without it"),
+            "legacy {legacy}: {cc1_err}"
+        );
+    }
+
+    // A cursor issued in policy domain alpha is refused in policy domain beta, even when beta
+    // has a higher commit_order than alpha.
+    f.call(
+        "charter.start",
+        json!({
+            "charter": "pr_fix",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#pop-alpha",
+            "bindings": {"author": "alice"},
+            "namespace": "team_a",
+            "domain": "alpha",
+        }),
+    )
+    .await;
+    let cursor_alpha = waiting_as_ns(&f, "alice", "team_a", &[], json!({"domain": "alpha"})).await
+        ["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.call(
+        "charter.start",
+        json!({
+            "charter": "pr_fix",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#pop-beta",
+            "bindings": {"author": "alice"},
+            "namespace": "team_a",
+            "domain": "beta",
+        }),
+    )
+    .await;
+    let domain_err = waiting_refused_as_ns_visible(
+        &f,
+        "alice",
+        "team_a",
+        &[],
+        json!({"domain": "beta", "changed_since": cursor_alpha}),
+    )
+    .await;
+    assert!(
+        domain_err.contains("changed_since was issued for another visible set; read without it"),
+        "{domain_err}"
+    );
+
+    // Malformed cursors keep the existing syntax refusal.
+    for malformed in [
+        "not-a-cursor",
+        "cc1:xyz",
+        "cc2:0",
+        "cc2:0:",
+        "cc2:0:nothex0000000000",
+        "cc2:01:0123456789abcdef",
+        "cc2:0:0123456789ABCDEF",
+        "cc2:0:0123456789abcde",
+    ] {
+        let bad_err = waiting_refused_as_ns_visible(
+            &f,
+            "alice",
+            "team_a",
+            &[],
+            json!({"changed_since": malformed}),
+        )
+        .await;
+        assert!(
+            bad_err.contains("changed_since must be a cursor returned by charter.waiting"),
+            "malformed {malformed}: {bad_err}"
+        );
+    }
 }
