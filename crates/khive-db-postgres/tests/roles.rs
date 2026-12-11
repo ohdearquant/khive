@@ -2058,3 +2058,157 @@ async fn read_only_verdict_fails_on_table_trigger_grant() {
 
     outcome.expect("table TRIGGER grant check passed");
 }
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_executable_security_definer_routine() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_def_anchor");
+    let test_schema = fresh_schema("roles_def");
+    let rw_role = random_role_name("def_rw");
+    let ro_role = random_role_name("def_ro");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_def")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';"
+        ))
+        .await
+        .expect("create roles");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        if !baseline.has_expected_read_only_grants()
+            || !baseline.effective_executable_definer_routines.is_empty()
+            || !baseline.effective_write_roles.is_empty()
+        {
+            return Err(format!(
+                "expected clean read-only baseline, got {baseline:?}"
+            ));
+        }
+
+        // The schema owner adds a SECURITY DEFINER routine that deletes rows. PUBLIC holds
+        // EXECUTE on a new routine, so the read-only role can call it and delete through it.
+        {
+            let tx = owner_store
+                .write_transaction("test_create_definer_routine")
+                .await
+                .map_err(|e| format!("create definer routine tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "CREATE FUNCTION \"{test_schema}\".purge_entities(keep integer) RETURNS void \
+                 LANGUAGE sql SECURITY DEFINER \
+                 AS $$ DELETE FROM \"{test_schema}\".entities WHERE keep < 0 $$;"
+            ))
+            .await
+            .map_err(|e| format!("create definer routine: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit definer routine: {e}"))?;
+        }
+
+        let report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after definer routine: {e}"))?;
+        if report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false with an executable definer routine, got {report:?}"
+            ));
+        }
+        let expected_routine = "purge_entities(integer)".to_owned();
+        if report.effective_executable_definer_routines
+            != BTreeSet::from([expected_routine.clone()])
+        {
+            return Err(format!(
+                "expected effective_executable_definer_routines to name only {expected_routine}, got {:?}",
+                report.effective_executable_definer_routines
+            ));
+        }
+        let ro_writes = report.effective_write_roles.get(&ro_role).ok_or_else(|| {
+            format!(
+                "expected effective_write_roles to name {ro_role}, got {:?}",
+                report.effective_write_roles
+            )
+        })?;
+        if !ro_writes.executable_definer_routines.contains(&expected_routine) {
+            return Err(format!(
+                "expected {ro_role} executable_definer_routines to name {expected_routine}, got {ro_writes:?}"
+            ));
+        }
+        if !report.effective_writable_tables.is_empty() {
+            return Err(format!(
+                "a definer routine should not report table write privileges, got {:?}",
+                report.effective_writable_tables
+            ));
+        }
+
+        let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open ro_store: {e}"))?;
+        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+            .await
+            .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
+        if ro_report != report {
+            return Err(format!(
+                "report mismatch on ro connection: {ro_report:?} vs {report:?}"
+            ));
+        }
+        drop(ro_store);
+
+        // Revoking EXECUTE from PUBLIC restores the read-only verdict; the routine stays.
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_definer_execute")
+                .await
+                .map_err(|e| format!("revoke definer execute tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE EXECUTE ON FUNCTION \"{test_schema}\".purge_entities(integer) FROM PUBLIC;"
+            ))
+            .await
+            .map_err(|e| format!("revoke definer execute: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit revoke definer execute: {e}"))?;
+        }
+        let restored = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("restored report: {e}"))?;
+        if !restored.has_expected_read_only_grants()
+            || !restored.effective_executable_definer_routines.is_empty()
+        {
+            return Err(format!(
+                "expected read-only verdict restored after EXECUTE revoke, got {restored:?}"
+            ));
+        }
+
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("SECURITY DEFINER routine check passed");
+}

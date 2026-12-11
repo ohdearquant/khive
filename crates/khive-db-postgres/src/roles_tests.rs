@@ -103,6 +103,7 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         effective_writable_tables: set(&["entities"]),
         effective_writable_column_tables: set(&["entities"]),
         effective_writable_sequences: set(&["entities_seq_seq_seq"]),
+        effective_executable_definer_routines: set(&[]),
         effective_write_roles: BTreeMap::from([(
             "khive_rw".to_owned(),
             RoleWritePrivileges {
@@ -112,6 +113,7 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
                 writable_sequences: set(&["entities_seq_seq_seq"]),
                 default_table_writes: set(&["INSERT", "UPDATE", "DELETE"]),
                 default_sequence_writes: set(&["USAGE"]),
+                executable_definer_routines: set(&[]),
             },
         )]),
     };
@@ -133,6 +135,7 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         effective_writable_tables: set(&[]),
         effective_writable_column_tables: set(&[]),
         effective_writable_sequences: set(&[]),
+        effective_executable_definer_routines: set(&[]),
         effective_write_roles: BTreeMap::new(),
     };
     assert!(ro.has_expected_read_only_grants());
@@ -210,6 +213,25 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         },
     );
     assert!(!leaked_member.has_expected_read_only_grants());
+
+    // An executable SECURITY DEFINER routine in the schema breaks the read-only verdict, whether
+    // it is reported for the role as a whole or for one reachable member role.
+    let mut leaked_definer = ro.clone();
+    leaked_definer
+        .effective_executable_definer_routines
+        .insert("purge_entities()".to_owned());
+    assert!(!leaked_definer.has_expected_read_only_grants());
+
+    let definer_member = RoleWritePrivileges {
+        executable_definer_routines: set(&["purge_entities()"]),
+        ..RoleWritePrivileges::default()
+    };
+    assert!(!definer_member.is_empty());
+    let mut leaked_definer_member = ro.clone();
+    leaked_definer_member
+        .effective_write_roles
+        .insert("khive_ro".to_owned(), definer_member);
+    assert!(!leaked_definer_member.has_expected_read_only_grants());
 
     // An empty RoleWritePrivileges entry does not break the read-only verdict.
     assert!(RoleWritePrivileges::default().is_empty());

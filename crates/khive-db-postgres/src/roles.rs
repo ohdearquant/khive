@@ -52,6 +52,11 @@ pub struct RoleWritePrivileges {
     /// Write default privileges (`USAGE` or `UPDATE`) for future sequences created by
     /// `schema_owner` in `schema` (or globally) that apply to this role.
     pub default_sequence_writes: BTreeSet<String>,
+    /// `SECURITY DEFINER` functions and procedures in the schema that this role can execute, as
+    /// reported by `has_function_privilege`, written as `name(argument types)`. Such a routine
+    /// runs with its owner's privileges, so calling it can change data this role cannot write
+    /// directly.
+    pub executable_definer_routines: BTreeSet<String>,
 }
 
 impl RoleWritePrivileges {
@@ -63,6 +68,7 @@ impl RoleWritePrivileges {
             && self.writable_sequences.is_empty()
             && self.default_table_writes.is_empty()
             && self.default_sequence_writes.is_empty()
+            && self.executable_definer_routines.is_empty()
     }
 }
 
@@ -111,6 +117,11 @@ pub struct RoleGrantReport {
     /// holds any write privilege (`USAGE` or `UPDATE`, counting inheritance and `PUBLIC`), as
     /// reported by `has_sequence_privilege`.
     pub effective_writable_sequences: BTreeSet<String>,
+    /// `SECURITY DEFINER` functions and procedures in `schema` that `role` or any role it holds
+    /// `MEMBER` status in can execute (counting inheritance and `PUBLIC`, which holds `EXECUTE`
+    /// on a new routine unless it is revoked), as reported by `has_function_privilege`, written
+    /// as `name(argument types)`. Routines in other schemas are not inspected.
+    pub effective_executable_definer_routines: BTreeSet<String>,
     /// Effective write privileges carried by each role `r` for which
     /// `pg_has_role(role, r.oid, 'MEMBER')` is true, keyed by role name. Only roles that carry
     /// at least one write privilege appear in this map; it is empty when neither `role` nor any
@@ -148,7 +159,9 @@ impl RoleGrantReport {
     /// `UPDATE`, `DELETE`, `TRUNCATE`, `TRIGGER`) or column-level write privilege (`INSERT`,
     /// `UPDATE`) on any table in the schema, no write privilege (`USAGE`, `UPDATE`) on any
     /// sequence in the schema, `SELECT`-only default privileges for future tables, and no `USAGE`
-    /// or `UPDATE` default privileges for future sequences. `REFERENCES` is omitted from the
+    /// or `UPDATE` default privileges for future sequences, and no `SECURITY DEFINER` function or
+    /// procedure in the schema that it can execute, since such a routine runs with its owner's
+    /// privileges. `REFERENCES` is omitted from the
     /// table write list because creating a referencing table already requires `CREATE` on a
     /// schema, which is checked here. Member roles are matched with `MEMBER`, a superset of the
     /// roles this role can actually use, so the verdict can be false for a membership that
@@ -167,6 +180,7 @@ impl RoleGrantReport {
             && self.effective_writable_tables.is_empty()
             && self.effective_writable_column_tables.is_empty()
             && self.effective_writable_sequences.is_empty()
+            && self.effective_executable_definer_routines.is_empty()
             && self
                 .effective_write_roles
                 .values()
@@ -589,6 +603,35 @@ async fn read_role_grants_in_tx(
             .insert(seq_name);
     }
 
+    let definer_routine_rows = tx
+        .query_typed(
+            "SELECT \
+                 r.rolname::TEXT, \
+                 p.proname::TEXT || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')' \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             JOIN pg_catalog.pg_roles r \
+               ON pg_catalog.pg_has_role($2, r.oid, 'MEMBER') \
+             WHERE n.nspname = $1 \
+               AND p.prosecdef \
+               AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE') \
+             ORDER BY 1, 2",
+            &[(&schema, Type::TEXT), (&role_oid, Type::OID)],
+        )
+        .await
+        .map_err(driver(REPORT_GRANTS_OP))?;
+    let mut effective_executable_definer_routines = BTreeSet::new();
+    for row in definer_routine_rows {
+        let member_role: String = row.try_get(0).map_err(driver(REPORT_GRANTS_OP))?;
+        let routine: String = row.try_get(1).map_err(driver(REPORT_GRANTS_OP))?;
+        effective_executable_definer_routines.insert(routine.clone());
+        effective_write_roles
+            .entry(member_role)
+            .or_default()
+            .executable_definer_routines
+            .insert(routine);
+    }
+
     let default_rows = tx
         .query_typed(
             "SELECT DISTINCT \
@@ -659,6 +702,7 @@ async fn read_role_grants_in_tx(
         effective_writable_tables,
         effective_writable_column_tables,
         effective_writable_sequences,
+        effective_executable_definer_routines,
         effective_write_roles,
     })
 }
