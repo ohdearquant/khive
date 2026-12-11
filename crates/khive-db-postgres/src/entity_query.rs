@@ -91,9 +91,27 @@ fn escape_like(input: &str) -> String {
 }
 
 /// The value at `path` inside `json`.
+///
+/// SQLite reads every segment as an object key, and `#>` reads an all-digit segment as an array
+/// index when the value it steps into is an array. So each all-digit step is taken only from an
+/// object; from anything else the path is missing, as in SQLite.
 fn value_at(json: &str, path: &str, params: &mut Params) -> String {
     let keys = json_path_keys(path).unwrap_or_default();
-    format!("({json} #> {})", params.texts(keys))
+    let guards: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| key.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(|(at, _)| {
+            let parent = params.texts(keys[..at].to_vec());
+            format!("jsonb_typeof({json} #> {parent}) = 'object'")
+        })
+        .collect();
+    let value = format!("{json} #> {}", params.texts(keys));
+    if guards.is_empty() {
+        format!("({value})")
+    } else {
+        format!("(CASE WHEN {} THEN {value} END)", guards.join(" AND "))
+    }
 }
 
 /// SQLite's `json_extract(json, path) = value`: a JSON number or boolean equals a number

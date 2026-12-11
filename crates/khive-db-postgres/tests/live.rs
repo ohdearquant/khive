@@ -476,11 +476,13 @@ async fn the_shared_stores_page_count_and_seek_entities_with_the_sqlite_filter_m
               deleted_at)
            VALUES
              ('{e1}', 'ns', 'concept', 'term', 'Alpha',
-              '{{"rank":1,"flag":true,"label":"alpha-one","meta":{{"a":1}}}}', '["Red","blue"]',
+              '{{"rank":1,"flag":true,"label":"alpha-one","meta":{{"a":1}},"list":[5]}}',
+              '["Red","blue"]',
               100, 100, NULL),
              ('{e2}', 'ns', 'concept', NULL, 'alpha beta', '{{"type":"term","rank":2.5}}', '[]',
               200, 200, NULL),
-             ('{e3}', 'ns', 'person', 'human', 'Beta', '{{"label":"beta"}}', '["red"]',
+             ('{e3}', 'ns', 'person', 'human', 'Beta', '{{"label":"beta","list":{{"0":5}}}}',
+              '["red"]',
               300, 300, NULL),
              ('{e4}', 'ns', 'concept', 'term', 'alphabet', NULL, '[]', 400, 450, 450),
              ('{e5}', 'ns', 'concept', 'term', 'ALPHA', NULL, '[]', 50, 50, NULL),
@@ -614,6 +616,8 @@ async fn the_shared_stores_page_count_and_seek_entities_with_the_sqlite_filter_m
         ("$.meta", SqlValue::Text("{\"a\": 1}".into()), vec![e1]),
         ("$.rank", SqlValue::Text("1".into()), vec![]),
         ("$.rank", SqlValue::Null, vec![]),
+        // An all-digit segment names an object key, never an array index.
+        ("$.list.0", SqlValue::Integer(5), vec![e3]),
     ] {
         let count = expected.len() as u64;
         let filter = EntityFilter::default().property_eq(path, value.clone());
