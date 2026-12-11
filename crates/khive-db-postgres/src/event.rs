@@ -8,10 +8,10 @@ use khive_storage::{
 };
 use khive_types::{EventKind, Id128};
 use tokio_postgres::types::Type;
-use tokio_postgres::Transaction;
 use uuid::Uuid;
 
-use crate::stores::{unserved, PostgresStores};
+use crate::stores::{unserved, PgTx, PostgresStores};
+use crate::write_unit::PgWriteUnit;
 
 const CAPABILITY: StorageCapability = StorageCapability::Events;
 
@@ -405,91 +405,106 @@ fn decode_event_observations(
     }
 }
 
-impl PostgresStores {
-    async fn execute_event_insert(
-        &self,
-        transaction: &Transaction<'_>,
-        operation: &'static str,
-        event: &Event,
-    ) -> StorageResult<()> {
-        let profile_state_version = validate_event(event, operation)?;
-        let observations = decode_event_observations(event, operation)?;
+async fn execute_event_insert(
+    tx: &mut PgTx<'_>,
+    quoted_schema: &str,
+    operation: &'static str,
+    event: &Event,
+) -> StorageResult<()> {
+    let profile_state_version = validate_event(event, operation)?;
+    let observations = decode_event_observations(event, operation)?;
 
-        let id = event.id.to_string();
-        let substrate = event.substrate.name();
-        let kind = event.kind.name();
-        let outcome = event.outcome.name();
-        let payload = event.payload.to_string();
-        let payload_schema_version = i64::from(event.payload_schema_version);
-        let target_id = event.target_id.map(|value| value.to_string());
-        let session_id = event.session_id.map(|value| value.to_string());
-        let aggregate_id = event.aggregate_id.map(|value| value.to_string());
-        let op_index = event.op_index.map(i64::from);
-        let ref_resolution = event.ref_resolution.map(|value| value.name());
+    let id = event.id.to_string();
+    let substrate = event.substrate.name();
+    let kind = event.kind.name();
+    let outcome = event.outcome.name();
+    let payload = event.payload.to_string();
+    let payload_schema_version = i64::from(event.payload_schema_version);
+    let target_id = event.target_id.map(|value| value.to_string());
+    let session_id = event.session_id.map(|value| value.to_string());
+    let aggregate_id = event.aggregate_id.map(|value| value.to_string());
+    let op_index = event.op_index.map(i64::from);
+    let ref_resolution = event.ref_resolution.map(|value| value.name());
 
-        let event_sql = format!(
-            "INSERT INTO {events} \
-               (id, namespace, verb, substrate, actor, kind, outcome, payload, \
-                payload_schema_version, profile_state_version, duration_us, target_id, \
-                session_id, aggregate_kind, aggregate_id, created_at, op_index, ref_resolution) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
-            events = self.table("events")
-        );
-        transaction
-            .query_typed(
-                &event_sql,
-                &[
-                    (&id, Type::TEXT),
-                    (&event.namespace, Type::TEXT),
-                    (&event.verb, Type::TEXT),
-                    (&substrate, Type::TEXT),
-                    (&event.actor, Type::TEXT),
-                    (&kind, Type::TEXT),
-                    (&outcome, Type::TEXT),
-                    (&payload, Type::TEXT),
-                    (&payload_schema_version, Type::INT8),
-                    (&profile_state_version, Type::INT8),
-                    (&event.duration_us, Type::INT8),
-                    (&target_id, Type::TEXT),
-                    (&session_id, Type::TEXT),
-                    (&event.aggregate_kind, Type::TEXT),
-                    (&aggregate_id, Type::TEXT),
-                    (&event.created_at, Type::INT8),
-                    (&op_index, Type::INT8),
-                    (&ref_resolution, Type::TEXT),
-                ],
-            )
-            .await
-            .map_err(failed(operation))?;
+    let event_sql = format!(
+        "INSERT INTO {events} \
+           (id, namespace, verb, substrate, actor, kind, outcome, payload, \
+            payload_schema_version, profile_state_version, duration_us, target_id, \
+            session_id, aggregate_kind, aggregate_id, created_at, op_index, ref_resolution) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+        events = PostgresStores::table_for(quoted_schema, "events")
+    );
+    tx.query_typed(
+        &event_sql,
+        &[
+            (&id, Type::TEXT),
+            (&event.namespace, Type::TEXT),
+            (&event.verb, Type::TEXT),
+            (&substrate, Type::TEXT),
+            (&event.actor, Type::TEXT),
+            (&kind, Type::TEXT),
+            (&outcome, Type::TEXT),
+            (&payload, Type::TEXT),
+            (&payload_schema_version, Type::INT8),
+            (&profile_state_version, Type::INT8),
+            (&event.duration_us, Type::INT8),
+            (&target_id, Type::TEXT),
+            (&session_id, Type::TEXT),
+            (&event.aggregate_kind, Type::TEXT),
+            (&aggregate_id, Type::TEXT),
+            (&event.created_at, Type::INT8),
+            (&op_index, Type::INT8),
+            (&ref_resolution, Type::TEXT),
+        ],
+    )
+    .await
+    .map_err(failed(operation))?;
 
-        let obs_sql = format!(
-            "INSERT INTO {observations} \
-               (event_id, entity_id, referent_kind, role, position) \
-             VALUES ($1, $2, $3, $4, $5)",
-            observations = self.table("event_observations")
-        );
-        for observation in observations {
-            let obs_event_id = observation.event_id.to_string();
-            let obs_entity_id = observation.entity_id.to_string();
-            let referent_kind = observation.referent_kind.name();
-            let role = observation.role.name();
-            let position = i64::from(observation.position);
-            transaction
-                .query_typed(
-                    &obs_sql,
-                    &[
-                        (&obs_event_id, Type::TEXT),
-                        (&obs_entity_id, Type::TEXT),
-                        (&referent_kind, Type::TEXT),
-                        (&role, Type::TEXT),
-                        (&position, Type::INT8),
-                    ],
-                )
-                .await
-                .map_err(failed(operation))?;
-        }
-        Ok(())
+    let obs_sql = format!(
+        "INSERT INTO {observations} \
+           (event_id, entity_id, referent_kind, role, position) \
+         VALUES ($1, $2, $3, $4, $5)",
+        observations = PostgresStores::table_for(quoted_schema, "event_observations")
+    );
+    for observation in observations {
+        let obs_event_id = observation.event_id.to_string();
+        let obs_entity_id = observation.entity_id.to_string();
+        let referent_kind = observation.referent_kind.name();
+        let role = observation.role.name();
+        let position = i64::from(observation.position);
+        tx.query_typed(
+            &obs_sql,
+            &[
+                (&obs_event_id, Type::TEXT),
+                (&obs_entity_id, Type::TEXT),
+                (&referent_kind, Type::TEXT),
+                (&role, Type::TEXT),
+                (&position, Type::INT8),
+            ],
+        )
+        .await
+        .map_err(failed(operation))?;
     }
+    Ok(())
+}
+
+async fn append_events_in_tx(
+    tx: &mut PgTx<'_>,
+    quoted_schema: &str,
+    events: &[Event],
+) -> StorageResult<BatchWriteSummary> {
+    const OP: &str = "append_events";
+    let attempted = events.len() as u64;
+    let mut affected = 0u64;
+    for event in events {
+        execute_event_insert(tx, quoted_schema, OP, event).await?;
+        affected += 1;
+    }
+    Ok(BatchWriteSummary {
+        attempted,
+        affected,
+        ..BatchWriteSummary::default()
+    })
 }
 
 #[async_trait]
@@ -499,7 +514,8 @@ impl EventStore for PostgresStores {
         let result = async {
             let mut store = self.store().await;
             let transaction = store.write_transaction(OP).await?;
-            self.execute_event_insert(&transaction, OP, &event).await?;
+            let mut tx = PgTx::new(transaction.client());
+            execute_event_insert(&mut tx, self.quoted_schema(), OP, &event).await?;
             transaction.commit().await.map_err(failed(OP))?;
             Ok(())
         }
@@ -510,21 +526,56 @@ impl EventStore for PostgresStores {
 
     async fn append_events(&self, events: Vec<Event>) -> StorageResult<BatchWriteSummary> {
         const OP: &str = "append_events";
-        let attempted = events.len() as u64;
         let result = async {
-            let mut affected = 0u64;
             let mut store = self.store().await;
             let transaction = store.write_transaction(OP).await?;
-            for event in &events {
-                self.execute_event_insert(&transaction, OP, event).await?;
-                affected += 1;
-            }
+            let mut tx = PgTx::new(transaction.client());
+            let summary = append_events_in_tx(&mut tx, self.quoted_schema(), &events).await?;
             transaction.commit().await.map_err(failed(OP))?;
-            Ok(BatchWriteSummary {
-                attempted,
-                affected,
-                ..BatchWriteSummary::default()
-            })
+            Ok(summary)
+        }
+        .await;
+        khive_storage::usage::account_event_write(result.as_ref().map(|summary| summary.affected));
+        result
+    }
+
+    async fn get_event(&self, _id: Uuid) -> StorageResult<Option<Event>> {
+        Err(unserved(CAPABILITY, "get_event"))
+    }
+
+    async fn query_events(
+        &self,
+        _filter: EventFilter,
+        _page: PageRequest,
+    ) -> StorageResult<Page<Event>> {
+        Err(unserved(CAPABILITY, "query_events"))
+    }
+
+    async fn count_events(&self, _filter: EventFilter) -> StorageResult<u64> {
+        Err(unserved(CAPABILITY, "count_events"))
+    }
+}
+
+#[async_trait]
+impl EventStore for PgWriteUnit<'_> {
+    async fn append_event(&self, event: Event) -> StorageResult<()> {
+        const OP: &str = "append_event";
+        let result = async {
+            let mut guard = self.lock_tx().await;
+            let mut tx = guard.tx(OP)?;
+            execute_event_insert(&mut tx, self.quoted_schema(), OP, &event).await
+        }
+        .await;
+        khive_storage::usage::account_event_write(result.as_ref().map(|()| 1));
+        result
+    }
+
+    async fn append_events(&self, events: Vec<Event>) -> StorageResult<BatchWriteSummary> {
+        const OP: &str = "append_events";
+        let result = async {
+            let mut guard = self.lock_tx().await;
+            let mut tx = guard.tx(OP)?;
+            append_events_in_tx(&mut tx, self.quoted_schema(), &events).await
         }
         .await;
         khive_storage::usage::account_event_write(result.as_ref().map(|summary| summary.affected));

@@ -182,7 +182,7 @@ impl PostgresStore {
         Ok(held)
     }
 
-    async fn verify_pack_migrations(
+    pub(crate) async fn verify_pack_migrations(
         &mut self,
         pack: &str,
         migrations: &[PackPostgresMigration],

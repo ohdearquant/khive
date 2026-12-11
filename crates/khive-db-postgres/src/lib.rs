@@ -19,6 +19,8 @@ mod graph;
 #[cfg(feature = "postgres")]
 mod note;
 #[cfg(feature = "postgres")]
+mod owner_statements;
+#[cfg(feature = "postgres")]
 mod pack_schema;
 #[cfg(feature = "postgres")]
 mod pg_error;
@@ -30,7 +32,11 @@ mod store;
 mod stores;
 #[cfg(feature = "postgres")]
 mod transfer;
+#[cfg(feature = "postgres")]
+mod write_unit;
 
+#[cfg(feature = "postgres")]
+pub use owner_statements::{OwnerStatement, OwnerStatements};
 #[cfg(feature = "postgres")]
 pub use pack_schema::{
     AppliedPackMigration, PACK_LEDGER_TABLE, PACK_MIGRATE, PACK_SCHEMA_VERSION_CHECK,
@@ -43,3 +49,5 @@ pub use store::{Maintenance, OpenMode, PostgresStore};
 pub use stores::PostgresStores;
 #[cfg(feature = "postgres")]
 pub use transfer::{export_ndjson, import_ndjson, TransferSummary};
+#[cfg(feature = "postgres")]
+pub use write_unit::PgWriteUnit;

@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use khive_storage::{StorageCapability, StorageError};
 use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{Client, Row};
 
 use crate::schema::quote_ident;
 use crate::store::{OpenMode, PostgresStore};
@@ -24,6 +26,7 @@ pub(crate) const UNSERVED: &str = "the Postgres backend does not serve this oper
 pub struct PostgresStores {
     store: Arc<Mutex<PostgresStore>>,
     schema: Arc<str>,
+    schema_name: Arc<str>,
     mode: OpenMode,
     identity: Arc<str>,
 }
@@ -42,6 +45,7 @@ impl PostgresStores {
     pub fn new(store: PostgresStore) -> Self {
         Self {
             schema: quote_ident(store.schema()).into(),
+            schema_name: store.schema().into(),
             mode: store.mode(),
             identity: store.identity().into(),
             store: Arc::new(Mutex::new(store)),
@@ -59,12 +63,100 @@ impl PostgresStores {
 
     /// The store, held by this caller until the guard drops.
     pub(crate) async fn store(&self) -> MutexGuard<'_, PostgresStore> {
-        self.store.lock().await
+        let guard = self.store.lock().await;
+        guard.roll_back_abandoned_transaction().await;
+        guard
     }
 
-    /// `name` qualified with the store's schema, quoted.
-    pub(crate) fn table(&self, name: &str) -> String {
-        format!("{}.{name}", self.schema)
+    pub(crate) fn store_arc(&self) -> &Arc<Mutex<PostgresStore>> {
+        &self.store
+    }
+
+    /// The double-quoted schema identifier.
+    pub(crate) fn quoted_schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// The unquoted validated schema identifier.
+    pub(crate) fn schema_name(&self) -> &str {
+        &self.schema_name
+    }
+
+    /// `name` qualified with the quoted `schema`.
+    pub(crate) fn table_for(quoted_schema: &str, name: &str) -> String {
+        format!("{quoted_schema}.{name}")
+    }
+}
+
+/// One open Postgres transaction: either a per-call [`tokio_postgres::Transaction`]
+/// or the live transaction held by a [`crate::PgWriteUnit`].
+pub(crate) struct PgTx<'a> {
+    client: &'a Client,
+}
+
+impl<'a> PgTx<'a> {
+    pub(crate) fn new(client: &'a Client) -> Self {
+        Self { client }
+    }
+
+    pub(crate) fn client(&self) -> &'a Client {
+        self.client
+    }
+
+    pub(crate) async fn query_typed(
+        &self,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, tokio_postgres::Error> {
+        self.client.query_typed(statement, params).await
+    }
+
+    pub(crate) async fn savepoint(
+        &mut self,
+        name: &'static str,
+    ) -> Result<PgSavepoint<'_>, tokio_postgres::Error> {
+        self.client
+            .batch_execute(&format!("SAVEPOINT {name}"))
+            .await?;
+        Ok(PgSavepoint {
+            client: self.client,
+            name,
+        })
+    }
+}
+
+/// A named savepoint inside a [`PgTx`].
+pub(crate) struct PgSavepoint<'a> {
+    client: &'a Client,
+    name: &'static str,
+}
+
+impl PgSavepoint<'_> {
+    pub(crate) fn client(&self) -> &Client {
+        self.client
+    }
+
+    pub(crate) async fn query_typed(
+        &self,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, tokio_postgres::Error> {
+        self.client.query_typed(statement, params).await
+    }
+
+    pub(crate) async fn commit(self) -> Result<(), tokio_postgres::Error> {
+        self.client
+            .batch_execute(&format!("RELEASE SAVEPOINT {}", self.name))
+            .await
+    }
+
+    pub(crate) async fn rollback(self) -> Result<(), tokio_postgres::Error> {
+        self.client
+            .batch_execute(&format!(
+                "ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {}",
+                self.name, self.name
+            ))
+            .await
     }
 }
 

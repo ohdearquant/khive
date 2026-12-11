@@ -1,6 +1,7 @@
 //! One schema of a Postgres database opened as a khive store (ADR-228, slice 1).
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use khive_storage::{validate_postgres_schema_name, PostgresUrl, StorageCapability, StorageError};
 use tokio_postgres::types::Type;
@@ -60,6 +61,8 @@ pub struct PostgresStore {
     schema: String,
     mode: OpenMode,
     identity: String,
+    /// Set when a write unit was dropped with its transaction still open.
+    abandoned_transaction: AtomicBool,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -221,6 +224,7 @@ impl PostgresStore {
             schema: schema.to_owned(),
             mode,
             identity: format!("postgres://{}#{schema}", url.server_identity()),
+            abandoned_transaction: AtomicBool::new(false),
         };
         if mode == OpenMode::ReadWrite {
             for migration in MIGRATIONS {
@@ -244,6 +248,27 @@ impl PostgresStore {
     /// without the user or the password.
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Record that a write unit was dropped with its transaction still open on this client.
+    pub(crate) fn mark_abandoned_transaction(&self) {
+        self.abandoned_transaction.store(true, Ordering::Release);
+    }
+
+    /// Roll back a transaction a dropped write unit left open, if there is one.
+    ///
+    /// Every path that takes the store lock calls this first, so a unit dropped where no
+    /// runtime could run its rollback never leaks its writes into the next caller's commit.
+    pub(crate) async fn roll_back_abandoned_transaction(&self) {
+        if self.abandoned_transaction.swap(false, Ordering::AcqRel)
+            && self.client.batch_execute("ROLLBACK").await.is_err()
+        {
+            self.abandoned_transaction.store(true, Ordering::Release);
+        }
     }
 
     /// A `READ ONLY` transaction, in either mode.

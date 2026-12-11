@@ -320,7 +320,7 @@ pub struct IdempotentEventBatchResult {
 
 /// Append-only operation log for verb executions.
 #[async_trait]
-pub trait EventStore: Send + Sync + 'static {
+pub trait EventStore: Send + Sync {
     /// Append a single event to the log.
     async fn append_event(&self, event: Event) -> StorageResult<()>;
     /// Append a batch of events to the log.
