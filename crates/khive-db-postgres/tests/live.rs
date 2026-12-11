@@ -1412,12 +1412,6 @@ mod vector_live {
                 "{label} default search plan unexpectedly used HNSW index {}:\n{plan}",
                 vec_store.hnsw_index_name()
             );
-            assert!(
-                !plan.contains("Index Scan")
-                    && !plan.contains("Bitmap Index Scan")
-                    && !plan.contains("Index Only Scan"),
-                "{label} default search plan unexpectedly used an index scan:\n{plan}"
-            );
         }
 
         // Confirm the opt-in approximate path can still plan an HNSW index scan on the bulk query.
@@ -1437,92 +1431,112 @@ mod vector_live {
     }
 
     #[tokio::test]
-    async fn exact_search_transaction_local_scan_settings_do_not_leak_on_same_connection() {
+    async fn exact_search_uses_btree_index_for_small_namespace_without_hnsw_or_seq_scan() {
         let Some(url) = live_url() else { return };
-        let schema = fresh_schema("vec_noleak");
+        let schema = fresh_schema("vec_btree_plan");
         let store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        let dims = 64_usize;
         let vec_store = stores
-            .vector_store("noleak_3d", "embed-3d", 3, "local")
+            .vector_store("btree_64d", "embed-64d", dims, "ns_small")
             .expect("vector store");
 
-        vec_store
-            .insert(
-                Uuid::from_u128(1),
-                SubstrateKind::Note,
-                "local",
-                "body",
-                vec![vec![1.0, 0.0, 0.0]],
-            )
+        let bulk_namespaces = ["ns_a", "ns_b", "ns_c", "ns_d", "ns_e"];
+        let rows_per_bulk_ns = 500_usize;
+        let small_rows = 12_usize;
+        let total_rows = bulk_namespaces.len() * rows_per_bulk_ns + small_rows;
+        let ts = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+
+        let mut records = Vec::with_capacity(total_rows);
+        let mut next_id: u128 = 1;
+        for ns in bulk_namespaces {
+            for _ in 0..rows_per_bulk_ns {
+                records.push(VectorRecord {
+                    subject_id: Uuid::from_u128(next_id),
+                    kind: SubstrateKind::Note,
+                    namespace: ns.to_owned(),
+                    field: "body".into(),
+                    embedding_model: None,
+                    vectors: vec![deterministic_unit_vector(next_id as u64, dims)],
+                    text_fingerprint: None,
+                    updated_at: ts,
+                });
+                next_id += 1;
+            }
+        }
+        let mut small_ids = std::collections::HashSet::with_capacity(small_rows);
+        for _ in 0..small_rows {
+            let id = Uuid::from_u128(next_id);
+            small_ids.insert(id);
+            records.push(VectorRecord {
+                subject_id: id,
+                kind: SubstrateKind::Note,
+                namespace: "ns_small".to_owned(),
+                field: "body".into(),
+                embedding_model: None,
+                vectors: vec![deterministic_unit_vector(next_id as u64, dims)],
+                text_fingerprint: None,
+                updated_at: ts,
+            });
+            next_id += 1;
+        }
+
+        let summary = vec_store
+            .insert_batch(records)
             .await
-            .expect("insert");
+            .expect("insert corpus");
+        assert_eq!(summary.affected, total_rows as u64);
+        assert_eq!(summary.failed, 0);
 
-        let expected_defaults = khive_db_postgres::PlannerScanSettings {
-            enable_indexscan: true,
-            enable_bitmapscan: true,
-            enable_indexonlyscan: true,
-        };
-        assert_eq!(
-            vec_store
-                .planner_scan_settings()
-                .await
-                .expect("settings before search"),
-            expected_defaults
-        );
-
-        // Run a committed exact search that sets all three planner flags off with SET LOCAL.
-        let hits = vec_store
-            .search(search_request(vec![1.0, 0.0, 0.0], 5, None, None))
-            .await
-            .expect("exact search");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(
-            vec_store
-                .planner_scan_settings()
-                .await
-                .expect("settings after committed search"),
-            expected_defaults,
-            "SET LOCAL planner settings must not leak after commit"
-        );
-
-        // Run a committed exact search_batch and verify settings do not leak.
-        let batch = vec_store
-            .search_batch(&[search_request(vec![1.0, 0.0, 0.0], 5, None, None)])
-            .await
-            .expect("exact search_batch");
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].as_ref().expect("batch hit").len(), 1);
-        assert_eq!(
-            vec_store
-                .planner_scan_settings()
-                .await
-                .expect("settings after search_batch"),
-            expected_defaults,
-            "SET LOCAL planner settings must not leak after search_batch"
-        );
-
-        // Run a failing exact search (zero query vector aborts the transaction) and verify
-        // settings still do not leak on rollback.
-        let err = vec_store
-            .search(search_request(vec![0.0, 0.0, 0.0], 5, None, None))
-            .await;
-        assert!(err.is_err(), "zero query vector must fail");
-        assert_eq!(
-            vec_store
-                .planner_scan_settings()
-                .await
-                .expect("settings after rolled-back search"),
-            expected_defaults,
-            "SET LOCAL planner settings must not leak after rollback"
-        );
-
-        drop(vec_store);
-        drop(stores);
         let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
             .await
             .expect("admin");
+        {
+            let tx = admin.write_transaction("analyze_btree").await.expect("tx");
+            tx.batch_execute(&format!(
+                "ANALYZE \"{schema}\".\"{}\"",
+                vec_store.table_name()
+            ))
+            .await
+            .expect("analyze");
+            tx.commit().await.expect("commit analyze");
+        }
+
+        let query = deterministic_unit_vector(777_777, dims);
+        let req = search_request(query, 5, Some("ns_small"), None);
+        let plan = vec_store
+            .explain_search(&req, &VectorMetadataFilter::default())
+            .await
+            .expect("explain small namespace search");
+        assert!(!plan.is_empty(), "EXPLAIN output should be non-empty");
+        assert!(
+            !plan.contains(vec_store.hnsw_index_name()),
+            "exact search plan unexpectedly used HNSW index {}:\n{plan}",
+            vec_store.hnsw_index_name()
+        );
+        assert!(
+            plan.contains(vec_store.meta_index_name())
+                && (plan.contains("Index Scan")
+                    || plan.contains("Bitmap Index Scan")
+                    || plan.contains("Index Only Scan")),
+            "exact search plan for small namespace did not use btree index {}:\n{plan}",
+            vec_store.meta_index_name()
+        );
+        assert!(
+            !plan.contains("Seq Scan"),
+            "exact search plan for small namespace unexpectedly used a sequential scan:\n{plan}"
+        );
+
+        let hits = vec_store.search(req).await.expect("small namespace search");
+        assert_eq!(hits.len(), 5);
+        for hit in &hits {
+            assert!(small_ids.contains(&hit.subject_id));
+        }
+
+        drop(vec_store);
+        drop(stores);
         drop_schema(&mut admin).await;
     }
 
