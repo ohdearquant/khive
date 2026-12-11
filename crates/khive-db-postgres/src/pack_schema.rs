@@ -12,7 +12,7 @@ use khive_storage::{
 use tokio_postgres::types::Type;
 use tokio_postgres::Transaction;
 
-use crate::schema::{checksum_sql, qualified_table, render_schema_sql};
+use crate::schema::{checksum_sql, qualified_table, quote_ident, render_schema_sql};
 use crate::store::{
     acquire_migration_lock, check_ledger_versions, driver, ledger_refusal, relation_exists,
     ExpectedLedgerMigration, OpenMode, PostgresStore,
@@ -75,76 +75,181 @@ pub(crate) fn check_pack_versions(
     check_ledger_versions(PACK_SCHEMA_VERSION_CHECK, &prefix, &expected, held)
 }
 
-/// Catalog rows the current transaction wrote whose namespace is not the schema in `$1`.
+/// Whether catalog row `t` was written by the current transaction or one of its subtransactions.
 ///
-/// A row's `xmin` equals the transaction id when the transaction inserted or updated it, so
-/// this lists every relation, function, type, constraint, trigger, policy, rule, operator,
-/// extension and schema the transaction created or changed (a grant updates the row too). Toast
-/// storage Postgres creates for the store's own tables lives in `pg_toast` and is not listed.
-const OBJECTS_OUTSIDE_SCHEMA_SQL: &str = "
-SELECT touched.kind, touched.namespace, touched.name FROM (
-    SELECT 'relation' AS kind, n.nspname::text AS namespace, c.relname::text AS name,
-           c.xmin AS row_xmin
-      FROM pg_catalog.pg_class c
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    UNION ALL
-    SELECT 'function', n.nspname::text, p.proname::text, p.xmin
-      FROM pg_catalog.pg_proc p
-      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-    UNION ALL
-    SELECT 'type', n.nspname::text, t.typname::text, t.xmin
-      FROM pg_catalog.pg_type t
-      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-    UNION ALL
-    SELECT 'constraint', n.nspname::text, k.conname::text, k.xmin
-      FROM pg_catalog.pg_constraint k
-      JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace
-    UNION ALL
-    SELECT 'trigger', n.nspname::text, g.tgname::text, g.xmin
-      FROM pg_catalog.pg_trigger g
-      JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    UNION ALL
-    SELECT 'policy', n.nspname::text, y.polname::text, y.xmin
-      FROM pg_catalog.pg_policy y
-      JOIN pg_catalog.pg_class c ON c.oid = y.polrelid
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    UNION ALL
-    SELECT 'rule', n.nspname::text, r.rulename::text, r.xmin
-      FROM pg_catalog.pg_rewrite r
-      JOIN pg_catalog.pg_class c ON c.oid = r.ev_class
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    UNION ALL
-    SELECT 'operator', n.nspname::text, o.oprname::text, o.xmin
-      FROM pg_catalog.pg_operator o
-      JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
-    UNION ALL
-    SELECT 'extension', n.nspname::text, e.extname::text, e.xmin
-      FROM pg_catalog.pg_extension e
-      JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
-    UNION ALL
-    SELECT 'schema', n.nspname::text, n.nspname::text, n.xmin
-      FROM pg_catalog.pg_namespace n
-) AS touched
-WHERE touched.row_xmin::text = (pg_catalog.txid_current() % 4294967296)::text
-  AND touched.namespace <> $1
-  AND touched.namespace <> 'pg_toast'
-ORDER BY 1, 2, 3";
+/// `age(xmin)` counts back from this transaction's own id, so only rows written by this
+/// transaction or by one that started after it are at or below zero, and for those
+/// `txid_current() - age(xmin)` is the writer's full transaction id. Of those, a row whose writer is
+/// still in progress was written here: rows of other transactions still in progress are not
+/// visible to this one, and this transaction's subtransactions, finished or not, report in progress
+/// until it commits. The `CASE` keeps `txid_status` to the rows at or below zero.
+const WRITTEN_HERE: &str = "CASE WHEN pg_catalog.age(t.xmin) <= 0 \
+     THEN pg_catalog.txid_status(pg_catalog.txid_current() - pg_catalog.age(t.xmin)) = 'in progress' \
+     ELSE false END";
+
+/// The tables of `pg_catalog`, whether each is shared across databases, and whether each has an
+/// `oid` column naming the object its row describes.
+const CATALOG_TABLES_SQL: &str = "SELECT c.oid, c.relname::text, c.relisshared, \
+     EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = c.oid AND a.attname = 'oid' AND NOT a.attisdropped) \
+     FROM pg_catalog.pg_class c \
+     WHERE c.relnamespace = 'pg_catalog'::pg_catalog.regnamespace AND c.relkind = 'r' \
+     ORDER BY c.relname";
+
+/// Catalogs whose rows belong to another object, with the expressions naming that object's
+/// catalog and id for `pg_identify_object`. `pg_enum` has an `oid` of its own, but an enum label
+/// is not an object `pg_identify_object` resolves, so its rows are resolved to their type.
+const REFERENCING_CATALOGS: &[(&str, &str, &str)] = &[
+    (
+        "pg_aggregate",
+        "'pg_catalog.pg_proc'::pg_catalog.regclass",
+        "t.aggfnoid::pg_catalog.oid",
+    ),
+    (
+        "pg_attribute",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.attrelid",
+    ),
+    ("pg_depend", "t.classid", "t.objid"),
+    ("pg_description", "t.classoid", "t.objoid"),
+    (
+        "pg_enum",
+        "'pg_catalog.pg_type'::pg_catalog.regclass",
+        "t.enumtypid",
+    ),
+    (
+        "pg_foreign_table",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.ftrelid",
+    ),
+    (
+        "pg_index",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.indexrelid",
+    ),
+    (
+        "pg_inherits",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.inhrelid",
+    ),
+    ("pg_init_privs", "t.classoid", "t.objoid"),
+    (
+        "pg_partitioned_table",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.partrelid",
+    ),
+    (
+        "pg_range",
+        "'pg_catalog.pg_type'::pg_catalog.regclass",
+        "t.rngtypid",
+    ),
+    ("pg_seclabel", "t.classoid", "t.objoid"),
+    (
+        "pg_sequence",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.seqrelid",
+    ),
+    ("pg_shdepend", "t.classid", "t.objid"),
+    (
+        "pg_statistic",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.starelid",
+    ),
+    (
+        "pg_statistic_ext_data",
+        "'pg_catalog.pg_statistic_ext'::pg_catalog.regclass",
+        "t.stxoid",
+    ),
+    (
+        "pg_subscription_rel",
+        "'pg_catalog.pg_class'::pg_catalog.regclass",
+        "t.srrelid",
+    ),
+    (
+        "pg_ts_config_map",
+        "'pg_catalog.pg_ts_config'::pg_catalog.regclass",
+        "t.mapcfg",
+    ),
+];
+
+/// Build the query listing every object the current transaction created or changed whose schema
+/// is not the one in `$1`, from every table of `pg_catalog`.
+///
+/// Each catalog row this transaction wrote is resolved with `pg_identify_object` to the object
+/// it describes: the row's own object where the catalog has an `oid` column, or the object the
+/// row belongs to (a column's table, a dependency's object, a comment's object). An object with no
+/// schema, such as an extension, a role, a database or a cast, is listed, and so is a row of a
+/// shared catalog or of a catalog this build does not know, since neither can be placed in the
+/// store's schema. Toast storage Postgres creates for the store's own tables lives in `pg_toast`
+/// and is not listed.
+async fn objects_outside_schema_sql(transaction: &Transaction<'_>) -> Result<String, StorageError> {
+    let rows = transaction
+        .query_typed(CATALOG_TABLES_SQL, &[])
+        .await
+        .map_err(driver(PACK_MIGRATE))?;
+    let mut branches = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let catalog_oid: u32 = row.try_get(0).map_err(driver(PACK_MIGRATE))?;
+        let catalog: String = row.try_get(1).map_err(driver(PACK_MIGRATE))?;
+        let shared: bool = row.try_get(2).map_err(driver(PACK_MIGRATE))?;
+        let has_oid: bool = row.try_get(3).map_err(driver(PACK_MIGRATE))?;
+        let table = format!("pg_catalog.{}", quote_ident(&catalog));
+        let reference = match REFERENCING_CATALOGS
+            .iter()
+            .find(|(name, _, _)| *name == catalog)
+        {
+            Some((_, class_id, object_id)) => {
+                Some(((*class_id).to_owned(), (*object_id).to_owned()))
+            }
+            None if has_oid && !shared => {
+                Some((format!("{catalog_oid}::pg_catalog.oid"), "t.oid".to_owned()))
+            }
+            None => None,
+        };
+        branches.push(match reference {
+            Some((class_id, object_id)) => format!(
+                "SELECT i.type, COALESCE(i.schema, CASE WHEN i.type = 'schema' THEN i.identity END), i.identity \
+                 FROM (SELECT {class_id} AS class_id, {object_id} AS object_id \
+                       FROM {table} t WHERE {WRITTEN_HERE} OFFSET 0) AS w \
+                 CROSS JOIN LATERAL pg_catalog.pg_identify_object(w.class_id, w.object_id, 0) AS i"
+            ),
+            None => format!(
+                "SELECT 'row in pg_catalog.{}'::text, NULL::text, NULL::text FROM {table} t WHERE {WRITTEN_HERE}",
+                catalog.replace('\'', "''")
+            ),
+        });
+    }
+    if branches.is_empty() {
+        return Err(StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            operation: PACK_MIGRATE.into(),
+            message: "no pg_catalog tables were listed, so the schema boundary of a pack migration cannot be checked".to_owned(),
+        });
+    }
+    Ok(format!(
+        "SELECT touched.kind, touched.namespace, touched.name FROM ({}) AS touched(kind, namespace, name) \
+         WHERE touched.namespace IS DISTINCT FROM $1 \
+           AND touched.namespace IS DISTINCT FROM 'pg_toast' \
+         ORDER BY 1, 2, 3",
+        branches.join(" UNION ALL ")
+    ))
+}
 
 /// Refuse a pack migration that created or changed an object outside the store's schema.
 ///
 /// Runs inside the migration transaction right after the migration's text, so a refusal rolls
-/// the migration back with every other pending migration of the call. Rows written by a
-/// subtransaction (a PL/pgSQL block with an exception handler) carry the subtransaction's id and
-/// are not listed.
+/// the migration back with every other pending migration of the call. Rows written inside a
+/// subtransaction (a PL/pgSQL block with an exception handler) are listed too. An object the
+/// migration dropped leaves no catalog row to read, so a drop outside the schema is not listed.
 async fn refuse_objects_outside_schema(
     transaction: &Transaction<'_>,
+    audit: &str,
     schema: &str,
     pack: &str,
     migration: &PackPostgresMigration,
 ) -> Result<(), StorageError> {
     let rows = transaction
-        .query_typed(OBJECTS_OUTSIDE_SCHEMA_SQL, &[(&schema, Type::TEXT)])
+        .query_typed(audit, &[(&schema, Type::TEXT)])
         .await
         .map_err(driver(PACK_MIGRATE))?;
     if rows.is_empty() {
@@ -153,9 +258,11 @@ async fn refuse_objects_outside_schema(
     let mut touched = Vec::with_capacity(rows.len());
     for row in &rows {
         let kind: String = row.try_get(0).map_err(driver(PACK_MIGRATE))?;
-        let namespace: String = row.try_get(1).map_err(driver(PACK_MIGRATE))?;
-        let name: String = row.try_get(2).map_err(driver(PACK_MIGRATE))?;
-        touched.push(format!("{kind} {namespace}.{name}"));
+        let name: Option<String> = row.try_get(2).map_err(driver(PACK_MIGRATE))?;
+        touched.push(match name {
+            Some(name) => format!("{kind} {name}"),
+            None => kind,
+        });
     }
     Err(StorageError::InvalidInput {
         capability: StorageCapability::Sql,
@@ -188,9 +295,12 @@ impl PostgresStore {
     ///   both `pack` and the version.
     /// - Pending migrations run with `search_path` set to `pg_catalog` for the
     ///   transaction, so an unqualified relation name neither resolves nor is
-    ///   created. After each one the store reads the system catalogs and
-    ///   refuses, rolling back every pending migration of the call, when the
-    ///   migration created or changed an object outside the store's schema.
+    ///   created. After each one the store reads every table of `pg_catalog`
+    ///   and refuses, rolling back every pending migration of the call, when
+    ///   the migration, or a subtransaction inside it, created or changed an
+    ///   object outside the store's schema or an object with no schema (an
+    ///   extension, a role, a cast). A dropped object leaves no catalog row,
+    ///   so this read does not see a drop outside the schema.
     ///
     /// Migration text is rendered with [`render_schema_sql`], which replaces
     /// **every** `{schema}` occurrence in the script, including inside string
@@ -389,6 +499,7 @@ impl PostgresStore {
             ));
         }
 
+        let audit = objects_outside_schema_sql(&transaction).await?;
         for &(migration, version, ref checksum) in &prepared {
             if held.iter().any(|(v, _)| *v == version) {
                 continue;
@@ -398,7 +509,7 @@ impl PostgresStore {
                 .batch_execute(&rendered)
                 .await
                 .map_err(driver(PACK_MIGRATE))?;
-            refuse_objects_outside_schema(&transaction, &schema, pack, migration).await?;
+            refuse_objects_outside_schema(&transaction, &audit, &schema, pack, migration).await?;
             transaction
                 .query_typed(
                     &format!(

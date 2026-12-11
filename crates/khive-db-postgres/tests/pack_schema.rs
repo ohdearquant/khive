@@ -8,7 +8,7 @@ mod common;
 use common::{count, drop_schema, fresh_schema, live_url};
 use khive_db_postgres::{OpenMode, PostgresStore, PACK_LEDGER_TABLE, PACK_SCHEMA_VERSION_CHECK};
 use khive_storage::{
-    render_sql, PackPostgresMigration, SqlDialect, StorageCapability, StorageError,
+    render_sql, PackPostgresMigration, PostgresUrl, SqlDialect, StorageCapability, StorageError,
 };
 use serde_json::json;
 use tokio_postgres::types::Type;
@@ -590,7 +590,7 @@ async fn a_migration_creating_an_object_in_another_schema_is_refused_and_rolled_
             ..
         } => {
             assert!(
-                message.contains(&format!("relation {target}.exposed")),
+                message.contains(&format!("view {target}.exposed")),
                 "{message}"
             );
             assert!(message.contains("cross_schema_view"), "{message}");
@@ -654,6 +654,165 @@ async fn an_unqualified_table_in_a_migration_is_created_nowhere() {
         .await
         .expect("ledger")
         .is_empty());
+
+    drop_schema(&mut store).await;
+}
+
+/// Apply `text_for(target)` as migration 1 of pack `cross` on a fresh store while a second
+/// schema `target` exists, expect the catalog check to refuse it, and return the store, the
+/// second schema's store, `target` and the refusal message.
+async fn refuse_cross_schema_text(
+    url: &PostgresUrl,
+    label: &str,
+    name: &'static str,
+    text_for: impl Fn(&str) -> String,
+) -> (PostgresStore, PostgresStore, String, String) {
+    let schema = fresh_schema(label);
+    let target = fresh_schema(&format!("{label}_target"));
+    let other = PostgresStore::open(url, &target, OpenMode::ReadWrite)
+        .await
+        .expect("open the other schema");
+    let mut store = PostgresStore::open(url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    let text: &'static str = Box::leak(text_for(&target).into_boxed_str());
+    let migrations = [PackPostgresMigration {
+        version: 1,
+        name,
+        text,
+    }];
+    khive_storage::validate_pack_postgres_migrations(&migrations)
+        .expect("the text passes the static checks, so the refusal below is the catalog check's");
+    let error = store
+        .apply_pack_migrations("cross", &migrations)
+        .await
+        .expect_err("a change in another schema must be refused");
+    let message = match error {
+        StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            message,
+            ..
+        } => message,
+        other => panic!("expected an invalid-input refusal, got {other:?}"),
+    };
+    assert!(message.contains(name), "{message}");
+    assert!(store
+        .applied_pack_migrations("cross")
+        .await
+        .expect("ledger")
+        .is_empty());
+    (store, other, target, message)
+}
+
+#[tokio::test]
+async fn a_table_created_in_another_schema_inside_an_exception_block_is_refused() {
+    let Some(url) = live_url() else { return };
+    let (mut store, mut other, target, message) = refuse_cross_schema_text(
+        &url,
+        "pack_cross_sub",
+        "cross_schema_subtransaction",
+        |target| {
+            format!(
+                "CREATE TABLE {{schema}}.kept_sub (id BIGINT);\n\
+                 DO $$ BEGIN \
+                     CREATE TABLE \"{target}\".escaped (id BIGINT); \
+                 EXCEPTION WHEN duplicate_table THEN NULL; \
+                 END $$;"
+            )
+        },
+    )
+    .await;
+    assert!(
+        message.contains(&format!("table {target}.escaped")),
+        "{message}"
+    );
+    assert_eq!(
+        relations_named(&mut store, &target, "escaped").await,
+        0,
+        "the table must not survive the refusal"
+    );
+    drop_schema(&mut store).await;
+    drop_schema(&mut other).await;
+}
+
+#[tokio::test]
+async fn a_collation_created_in_another_schema_is_refused() {
+    let Some(url) = live_url() else { return };
+    let (mut store, mut other, target, message) = refuse_cross_schema_text(
+        &url,
+        "pack_cross_coll",
+        "cross_schema_collation",
+        |target| {
+            format!(
+                "CREATE TABLE {{schema}}.kept_coll (id BIGINT);\n\
+                 CREATE COLLATION \"{target}\".escaped_coll FROM \"C\";"
+            )
+        },
+    )
+    .await;
+    assert!(
+        message.contains(&format!("collation {target}.escaped_coll")),
+        "{message}"
+    );
+    let left = count(
+        &mut store,
+        &format!(
+            "SELECT count(*) FROM pg_catalog.pg_collation k \
+             JOIN pg_catalog.pg_namespace n ON n.oid = k.collnamespace \
+             WHERE n.nspname = '{target}' AND k.collname = 'escaped_coll'"
+        ),
+    )
+    .await;
+    assert_eq!(left, 0, "the collation must not survive the refusal");
+    drop_schema(&mut store).await;
+    drop_schema(&mut other).await;
+}
+
+const EVERY_KIND_V1: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "every_kind",
+    text: "CREATE TYPE {schema}.mood AS ENUM ('calm', 'busy');\n\
+           CREATE TYPE {schema}.span AS RANGE (subtype = bigint);\n\
+           CREATE TABLE {schema}.kinds (\n\
+               id BIGSERIAL PRIMARY KEY,\n\
+               mood {schema}.mood NOT NULL DEFAULT 'calm',\n\
+               label TEXT\n\
+           );\n\
+           CREATE INDEX kinds_label ON {schema}.kinds (label);\n\
+           CREATE STATISTICS {schema}.kinds_stats ON id, label FROM {schema}.kinds;\n\
+           COMMENT ON TABLE {schema}.kinds IS 'one of each kind';\n\
+           CREATE VIEW {schema}.kinds_view AS SELECT id, label FROM {schema}.kinds;\n\
+           CREATE FUNCTION {schema}.kinds_count() RETURNS bigint LANGUAGE sql \
+               AS $$ SELECT count(*) FROM {schema}.kinds $$;\n\
+           CREATE TABLE {schema}.kinds_part (id BIGINT, at DATE) PARTITION BY RANGE (at);\n\
+           CREATE COLLATION {schema}.kinds_c FROM \"C\";\n\
+           DO $$ BEGIN \
+               CREATE TABLE {schema}.kinds_sub (id BIGINT); \
+           EXCEPTION WHEN duplicate_table THEN NULL; \
+           END $$;",
+}];
+
+#[tokio::test]
+async fn objects_of_many_kinds_in_the_store_schema_pass_the_catalog_check() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_every_kind");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    store
+        .apply_pack_migrations("every_kind", EVERY_KIND_V1)
+        .await
+        .expect("objects in the store's own schema are accepted");
+    assert_eq!(
+        store
+            .applied_pack_migrations("every_kind")
+            .await
+            .expect("ledger")
+            .len(),
+        1
+    );
+    assert_eq!(relations_named(&mut store, &schema, "kinds_sub").await, 1);
 
     drop_schema(&mut store).await;
 }
