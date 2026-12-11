@@ -610,16 +610,21 @@ pub async fn import_ndjson(
 
     let mut summary = TransferSummary::default();
 
-    // 1. Entities: insert at version 1 (satisfying entities_version_guard), then advance
-    // version step-by-step without touching kind or deleted_at.
+    // 1. Entities: enable transaction-local import version admission so each entity lands at its
+    // recorded version in a single INSERT without stepping.
+    if !parsed.entities.is_empty() {
+        transaction
+            .batch_execute("SET LOCAL khive.import_versions = 'on'")
+            .await
+            .map_err(failed(IMPORT_OP))?;
+    }
     let entity_insert_sql = format!(
         "INSERT INTO {entities_tbl} \
            (id, namespace, kind, entity_type, name, description, properties, tags, \
             created_at, updated_at, version, deleted_at, merged_into, merge_event_id, \
             content_ref) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11, $12, $13, $14)"
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"
     );
-    let entity_bump_sql = format!("UPDATE {entities_tbl} SET version = version + 1 WHERE id = $1");
     for entity in &parsed.entities {
         let properties = entity
             .properties
@@ -640,6 +645,7 @@ pub async fn import_ndjson(
                     (&tags, Type::TEXT),
                     (&entity.created_at, Type::INT8),
                     (&entity.updated_at, Type::INT8),
+                    (&entity.version, Type::INT8),
                     (&entity.deleted_at, Type::INT8),
                     (&entity.merged_into, Type::TEXT),
                     (&entity.merge_event_id, Type::TEXT),
@@ -648,12 +654,6 @@ pub async fn import_ndjson(
             )
             .await
             .map_err(failed(IMPORT_OP))?;
-        for _ in 1..entity.version {
-            transaction
-                .query_typed(&entity_bump_sql, &[(&entity.id, Type::TEXT)])
-                .await
-                .map_err(failed(IMPORT_OP))?;
-        }
         summary.entities += 1;
     }
 

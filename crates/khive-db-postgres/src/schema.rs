@@ -13,14 +13,24 @@ pub struct Migration {
 }
 
 /// Every migration, in the order they apply.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "core-kg",
-    sql: include_str!("../sql/001-core-kg.pgsql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "core-kg",
+        sql: include_str!("../sql/001-core-kg.pgsql"),
+    },
+    Migration {
+        version: 5,
+        name: "note-external-id",
+        sql: include_str!("../sql/005-note-external-id.pgsql"),
+    },
+];
 
 /// The version a schema holds once every migration of this build has applied.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 5;
+
+/// The partial unique index enforcing channel-scoped `external_id` deduplication on live notes.
+pub const NOTE_EXTERNAL_ID_INDEX: &str = "idx_comm_message_external_id";
 
 const _: () = assert!(MIGRATIONS[MIGRATIONS.len() - 1].version == SCHEMA_VERSION);
 

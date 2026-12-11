@@ -97,11 +97,31 @@ fn the_migration_never_changes_the_search_path_or_keeps_session_state() {
 }
 
 #[test]
-fn versions_start_at_one_and_rise_by_one() {
-    for (index, migration) in MIGRATIONS.iter().enumerate() {
-        assert_eq!(migration.version, index as i64 + 1);
+fn versions_start_at_one_and_strictly_increase() {
+    assert!(!MIGRATIONS.is_empty());
+    assert_eq!(MIGRATIONS[0].version, 1);
+    for pair in MIGRATIONS.windows(2) {
+        assert!(
+            pair[1].version > pair[0].version,
+            "migration versions must strictly increase: {} followed by {}",
+            pair[0].version,
+            pair[1].version
+        );
     }
-    assert_eq!(SCHEMA_VERSION, MIGRATIONS.len() as i64);
+    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(
+        SCHEMA_VERSION,
+        MIGRATIONS.last().expect("at least one migration").version
+    );
+}
+
+#[test]
+fn migration_005_names_the_note_external_id_index_constant() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 5)
+        .expect("migration 5 registered");
+    assert!(migration.sql.contains(NOTE_EXTERNAL_ID_INDEX));
 }
 
 #[test]

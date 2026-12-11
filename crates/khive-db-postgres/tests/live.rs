@@ -1645,3 +1645,529 @@ async fn ndjson_export_and_import_round_trip_byte_identically_and_refuse_non_emp
     drop_schema(&mut store_b).await;
     drop_schema(&mut store_a).await;
 }
+
+#[tokio::test]
+async fn try_insert_note_deduplicates_concurrently_and_scopes_by_channel_and_liveness() {
+    use std::sync::Arc;
+
+    use khive_storage::{DeleteMode, Note, NoteStore};
+    use tokio::sync::Barrier;
+    use tokio_postgres::error::SqlState;
+
+    const CONCURRENT_CALLERS: usize = 16;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("try_note_dedup");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open schema");
+    let s = format!("\"{schema}\"");
+
+    // 1. 16 concurrent callers with distinct ids and one identical key tuple:
+    // exactly one returns Ok(true), fifteen return Ok(false), and one row exists.
+    let mut handles = Vec::with_capacity(CONCURRENT_CALLERS);
+    for _ in 0..CONCURRENT_CALLERS {
+        handles.push(PostgresStores::new(
+            PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                .await
+                .expect("open concurrent writer"),
+        ));
+    }
+    let barrier = Arc::new(Barrier::new(CONCURRENT_CALLERS));
+    let mut tasks = Vec::with_capacity(CONCURRENT_CALLERS);
+    for (idx, stores) in handles.into_iter().enumerate() {
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            let mut note = Note::new("ns", "message", format!("caller-{idx}"));
+            note.properties = Some(serde_json::json!({
+                "external_id": "race-ext-1",
+                "channel_kind": "email",
+                "channel_slug": "inbox"
+            }));
+            let id = note.id;
+            barrier.wait().await;
+            let result = stores.try_insert_note(note).await;
+            (id, result)
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut dedups = 0usize;
+    let mut errors = Vec::new();
+    for task in tasks {
+        let (id, result) = task.await.expect("join try_insert_note task");
+        match result {
+            Ok(true) => winners.push(id),
+            Ok(false) => dedups += 1,
+            Err(error) => errors.push(format!("{id}: {error}")),
+        }
+    }
+    assert!(errors.is_empty(), "unexpected race errors: {errors:?}");
+    assert_eq!(winners.len(), 1, "exactly one caller must win");
+    assert_eq!(
+        dedups,
+        CONCURRENT_CALLERS - 1,
+        "every other caller must receive Ok(false)"
+    );
+    assert_eq!(
+        count(&mut admin, &format!("SELECT count(*) FROM {s}.notes")).await,
+        1
+    );
+    let winner_id = winners[0];
+
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+
+    // 2. Same external_id under a different channel_slug (including case difference) inserts.
+    let mut other_slug = Note::new("ns", "message", "other slug");
+    other_slug.properties = Some(serde_json::json!({
+        "external_id": "race-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "archive"
+    }));
+    assert!(stores
+        .try_insert_note(other_slug)
+        .await
+        .expect("different channel_slug inserts"));
+
+    let mut upper_slug = Note::new("ns", "message", "case slug");
+    upper_slug.properties = Some(serde_json::json!({
+        "external_id": "race-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "Inbox"
+    }));
+    assert!(stores
+        .try_insert_note(upper_slug)
+        .await
+        .expect("case-distinct channel_slug inserts"));
+
+    // 3. An empty external_id never deduplicates.
+    let mut empty_one = Note::new("ns", "message", "empty 1");
+    empty_one.properties = Some(serde_json::json!({
+        "external_id": "",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    let mut empty_two = Note::new("ns", "message", "empty 2");
+    empty_two.properties = Some(serde_json::json!({
+        "external_id": "",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    assert!(stores
+        .try_insert_note(empty_one)
+        .await
+        .expect("first empty external_id"));
+    assert!(stores
+        .try_insert_note(empty_two)
+        .await
+        .expect("second empty external_id must not dedup"));
+
+    // 4. A soft-deleted holder does not block a new insert for the same key tuple.
+    assert!(stores
+        .delete_note(winner_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete winner"));
+    let mut replacement = Note::new("ns", "message", "replacement");
+    replacement.properties = Some(serde_json::json!({
+        "external_id": "race-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    let replacement_id = replacement.id;
+    assert!(stores
+        .try_insert_note(replacement)
+        .await
+        .expect("insert after soft-deleted holder"));
+
+    // 5. A duplicate note id stays an error (on notes_pkey) and never returns Ok(false),
+    // whether or not the colliding note carries an external_id.
+    for props in [
+        None,
+        Some(serde_json::json!({
+            "external_id": "race-ext-1",
+            "channel_kind": "email",
+            "channel_slug": "other-channel"
+        })),
+        Some(serde_json::json!({
+            "external_id": "race-ext-1",
+            "channel_kind": "email",
+            "channel_slug": "inbox"
+        })),
+    ] {
+        let mut dup_pk = Note::new("ns", "message", "pk collision");
+        dup_pk.id = replacement_id;
+        dup_pk.properties = props;
+        match stores.try_insert_note(dup_pk).await {
+            Err(StorageError::Driver { source, .. }) => {
+                let pg = source
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .expect("tokio_postgres error");
+                let db = pg.as_db_error().expect("database error");
+                assert_eq!(*db.code(), SqlState::UNIQUE_VIOLATION);
+                assert_eq!(db.constraint(), Some("notes_pkey"));
+            }
+            other => panic!("expected primary-key unique violation, got {other:?}"),
+        }
+    }
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn ndjson_import_preserves_high_entity_versions_in_one_insert_without_leaking_setting() {
+    use khive_db_postgres::import_ndjson;
+    use khive_storage::Entity;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("import_ver");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open schema");
+    let mut other_store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open independent connection");
+    let s = format!("\"{schema}\"");
+
+    // 1. A record at version 0 is refused by the importer and by the trigger itself.
+    let zero_id = Uuid::new_v4();
+    let zero_ndjson = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": zero_id.to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": null,
+            "name": "Zero",
+            "description": null,
+            "properties": null,
+            "tags": [],
+            "created_at": 10,
+            "updated_at": 10,
+            "version": 0,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": null
+        })
+    );
+    match import_ndjson(&mut store, &zero_ndjson).await {
+        Err(StorageError::InvalidInput { operation, .. }) => {
+            assert_eq!(operation, "import_ndjson")
+        }
+        other => panic!("expected InvalidInput for version 0, got {other:?}"),
+    }
+    {
+        let tx = store
+            .write_transaction("test_trigger_v0")
+            .await
+            .expect("tx");
+        tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
+            .await
+            .expect("set local");
+        let outcome = tx
+            .batch_execute(&format!(
+                "INSERT INTO {s}.entities \
+                   (id, namespace, kind, name, created_at, updated_at, version) \
+                 VALUES ('{zero_id}', 'ns', 'concept', 'Zero', 10, 10, 0)"
+            ))
+            .await;
+        assert!(
+            outcome.is_err(),
+            "entities_version_guard must refuse version 0 even during import"
+        );
+        drop(tx);
+    }
+    assert_eq!(
+        count(&mut store, &format!("SELECT count(*) FROM {s}.entities")).await,
+        0
+    );
+
+    // 2. A record at version 5000 arrives intact in one INSERT (ctid = (0,1)).
+    let high_id = Uuid::new_v4();
+    let high_ndjson = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": high_id.to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": "term",
+            "name": "HighVersion",
+            "description": "imported directly",
+            "properties": {"v": 5000},
+            "tags": ["imported"],
+            "created_at": 100,
+            "updated_at": 5000,
+            "version": 5000,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": null
+        })
+    );
+    let summary = import_ndjson(&mut store, &high_ndjson)
+        .await
+        .expect("import version 5000");
+    assert_eq!(summary.entities, 1);
+
+    {
+        let tx = store.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!("SELECT version, ctid::text FROM {s}.entities WHERE id = '{high_id}'"),
+                &[],
+            )
+            .await
+            .expect("select imported row");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, i64>(0), 5000);
+        assert_eq!(
+            rows[0].get::<_, String>(1),
+            "(0,1)",
+            "row must land in one INSERT without stepping UPDATEs"
+        );
+        tx.commit().await.expect("commit");
+    }
+
+    // 3. The transaction-local setting never leaks: an ordinary insert at version 2 is still
+    // refused in a later transaction on the same connection and on a separate connection.
+    for (label, conn) in [
+        ("same connection after import", &mut store),
+        ("separate connection", &mut other_store),
+    ] {
+        let probe_id = Uuid::new_v4();
+        let tx = conn.write_transaction("test_v2_refused").await.expect("tx");
+        let outcome = tx
+            .batch_execute(&format!(
+                "INSERT INTO {s}.entities \
+                   (id, namespace, kind, name, created_at, updated_at, version) \
+                 VALUES ('{probe_id}', 'ns', 'concept', 'Leaked', 1, 1, 2)"
+            ))
+            .await;
+        assert!(
+            outcome.is_err(),
+            "ordinary insert at version 2 must be refused on {label}"
+        );
+        drop(tx);
+    }
+
+    // 4. Subsequent normal writes still advance version by exactly 1 (5000 -> 5001).
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    let loaded = stores
+        .get_entity(high_id)
+        .await
+        .expect("get")
+        .expect("imported entity");
+    assert_eq!(loaded.version, 5000);
+    let mut updated = Entity::minimal(high_id, "ns", "concept", "HighVersion+1", 100, 5001);
+    updated.version = 5000;
+    stores.upsert_entity(updated).await.expect("upsert 5001");
+    assert_eq!(
+        stores
+            .get_entity(high_id)
+            .await
+            .expect("get")
+            .expect("updated entity")
+            .version,
+        5001
+    );
+
+    drop(stores);
+    drop(other_store);
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
+    use khive_db_postgres::{import_ndjson, NOTE_EXTERNAL_ID_INDEX};
+    use khive_storage::{Note, NoteStore};
+    use tokio_postgres::types::Type;
+
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("upg_001");
+    let witness_schema = fresh_schema("upg_witness");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    // 1. Bootstrap target_schema manually at migration 001 only.
+    let m001 = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 1)
+        .expect("migration 001");
+    let m001_checksum = m001.checksum();
+    let s = format!("\"{target_schema}\"");
+    {
+        let tx = witness
+            .write_transaction("bootstrap_001")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "CREATE SCHEMA {s}; \
+             CREATE TABLE {s}.{LEDGER_TABLE} ( \
+                 version BIGINT PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 checksum TEXT NOT NULL, \
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT now() \
+             );"
+        ))
+        .await
+        .expect("create 001 schema and ledger");
+        tx.batch_execute(&m001.render(&target_schema))
+            .await
+            .expect("apply 001 sql");
+        tx.query_typed(
+            &format!(
+                "INSERT INTO {s}.{LEDGER_TABLE} (version, name, checksum) VALUES ($1, $2, $3)"
+            ),
+            &[
+                (&m001.version, Type::INT8),
+                (&m001.name, Type::TEXT),
+                (&m001_checksum, Type::TEXT),
+            ],
+        )
+        .await
+        .expect("record 001");
+        tx.commit().await.expect("commit 001");
+    }
+
+    // Confirm neither the 005 index nor the updated version-guard body exists yet.
+    let index_regclass = format!("{s}.{NOTE_EXTERNAL_ID_INDEX}");
+    let fn_sig = format!("{s}.entities_version_guard()");
+    {
+        let tx = witness.read_transaction().await.expect("read pre");
+        let idx_rows = tx
+            .query_typed(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&index_regclass, Type::TEXT)],
+            )
+            .await
+            .expect("check pre index");
+        assert!(
+            !idx_rows[0].get::<_, bool>(0),
+            "001-only schema must not have {NOTE_EXTERNAL_ID_INDEX} yet"
+        );
+        let fn_rows = tx
+            .query_typed(
+                "SELECT pg_get_functiondef($1::regprocedure)",
+                &[(&fn_sig, Type::TEXT)],
+            )
+            .await
+            .expect("check pre fn");
+        let pre_def: String = fn_rows[0].get(0);
+        assert!(
+            !pre_def.contains("khive.import_versions"),
+            "001-only function body must not yet check khive.import_versions: {pre_def}"
+        );
+        tx.commit().await.expect("commit pre");
+    }
+
+    // Read-only open refuses the 001-only schema until migrated.
+    match PostgresStore::open(&url, &target_schema, OpenMode::ReadOnly).await {
+        Err(StorageError::Conflict { message, .. }) => {
+            assert!(message.contains("is not applied"), "{message}");
+        }
+        other => panic!("expected missing-migration conflict on read-only open, got {other:?}"),
+    }
+
+    // 2. Reopen read-write: migration 005 applies cleanly on top of 001.
+    let mut upgraded = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("reopen to upgrade");
+    let held = upgraded.applied_migrations().await.expect("applied");
+    let expected: Vec<(i64, String)> = MIGRATIONS
+        .iter()
+        .map(|migration| (migration.version, migration.checksum()))
+        .collect();
+    assert_eq!(held, expected);
+
+    // Verify the index and the updated entities_version_guard() body are both present.
+    {
+        let tx = upgraded.read_transaction().await.expect("read post");
+        let idx_rows = tx
+            .query_typed(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&index_regclass, Type::TEXT)],
+            )
+            .await
+            .expect("check post index");
+        assert!(
+            idx_rows[0].get::<_, bool>(0),
+            "upgraded schema must contain {NOTE_EXTERNAL_ID_INDEX}"
+        );
+        let fn_rows = tx
+            .query_typed(
+                "SELECT pg_get_functiondef($1::regprocedure)",
+                &[(&fn_sig, Type::TEXT)],
+            )
+            .await
+            .expect("check post fn");
+        let post_def: String = fn_rows[0].get(0);
+        assert!(
+            post_def.contains("khive.import_versions"),
+            "upgraded function body must check khive.import_versions: {post_def}"
+        );
+        tx.commit().await.expect("commit post");
+    }
+
+    // Smoke-test both 005 capabilities on the upgraded schema.
+    let high_id = Uuid::new_v4();
+    let ndjson = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": high_id.to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": null,
+            "name": "Upgraded",
+            "description": null,
+            "properties": null,
+            "tags": [],
+            "created_at": 1,
+            "updated_at": 5000,
+            "version": 5000,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": null
+        })
+    );
+    import_ndjson(&mut upgraded, &ndjson)
+        .await
+        .expect("import high version on upgraded schema");
+
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+            .await
+            .expect("open upgraded stores"),
+    );
+    let mut n1 = Note::new("ns", "message", "first");
+    n1.properties = Some(serde_json::json!({
+        "external_id": "upg-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    let mut n2 = Note::new("ns", "message", "second");
+    n2.properties = Some(serde_json::json!({
+        "external_id": "upg-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    assert!(stores.try_insert_note(n1).await.expect("first note"));
+    assert!(!stores.try_insert_note(n2).await.expect("dedup note"));
+
+    drop(stores);
+    drop_schema(&mut upgraded).await;
+    drop_schema(&mut witness).await;
+}

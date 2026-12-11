@@ -19,6 +19,8 @@ mod graph;
 #[cfg(feature = "postgres")]
 mod note;
 #[cfg(feature = "postgres")]
+mod pg_error;
+#[cfg(feature = "postgres")]
 mod schema;
 #[cfg(feature = "postgres")]
 mod store;
@@ -28,7 +30,7 @@ mod stores;
 mod transfer;
 
 #[cfg(feature = "postgres")]
-pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, SCHEMA_VERSION};
+pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, NOTE_EXTERNAL_ID_INDEX, SCHEMA_VERSION};
 #[cfg(feature = "postgres")]
 pub use store::{Maintenance, OpenMode, PostgresStore};
 #[cfg(feature = "postgres")]

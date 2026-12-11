@@ -3,15 +3,14 @@
 
 use async_trait::async_trait;
 use khive_storage::{
-    BatchWriteErrorClass, BatchWriteRetryability, BatchWriteSummary, DeleteMode, Entity,
-    EntityAlias, EntityAliasOrigin, EntityFilter, EntityStore, Page, PageRequest,
-    StorageCapability, StorageError, StorageResult,
+    BatchWriteSummary, DeleteMode, Entity, EntityAlias, EntityAliasOrigin, EntityFilter,
+    EntityStore, Page, PageRequest, StorageCapability, StorageError, StorageResult,
 };
-use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 
+use crate::pg_error::classify_batch_pg_error;
 use crate::stores::{unserved, PostgresStores};
 
 const CAPABILITY: StorageCapability = StorageCapability::Entities;
@@ -200,39 +199,6 @@ impl PostgresStores {
             .transpose()?;
         transaction.commit().await.map_err(failed(operation))?;
         Ok(entity)
-    }
-}
-
-fn classify_batch_pg_error(
-    error: &tokio_postgres::Error,
-) -> (BatchWriteErrorClass, BatchWriteRetryability) {
-    match error.code() {
-        Some(code) if code.code().starts_with("23") || *code == SqlState::RAISE_EXCEPTION => (
-            BatchWriteErrorClass::Constraint,
-            BatchWriteRetryability::Permanent,
-        ),
-        Some(code)
-            if *code == SqlState::T_R_SERIALIZATION_FAILURE
-                || *code == SqlState::T_R_DEADLOCK_DETECTED
-                || *code == SqlState::LOCK_NOT_AVAILABLE =>
-        {
-            (
-                BatchWriteErrorClass::Busy,
-                BatchWriteRetryability::Transient,
-            )
-        }
-        Some(code) if *code == SqlState::QUERY_CANCELED => (
-            BatchWriteErrorClass::Cancelled,
-            BatchWriteRetryability::Transient,
-        ),
-        Some(_) => (
-            BatchWriteErrorClass::Driver,
-            BatchWriteRetryability::Unknown,
-        ),
-        None => (
-            BatchWriteErrorClass::Unknown,
-            BatchWriteRetryability::Unknown,
-        ),
     }
 }
 

@@ -4,8 +4,8 @@
 use async_trait::async_trait;
 use khive_storage::note::{validate_note_key_for_store, NoteKeyAssignOutcome};
 use khive_storage::{
-    BatchWriteErrorClass, BatchWriteRetryability, BatchWriteSummary, DeleteMode, Note, NoteFilter,
-    NoteStore, Page, PageRequest, StorageCapability, StorageError, StorageResult,
+    BatchWriteSummary, DeleteMode, Note, NoteFilter, NoteStore, Page, PageRequest,
+    StorageCapability, StorageError, StorageResult,
 };
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
@@ -13,6 +13,8 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
+use crate::pg_error::classify_batch_pg_error;
+use crate::schema::NOTE_EXTERNAL_ID_INDEX;
 use crate::stores::{unserved, PostgresStores};
 
 const CAPABILITY: StorageCapability = StorageCapability::Notes;
@@ -45,43 +47,16 @@ fn note_due_key_values(properties: &Option<Value>) -> (Option<Vec<u8>>, Option<S
     }
 }
 
-fn classify_batch_pg_error(
-    error: &tokio_postgres::Error,
-) -> (BatchWriteErrorClass, BatchWriteRetryability) {
-    match error.code() {
-        Some(code) if code.code().starts_with("23") || *code == SqlState::RAISE_EXCEPTION => (
-            BatchWriteErrorClass::Constraint,
-            BatchWriteRetryability::Permanent,
-        ),
-        Some(code)
-            if *code == SqlState::T_R_SERIALIZATION_FAILURE
-                || *code == SqlState::T_R_DEADLOCK_DETECTED
-                || *code == SqlState::LOCK_NOT_AVAILABLE =>
-        {
-            (
-                BatchWriteErrorClass::Busy,
-                BatchWriteRetryability::Transient,
-            )
-        }
-        Some(code) if *code == SqlState::QUERY_CANCELED => (
-            BatchWriteErrorClass::Cancelled,
-            BatchWriteRetryability::Transient,
-        ),
-        Some(_) => (
-            BatchWriteErrorClass::Driver,
-            BatchWriteRetryability::Unknown,
-        ),
-        None => (
-            BatchWriteErrorClass::Unknown,
-            BatchWriteRetryability::Unknown,
-        ),
-    }
-}
-
 fn is_note_key_unique_violation(error: &tokio_postgres::Error) -> bool {
     error.as_db_error().is_some_and(|db| {
         *db.code() == SqlState::UNIQUE_VIOLATION
             && db.constraint() == Some("idx_notes_namespace_kind_key")
+    })
+}
+
+fn is_note_external_id_unique_violation(error: &tokio_postgres::Error) -> bool {
+    error.as_db_error().is_some_and(|db| {
+        *db.code() == SqlState::UNIQUE_VIOLATION && db.constraint() == Some(NOTE_EXTERNAL_ID_INDEX)
     })
 }
 
@@ -550,78 +525,23 @@ impl NoteStore for PostgresStores {
 
     async fn try_insert_note(&self, note: Note) -> StorageResult<bool> {
         const OP: &str = "try_insert_note";
-        let ext_id_opt = note
-            .properties
-            .as_ref()
-            .and_then(|value| value.get("external_id"))
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let channel_kind = note
-            .properties
-            .as_ref()
-            .and_then(|value| value.get("channel_kind"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let channel_slug = note
-            .properties
-            .as_ref()
-            .and_then(|value| value.get("channel_slug"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-
         let id = note.id.to_string();
         let properties = note
             .properties
             .as_ref()
             .map(|value| serde_json::to_string(value).unwrap_or_default());
         let (due_key, due_source) = note_due_key_values(&note.properties);
-        let notes = self.table("notes");
-
-        let mut store = self.store().await;
-        let transaction = store.write_transaction(OP).await?;
-
-        if let Some(ref ext_id) = ext_id_opt {
-            let dedup_sql = format!(
-                "SELECT 1 FROM {notes} \
-                 WHERE namespace = $1 \
-                   AND kind = $2 \
-                   AND deleted_at IS NULL \
-                   AND properties IS NOT NULL \
-                   AND jsonb_typeof(properties::jsonb) = 'object' \
-                   AND properties::jsonb ->> 'external_id' = $3 \
-                   AND COALESCE(properties::jsonb ->> 'channel_kind', '') = $4 \
-                   AND COALESCE(properties::jsonb ->> 'channel_slug', '') = $5 \
-                 LIMIT 1"
-            );
-            let existing = transaction
-                .query_typed(
-                    &dedup_sql,
-                    &[
-                        (&note.namespace, Type::TEXT),
-                        (&note.kind, Type::TEXT),
-                        (ext_id, Type::TEXT),
-                        (&channel_kind, Type::TEXT),
-                        (&channel_slug, Type::TEXT),
-                    ],
-                )
-                .await
-                .map_err(failed(OP))?;
-            if !existing.is_empty() {
-                transaction.commit().await.map_err(failed(OP))?;
-                return Ok(false);
-            }
-        }
-
         let insert_sql = format!(
             "INSERT INTO {notes} \
                (id, namespace, kind, status, name, content, salience, decay_factor, expires_at, \
                 properties, created_at, updated_at, deleted_at, key, strict_due_key, due_source) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            notes = self.table("notes")
         );
-        transaction
+
+        let mut store = self.store().await;
+        let transaction = store.write_transaction(OP).await?;
+        match transaction
             .query_typed(
                 &insert_sql,
                 &[
@@ -644,8 +564,16 @@ impl NoteStore for PostgresStores {
                 ],
             )
             .await
-            .map_err(failed(OP))?;
-        transaction.commit().await.map_err(failed(OP))?;
-        Ok(true)
+        {
+            Ok(_) => {
+                transaction.commit().await.map_err(failed(OP))?;
+                Ok(true)
+            }
+            Err(error) if is_note_external_id_unique_violation(&error) => {
+                transaction.rollback().await.map_err(failed(OP))?;
+                Ok(false)
+            }
+            Err(error) => Err(failed(OP)(error)),
+        }
     }
 }
