@@ -367,6 +367,13 @@ object contains:
   Observed empty counts are numeric zero. Historical rows and successful scans
   that did not measure holds report null; a failed scan retains the previous
   counts and their `backlog_observed_at` timestamp.
+- `unrecorded_delivery_unknown_results`: sends with an unknown result whose
+  delivery-unknown hold could not be written, as the running outbox loop counts
+  them at the start of the scan. Such a row still reads as pending in the
+  store, so the loop skips it for the rest of the process instead of sending
+  it again. The count and the skip live in memory only: a restart clears both,
+  and the first pass after a restart can send such a message again. It is null
+  whenever the hold counts are null.
 
 The aggregate reads metadata on the same comm backend and namespace as delivery.
 It excludes terminal and delivered rows, unrelated recipients and other

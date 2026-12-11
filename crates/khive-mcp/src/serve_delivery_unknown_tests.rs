@@ -221,6 +221,88 @@ async fn unknown_holds_are_excluded_before_the_outbox_page_bound() {
     assert_eq!(sent[0].content, "healthy body");
 }
 
+#[tokio::test]
+async fn an_unknown_result_whose_hold_is_refused_is_not_sent_again_and_is_counted() {
+    let fixture = Fixture::new();
+    let uncertain = fixture.seed("uncertain body", 2_000_000).await;
+    // Refuse the delivery-unknown hold write itself, so the unknown result cannot be recorded.
+    for event in ["UPDATE", "INSERT"] {
+        fixture
+            .runtime
+            .sql()
+            .writer()
+            .await
+            .unwrap()
+            .execute(khive_storage::types::SqlStatement {
+                sql: format!(
+                    "CREATE TRIGGER refuse_unknown_hold_{event} BEFORE {event} ON notes \
+                     WHEN json_extract(NEW.properties, '$.delivery_hold') = 'delivery_unknown' \
+                     BEGIN SELECT RAISE(ABORT, 'hold refused'); END"
+                ),
+                params: vec![],
+                label: Some("refuse_unknown_hold_fixture".into()),
+            })
+            .await
+            .unwrap();
+    }
+    let channel = DeliveryChannel {
+        sent: Mutex::new(Vec::new()),
+    };
+    let domains =
+        khive_runtime::EmailMessageIdDomains::from_mailbox_and_history("sender@example.com", "")
+            .unwrap();
+    let runtime = fixture.runtime.clone().with_outbound_email_policy(
+        khive_runtime::OutboundEmailPolicy::configured(vec!["recipient@example.com".into()])
+            .unwrap(),
+    );
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let mut pause_until = None;
+    let mut unrecorded = outbox::UnrecordedUnknownHolds::default();
+    for _ in 0..2 {
+        outbox::outbox_pass(
+            outbox::OutboxChannels::Single(&channel),
+            outbox::OutboxPolicy::Email {
+                mailbox: "sender@example.com",
+                domains: &domains,
+            },
+            &runtime,
+            &Namespace::local(),
+            &cancellation,
+            &mut pause_until,
+            &mut unrecorded,
+        )
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        channel.sent.lock().unwrap().len(),
+        1,
+        "the second pass must not send the unrecorded message again"
+    );
+    assert!(unrecorded.contains(&uncertain));
+    let props = fixture.note(uncertain).await.properties.unwrap();
+    assert!(
+        props.get("delivery_hold").is_none_or(Value::is_null),
+        "the hold write was refused, so the row still reads pending: {props}"
+    );
+
+    let reply = fixture
+        .server
+        .dispatch_request_local(crate::tools::request::RequestParams {
+            ops: "comm.health()".into(),
+            format: Some("json".into()),
+            presentation: Some("verbose".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let outbox = &reply["results"][0]["result"]["channels"][0]["outbox"];
+    assert_eq!(outbox["unrecorded_delivery_unknown_results"], 1, "{reply}");
+    assert_eq!(outbox["held_delivery_unknown_rows"], 0, "{reply}");
+}
+
 #[test]
 fn delivery_unknown_uses_the_existing_transport_heartbeat_class() {
     assert_eq!(

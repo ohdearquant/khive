@@ -520,11 +520,12 @@ pub(crate) async fn telegram_outbox_loop_registered(
     let namespace = khive_runtime::Namespace::parse(&ingest_namespace)
         .map_err(|error| crate::components::ComponentError::Permanent(error.to_string()))?;
     let mut pause_until = None;
+    let mut unrecorded = outbox::UnrecordedUnknownHolds::default();
     loop {
         if !channel_cycle_wait(OUTBOUND_RETRY_BASE, ctx.cancellation()).await {
             return Ok(());
         }
-        outbox::outbox_once(
+        outbox::outbox_pass(
             outbox::OutboxChannels::Registered {
                 registry: &channels,
                 slug: &slug,
@@ -534,6 +535,7 @@ pub(crate) async fn telegram_outbox_loop_registered(
             &namespace,
             ctx.cancellation(),
             &mut pause_until,
+            &mut unrecorded,
         )
         .await?;
         ctx.heartbeat();

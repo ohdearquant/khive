@@ -158,6 +158,7 @@ fn outbox_health_to_json(props: &Value, as_of: &DateTime<Utc>) -> Option<Value> 
         "backlog_observed_at",
         "held_external_id_unverifiable_rows",
         "held_delivery_unknown_rows",
+        "unrecorded_delivery_unknown_results",
         "undelivered_rows",
         "backoff_rows",
         "oldest_undelivered_created_at",
