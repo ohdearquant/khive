@@ -35,7 +35,7 @@ tracing = { workspace = true }
 base64 = { workspace = true }
 
 [dev-dependencies]
-khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres" }
+khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres", features = ["test-support"] }
 khive-storage = { version = "0.28.0", path = "../khive-storage", features = ["test-support"] }
 khive-db = { version = "0.28.0", path = "../khive-db", features = ["test-support"] }
 rusqlite = { workspace = true, features = ["hooks"] }

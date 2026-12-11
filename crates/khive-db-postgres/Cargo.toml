@@ -33,10 +33,15 @@ uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 khive-db = { version = "0.28.0", path = "../khive-db" }
+khive-db-postgres = { path = ".", features = ["test-support"] }
 tokio = { workspace = true }
 
 [features]
 default = []
+# Raw read and write transactions on a `PostgresStore`, for test fixtures only. Production code
+# opens transactions through the guarded paths, which keep a cancelled transaction visible to
+# the pool.
+test-support = []
 postgres = [
     "dep:khive-storage",
     "dep:khive-types",

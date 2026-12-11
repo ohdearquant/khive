@@ -2266,6 +2266,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "khive-db",
+ "khive-db-postgres",
  "khive-storage",
  "khive-types",
  "postgres-types",

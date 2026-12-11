@@ -847,7 +847,10 @@ impl PostgresStore {
         })
     }
 
-    /// A `READ ONLY` transaction, in either mode.
+    /// A `READ ONLY` transaction, in either mode. For tests only: the abandoned-transaction flag
+    /// is cleared before the caller's statements run, so a cancelled caller leaves the
+    /// connection's transaction unseen by the pool.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn read_transaction(&mut self) -> Result<Transaction<'_>, StorageError> {
         self.abandoned_transaction.store(true, Ordering::Release);
         let transaction = self
@@ -948,6 +951,10 @@ impl PostgresStore {
     /// place in the same transaction. If the claim row is missing or held by another holder, the
     /// transaction is rolled back, the claim is marked lost, and the call refuses. Once marked
     /// lost, every later write refuses before touching the database.
+    ///
+    /// For tests only: the abandoned-transaction flag is cleared before the caller's statements
+    /// run, so a cancelled caller leaves the connection's transaction unseen by the pool.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn write_transaction(
         &mut self,
         operation: &'static str,

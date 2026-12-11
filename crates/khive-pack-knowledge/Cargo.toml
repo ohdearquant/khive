@@ -51,7 +51,7 @@ khive-runtime = { version = "0.28.0", path = "../khive-runtime", features = ["te
 # Test-only: builds the two-backend (secondary + core main) runtime for the
 # ADR-073 concept-tier routing regression tests.
 khive-db = { version = "0.28.0", path = "../khive-db", features = ["test-support"] }
-khive-db-postgres = { path = "../khive-db-postgres" }
+khive-db-postgres = { path = "../khive-db-postgres", features = ["test-support"] }
 khive-pack-brain = { version = "0.28.0", path = "../khive-pack-brain" }
 khive-storage = { version = "0.28.0", path = "../khive-storage", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
