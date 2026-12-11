@@ -2877,6 +2877,7 @@ fn wal_ceiling_alias_conflict_escapes_control_characters_in_the_path() {
 }
 include!("engine_config_backend_batch_tests.rs");
 include!("engine_config_storage_tests.rs");
+include!("engine_config_postgres_tests.rs");
 include!("engine_config_network_tests.rs");
 
 #[test]

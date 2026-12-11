@@ -321,6 +321,7 @@ pub fn resolved_database_disclosure(
                     // a stray configured path must not be presented as a
                     // write target.
                     (BackendKind::Memory, _) => format!("{}=:memory:", backend.name),
+                    (BackendKind::Postgres, _) => format!("{}=postgres", backend.name),
                     (BackendKind::Sqlite, Some(path)) => {
                         format!("{}={}", backend.name, path.display())
                     }

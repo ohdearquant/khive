@@ -121,6 +121,11 @@ pub(super) fn open_backend(
     volume_lock_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<StorageBackend> {
     match cfg.kind {
+        BackendKind::Postgres => Err(anyhow::Error::new(
+            khive_runtime::ConfigError::PostgresBackendNotServed {
+                name: cfg.name.clone(),
+            },
+        )),
         BackendKind::Memory => StorageBackend::memory()
             .map_err(|e| anyhow::anyhow!("backend {}: memory open: {e}", cfg.name)),
         BackendKind::Sqlite => {
