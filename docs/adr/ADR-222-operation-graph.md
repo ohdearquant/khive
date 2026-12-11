@@ -1652,7 +1652,8 @@ The variant is selected at the as-of time:
    latest such record selects, and no `when` is read.
 2. Otherwise the variants are read in declared order. A variant whose `when` holds is selected. One
    with a failing term is passed over. At the first one with a missing term (A3.2) and no failing
-   term, selection stops undecided. A fact about a slot with nothing bound is missing.
+   term, selection stops undecided. A fact about a slot with nothing bound is missing, except
+   under a `present` term, which reads it as absent (A3.2, A37.4).
 3. When every variant is passed over, none is selected.
 
 The frontier asks the common steps and the selected variant's steps. While selection is undecided
