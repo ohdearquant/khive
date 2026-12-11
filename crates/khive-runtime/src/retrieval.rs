@@ -1138,7 +1138,10 @@ impl KhiveRuntime {
                         ..VectorMetadataFilter::default()
                     }
                 });
-                self.hybrid_vector_stage(
+                // Boxed: the filtered vector stage's state is large, and held inline it
+                // makes every caller's future large enough to overflow a 2 MiB thread
+                // stack where that future is polled in place.
+                Box::pin(self.hybrid_vector_stage(
                     token,
                     query_text,
                     query_vector,
@@ -1146,7 +1149,7 @@ impl KhiveRuntime {
                     filter,
                     vector_similarity_floor,
                     tolerate_vector_error,
-                )
+                ))
                 .await
             };
             let (text_search_result, vector_result) = tokio::join!(text_fut, vector_fut);
