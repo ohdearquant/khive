@@ -2263,9 +2263,19 @@ dependencies = [
 name = "khive-db-postgres"
 version = "0.28.0"
 dependencies = [
+ "async-trait",
+ "chrono",
+ "khive-storage",
+ "khive-types",
  "postgres-types",
+ "rustls",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

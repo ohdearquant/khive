@@ -125,6 +125,13 @@ const EXPECTED: &[(&str, &str, &str, &str, usize)] = &[
 // writer cannot evade the vec0 census merely by using an unremarkable name.
 const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
     (
+        "khive-db-postgres/src/store.rs",
+        "apply",
+        "INSERT",
+        "{ledger}",
+        1,
+    ),
+    (
         "khive-db/src/backend.rs",
         "ensure_fts_rowid_map_backfilled",
         "DELETE",
