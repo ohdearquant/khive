@@ -76,9 +76,9 @@ impl KgPack {
             if !hydrate.is_empty() {
                 return Err(RuntimeError::ShapeUnserved {
                     backend: binding.backend().to_owned(),
-                    verb: "get".to_owned(),
-                    shape: "hydrate".to_owned(),
-                    needs: "attachment store".to_owned(),
+                    verb: "get",
+                    shape: "hydrate",
+                    needs: "attachment store",
                 });
             }
             return Ok(record);
