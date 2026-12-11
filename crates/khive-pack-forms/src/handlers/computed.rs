@@ -2,7 +2,7 @@
 //! lines of the same revision. The pack records which lines a computed line follows from and
 //! checks that declaration; it computes no value.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use khive_runtime::RuntimeError;
 use khive_storage::Entity;
@@ -161,6 +161,19 @@ pub(crate) fn parse(
 /// another line, and the computing lines close no cycle.
 pub(crate) fn check_revision(lines: &[Line]) -> Result<(), RuntimeError> {
     let computing: Vec<&Line> = lines.iter().filter(|l| l.relation == COMPUTES).collect();
+    // Each (subject, field) with the lines that carry it in revision order, and the pairs an
+    // asking, stating or computing line carries, read in one pass so a long revision stays linear.
+    let mut carriers: HashMap<(String, Uuid), Vec<usize>> = HashMap::new();
+    let mut sourced: HashSet<(String, Uuid)> = HashSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(key) = line.key() else {
+            continue;
+        };
+        if matches!(line.relation.as_str(), "asks" | "states" | COMPUTES) {
+            sourced.insert(key.clone());
+        }
+        carriers.entry(key).or_default().push(index);
+    }
     for (index, line) in lines.iter().enumerate() {
         if line.relation != COMPUTES {
             continue;
@@ -171,11 +184,10 @@ pub(crate) fn check_revision(lines: &[Line]) -> Result<(), RuntimeError> {
                 line.label
             )));
         };
-        if let Some(other) = lines
-            .iter()
-            .enumerate()
-            .find(|(other, l)| *other != index && l.key().as_ref() == Some(&key))
-            .map(|(_, l)| l)
+        if let Some(other) = carriers
+            .get(&key)
+            .and_then(|carrying| carrying.iter().find(|other| **other != index))
+            .map(|other| &lines[*other])
         {
             return Err(invalid(format!(
                 "computed_collision: item \"{}\" computes {}, which item \"{}\" of the same revision also carries; a computed value is never also asked",
@@ -185,11 +197,7 @@ pub(crate) fn check_revision(lines: &[Line]) -> Result<(), RuntimeError> {
             )));
         }
         for source in &line.computed_from {
-            let carried = lines.iter().any(|l| {
-                matches!(l.relation.as_str(), "asks" | "states" | COMPUTES)
-                    && l.key() == Some(source.key())
-            });
-            if !carried {
+            if !sourced.contains(&source.key()) {
                 return Err(invalid(format!(
                     "computed_source_missing: item \"{}\" computes from (\"{}\", \"{}\"), which no asking, stating or computing line of the same revision carries",
                     line.label, source.subject, source.field_name

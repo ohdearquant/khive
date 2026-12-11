@@ -1214,3 +1214,27 @@ fn a_cycle_through_every_line_of_a_long_chain_names_each_label_once() {
     assert_eq!(cycle[DEPTH - 1], "line 1");
     assert_eq!(cycle[DEPTH], "line 0");
 }
+
+#[test]
+fn a_long_revision_is_checked_in_one_pass_over_its_lines() {
+    let mut lines = vec![super::Line {
+        label: "asked".to_owned(),
+        relation: "asks".to_owned(),
+        about: Some("applicant".to_owned()),
+        field: Some(Uuid::from_u128(0)),
+        field_name: Some("asked field".to_owned()),
+        computed_from: Vec::new(),
+    }];
+    lines.extend(deep_chain(DEPTH, false));
+    super::check_revision(&lines).expect("every source is carried and nothing cycles");
+
+    let message = match super::check_revision(&deep_chain(DEPTH, true)) {
+        Err(RuntimeError::InvalidInput(message)) => message,
+        other => panic!("not refused as invalid input: {other:?}"),
+    };
+    assert!(
+        message.starts_with("computed_cycle: "),
+        "{}",
+        message.chars().take(120).collect::<String>()
+    );
+}
