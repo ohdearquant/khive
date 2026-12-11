@@ -125,6 +125,18 @@ fn migration_005_names_the_note_external_id_index_constant() {
 }
 
 #[test]
+fn migration_005_gates_import_versions_on_table_owner_membership() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 5)
+        .expect("migration 5 registered");
+    assert!(migration.sql.contains("khive.import_versions"));
+    assert!(migration.sql.contains("pg_has_role("));
+    assert!(migration.sql.contains("relowner"));
+    assert!(migration.sql.contains("TG_RELID"));
+}
+
+#[test]
 fn a_checksum_is_the_same_in_every_schema_and_differs_between_migrations() {
     let first = MIGRATIONS[0];
     let checksum = first.checksum();
