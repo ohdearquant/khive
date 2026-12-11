@@ -270,6 +270,8 @@ impl KhiveRuntime {
 
 Tenant hard delete drops one schema. It requires the exact schema name, refuses unless the schema carries the khive ledger, and refuses when any object outside the schema depends on one inside it. Only then does it drop the schema with `CASCADE`, so nothing outside it is removed.
 
+A tenant's role holds privileges on its own schema and on nothing else, and that includes any privilege it would reach through role membership or through default privileges. This is a requirement on every deployment of this backend, never an assumption about how the host set up its database. The rules that make it hold (the login role, how a transaction takes the tenant role, and how tenant roles are named) and the tests that one tenant can neither read nor change another tenant's schema are specified in Amendment 3. Until Amendment 3 is accepted, no host binds more than one tenant on one database with this backend.
+
 ### Cross-project reads
 
 A pack reads and writes only its own binding's project. Reading a second project is a second, named binding, read-only unless it is that project's writer. No statement joins across projects, and a verb that would need such a join refuses by name.
