@@ -110,6 +110,14 @@ async fn drop_roles(admin: &mut PostgresStore, roles: &[&str]) {
     tx.commit().await.expect("commit drop roles");
 }
 
+async fn revoke_public_if_present(admin: &mut PostgresStore, sql: &str) {
+    if let Ok(tx) = admin.write_transaction("test_cleanup_revoke_public").await {
+        if tx.batch_execute(sql).await.is_ok() {
+            let _ = tx.commit().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn role_grants_enforce_read_only_isolation_and_default_privileges() {
     let Some(url) = live_url() else { return };
@@ -868,4 +876,576 @@ async fn grant_schema_roles_refuses_invalid_or_duplicate_role_names_before_touch
 
     drop_schema(&mut store).await;
     outcome.expect("invalid role checks passed");
+}
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_public_table_insert_grant() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_pub_anchor");
+    let test_schema = fresh_schema("roles_pub");
+    let rw_role = random_role_name("pub_rw");
+    let ro_role = random_role_name("pub_ro");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_pub")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';"
+        ))
+        .await
+        .expect("create roles");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        if !baseline.has_expected_read_only_grants()
+            || !baseline.effective_writable_tables.is_empty()
+        {
+            return Err(format!(
+                "expected clean read-only baseline, got {baseline:?}"
+            ));
+        }
+
+        // Grant INSERT on one table in the test schema to PUBLIC.
+        let tx = owner_store
+            .write_transaction("test_grant_public_insert")
+            .await
+            .map_err(|e| format!("grant public tx: {e}"))?;
+        tx.batch_execute(&format!(
+            "GRANT INSERT ON \"{test_schema}\".entities TO PUBLIC;"
+        ))
+        .await
+        .map_err(|e| format!("grant insert to public: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit public grant: {e}"))?;
+
+        let report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after public grant: {e}"))?;
+        if report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false after PUBLIC INSERT grant, got {report:?}"
+            ));
+        }
+        if !report.effective_writable_tables.contains("entities")
+            || report.effective_writable_tables.len() != 1
+        {
+            return Err(format!(
+                "expected effective_writable_tables to name only entities, got {:?}",
+                report.effective_writable_tables
+            ));
+        }
+
+        // The read-only role itself sees the same report from a read-only connection.
+        let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open ro_store: {e}"))?;
+        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+            .await
+            .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
+        if ro_report != report {
+            return Err(format!(
+                "report mismatch on ro connection: {ro_report:?} vs {report:?}"
+            ));
+        }
+        drop(ro_store);
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    // Revoke PUBLIC grant before dropping schema and roles, even on failure.
+    revoke_public_if_present(
+        &mut admin,
+        &format!("REVOKE INSERT ON \"{test_schema}\".entities FROM PUBLIC;"),
+    )
+    .await;
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("PUBLIC table insert grant check passed");
+}
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_inherited_parent_role_table_insert_grant() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_parent_anchor");
+    let test_schema = fresh_schema("roles_parent");
+    let rw_role = random_role_name("par_rw");
+    let ro_role = random_role_name("par_ro");
+    let parent_role = random_role_name("par_grp");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_parent")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{parent_role}\" NOLOGIN;\n\
+             GRANT \"{parent_role}\" TO \"{ro_role}\";"
+        ))
+        .await
+        .expect("create roles and membership");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        if !baseline.has_expected_read_only_grants()
+            || !baseline.effective_writable_tables.is_empty()
+        {
+            return Err(format!(
+                "expected clean read-only baseline, got {baseline:?}"
+            ));
+        }
+
+        // Grant INSERT on one table to the parent role that ro_role inherits from.
+        let tx = owner_store
+            .write_transaction("test_grant_parent_insert")
+            .await
+            .map_err(|e| format!("grant parent tx: {e}"))?;
+        tx.batch_execute(&format!(
+            "GRANT INSERT ON \"{test_schema}\".entities TO \"{parent_role}\";"
+        ))
+        .await
+        .map_err(|e| format!("grant insert to parent role: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit parent grant: {e}"))?;
+
+        let report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after parent grant: {e}"))?;
+        if report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false after parent role INSERT grant, got {report:?}"
+            ));
+        }
+        if !report.effective_writable_tables.contains("entities")
+            || report.effective_writable_tables.len() != 1
+        {
+            return Err(format!(
+                "expected effective_writable_tables to name only entities, got {:?}",
+                report.effective_writable_tables
+            ));
+        }
+
+        let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open ro_store: {e}"))?;
+        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+            .await
+            .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
+        if ro_report != report {
+            return Err(format!(
+                "report mismatch on ro connection: {ro_report:?} vs {report:?}"
+            ));
+        }
+        drop(ro_store);
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role, &parent_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("inherited parent role table insert grant check passed");
+}
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_direct_sequence_usage_and_update_grants() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_seq_anchor");
+    let test_schema = fresh_schema("roles_seq");
+    let rw_role = random_role_name("seq_rw");
+    let ro_role = random_role_name("seq_ro");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_seq")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';"
+        ))
+        .await
+        .expect("create roles");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let ro_url = url_for_role(&url, &ro_role, &role_password);
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        // Create a dedicated sequence in the schema so the check has an explicit target name.
+        {
+            let tx = owner_store
+                .write_transaction("test_create_probe_sequence")
+                .await
+                .map_err(|e| format!("create sequence tx: {e}"))?;
+            tx.batch_execute(&format!("CREATE SEQUENCE \"{test_schema}\".ro_probe_seq;"))
+                .await
+                .map_err(|e| format!("create probe sequence: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit create sequence: {e}"))?;
+        }
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        if !baseline.has_expected_read_only_grants()
+            || !baseline.effective_writable_sequences.is_empty()
+        {
+            return Err(format!("expected clean read-only baseline, got {baseline:?}"));
+        }
+
+        // Grant USAGE on the sequence directly to the read-only role.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_seq_usage")
+                .await
+                .map_err(|e| format!("grant seq usage tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "GRANT USAGE ON SEQUENCE \"{test_schema}\".ro_probe_seq TO \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("grant sequence usage: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit sequence usage: {e}"))?;
+        }
+
+        let usage_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after sequence usage: {e}"))?;
+        if usage_report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false after sequence USAGE grant, got {usage_report:?}"
+            ));
+        }
+        if !usage_report
+            .effective_writable_sequences
+            .contains("ro_probe_seq")
+            || usage_report.effective_writable_sequences.len() != 1
+        {
+            return Err(format!(
+                "expected effective_writable_sequences to name only ro_probe_seq, got {:?}",
+                usage_report.effective_writable_sequences
+            ));
+        }
+
+        let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
+            .await
+            .map_err(|e| format!("open ro_store: {e}"))?;
+        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+            .await
+            .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
+        if ro_report != usage_report {
+            return Err(format!(
+                "report mismatch on ro connection: {ro_report:?} vs {usage_report:?}"
+            ));
+        }
+        drop(ro_store);
+
+        // Swap USAGE for UPDATE and verify UPDATE on a sequence is also rejected.
+        {
+            let tx = owner_store
+                .write_transaction("test_grant_seq_update")
+                .await
+                .map_err(|e| format!("grant seq update tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE USAGE ON SEQUENCE \"{test_schema}\".ro_probe_seq FROM \"{ro_role}\";\n\
+                 GRANT UPDATE ON SEQUENCE \"{test_schema}\".ro_probe_seq TO \"{ro_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("swap sequence usage for update: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("commit sequence update: {e}"))?;
+        }
+
+        let update_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after sequence update: {e}"))?;
+        if update_report.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict false after sequence UPDATE grant, got {update_report:?}"
+            ));
+        }
+        if !update_report
+            .effective_writable_sequences
+            .contains("ro_probe_seq")
+        {
+            return Err(format!(
+                "expected effective_writable_sequences to name ro_probe_seq, got {:?}",
+                update_report.effective_writable_sequences
+            ));
+        }
+
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(&mut admin, &[&rw_role, &ro_role]).await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("direct sequence usage and update grant check passed");
+}
+
+#[tokio::test]
+async fn read_only_verdict_fails_on_public_and_inherited_default_privileges_and_schema_create() {
+    let Some(url) = live_url() else { return };
+
+    let anchor_schema = fresh_schema("roles_def_anchor");
+    let test_schema = fresh_schema("roles_def");
+    let rw_role = random_role_name("def_rw");
+    let ro_role = random_role_name("def_ro");
+    let parent_role = random_role_name("def_par");
+    let grandparent_role = random_role_name("def_gp");
+    let role_password = format!("pw_{}", Uuid::new_v4().simple());
+
+    let mut admin = PostgresStore::open(&url, &anchor_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open anchor store");
+    {
+        let tx = admin
+            .write_transaction("test_create_roles_def")
+            .await
+            .expect("create roles tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{rw_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{ro_role}\" LOGIN PASSWORD '{role_password}';\n\
+             CREATE ROLE \"{parent_role}\" NOLOGIN;\n\
+             CREATE ROLE \"{grandparent_role}\" NOLOGIN;\n\
+             GRANT \"{grandparent_role}\" TO \"{parent_role}\";\n\
+             GRANT \"{parent_role}\" TO \"{ro_role}\";"
+        ))
+        .await
+        .expect("create roles and hierarchy");
+        tx.commit().await.expect("commit create roles");
+    }
+
+    let mut schema_owner_for_cleanup: Option<String> = None;
+
+    let outcome: Result<(), String> = async {
+        let mut owner_store = PostgresStore::open(&url, &test_schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|e| format!("open test schema: {e}"))?;
+        grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
+            .await
+            .map_err(|e| format!("grant_schema_roles: {e}"))?;
+
+        let baseline = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("baseline report: {e}"))?;
+        schema_owner_for_cleanup = Some(baseline.schema_owner.clone());
+        let owner = baseline.schema_owner.clone();
+        if !baseline.has_expected_read_only_grants() {
+            return Err(format!("expected clean read-only baseline, got {baseline:?}"));
+        }
+
+        // 1. Default sequence USAGE granted to PUBLIC breaks the read-only verdict.
+        {
+            let tx = owner_store
+                .write_transaction("test_default_seq_public")
+                .await
+                .map_err(|e| format!("default seq public tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA \"{test_schema}\" \
+                 GRANT USAGE ON SEQUENCES TO PUBLIC;"
+            ))
+            .await
+            .map_err(|e| format!("alter default seq public: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+        let seq_def_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after default seq public: {e}"))?;
+        if seq_def_report.has_expected_read_only_grants()
+            || !seq_def_report.default_sequence_privileges.contains("USAGE")
+        {
+            return Err(format!(
+                "expected PUBLIC default sequence USAGE to fail read-only verdict, got {seq_def_report:?}"
+            ));
+        }
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_default_seq_public")
+                .await
+                .map_err(|e| format!("revoke default seq public tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA \"{test_schema}\" \
+                 REVOKE USAGE ON SEQUENCES FROM PUBLIC;"
+            ))
+            .await
+            .map_err(|e| format!("revoke default seq public: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        // 2. Default table INSERT granted to a transitive ancestor role breaks the verdict.
+        {
+            let tx = owner_store
+                .write_transaction("test_default_table_grandparent")
+                .await
+                .map_err(|e| format!("default table grandparent tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA \"{test_schema}\" \
+                 GRANT INSERT ON TABLES TO \"{grandparent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("alter default table grandparent: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+        let table_def_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after default table grandparent: {e}"))?;
+        if table_def_report.has_expected_read_only_grants()
+            || !table_def_report.default_table_privileges.contains("INSERT")
+        {
+            return Err(format!(
+                "expected inherited default table INSERT to fail read-only verdict, got {table_def_report:?}"
+            ));
+        }
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_default_table_grandparent")
+                .await
+                .map_err(|e| format!("revoke default table grandparent tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA \"{test_schema}\" \
+                 REVOKE INSERT ON TABLES FROM \"{grandparent_role}\";"
+            ))
+            .await
+            .map_err(|e| format!("revoke default table grandparent: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        // 3. Schema CREATE granted to PUBLIC breaks the read-only verdict.
+        {
+            let tx = owner_store
+                .write_transaction("test_schema_create_public")
+                .await
+                .map_err(|e| format!("schema create public tx: {e}"))?;
+            tx.batch_execute(&format!("GRANT CREATE ON SCHEMA \"{test_schema}\" TO PUBLIC;"))
+                .await
+                .map_err(|e| format!("grant schema create public: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+        let create_report = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("report after schema create public: {e}"))?;
+        if create_report.has_expected_read_only_grants() || !create_report.effective_schema_create {
+            return Err(format!(
+                "expected PUBLIC schema CREATE to fail read-only verdict, got {create_report:?}"
+            ));
+        }
+        {
+            let tx = owner_store
+                .write_transaction("test_revoke_schema_create_public")
+                .await
+                .map_err(|e| format!("revoke schema create public tx: {e}"))?;
+            tx.batch_execute(&format!(
+                "REVOKE CREATE ON SCHEMA \"{test_schema}\" FROM PUBLIC;"
+            ))
+            .await
+            .map_err(|e| format!("revoke schema create public: {e}"))?;
+            tx.commit().await.map_err(|e| format!("commit: {e}"))?;
+        }
+
+        let restored = report_role_grants(&mut owner_store, &ro_role)
+            .await
+            .map_err(|e| format!("restored report: {e}"))?;
+        if !restored.has_expected_read_only_grants() {
+            return Err(format!(
+                "expected read-only verdict restored after revokes, got {restored:?}"
+            ));
+        }
+
+        drop(owner_store);
+        Ok(())
+    }
+    .await;
+
+    // Best-effort revoke any PUBLIC grants before dropping schema and roles.
+    if let Some(owner) = schema_owner_for_cleanup {
+        revoke_public_if_present(
+            &mut admin,
+            &format!(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA \"{test_schema}\" \
+                 REVOKE USAGE ON SEQUENCES FROM PUBLIC;"
+            ),
+        )
+        .await;
+    }
+    revoke_public_if_present(
+        &mut admin,
+        &format!("REVOKE CREATE ON SCHEMA \"{test_schema}\" FROM PUBLIC;"),
+    )
+    .await;
+    drop_schema_by_name(&mut admin, &test_schema).await;
+    drop_roles(
+        &mut admin,
+        &[&rw_role, &ro_role, &parent_role, &grandparent_role],
+    )
+    .await;
+    drop_schema(&mut admin).await;
+
+    outcome.expect("default privilege and schema CREATE checks passed");
 }

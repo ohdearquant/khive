@@ -97,6 +97,11 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         )]),
         default_table_privileges: set(&["SELECT", "INSERT", "UPDATE", "DELETE"]),
         default_sequence_privileges: set(&["USAGE", "SELECT"]),
+        effective_schema_usage: true,
+        effective_schema_create: false,
+        effective_readable_tables: set(&["entities"]),
+        effective_writable_tables: set(&["entities"]),
+        effective_writable_sequences: set(&["entities_seq_seq_seq"]),
     };
     assert!(rw.has_expected_read_write_grants());
     assert!(!rw.has_expected_read_only_grants());
@@ -110,16 +115,67 @@ fn report_predicates_distinguish_read_write_and_read_only_grants() {
         sequence_privileges: BTreeMap::from([("entities_seq_seq_seq".to_owned(), set(&[]))]),
         default_table_privileges: set(&["SELECT"]),
         default_sequence_privileges: set(&[]),
+        effective_schema_usage: true,
+        effective_schema_create: false,
+        effective_readable_tables: set(&["entities"]),
+        effective_writable_tables: set(&[]),
+        effective_writable_sequences: set(&[]),
     };
     assert!(ro.has_expected_read_only_grants());
     assert!(!ro.has_expected_read_write_grants());
 
-    // Any extra write grant on a table breaks the read-only invariant.
-    let mut leaked = ro.clone();
-    leaked
-        .table_privileges
-        .get_mut("entities")
-        .unwrap()
+    // Effective write access on any table breaks the read-only verdict even when direct ACL is SELECT-only.
+    let mut leaked_table = ro.clone();
+    leaked_table
+        .effective_writable_tables
+        .insert("entities".to_owned());
+    assert!(!leaked_table.has_expected_read_only_grants());
+
+    // Effective USAGE or UPDATE on any sequence breaks the read-only verdict.
+    let mut leaked_seq = ro.clone();
+    leaked_seq
+        .effective_writable_sequences
+        .insert("entities_seq_seq_seq".to_owned());
+    assert!(!leaked_seq.has_expected_read_only_grants());
+
+    // Effective CREATE on the schema breaks the read-only verdict.
+    let mut leaked_create = ro.clone();
+    leaked_create.effective_schema_create = true;
+    assert!(!leaked_create.has_expected_read_only_grants());
+
+    // Missing effective USAGE on the schema breaks the read-only verdict.
+    let mut missing_usage = ro.clone();
+    missing_usage.effective_schema_usage = false;
+    assert!(!missing_usage.has_expected_read_only_grants());
+
+    // Missing effective SELECT on a table breaks the read-only verdict.
+    let mut missing_select = ro.clone();
+    missing_select.effective_readable_tables.clear();
+    assert!(!missing_select.has_expected_read_only_grants());
+
+    // Default write privilege on future tables breaks the read-only verdict.
+    let mut leaked_default_table = ro.clone();
+    leaked_default_table
+        .default_table_privileges
         .insert("INSERT".to_owned());
-    assert!(!leaked.has_expected_read_only_grants());
+    assert!(!leaked_default_table.has_expected_read_only_grants());
+
+    // Default USAGE or UPDATE on future sequences breaks the read-only verdict; SELECT alone does not.
+    let mut leaked_default_seq_usage = ro.clone();
+    leaked_default_seq_usage
+        .default_sequence_privileges
+        .insert("USAGE".to_owned());
+    assert!(!leaked_default_seq_usage.has_expected_read_only_grants());
+
+    let mut leaked_default_seq_update = ro.clone();
+    leaked_default_seq_update
+        .default_sequence_privileges
+        .insert("UPDATE".to_owned());
+    assert!(!leaked_default_seq_update.has_expected_read_only_grants());
+
+    let mut select_only_default_seq = ro.clone();
+    select_only_default_seq
+        .default_sequence_privileges
+        .insert("SELECT".to_owned());
+    assert!(select_only_default_seq.has_expected_read_only_grants());
 }
