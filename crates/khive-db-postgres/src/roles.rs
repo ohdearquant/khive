@@ -25,8 +25,12 @@ const READ_WRITE_TABLE_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "DE
 const READ_WRITE_SEQUENCE_PRIVILEGES: &[&str] = &["USAGE", "SELECT"];
 
 /// Effective write privileges carried by one role reachable via
-/// `pg_has_role(role, r.oid, 'MEMBER')` (the inspected role itself or any role it is a member of
-/// and can `SET ROLE` into, including across `NOINHERIT` memberships).
+/// `pg_has_role(role, r.oid, 'MEMBER')` (the inspected role itself or any role it is a member
+/// of, directly or through other roles). `MEMBER` is used on purpose as a superset: it counts
+/// every membership whatever its `INHERIT` and `SET` options, so on servers where a membership
+/// can be granted with both off it also matches a role the inspected role cannot assume. Such a
+/// role can only add write privileges to the report, which makes the read-only verdict
+/// stricter, never looser.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleWritePrivileges {
     /// Whether this role effectively holds `CREATE` on the schema.
@@ -146,7 +150,9 @@ impl RoleGrantReport {
     /// sequence in the schema, `SELECT`-only default privileges for future tables, and no `USAGE`
     /// or `UPDATE` default privileges for future sequences. `REFERENCES` is omitted from the
     /// table write list because creating a referencing table already requires `CREATE` on a
-    /// schema, which is checked here.
+    /// schema, which is checked here. Member roles are matched with `MEMBER`, a superset of the
+    /// roles this role can actually use, so the verdict can be false for a membership that
+    /// grants no usable privilege and is never true for a role that can write.
     pub fn has_expected_read_only_grants(&self) -> bool {
         let select_only = |privs: &BTreeSet<String>| privs.len() == 1 && privs.contains("SELECT");
         let no_sequence_write =
