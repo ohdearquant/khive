@@ -121,6 +121,7 @@ mod gap_codes;
 pub(crate) use gap_codes::{InputGapCode, RequirementGapCode};
 
 pub(crate) mod contract_parts;
+pub(crate) mod part_diff;
 
 mod conditions;
 pub(crate) use conditions::Condition;

@@ -5755,11 +5755,12 @@ approved by the roles the base version allows for it, as a part the base version
 its base part digest, outside the digest of the whole and every part digest of the proposed
 version. `approve` takes a removed part's name, and its approval is matched by that base part
 digest, so an approval of one proposal's removal does not count for a later proposal against a
-different base digest. The proposal publishes only on the call after which every part of the
-proposed version and every removed part counts an approval. The proposal's `approvers` member
-names only the parts of the proposed version, so `approver_part_unknown` still refuses a member
-that names a removed part. So no later version drops a requirement, a slot's steps or the outcome
-without a role allowed to approve that part.
+different base digest. Its approval row names the part as `removed:<part>`, so an approval of the
+part itself is not one of its removal. The proposal publishes only on the call after which every
+part of the proposed version and every removed part counts an approval. The proposal's `approvers`
+member names only the parts of the proposed version, so `approver_part_unknown` still refuses a
+member that names a removed part. So no later version drops a requirement, a slot's steps or the
+outcome without a role allowed to approve that part.
 
 ### A37.3 What a later proposal stores
 

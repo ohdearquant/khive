@@ -288,6 +288,22 @@ pub(crate) fn project_for_read(
     projected(definition, step_types, records, pinned).map(|(projected, _)| projected)
 }
 
+/// The variant a read of `definition` selects over an operation's records, as the measure
+/// selects it: its name, or the kind of the gap that left none selected (`variant_undecided`,
+/// `variant_none`). `operation.propose` counts operations by it (ADR-222 A37.5).
+pub(crate) fn selected_variant(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    pinned: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let (_, selected) = projected(definition, step_types, records, pinned)?;
+    Ok((
+        selected.name.clone(),
+        selected.gap_kind().map(str::to_owned),
+    ))
+}
+
 fn projected(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,

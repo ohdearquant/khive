@@ -25,7 +25,12 @@ use super::{
 /// from the note record.
 pub(super) const PROPOSAL_BODY: &str = "/changeset/note/properties/operation_proposal";
 
-/// A version 1 proposal as its kg change set holds it.
+/// The prefix of the part an approval of a removal names: `removed:<part>` (A37.2). No part a
+/// version has is named with it, as every part name begins `slot:` or `requirement:` or is
+/// `outcome`.
+pub(super) const REMOVED: &str = "removed:";
+
+/// An operation proposal as its kg change set holds it.
 struct Proposal {
     id: String,
     namespace: String,
@@ -34,6 +39,10 @@ struct Proposal {
     version: i64,
     candidate: Value,
     candidate_digest: String,
+    /// The published version a later proposal is proposed against and that version's digest,
+    /// as its row holds them; none for a version 1 (A37.3).
+    base_version: Option<i64>,
+    base_digest: Option<String>,
 }
 
 /// Refuses `proposal_digest_mismatch` when the candidate read from the proposal's change set does
@@ -57,6 +66,7 @@ fn check_candidate_digest(params: &Params, proposal: &Proposal) -> Result<(), Ru
 /// One stored approval row.
 struct Approval {
     version: i64,
+    part: String,
     part_digest: String,
     actor: String,
     role: String,
@@ -69,6 +79,7 @@ fn approvals(rows: &[SqlRow]) -> StorageResult<Vec<Approval>> {
         .map(|row| {
             Ok(Approval {
                 version: col_i64(row, "version")?,
+                part: col_text(row, "part")?,
                 part_digest: col_text(row, "part_digest")?,
                 actor: col_text(row, "actor")?,
                 role: col_text(row, "role")?,
@@ -98,21 +109,56 @@ fn allowed_roles(part: &Value) -> BTreeSet<String> {
 
 /// Each part with the approvals that count for it and those that do not (A21.3): a row whose
 /// digest is the part's counts when the version allows its role for the part and its actor is not
-/// the version's author. The version is approved when every part has one that counts.
+/// the version's author. The version is approved when every part has one that counts. A row that
+/// approves a removal is not read for any part (A37.2).
 fn with_approvals(
     parts: Vec<Value>,
     rows: &[Approval],
     author: Option<&str>,
 ) -> (Vec<Value>, bool) {
-    let mut approved = !parts.is_empty();
+    counted_approvals(parts, rows, author, false)
+}
+
+/// The parts a later proposal removes, each with the approvals of its removal that count and
+/// those that do not (A37.2): a row counts for a removed part only when it names the part as
+/// `removed:<part>` and carries the part's base digest. True when every removal counts one, and
+/// when the proposal removes nothing.
+fn with_removal_approvals(
+    removed: Vec<Value>,
+    rows: &[Approval],
+    author: Option<&str>,
+) -> (Vec<Value>, bool) {
+    counted_approvals(removed, rows, author, true)
+}
+
+/// Whether `row` is read for `part`: a removal row only for the removal of the part it names,
+/// and any other row only for a part.
+fn names_part(row: &Approval, part: &str, removal: bool) -> bool {
+    match row.part.strip_prefix(REMOVED) {
+        Some(removed) => removal && removed == part,
+        None => !removal,
+    }
+}
+
+fn counted_approvals(
+    parts: Vec<Value>,
+    rows: &[Approval],
+    author: Option<&str>,
+    removal: bool,
+) -> (Vec<Value>, bool) {
+    let mut approved = removal || !parts.is_empty();
     let parts = parts
         .into_iter()
         .map(|mut part| {
             let allowed = allowed_roles(&part);
+            let name = part["part"].as_str().unwrap_or_default().to_owned();
             let digest = part["digest"].as_str().unwrap_or_default().to_owned();
             let mut counted = Vec::new();
             let mut not_allowed = Vec::new();
-            for row in rows.iter().filter(|row| row.part_digest == digest) {
+            for row in rows
+                .iter()
+                .filter(|row| row.part_digest == digest && names_part(row, &name, removal))
+            {
                 let mut view = json!({
                     "actor": row.actor,
                     "role": row.role,
@@ -269,6 +315,8 @@ fn parse_proposal(
         })?,
         candidate: body["candidate"].clone(),
         candidate_digest: field(body, "candidate_digest")?,
+        base_version: None,
+        base_digest: None,
     })
 }
 
@@ -346,6 +394,9 @@ impl OperationPack {
         let document = compile_document(&proposal.candidate, &held)
             .map_err(|refusal| params.refused(refusal))?;
         let parts = document_parts(&params, &document, &held)?;
+        let (parts, removed) = self
+            .proposal_parts(&params, token, &proposal, parts)
+            .await?;
         let mut reader = self.runtime.sql().reader().await?;
         let rows = reader
             .query_all(approvals_of_type(&proposal.namespace, &proposal.type_id))
@@ -353,7 +404,9 @@ impl OperationPack {
         drop(reader);
         let rows = approvals(&rows)?;
         let (parts, approved) = with_approvals(parts, &rows, Some(&proposal.proposer));
-        Ok(json!({
+        let (removed, removals_approved) =
+            with_removal_approvals(removed, &rows, Some(&proposal.proposer));
+        let mut view = json!({
             "namespace": proposal.namespace,
             "id": proposal.type_id,
             "version": proposal.version,
@@ -362,8 +415,71 @@ impl OperationPack {
             "published_from_proposal": false,
             "approvals_namespace": proposal.namespace,
             "parts": parts,
-            "approved": approved,
-        }))
+            "approved": approved && removals_approved,
+        });
+        // A later proposal names its base and lists the parts it removes, outside the digest of
+        // the whole and of every part (A37.2).
+        if let Some(base_version) = proposal.base_version {
+            view["base_version"] = json!(base_version);
+            view["base_digest"] = json!(proposal.base_digest);
+            view["removed"] = Value::Array(removed);
+        }
+        Ok(view)
+    }
+
+    /// A proposal's parts with the roles that approve each, and the parts it removes (A37.2). For
+    /// a later proposal a part the base version has is approved by the roles the base version
+    /// allows for it and an added part by those its approvers give, and a removed part is one
+    /// the base version has and the proposed version does not, with its base digest and the
+    /// roles the base version allows for it. A version 1 proposal removes nothing.
+    async fn proposal_parts(
+        &self,
+        params: &Params,
+        token: &NamespaceToken,
+        proposal: &Proposal,
+        mut parts: Vec<Value>,
+    ) -> Result<(Vec<Value>, Vec<Value>), RuntimeError> {
+        let Some(base_version) = proposal.base_version else {
+            return Ok((parts, Vec::new()));
+        };
+        let base = self
+            .published_type(
+                params,
+                &proposal.type_id,
+                base_version,
+                Some(&proposal.namespace),
+                token,
+            )
+            .await?;
+        let base_parts =
+            crate::definition::contract_parts::project(&base.definition, &base.step_types)
+                .map_err(|refusal| params.refused(refusal))?;
+        let names: BTreeSet<String> = parts
+            .iter()
+            .filter_map(|part| part["part"].as_str().map(str::to_owned))
+            .collect();
+        for part in &mut parts {
+            if let Some(held) = base_parts.iter().find(|held| held["part"] == part["part"]) {
+                part["approvers"] = held["approvers"].clone();
+            }
+        }
+        let removed = base_parts
+            .into_iter()
+            .filter(|held| {
+                !held["part"]
+                    .as_str()
+                    .is_some_and(|name| names.contains(name))
+            })
+            .map(|held| {
+                json!({
+                    "part": held["part"],
+                    "content": held["content"],
+                    "digest": held["digest"],
+                    "approvers": held["approvers"],
+                })
+            })
+            .collect();
+        Ok((parts, removed))
     }
 
     /// A published version's contract with the approvals of `approvals_namespace`: the namespace
@@ -594,7 +710,7 @@ impl OperationPack {
         params: &Params,
         registry: &VerbRegistry,
         token: &NamespaceToken,
-        call: Call,
+        mut call: Call,
         id: &str,
     ) -> Result<Value, RuntimeError> {
         let proposal = self.read_proposal(params, token, id).await?;
@@ -621,7 +737,20 @@ impl OperationPack {
             .compile_for_read(params, proposal.candidate.clone(), registry, token)
             .await?;
         let parts = document_parts(params, &document, &held)?;
-        let allowed = find_part(params, &parts, &call.part, &call.part_digest)?;
+        let (parts, removed) = self.proposal_parts(params, token, &proposal, parts).await?;
+        // A removed part is approved by its name and its base digest, in a row that names it
+        // removed:<part> (A37.2).
+        let is_removed = removed
+            .iter()
+            .any(|held| held["part"].as_str() == Some(call.part.as_str()));
+        let allowed = if is_removed {
+            let allowed = find_part(params, &removed, &call.part, &call.part_digest)?;
+            call.part = format!("{REMOVED}{}", call.part);
+            allowed
+        } else {
+            find_part(params, &parts, &call.part, &call.part_digest)?
+        };
+        let base_version = proposal.base_version;
         let targets = crate::graph_write::targets(&document);
         let digest = document
             .operation_types
@@ -686,15 +815,23 @@ impl OperationPack {
                         ),
                     ));
                 }
-                // Of two proposals that would publish the type, one publishes (A23.1).
+                // Of two proposals that would publish the type, one publishes (A23.1); of two
+                // later proposals from one base, the first to complete publishes (A37.3).
                 let versions = writer
                     .query_all(stmt(
                         include_str!("../sql/definition-versions.sql"),
                         vec![text(&call.namespace), text(&call.type_id)],
                     ))
                     .await?;
+                let mut newest = None;
                 for row in &versions {
                     if col_text(row, "kind")? == "operation_type" {
+                        newest = Some(col_i64(row, "version")?);
+                        break;
+                    }
+                }
+                match (base_version, newest) {
+                    (None, Some(_)) => {
                         return Err(refuse(
                             &verb,
                             Refusal::new(
@@ -706,6 +843,21 @@ impl OperationPack {
                             ),
                         ));
                     }
+                    (Some(base), newest) if newest != Some(base) => {
+                        return Err(refuse(
+                            &verb,
+                            Refusal::new(
+                                "base_version_stale",
+                                format!(
+                                    "proposal {proposal_id} is proposed against {} v{base}, and the newest version {} publishes is {}; it publishes nothing",
+                                    call.type_id,
+                                    call.namespace,
+                                    newest.map_or_else(|| "none".to_owned(), |version| format!("v{version}"))
+                                ),
+                            ),
+                        ));
+                    }
+                    _ => {}
                 }
                 let list = newest_approver_list(&mut *writer, &call.namespace).await?;
                 check_approver(
@@ -721,7 +873,11 @@ impl OperationPack {
                 let rows = writer
                     .query_all(approvals_of_type(&call.namespace, &call.type_id))
                     .await?;
-                let (_, approved) = with_approvals(parts, &approvals(&rows)?, Some(&proposer));
+                let rows = approvals(&rows)?;
+                let (_, approved) = with_approvals(parts, &rows, Some(&proposer));
+                let (_, removals_approved) =
+                    with_removal_approvals(removed, &rows, Some(&proposer));
+                let approved = approved && removals_approved;
                 let mut reply = call.view(written);
                 reply["proposal"] = json!(proposal_id);
                 reply["approved"] = json!(approved);
@@ -895,6 +1051,8 @@ impl OperationPack {
                 proposal.type_id = col_text(&row, "type_id")?;
                 proposal.version = col_i64(&row, "version")?;
                 proposal.candidate_digest = col_text(&row, "candidate_digest")?;
+                proposal.base_version = super::col_opt_i64(&row, "base_version")?;
+                proposal.base_digest = col_opt_text(&row, "base_digest")?;
                 return Ok(proposal);
             }
         }
@@ -1005,7 +1163,7 @@ impl OperationPack {
 }
 
 /// The parts of the one operation type a compiled document holds (A21.1).
-fn document_parts(
+pub(super) fn document_parts(
     params: &Params,
     document: &Document,
     held: &Available,
@@ -1121,6 +1279,8 @@ mod tests {
             version: 1,
             candidate,
             candidate_digest,
+            base_version: None,
+            base_digest: None,
         }
     }
 

@@ -100,45 +100,18 @@ impl OperationPack {
                     continue;
                 }
             }
-            // The opener is named only by a held step's supplier, which the owed set never reads.
-            let opened_by = match target {
-                Target::Typed(typed) => typed.opened_by.as_str(),
-                Target::Untyped { .. } => "",
-            };
-            for (observed_us, word) in moments(&applied, &label) {
-                let records: Vec<Applied> = applied
-                    .iter()
-                    .filter(|record| record.observed_us <= observed_us)
-                    .map(copy_record)
-                    .collect();
-                let records = crate::frontier::project_for_read(
-                    &version.definition,
-                    &version.step_types,
-                    &records,
-                    pinned,
-                )
-                .map_err(|message| {
-                    RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-                })?;
-                let view = self
-                    .moment_frontier(
-                        &params,
-                        registry,
-                        token,
-                        &loaded,
-                        &records,
-                        opened_by,
-                        observed_us,
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        RuntimeError::Internal(message) => {
-                            RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-                        }
-                        other => other,
-                    })?;
-                labels.add(&word, &Owed::of(&view));
-            }
+            self.label_moments(
+                &params,
+                registry,
+                token,
+                &loaded,
+                target,
+                &applied,
+                pinned,
+                &label,
+                &mut labels,
+            )
+            .await?;
         }
 
         let mut counts = tally.reply(Value::Null, targets.len());
@@ -196,9 +169,68 @@ impl OperationPack {
         }))
     }
 
+    /// Each moment of one operation (A38.1) compared with the frontier of the version `loaded`
+    /// holds as of its time (A38.2), counted in `labels`. `applied` are the records
+    /// `version_records` read of the operation against that version.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn label_moments(
+        &self,
+        params: &Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        loaded: &Loaded,
+        target: &Target,
+        applied: &[Applied],
+        pinned: bool,
+        label: &str,
+        labels: &mut LabelTally,
+    ) -> Result<(), RuntimeError> {
+        let operation_id = target.operation_id();
+        // The opener is named only by a held step's supplier, which the owed set never reads.
+        let opened_by = match target {
+            Target::Typed(typed) => typed.opened_by.as_str(),
+            Target::Untyped { .. } => "",
+        };
+        for (observed_us, word) in moments(applied, label) {
+            let records: Vec<Applied> = applied
+                .iter()
+                .filter(|record| record.observed_us <= observed_us)
+                .map(copy_record)
+                .collect();
+            let records = crate::frontier::project_for_read(
+                &loaded.definition,
+                &loaded.step_types,
+                &records,
+                pinned,
+            )
+            .map_err(|message| {
+                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+            })?;
+            let view = self
+                .moment_frontier(
+                    params,
+                    registry,
+                    token,
+                    loaded,
+                    &records,
+                    opened_by,
+                    observed_us,
+                )
+                .await
+                .map_err(|error| match error {
+                    RuntimeError::Internal(message) => {
+                        RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+                    }
+                    other => other,
+                })?;
+            labels.add(&word, &Owed::of(&view));
+        }
+        Ok(())
+    }
+
     /// The highest record sequence of one operation, 0 for one with no record: with the
     /// operation's id it makes the population digest, which a record added anywhere changes.
-    async fn highest_sequence(&self, operation_id: &str) -> Result<i64, RuntimeError> {
+    pub(super) async fn highest_sequence(&self, operation_id: &str) -> Result<i64, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
         let Some(SqlValue::Integer(next)) = reader
             .query_scalar(stmt(
