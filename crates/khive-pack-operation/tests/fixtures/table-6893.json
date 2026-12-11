@@ -2731,6 +2731,288 @@
           }
         }
       ]
+    },
+    {
+      "row": "6893-16",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "namespace": "local",
+          "args": {
+            "document": {
+              "form_id": "filing-form",
+              "revision": "1",
+              "title": "Filing form",
+              "source": {
+                "url": "https://example.test/filing-form/1",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+              },
+              "document_type": {
+                "id": "filing-form",
+                "name": "Filing form",
+                "system": true
+              },
+              "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "person",
+                  "role": "applicant"
+                },
+                {
+                  "id": "preparer",
+                  "kind": "person",
+                  "role": "preparer"
+                }
+              ],
+              "fields": [],
+              "items": []
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "filing-form",
+              "revision": "1",
+              "title": "Filing form",
+              "source": {
+                "url": "https://example.test/filing-form/1",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+              },
+              "document_type": {
+                "id": "filing-form",
+                "name": "Filing form",
+                "system": true
+              },
+              "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "person",
+                  "role": "applicant"
+                },
+                {
+                  "id": "preparer",
+                  "kind": "person",
+                  "role": "preparer"
+                }
+              ],
+              "fields": [],
+              "items": []
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "applicant",
+                      "repeats": true,
+                      "kind": "person",
+                      "role": "applicant"
+                    },
+                    {
+                      "name": "office"
+                    },
+                    {
+                      "name": "preparer",
+                      "kind": "person",
+                      "role": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "request",
+                      "by": "preparer"
+                    },
+                    {
+                      "name": "sign",
+                      "by": "applicant",
+                      "after": [
+                        "request"
+                      ]
+                    },
+                    {
+                      "name": "submit",
+                      "by": "preparer",
+                      "after": [
+                        "sign"
+                      ]
+                    },
+                    {
+                      "name": "issue",
+                      "by": "office",
+                      "after": [
+                        "submit"
+                      ],
+                      "outcome": true
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "save": "first",
+          "args": {},
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.first.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-1",
+                "slot": "applicant",
+                "role": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-sign-1",
+                "act_type": "sign",
+                "by": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-1"
+                },
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-audit-1",
+                "act_type": "audit",
+                "role": "preparer",
+                "observed_at": "2030-01-01T11:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "save": "second",
+          "args": {},
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$saved.second.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-2",
+                "slot": "applicant",
+                "role": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-2"
+                },
+                "observed_at": "2030-01-02T08:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "act-sign-2",
+                "act_type": "sign",
+                "by": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "applicant-secret-2"
+                },
+                "observed_at": "2030-01-02T10:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.conform",
+          "args": {
+            "operations": [
+              "$saved.first.operation_id",
+              "$saved.second.operation_id"
+            ],
+            "type": "joint-filing",
+            "version": 1
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "joint-filing",
+                "version": 1
+              },
+              "operations": 2,
+              "measured": 2,
+              "not_measured": [],
+              "counts": [
+                {
+                  "kind": "before_precondition",
+                  "count": 2,
+                  "steps": [
+                    {
+                      "step": "sign",
+                      "count": 2
+                    }
+                  ]
+                },
+                {
+                  "kind": "required_step_missing",
+                  "count": 2,
+                  "steps": [
+                    {
+                      "step": "issue",
+                      "count": 2
+                    },
+                    {
+                      "step": "submit",
+                      "count": 2
+                    }
+                  ]
+                },
+                {
+                  "kind": "unplaced_act",
+                  "count": 1,
+                  "steps": []
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ],
   "waiting": [
@@ -2758,11 +3040,6 @@
       "row": "6893-13",
       "item": 9,
       "reason": "Publish the approved proposal, identify parts needing approval and retain the first scoreboard."
-    },
-    {
-      "row": "6893-16",
-      "item": 8,
-      "reason": "Aggregate departures by descending count without instance content."
     }
   ]
 }

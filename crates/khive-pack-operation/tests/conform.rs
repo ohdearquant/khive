@@ -622,3 +622,205 @@ async fn an_act_whose_every_fitting_step_is_conditional_is_unplaced() {
         .expect("conform");
     assert_eq!(departures(&read, "unplaced_act").len(), 1, "{read}");
 }
+
+/// Counts over single reads, as A38.5 defines them: operations with at least one departure of a
+/// kind, and per step the operations with that kind there.
+fn expected_counts(reads: &[Value]) -> BTreeMap<String, (u64, BTreeMap<String, u64>)> {
+    let mut expected: BTreeMap<String, (u64, BTreeMap<String, u64>)> = BTreeMap::new();
+    for read in reads {
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut steps = std::collections::BTreeSet::new();
+        for row in read["departures"].as_array().expect("departures") {
+            let kind = row["kind"].as_str().expect("kind").to_owned();
+            if let Some(step) = row["step"].as_str() {
+                steps.insert((kind.clone(), step.to_owned()));
+            }
+            kinds.insert(kind);
+        }
+        for kind in kinds {
+            expected.entry(kind).or_default().0 += 1;
+        }
+        for (kind, step) in steps {
+            *expected.entry(kind).or_default().1.entry(step).or_default() += 1;
+        }
+    }
+    expected
+}
+
+fn population_counts(reply: &Value) -> BTreeMap<String, (u64, BTreeMap<String, u64>)> {
+    reply["counts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("counts in {reply}"))
+        .iter()
+        .map(|row| {
+            let steps = row["steps"]
+                .as_array()
+                .expect("steps")
+                .iter()
+                .map(|step| {
+                    (
+                        step["step"].as_str().expect("step").to_owned(),
+                        step["count"].as_u64().expect("count"),
+                    )
+                })
+                .collect();
+            (
+                row["kind"].as_str().expect("kind").to_owned(),
+                (row["count"].as_u64().expect("count"), steps),
+            )
+        })
+        .collect()
+}
+
+/// Every list in the reply is ordered by count, largest first, then by name.
+fn assert_largest_first(reply: &Value) {
+    let order = |rows: &Vec<Value>, name: &str| {
+        let keys: Vec<(u64, String)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["count"].as_u64().expect("count"),
+                    row[name].as_str().expect("name").to_owned(),
+                )
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        assert_eq!(keys, sorted, "{reply}");
+    };
+    let counts = reply["counts"].as_array().expect("counts");
+    order(counts, "kind");
+    for row in counts {
+        order(row["steps"].as_array().expect("steps"), "step");
+    }
+}
+
+// #6893 row 16 (A38.5, A38.7): departures over a population, counted and ordered, with no
+// operation id, identity or value in the reply.
+#[tokio::test]
+async fn a_population_gives_departure_counts_largest_first_and_no_instance_content() {
+    let store = Store::new().await;
+    store.define(review()).await;
+    let mut operations = Vec::new();
+    // Two operations act on issue before prepare; one records nothing.
+    for key in ["early-1", "early-2"] {
+        let operation = store.typed("review").await;
+        store
+            .record(
+                &operation,
+                json!([{"kind": "act", "key": key, "step": "issue", "observed_at": D1}]),
+            )
+            .await;
+        operations.push(operation);
+    }
+    operations.push(store.typed("review").await);
+
+    let mut singles = Vec::new();
+    for operation in &operations {
+        singles.push(
+            store
+                .conform(json!({"operation": operation, "type": "review", "version": 1}))
+                .await
+                .expect("conform one"),
+        );
+    }
+    let before = store.rows().await;
+    let params = json!({"operations": operations, "type": "review", "version": 1});
+    let reply = store.conform(params.clone()).await.expect("conform many");
+    assert_eq!(store.rows().await, before, "conform writes nothing");
+
+    assert_eq!(reply["operations"], 3, "{reply}");
+    assert_eq!(reply["measured"], 3, "{reply}");
+    assert_eq!(reply["not_measured"], json!([]), "{reply}");
+    assert_eq!(reply["record_limit"], 4096, "{reply}");
+    assert_eq!(reply["type"]["id"], "review", "{reply}");
+    let counts = population_counts(&reply);
+    assert_eq!(counts, expected_counts(&singles), "{reply}");
+    let (early, early_steps) = &counts["before_precondition"];
+    assert_eq!(*early, 2, "{reply}");
+    assert_eq!(early_steps.get("issue"), Some(&2), "{reply}");
+    assert!(counts.contains_key("required_step_missing"), "{reply}");
+    for (count, steps) in counts.values() {
+        assert!(*count <= 3, "{reply}");
+        assert!(steps.values().all(|n| n <= count), "{reply}");
+    }
+    assert_largest_first(&reply);
+
+    let shown = reply.to_string();
+    for operation in &operations {
+        assert!(!shown.contains(operation.as_str()), "{shown}");
+    }
+    for content in ["clerk-1", "early-1", "sequence", "identity", "observed_at"] {
+        assert!(!shown.contains(content), "{content} in {shown}");
+    }
+    // The same read again gives the same counts.
+    assert_eq!(store.conform(params).await.expect("again"), reply);
+}
+
+// A38.7: one operation with two unplaced acts adds 1 to unplaced_act.
+#[tokio::test]
+async fn two_unplaced_acts_of_one_operation_count_it_once() {
+    let store = Store::new().await;
+    store.define(signing()).await;
+    let operation = store
+        .untyped(json!([binding("ship", "vessel"),
+            {"kind": "act", "key": "sign-1", "act_type": "sign", "by": "ship", "observed_at": D1},
+            {"kind": "act", "key": "sign-2", "act_type": "sign", "by": "ship", "observed_at": D2}]))
+        .await;
+    let single = store
+        .conform(json!({"operation": operation, "type": "signing", "version": 1}))
+        .await
+        .expect("conform one");
+    assert_eq!(departures(&single, "unplaced_act").len(), 2, "{single}");
+    let reply = store
+        .conform(json!({"operations": [operation], "type": "signing", "version": 1}))
+        .await
+        .expect("conform many");
+    let counts = population_counts(&reply);
+    assert_eq!(counts["unplaced_act"].0, 1, "{reply}");
+    assert_eq!(counts, expected_counts(&[single]), "{reply}");
+}
+
+// A38.5: a population names a version, reads every id before measuring and writes nothing on a
+// refusal.
+#[tokio::test]
+async fn a_population_is_refused_whole_and_writes_nothing() {
+    let store = Store::new().await;
+    store.define(review()).await;
+    let operation = store.typed("review").await;
+    let before = store.rows().await;
+    let unreadable = store
+        .conform(
+            json!({"operations": [operation, "no-such-operation"], "type": "review", "version": 1}),
+        )
+        .await
+        .expect_err("an id the call does not read");
+    assert!(unreadable.contains("not found"), "{unreadable}");
+    let repeated = store
+        .conform(json!({"operations": [operation, operation], "type": "review", "version": 1}))
+        .await
+        .expect_err("a repeated id");
+    assert!(repeated.contains("more than once"), "{repeated}");
+    let ids: Vec<String> = (0..10_001).map(|n| format!("op-{n}")).collect();
+    let large = store
+        .conform(json!({"operations": ids, "type": "review", "version": 1}))
+        .await
+        .expect_err("past the bound");
+    assert!(large.contains("replay_too_large"), "{large}");
+    assert!(large.contains("10000"), "{large}");
+    for params in [
+        json!({"operations": [], "type": "review", "version": 1}),
+        json!({"operations": [operation]}),
+        json!({"operations": [operation], "operation": operation, "type": "review", "version": 1}),
+        json!({"operations": operation, "type": "review", "version": 1}),
+        json!({"operations": [1], "type": "review", "version": 1}),
+    ] {
+        let shown = params.to_string();
+        let error = store
+            .conform(params)
+            .await
+            .expect_err(&format!("refused: {shown}"));
+        assert!(error.contains("invalid input"), "{shown}: {error}");
+    }
+    assert_eq!(store.rows().await, before, "a refusal writes nothing");
+}

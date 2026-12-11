@@ -533,7 +533,8 @@
     ["operation", "string", true]
   ],
   "operation.conform": [
-    ["operation", "string", true],
+    ["operation", "string", false],
+    ["operations", "array of string", false],
     ["proposal", "string", false],
     ["type", "string", false],
     ["type_namespace", "string", false],

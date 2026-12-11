@@ -415,9 +415,11 @@ impl HandlerDef {
             ]),
             "forms.export" => VerbPresentationPolicy::FormsExport,
             "operation.check" => VerbPresentationPolicy::StructuralRootArrays(&["findings"]),
-            "operation.conform" => {
-                VerbPresentationPolicy::StructuralRootArrays(&["counts", "departures"])
-            }
+            "operation.conform" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "counts",
+                "departures",
+                "not_measured",
+            ]),
             "operation.contract" => VerbPresentationPolicy::StructuralRootArrays(&["parts"]),
             "operation.export_records" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["operations"])
