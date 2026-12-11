@@ -369,6 +369,15 @@ pub trait SqlAccess: Send + Sync + 'static {
         None
     }
 
+    /// Which store this handle reads and writes: one value per SQLite database file or
+    /// in-memory pool, and per Postgres server, database and schema. Two handles with equal
+    /// identities reach the same rows; compare them with [`same_store`]. `None` means this
+    /// implementation cannot say, and [`same_store`] never treats it as equal to anything.
+    /// The method performs no I/O.
+    fn store_identity(&self) -> Option<String> {
+        None
+    }
+
     /// Copy a file-backed database to an exclusively owned destination.
     ///
     /// ADR-100's 2026-10-24 amendment requires an absolute destination with an
@@ -436,4 +445,12 @@ pub trait SqlAccess: Send + Sync + 'static {
     /// path's tolerance; behavior must be identical (synchronous DML only)
     /// regardless of whether the single-writer flag is on.
     async fn atomic_unit(&self, op: AtomicUnitOp) -> StorageResult<Box<dyn Any + Send>>;
+}
+
+/// Whether `a` and `b` read and write the same store: both name a
+/// [`SqlAccess::store_identity`] and the two are equal. A handle that names none is never the
+/// same store as another, itself included, so a caller that needs its reads and writes on one
+/// store refuses rather than reading one and writing another.
+pub fn same_store(a: &dyn SqlAccess, b: &dyn SqlAccess) -> bool {
+    matches!((a.store_identity(), b.store_identity()), (Some(x), Some(y)) if x == y)
 }

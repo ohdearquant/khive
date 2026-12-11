@@ -1823,6 +1823,12 @@ impl SqlAccess for PostgresStores {
         None
     }
 
+    /// The binding's server, database and schema ([`PostgresStores::identity`]), never a
+    /// password, a query parameter or the pool the handle came from.
+    fn store_identity(&self) -> Option<String> {
+        Some(self.identity().to_owned())
+    }
+
     async fn copy_database(
         &self,
         _destination: &Path,

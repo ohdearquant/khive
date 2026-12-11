@@ -19,7 +19,7 @@ use khive_db_postgres::{
     WRITER_CLAIM_TABLE,
 };
 use khive_storage::{
-    Entity, EntityStore, PostgresUrl, SqlAccess, SqlStatement, SqlValue, StorageError,
+    same_store, Entity, EntityStore, PostgresUrl, SqlAccess, SqlStatement, SqlValue, StorageError,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -211,6 +211,16 @@ async fn two_schemas_on_one_url_share_one_pool_and_the_second_open_connects_noth
         },
         "calls one after another reuse the one connection"
     );
+
+    // The store identity names the server, database and schema: two schemas are two stores,
+    // and one schema reached through another registry's pool is the same store.
+    assert!(!same_store(&a, &b));
+    let other_pools = PostgresPools::new();
+    let a_elsewhere = open_on(&other_pools, &url, &schema_a, 1).await;
+    assert!(same_store(&a, &a_elsewhere));
+    assert!(!same_store(&a_elsewhere, &b));
+    drop(a_elsewhere);
+    drop(other_pools);
 
     drop(a);
     drop(b);
