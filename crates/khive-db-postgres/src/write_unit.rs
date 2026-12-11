@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use crate::pool::PooledStore;
 use crate::store::{check_writable, driver};
 use crate::stores::{PgTx, PostgresStores};
-use crate::writer_claim::{verify_writer_claim_in_tx, writer_claim_lost_error};
+use crate::writer_claim::begin_claimed_write_transaction;
 
 const WRITE_UNIT_BEGIN: &str = "write_unit";
 const WRITE_UNIT_COMMIT: &str = "write_unit_commit";
@@ -148,6 +148,7 @@ impl<'a> PgWriteUnit<'a> {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn rollback_unit(unit: &mut PgWriteUnit<'_>) {
     if let Some(held) = unit.guard.get_mut().take() {
         held.store.mark_abandoned_transaction();
@@ -190,7 +191,7 @@ impl PostgresStores {
         check_writable(self.mode(), WRITE_UNIT_BEGIN)?;
         let _ = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
         let write_gate = self.acquire_write_gate().await?;
-        let (project, holder, lease) = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
+        let _ = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
         let store = self.store().await?;
         let mut unit = PgWriteUnit {
             stores: self,
@@ -205,45 +206,28 @@ impl PostgresStores {
                 .get_mut()
                 .as_ref()
                 .expect("write unit guard initialized");
-            held.store
-                .client()
-                .batch_execute(
-                    "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE; \
-                     SET LOCAL search_path = pg_catalog",
-                )
-                .await
-        };
-        if let Err(error) = begin_result {
-            rollback_unit(&mut unit).await;
-            return Err(driver(WRITE_UNIT_BEGIN)(error));
-        }
-        let check_result = {
-            let held = unit
-                .guard
-                .get_mut()
-                .as_ref()
-                .expect("write unit guard initialized");
-            verify_writer_claim_in_tx(
-                held.store.client(),
+            begin_claimed_write_transaction(
+                self.writer_claim(),
+                &held.store,
                 self.quoted_schema(),
-                &project,
-                &holder,
-                lease,
+                "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE; \
+                 SET LOCAL search_path = pg_catalog",
                 WRITE_UNIT_BEGIN,
+                driver(WRITE_UNIT_BEGIN),
             )
             .await
         };
-        match check_result {
-            Ok(true) => {}
-            Ok(false) => {
-                rollback_unit(&mut unit).await;
-                self.writer_claim().mark_lost(&project, &holder);
-                return Err(writer_claim_lost_error(WRITE_UNIT_BEGIN, &project));
+        if let Err(error) = begin_result {
+            if let Some(held) = unit.guard.get_mut().take() {
+                if held.store.has_abandoned_transaction() {
+                    let HeldUnit { store, _write_gate } = held;
+                    store.discard();
+                    drop(_write_gate);
+                } else {
+                    drop(held);
+                }
             }
-            Err(error) => {
-                rollback_unit(&mut unit).await;
-                return Err(error);
-            }
+            return Err(error);
         }
         Ok(unit)
     }

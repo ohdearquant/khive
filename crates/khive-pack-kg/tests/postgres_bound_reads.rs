@@ -23,7 +23,9 @@ use khive_runtime::{
     VerbRegistry, VerbRegistryBuilder,
 };
 use khive_storage::types::{Edge, LinkId};
-use khive_storage::{EdgeRelation, Entity, Note, PostgresUrl, StorageError};
+use khive_storage::{
+    EdgeRelation, Entity, Note, PostgresUrl, SqlDialect, SqlStatement, SqlValue, StorageError,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -486,6 +488,27 @@ async fn read_only_binding_serves_kg_reads_without_ddl_or_local_files() {
             }),
             "expected Alpha -> Beta edge in context: {ctx}"
         );
+
+        // SQL through the bound runtime reads the project schema; on a read-only binding its
+        // writer refuses by name.
+        let sql = bound.sql();
+        assert_eq!(sql.dialect(), SqlDialect::Postgres);
+        {
+            let mut reader = sql.reader().await.expect("bound SQL reader");
+            let local_entities = reader
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.entities WHERE namespace = ?1",
+                    vec![SqlValue::Text("local".into())],
+                ))
+                .await
+                .expect("count entities over bound SQL");
+            assert_eq!(local_entities, 2);
+        }
+        match sql.writer().await {
+            Err(StorageError::Unsupported { operation, .. }) => assert_eq!(operation, "writer"),
+            Ok(_) => panic!("a read-only binding must not hand out a SQL writer"),
+            Err(other) => panic!("expected the writer refusal, got {other:?}"),
+        }
 
         assert_eq!(
             own.pool().reader_acquisition_snapshot(),

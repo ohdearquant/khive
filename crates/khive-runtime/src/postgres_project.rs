@@ -13,9 +13,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use khive_db_postgres::{OpenMode, OpenOptions, PostgresStore, PostgresStores};
 use khive_storage::{
-    AtomicUnitOp, Direction, EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit,
-    NeighborQuery, NoteStore, PostgresUrl, SqlAccess, SqlDialect, SqlReader, SqlWriter,
-    StorageCapability, StorageError, StorageResult,
+    Direction, EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit, NeighborQuery,
+    NoteStore, PostgresUrl, SqlAccess, StorageResult,
 };
 use uuid::Uuid;
 
@@ -201,7 +200,7 @@ impl CoreStores for PostgresCoreStores {
     }
 
     fn sql(&self) -> Arc<dyn SqlAccess> {
-        Arc::new(NoSqlAccess)
+        self.stores.sql_access()
     }
 
     fn read_only(&self) -> bool {
@@ -249,37 +248,6 @@ impl CoreStores for PostgresCoreStores {
             },
         )
         .await
-    }
-}
-
-/// The SQL access of a Postgres project: none. A path that would run SQLite-dialect SQL against
-/// it refuses by name instead.
-struct NoSqlAccess;
-
-fn no_sql(operation: &'static str) -> StorageError {
-    StorageError::Unsupported {
-        capability: StorageCapability::Sql,
-        operation: operation.into(),
-        message: "a Postgres project serves no SQL access".into(),
-    }
-}
-
-#[async_trait]
-impl SqlAccess for NoSqlAccess {
-    fn dialect(&self) -> SqlDialect {
-        SqlDialect::Postgres
-    }
-
-    async fn reader(&self) -> StorageResult<Box<dyn SqlReader>> {
-        Err(no_sql("reader"))
-    }
-
-    async fn writer(&self) -> StorageResult<Box<dyn SqlWriter>> {
-        Err(no_sql("writer"))
-    }
-
-    async fn atomic_unit(&self, _op: AtomicUnitOp) -> StorageResult<Box<dyn std::any::Any + Send>> {
-        Err(no_sql("atomic_unit"))
     }
 }
 
