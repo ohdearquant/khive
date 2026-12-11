@@ -1,6 +1,6 @@
 # ADR-228: Postgres Storage Backend
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-10
 - **Date:** 2026-12-10
 - **Issue:** [#7697](https://github.com/ohdearquant/khive/issues/7697)
 
@@ -53,7 +53,7 @@ Out of scope per the issue: a distributed or multi-region store, any change to t
 
 ### Backend selection and identity (R1, R9, R12, R13)
 
-`BackendKind` gains `Postgres`, compiled only with a `postgres` Cargo feature that is off by default. The Postgres backend lives in a new crate, `khive-db-postgres`; khive-db stays the SQLite backend. Configuration names a database URL, a schema and a read-only flag. The schema name is a validated SQL identifier, and every table, index, sequence and trigger is qualified with it; the backend never changes `search_path`. The URL's password never appears in `Debug` or `Display` output or in any error text.
+`BackendKind` gains `Postgres`, which every build parses, as `[storage.blob] backend = "s3"` is parsed without the `blob-s3` feature; the Postgres backend code is compiled only with a `postgres` Cargo feature that is off by default, and a build that does not open Postgres stores refuses the kind by name at config load. The Postgres backend lives in a new crate, `khive-db-postgres`; khive-db stays the SQLite backend. Configuration is a `[postgres.<backend>]` table naming the environment variable that holds the database URL and a schema, beside the backend's own `read_only` flag; the URL is never written in the config file. The schema name is a validated SQL identifier, and every table, index, sequence and trigger is qualified with it; the backend never changes `search_path`. The URL's password never appears in `Debug` or `Display` output or in any error text.
 
 A backend identity replaces the file path as the way callers tell stores apart. On Postgres, `copy_database`, WAL pinning, checkpoint and vacuum capacity refuse with a named error and run no SQLite statement. `reindex` runs on Postgres and reports counts as it does on SQLite.
 
@@ -108,7 +108,7 @@ A serverless instance connects straight to the pooler. The cold two-hop `context
 The slices follow the issue's order of use.
 
 1. Read-only knowledge graph (R1, R2 for `kg` reads, R4, R5, R9, R11, R12, and the first parts of R10, R13 and R14). A local SQLite graph is exported to a chosen schema and back without loss, and `kg` reads (`get`, exact lookup, `neighbors`, `context`) are served by cold instances through a transaction-mode pooler under a role with no write grant. Search, writes and file maintenance refuse by name.
-2. Versions (R7) on both backends.
+2. Versions (R7) on both backends. Slice 2 brings `operation_definitions` to Postgres ahead of the rest of the operation pack, which stays in slice 6.
 3. The private graph (R6, R8): concurrent writers and schema isolation.
 4. Search parity (R3) with the published delta table.
 5. Maintenance parity (R13): `reindex` counts and the named refusals.
@@ -116,7 +116,7 @@ The slices follow the issue's order of use.
 
 ### Slice 1 pull requests
 
-1. Configuration, backend identity and dialect. `BackendConfig` gains the Postgres settings, `BackendKind` gains `Postgres`, the dialect is added to `SqlAccess` and `BackendHandle`, and the unsupported-operation errors are named. Every exhaustive match on `BackendKind` in khive-mcp gains a Postgres arm that refuses by name, and every `BackendConfig` literal there compiles unchanged or gains the new fields. Nothing under `crates/khive-db/` changes. Tests: URL parsing and password redaction, schema identifier validation, backend identity.
+1. Configuration, backend identity and dialect. `KhiveConfig` gains the `[postgres.<backend>]` settings table, `BackendKind` gains `Postgres`, the dialect is added to `SqlAccess` and `BackendHandle`, and the unsupported-operation errors are named. Every exhaustive match on `BackendKind` in khive-mcp gains a Postgres arm that refuses by name, and every `BackendConfig` and `KhiveConfig` literal compiles unchanged. Nothing under `crates/khive-db/` changes. Tests: URL parsing and password redaction, schema identifier validation, backend identity.
 2. The `khive-db-postgres` crate: the client, migrations with the advisory lock, the core and `kg` schema, read-only open, and the named maintenance refusals; a CI job with Postgres and a transaction-mode pooler in containers. A default build pulls in no Postgres dependency.
 3. Read-only core stores on Postgres (entities, graph, notes, events) and the storage trait suites run over both backends.
 4. Runtime composition: a Postgres runtime opens without building a SQLite store or running startup DDL in read-only mode, and `kg` reads are served; unserved verbs refuse by name.
