@@ -44,10 +44,10 @@ pub(crate) fn pack_ledger_name(schema: &str) -> String {
 pub(crate) fn pack_ledger_ddl(schema: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {} (\
-         pack TEXT NOT NULL, \
+         pack TEXT COLLATE \"C\" NOT NULL, \
          version BIGINT NOT NULL, \
-         name TEXT NOT NULL, \
-         checksum TEXT NOT NULL, \
+         name TEXT COLLATE \"C\" NOT NULL, \
+         checksum TEXT COLLATE \"C\" NOT NULL, \
          applied_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
          PRIMARY KEY (pack, version))",
         pack_ledger_name(schema)
