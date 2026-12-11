@@ -1300,6 +1300,88 @@ mod tests {
         );
     }
 
+    /// The import is a restore path into an empty store only: one row in
+    /// entities, in notes or in graph_edges is enough to refuse it, and the
+    /// refusal comes before any row of the stream lands.
+    #[tokio::test]
+    async fn sqlite_import_refuses_a_store_holding_one_entity_note_or_edge_before_inserting() {
+        let stream_entity = Uuid::new_v4();
+        let stream = single_entity_ndjson(stream_entity, 1);
+        // Table order of `dump_all_sqlite_rows`.
+        for (held, index) in [("entities", 0), ("graph_edges", 3), ("notes", 4)] {
+            let store = fresh_sqlite_memory();
+            match held {
+                "entities" => {
+                    store
+                        .entities_for_namespace("ns")
+                        .expect("entities")
+                        .upsert_entity(Entity::minimal(
+                            Uuid::new_v4(),
+                            "ns",
+                            "concept",
+                            "Held",
+                            1,
+                            1,
+                        ))
+                        .await
+                        .expect("one entity");
+                }
+                "notes" => {
+                    store
+                        .notes_for_namespace("ns")
+                        .expect("notes")
+                        .upsert_note(Note::new("ns", "observation", "held"))
+                        .await
+                        .expect("one note");
+                }
+                _ => {
+                    let at = Utc.timestamp_micros(1).unwrap();
+                    store
+                        .graph_for_namespace("ns")
+                        .expect("graph")
+                        .upsert_edges(vec![Edge {
+                            id: LinkId::from(Uuid::new_v4()),
+                            namespace: "ns".to_owned(),
+                            source_id: Uuid::new_v4(),
+                            target_id: Uuid::new_v4(),
+                            relation: EdgeRelation::Supports,
+                            weight: 1.0,
+                            created_at: at,
+                            updated_at: at,
+                            deleted_at: None,
+                            metadata: None,
+                            target_backend: None,
+                        }])
+                        .await
+                        .expect("one edge");
+                }
+            }
+            let before = dump_all_sqlite_rows(&store);
+            let held_rows = before.iter().map(Vec::len).collect::<Vec<_>>();
+            let mut expected = vec![0; held_rows.len()];
+            expected[index] = 1;
+            assert_eq!(
+                held_rows, expected,
+                "{held}: the store must hold that one row alone"
+            );
+
+            match import_ndjson(&store, &stream).await {
+                Err(StorageError::Conflict {
+                    operation, message, ..
+                }) => {
+                    assert_eq!(operation, IMPORT_NDJSON_OP);
+                    assert_eq!(message, "cannot import into a non-empty store");
+                }
+                other => panic!("{held}: expected the non-empty refusal, got {other:?}"),
+            }
+            assert_eq!(
+                dump_all_sqlite_rows(&store),
+                before,
+                "{held}: a refused import must leave the store as it was"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn sqlite_transfer_preserves_high_versions_and_rolls_back_atomically() {
         // 1. High entity version (5000) imports directly and subsequent upserts advance to 5001.

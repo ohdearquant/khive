@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Every Postgres function holding an entity or note write, each reached only
+/// through an `EntityStore` or `NoteStore` method.
+const POSTGRES_STORE_WRITERS: &[&str] = &[
+    "khive-db-postgres/src/entity.rs::execute_entity_upsert",
+    "khive-db-postgres/src/entity.rs::insert_entity_if_absent_in_tx",
+    "khive-db-postgres/src/entity.rs::replace_entity_if_unchanged_in_tx",
+    "khive-db-postgres/src/note.rs::execute_note_upsert",
+    "khive-db-postgres/src/note.rs::insert_note_if_absent_in_tx",
+    "khive-db-postgres/src/note.rs::replace_note_if_unchanged_in_tx",
+    "khive-db-postgres/src/note.rs::set_note_property_in_tx",
+    "khive-db-postgres/src/note.rs::try_insert_note_in_tx",
+    "khive-db-postgres/src/note.rs::update_note_properties_in_tx",
+];
+
 #[test]
 fn source_census_matches_closed_route_inventory() {
     let (acceptance_sources, acceptance_roots) = acceptance_sources::live_acceptance_sources();
@@ -9,6 +23,22 @@ fn source_census_matches_closed_route_inventory() {
         .unwrap_or_else(|failure| panic!("ADR-115 route acceptance failed:\n{failure}"));
     let sources = live_workspace_sources();
     check_store_trait_methods(&sources).expect("store method surface drifted");
+    // The Postgres crate is left out of the census on the footing that its
+    // entity and note writes sit behind the store traits; this is that footing.
+    let writers = check_storage_write_reach(&sources)
+        .unwrap_or_else(|failure| panic!("Postgres store write reach failed:\n{failure}"));
+    assert_eq!(
+        writers,
+        POSTGRES_STORE_WRITERS
+            .iter()
+            .map(|writer| (*writer).to_owned())
+            .collect::<BTreeSet<_>>(),
+        "Postgres entity and note writer population changed"
+    );
+    // The restore imports write outside the store traits; this is the
+    // footing their declaration stands on.
+    check_restore_import_reach(&sources, RESTORE_IMPORT_CALLERS)
+        .unwrap_or_else(|failure| panic!("restore import reach failed:\n{failure}"));
     let sql_sources = live_workspace_sql();
     let mut population =
         scan_source_population_with_sql(&sources, &sql_sources).expect("parse workspace sources");

@@ -4,8 +4,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use khive_storage::{validate_postgres_schema_name, PostgresUrl, StorageCapability, StorageError};
-use tokio_postgres::types::Type;
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{Client, Row, Transaction};
 
 use crate::connect::{connect, settings_with_options, OpenOptions, Settings};
 use crate::schema::{
@@ -796,53 +796,146 @@ impl PostgresStore {
         self.writer_claim = Some(writer_claim);
     }
 
-    /// Record that a write unit was dropped with its transaction still open on this client.
+    /// Record that a transaction on this client may still be open or unresolved.
     pub(crate) fn mark_abandoned_transaction(&self) {
         self.abandoned_transaction.store(true, Ordering::Release);
+    }
+
+    /// Clear the abandoned-transaction mark once the server has confirmed the transaction ended.
+    pub(crate) fn clear_abandoned_transaction(&self) {
+        self.abandoned_transaction.store(false, Ordering::Release);
     }
 
     pub(crate) fn has_abandoned_transaction(&self) -> bool {
         self.abandoned_transaction.load(Ordering::Acquire)
     }
 
-    /// Roll back a transaction a dropped write unit left open, if there is one.
+    /// Roll back a transaction left open or unresolved on this client, if marked.
     ///
-    /// Returns `true` when the connection is clean (either no transaction was abandoned or the
-    /// rollback succeeded), and `false` when rollback failed and the connection must be discarded.
+    /// Keeps the mark set across the `ROLLBACK` await so dropping this future mid-await leaves
+    /// the connection marked for healing or discard. Clears the mark only after the server
+    /// answers `ROLLBACK` with `Ok(())`.
+    ///
+    /// Returns `true` when the connection is clean (either not marked or the rollback succeeded),
+    /// and `false` when rollback failed and the connection must be discarded.
     pub(crate) async fn roll_back_abandoned_transaction(&self) -> bool {
-        if self.abandoned_transaction.swap(false, Ordering::AcqRel)
-            && self.client.batch_execute("ROLLBACK").await.is_err()
-        {
-            self.abandoned_transaction.store(true, Ordering::Release);
+        if !self.has_abandoned_transaction() {
+            return true;
+        }
+        if self.client.batch_execute("ROLLBACK").await.is_err() {
             return false;
         }
+        self.clear_abandoned_transaction();
         true
     }
 
-    /// A `READ ONLY` transaction, in either mode.
-    pub async fn read_transaction(&mut self) -> Result<Transaction<'_>, StorageError> {
-        self.client
+    /// A `READ ONLY` transaction guarded by this store's abandoned-transaction flag.
+    pub(crate) async fn begin_read_transaction(
+        &mut self,
+    ) -> Result<GuardedTransaction<'_>, StorageError> {
+        self.mark_abandoned_transaction();
+        let transaction = self
+            .client
             .build_transaction()
             .read_only(true)
             .start()
             .await
-            .map_err(driver("postgres_read"))
+            .map_err(driver("postgres_read"))?;
+        Ok(GuardedTransaction {
+            transaction: Some(transaction),
+            abandoned: &self.abandoned_transaction,
+        })
     }
 
-    /// A `READ COMMITTED` transaction that may write without checking the handle's writer claim.
+    /// A `READ ONLY` transaction, in either mode.
+    pub async fn read_transaction(&mut self) -> Result<Transaction<'_>, StorageError> {
+        self.abandoned_transaction.store(true, Ordering::Release);
+        let transaction = self
+            .client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .await
+            .map_err(driver("postgres_read"))?;
+        self.abandoned_transaction.store(false, Ordering::Release);
+        Ok(transaction)
+    }
+
+    /// A `READ COMMITTED` transaction that may write without checking the handle's writer claim,
+    /// guarded by this store's abandoned-transaction flag.
     /// Used by the claim lifecycle operations (`take`, `renew`, `release`) and by pack migrations
     /// (which serialize on the schema's transaction-scoped advisory lock).
     pub(crate) async fn write_transaction_unchecked(
         &mut self,
         operation: &'static str,
-    ) -> Result<Transaction<'_>, StorageError> {
+    ) -> Result<GuardedTransaction<'_>, StorageError> {
         check_writable(self.mode, operation)?;
-        self.client
+        self.mark_abandoned_transaction();
+        let transaction = self
+            .client
             .build_transaction()
             .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
             .start()
             .await
-            .map_err(driver(operation))
+            .map_err(driver(operation))?;
+        Ok(GuardedTransaction {
+            transaction: Some(transaction),
+            abandoned: &self.abandoned_transaction,
+        })
+    }
+
+    /// A `READ COMMITTED` write transaction (checking the handle's writer claim when managed by a
+    /// pool), guarded by this store's abandoned-transaction flag.
+    pub(crate) async fn begin_write_transaction(
+        &mut self,
+        operation: &'static str,
+    ) -> Result<GuardedTransaction<'_>, StorageError> {
+        check_writable(self.mode, operation)?;
+        let active_claim = match &self.writer_claim {
+            Some(claim) => Some(claim.prepare_write_check(operation)?),
+            None => None,
+        };
+        let schema = self.schema.clone();
+        let writer_claim = self.writer_claim.clone();
+        self.mark_abandoned_transaction();
+        let transaction = self
+            .client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await
+            .map_err(driver(operation))?;
+        let guarded = GuardedTransaction {
+            transaction: Some(transaction),
+            abandoned: &self.abandoned_transaction,
+        };
+        if let Some((project, holder, lease)) = active_claim {
+            let quoted_schema = quote_ident(&schema);
+            match verify_writer_claim_in_tx(
+                guarded.client(),
+                &quoted_schema,
+                &project,
+                &holder,
+                lease,
+                operation,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = guarded.rollback().await;
+                    if let Some(claim) = &writer_claim {
+                        claim.mark_lost(&project, &holder);
+                    }
+                    return Err(writer_claim_lost_error(operation, &project));
+                }
+                Err(error) => {
+                    let _ = guarded.rollback().await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(guarded)
     }
 
     /// A `READ COMMITTED` transaction that may write. A store opened read-only refuses it
@@ -859,52 +952,21 @@ impl PostgresStore {
         &mut self,
         operation: &'static str,
     ) -> Result<Transaction<'_>, StorageError> {
-        check_writable(self.mode, operation)?;
-        let active_claim = match &self.writer_claim {
-            Some(claim) => Some(claim.prepare_write_check(operation)?),
-            None => None,
-        };
-        let transaction = self
-            .client
-            .build_transaction()
-            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
-            .start()
-            .await
-            .map_err(driver(operation))?;
-        if let Some((project, holder, lease)) = active_claim {
-            let quoted_schema = quote_ident(&self.schema);
-            match verify_writer_claim_in_tx(
-                transaction.client(),
-                &quoted_schema,
-                &project,
-                &holder,
-                lease,
-                operation,
-            )
-            .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    let _ = transaction.rollback().await;
-                    if let Some(claim) = &self.writer_claim {
-                        claim.mark_lost(&project, &holder);
-                    }
-                    return Err(writer_claim_lost_error(operation, &project));
-                }
-                Err(error) => {
-                    let _ = transaction.rollback().await;
-                    return Err(error);
-                }
-            }
-        }
+        let mut guarded = self.begin_write_transaction(operation).await?;
+        let transaction = guarded
+            .transaction
+            .take()
+            .expect("guarded transaction active");
+        guarded.abandoned.store(false, Ordering::Release);
         Ok(transaction)
     }
 
     /// The ledger rows the schema holds, by version: version and checksum.
     pub async fn applied_migrations(&mut self) -> Result<Vec<(i64, String)>, StorageError> {
         let ledger = ledger_name(&self.schema);
-        let transaction = self.read_transaction().await?;
-        let present = relation_exists(&transaction, &ledger, SCHEMA_VERSION_CHECK).await?;
+        let transaction = self.begin_read_transaction().await?;
+        let present =
+            relation_exists(transaction.as_transaction(), &ledger, SCHEMA_VERSION_CHECK).await?;
         let mut held = Vec::new();
         if present {
             let rows = transaction
@@ -951,8 +1013,8 @@ impl PostgresStore {
     async fn apply(&mut self, migration: &Migration) -> Result<(), StorageError> {
         let schema = self.schema.clone();
         let checksum = migration.checksum();
-        let transaction = self.client.transaction().await.map_err(driver(MIGRATE))?;
-        acquire_migration_lock(&transaction, &schema, MIGRATE).await?;
+        let transaction = self.write_transaction_unchecked(MIGRATE).await?;
+        acquire_migration_lock(transaction.as_transaction(), &schema, MIGRATE).await?;
         let exists = transaction
             .query_typed(
                 "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1",
@@ -967,7 +1029,7 @@ impl PostgresStore {
                 .map_err(driver(MIGRATE))?;
         }
         let ledger = ledger_name(&schema);
-        if !relation_exists(&transaction, &ledger, MIGRATE).await? {
+        if !relation_exists(transaction.as_transaction(), &ledger, MIGRATE).await? {
             transaction
                 .batch_execute(&ledger_ddl(&schema))
                 .await
@@ -1079,7 +1141,7 @@ impl PostgresStore {
 
         let schema = self.schema.clone();
         let key = advisory_key(&schema);
-        let transaction = self.write_transaction(DROP_SCHEMA).await?;
+        let transaction = self.begin_write_transaction(DROP_SCHEMA).await?;
         transaction
             .query_typed("SELECT pg_advisory_xact_lock($1)", &[(&key, Type::INT8)])
             .await
@@ -1098,6 +1160,7 @@ impl PostgresStore {
             .await
             .map_err(driver(DROP_SCHEMA))?;
         if ledger_rows.is_empty() {
+            let _ = transaction.rollback().await;
             return Err(StorageError::Conflict {
                 capability: StorageCapability::Sql,
                 operation: DROP_SCHEMA.into(),
@@ -1147,6 +1210,7 @@ impl PostgresStore {
                 for row in dependent_rows {
                     dependents.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
                 }
+                let _ = transaction.rollback().await;
                 return Err(StorageError::Conflict {
                     capability: StorageCapability::Sql,
                     operation: DROP_SCHEMA.into(),
@@ -1158,11 +1222,65 @@ impl PostgresStore {
             }
         }
 
-        if let Err(err) = drop_schema_contents_restrict(&transaction, &schema).await {
+        if let Err(err) = drop_schema_contents_restrict(transaction.as_transaction(), &schema).await
+        {
             let _ = transaction.rollback().await;
             return Err(err);
         }
         transaction.commit().await.map_err(driver(DROP_SCHEMA))
+    }
+}
+
+/// An open Postgres transaction bound to its [`PostgresStore`]'s abandoned-transaction flag.
+///
+/// The flag is marked before `START TRANSACTION` is sent and cleared only after the server has
+/// answered `COMMIT` or `ROLLBACK` with `Ok(())`. Dropping this guard early, returning an error,
+/// or cancelling the future while suspended in any statement, commit, or rollback await leaves
+/// the flag set so [`crate::pool::PostgresPool`] rolls back or discards the connection before
+/// handing it to the next caller.
+pub(crate) struct GuardedTransaction<'a> {
+    transaction: Option<Transaction<'a>>,
+    abandoned: &'a AtomicBool,
+}
+
+impl<'a> GuardedTransaction<'a> {
+    pub(crate) fn client(&self) -> &Client {
+        self.transaction
+            .as_ref()
+            .expect("guarded transaction active")
+            .client()
+    }
+
+    pub(crate) fn as_transaction(&self) -> &Transaction<'a> {
+        self.transaction
+            .as_ref()
+            .expect("guarded transaction active")
+    }
+
+    pub(crate) async fn query_typed(
+        &self,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, tokio_postgres::Error> {
+        self.as_transaction().query_typed(statement, params).await
+    }
+
+    pub(crate) async fn batch_execute(&self, query: &str) -> Result<(), tokio_postgres::Error> {
+        self.as_transaction().batch_execute(query).await
+    }
+
+    pub(crate) async fn commit(mut self) -> Result<(), tokio_postgres::Error> {
+        let transaction = self.transaction.take().expect("guarded transaction active");
+        transaction.commit().await?;
+        self.abandoned.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) async fn rollback(mut self) -> Result<(), tokio_postgres::Error> {
+        let transaction = self.transaction.take().expect("guarded transaction active");
+        transaction.rollback().await?;
+        self.abandoned.store(false, Ordering::Release);
+        Ok(())
     }
 }
 

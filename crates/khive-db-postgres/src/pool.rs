@@ -325,6 +325,22 @@ impl PostgresPool {
 }
 
 #[cfg(test)]
+impl PostgresPool {
+    pub(crate) fn idle_abandoned_count(&self) -> usize {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .idle
+            .iter()
+            .filter(|store| store.has_abandoned_transaction())
+            .count()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
