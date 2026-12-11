@@ -1123,6 +1123,13 @@ ADR-053; until that lands, `[actor] id` is inert at the storage layer. This is t
 distinction Rule 0 turns on: a caller may target a named namespace per request, but the actor a
 deployment is configured as must not route storage on its own.
 
+An operator-supplied namespace on the invoking surface is caller input: `kkernel exec --namespace
+<ns>` and the Python client's session `namespace` each forward it as the `namespace` argument of
+every operation that names none, so those operations read and write `<ns>` as an explicit
+`namespace=` does. An operation's own `namespace` wins. The flag's default, `local`, forwards
+nothing, as a client session with no namespace forwards nothing. Actor identity and configuration
+still never route storage.
+
 Source: project guidance: the local system is a single shared brain, with one namespace
 (`local`) and every lambda / agent / subagent reading and writing it.
 

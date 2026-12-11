@@ -65,7 +65,7 @@ pub struct ExecArgs {
     #[arg(long, env = "KHIVE_CONFIG")]
     pub config: Option<PathBuf>,
 
-    /// Namespace to operate in.
+    /// Namespace added as `namespace` to every operation that names none (an operation's own wins; `local` adds nothing).
     #[arg(long, default_value = "local")]
     pub namespace: String,
 

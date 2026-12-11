@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused. The header `operation.get` and `operation.list` give names the bound version as `type`,
   with `typed_by`, the sequence of the typing record (#7237).
 
+### Server, configuration and CLI
+
+- **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
+  flag set only the namespace the gate saw, and an operation that named no namespace still read
+  and wrote `local`. Now every operation that names no `namespace` is sent with `namespace=<ns>`
+  and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
+  default) sends nothing (#7758).
+
 ### Security
 
 - `lettre` 0.11.26 (RUSTSEC-2026-0665 to RUSTSEC-2026-0669). A long outbound email body could take
