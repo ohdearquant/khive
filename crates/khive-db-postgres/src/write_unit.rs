@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 use crate::store::{check_writable, driver, PostgresStore};
 use crate::stores::{PgTx, PostgresStores};
+use crate::writer_claim::{verify_writer_claim_in_tx, writer_claim_lost_error};
 
 const WRITE_UNIT_BEGIN: &str = "write_unit";
 const WRITE_UNIT_COMMIT: &str = "write_unit_commit";
@@ -110,13 +111,26 @@ impl<'a> PgWriteUnit<'a> {
     }
 }
 
+async fn rollback_unit(unit: &mut PgWriteUnit<'_>) {
+    if let Some(guard) = unit.guard.get_mut().take() {
+        if guard.client().batch_execute("ROLLBACK").await.is_err() {
+            guard.mark_abandoned_transaction();
+        }
+        drop(guard);
+    }
+}
+
 impl PostgresStores {
     /// Open a multi-operation write unit over this store.
     ///
     /// Takes the store's connection lock, starts a `READ COMMITTED` read-write transaction, and
-    /// runs `SET LOCAL search_path = pg_catalog`. Both lock and transaction stay held until
-    /// [`PgWriteUnit::commit`] completes; dropping the unit without committing rolls back the
-    /// transaction.
+    /// runs `SET LOCAL search_path = pg_catalog`. When this handle holds a writer claim, the
+    /// transaction also locks and verifies the live claim row `FOR SHARE` before returning the
+    /// unit; if the claim is gone or expired, the transaction is rolled back, the claim is marked
+    /// lost, and this refuses. Once marked lost, later calls refuse before acquiring the lock.
+    ///
+    /// Both lock and transaction stay held until [`PgWriteUnit::commit`] completes; dropping the
+    /// unit without committing rolls back the transaction.
     ///
     /// On a store opened [`crate::OpenMode::ReadOnly`], this refuses with
     /// [`StorageError::Unsupported`] before acquiring the lock or sending `BEGIN`.
@@ -126,8 +140,10 @@ impl PostgresStores {
     /// unit commits or finishes rolling back.
     pub async fn write_unit(&self) -> StorageResult<PgWriteUnit<'_>> {
         check_writable(self.mode(), WRITE_UNIT_BEGIN)?;
+        let _ = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
         let guard = Arc::clone(self.store_arc()).lock_owned().await;
         guard.roll_back_abandoned_transaction().await;
+        let active_claim = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
         let mut unit = PgWriteUnit {
             stores: self,
             guard: Mutex::new(Some(guard)),
@@ -147,11 +163,37 @@ impl PostgresStores {
                 .await
         };
         if let Err(error) = begin_result {
-            if let Some(guard) = unit.guard.get_mut().take() {
-                let _ = guard.client().batch_execute("ROLLBACK").await;
-                drop(guard);
-            }
+            rollback_unit(&mut unit).await;
             return Err(driver(WRITE_UNIT_BEGIN)(error));
+        }
+        if let Some((project, holder)) = active_claim {
+            let check_result = {
+                let store = unit
+                    .guard
+                    .get_mut()
+                    .as_ref()
+                    .expect("write unit guard initialized");
+                verify_writer_claim_in_tx(
+                    store.client(),
+                    self.quoted_schema(),
+                    &project,
+                    &holder,
+                    WRITE_UNIT_BEGIN,
+                )
+                .await
+            };
+            match check_result {
+                Ok(true) => {}
+                Ok(false) => {
+                    rollback_unit(&mut unit).await;
+                    self.writer_claim().mark_lost(&project, &holder);
+                    return Err(writer_claim_lost_error(WRITE_UNIT_BEGIN, &project));
+                }
+                Err(error) => {
+                    rollback_unit(&mut unit).await;
+                    return Err(error);
+                }
+            }
         }
         Ok(unit)
     }

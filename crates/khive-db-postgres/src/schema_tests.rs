@@ -1,7 +1,7 @@
 use super::*;
 
-/// The tables the core and knowledge graph migration creates.
-const TABLES: [&str; 10] = [
+/// The tables the core migrations create.
+const TABLES: [&str; 11] = [
     "entities",
     "entities_seq",
     "entity_keys",
@@ -12,6 +12,7 @@ const TABLES: [&str; 10] = [
     "notes_seq",
     "events",
     "event_observations",
+    "khive_writer_claim",
 ];
 
 fn without_comments(sql: &str) -> String {
@@ -108,7 +109,7 @@ fn versions_start_at_one_and_strictly_increase() {
             pair[1].version
         );
     }
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     assert_eq!(
         SCHEMA_VERSION,
         MIGRATIONS.last().expect("at least one migration").version
@@ -122,6 +123,15 @@ fn migration_005_names_the_note_external_id_index_constant() {
         .find(|m| m.version == 5)
         .expect("migration 5 registered");
     assert!(migration.sql.contains(NOTE_EXTERNAL_ID_INDEX));
+}
+
+#[test]
+fn migration_006_names_the_writer_claim_table_constant() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 6)
+        .expect("migration 6 registered");
+    assert!(migration.sql.contains(WRITER_CLAIM_TABLE));
 }
 
 #[test]

@@ -34,6 +34,8 @@ mod stores;
 mod transfer;
 #[cfg(feature = "postgres")]
 mod write_unit;
+#[cfg(feature = "postgres")]
+mod writer_claim;
 
 #[cfg(feature = "postgres")]
 pub use owner_statements::{OwnerStatement, OwnerStatements};
@@ -41,6 +43,8 @@ pub use owner_statements::{OwnerStatement, OwnerStatements};
 pub use pack_schema::{
     AppliedPackMigration, PACK_LEDGER_TABLE, PACK_MIGRATE, PACK_SCHEMA_VERSION_CHECK,
 };
+#[cfg(feature = "postgres")]
+pub use schema::WRITER_CLAIM_TABLE;
 #[cfg(feature = "postgres")]
 pub use schema::{Migration, LEDGER_TABLE, MIGRATIONS, NOTE_EXTERNAL_ID_INDEX, SCHEMA_VERSION};
 #[cfg(feature = "postgres")]
@@ -51,3 +55,5 @@ pub use stores::PostgresStores;
 pub use transfer::{export_ndjson, import_ndjson, TransferSummary};
 #[cfg(feature = "postgres")]
 pub use write_unit::PgWriteUnit;
+#[cfg(feature = "postgres")]
+pub use writer_claim::WriterClaimStatus;

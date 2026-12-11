@@ -9,6 +9,7 @@ use tokio_postgres::{Client, Transaction};
 
 use crate::connect::{connect, settings};
 use crate::schema::{advisory_key, ledger_ddl, ledger_name, quote_ident, Migration, MIGRATIONS};
+use crate::writer_claim::{verify_writer_claim_in_tx, writer_claim_lost_error, WriterClaimCell};
 
 const MIGRATE: &str = "postgres_migrate";
 const SCHEMA_VERSION_CHECK: &str = "postgres_schema_version";
@@ -63,6 +64,8 @@ pub struct PostgresStore {
     identity: String,
     /// Set when a write unit was dropped with its transaction still open.
     abandoned_transaction: AtomicBool,
+    /// Shared single-writer project claim state when managed through [`crate::PostgresStores`].
+    writer_claim: WriterClaimCell,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -225,6 +228,7 @@ impl PostgresStore {
             mode,
             identity: format!("postgres://{}#{schema}", url.server_identity()),
             abandoned_transaction: AtomicBool::new(false),
+            writer_claim: WriterClaimCell::new(),
         };
         if mode == OpenMode::ReadWrite {
             for migration in MIGRATIONS {
@@ -254,6 +258,10 @@ impl PostgresStore {
         &self.client
     }
 
+    pub(crate) fn writer_claim(&self) -> &WriterClaimCell {
+        &self.writer_claim
+    }
+
     /// Record that a write unit was dropped with its transaction still open on this client.
     pub(crate) fn mark_abandoned_transaction(&self) {
         self.abandoned_transaction.store(true, Ordering::Release);
@@ -281,9 +289,9 @@ impl PostgresStore {
             .map_err(driver("postgres_read"))
     }
 
-    /// A `READ COMMITTED` transaction that may write. A store opened read-only refuses it
-    /// before anything reaches the database.
-    pub async fn write_transaction(
+    /// A `READ COMMITTED` transaction that may write without checking the handle's writer claim.
+    /// Used by the claim lifecycle operations themselves (`take`, `renew`, `release`).
+    pub(crate) async fn write_transaction_unchecked(
         &mut self,
         operation: &'static str,
     ) -> Result<Transaction<'_>, StorageError> {
@@ -294,6 +302,52 @@ impl PostgresStore {
             .start()
             .await
             .map_err(driver(operation))
+    }
+
+    /// A `READ COMMITTED` transaction that may write. A store opened read-only refuses it
+    /// before anything reaches the database.
+    ///
+    /// When this store has an active writer claim, the transaction runs the `FOR SHARE` claim
+    /// check as its first statement after `BEGIN`. If the claim is gone or expired, the
+    /// transaction is rolled back, the claim is marked lost, and the call refuses. Once marked
+    /// lost, every later write refuses before touching the database.
+    pub async fn write_transaction(
+        &mut self,
+        operation: &'static str,
+    ) -> Result<Transaction<'_>, StorageError> {
+        check_writable(self.mode, operation)?;
+        let active_claim = self.writer_claim.prepare_write_check(operation)?;
+        let transaction = self
+            .client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await
+            .map_err(driver(operation))?;
+        if let Some((project, holder)) = active_claim {
+            let quoted_schema = quote_ident(&self.schema);
+            match verify_writer_claim_in_tx(
+                transaction.client(),
+                &quoted_schema,
+                &project,
+                &holder,
+                operation,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = transaction.rollback().await;
+                    self.writer_claim.mark_lost(&project, &holder);
+                    return Err(writer_claim_lost_error(operation, &project));
+                }
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(transaction)
     }
 
     /// The ledger rows the schema holds, by version: version and checksum.

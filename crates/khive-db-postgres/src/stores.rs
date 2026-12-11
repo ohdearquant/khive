@@ -17,6 +17,7 @@ use tokio_postgres::{Client, Row};
 
 use crate::schema::quote_ident;
 use crate::store::{OpenMode, PostgresStore};
+use crate::writer_claim::WriterClaimCell;
 
 /// The message of every refusal of an operation the Postgres backend does not serve yet.
 pub(crate) const UNSERVED: &str = "the Postgres backend does not serve this operation yet";
@@ -29,6 +30,7 @@ pub struct PostgresStores {
     schema_name: Arc<str>,
     mode: OpenMode,
     identity: Arc<str>,
+    writer_claim: WriterClaimCell,
 }
 
 impl fmt::Debug for PostgresStores {
@@ -43,12 +45,32 @@ impl fmt::Debug for PostgresStores {
 impl PostgresStores {
     /// Serve the storage traits over `store`, in the mode it was opened in.
     pub fn new(store: PostgresStore) -> Self {
+        let writer_claim = store.writer_claim().clone();
         Self {
             schema: quote_ident(store.schema()).into(),
             schema_name: store.schema().into(),
             mode: store.mode(),
             identity: store.identity().into(),
             store: Arc::new(Mutex::new(store)),
+            writer_claim,
+        }
+    }
+
+    pub(crate) fn from_parts(
+        store: Arc<Mutex<PostgresStore>>,
+        schema: Arc<str>,
+        schema_name: Arc<str>,
+        mode: OpenMode,
+        identity: Arc<str>,
+        writer_claim: WriterClaimCell,
+    ) -> Self {
+        Self {
+            store,
+            schema,
+            schema_name,
+            mode,
+            identity,
+            writer_claim,
         }
     }
 
@@ -70,6 +92,22 @@ impl PostgresStores {
 
     pub(crate) fn store_arc(&self) -> &Arc<Mutex<PostgresStore>> {
         &self.store
+    }
+
+    pub(crate) fn writer_claim(&self) -> &WriterClaimCell {
+        &self.writer_claim
+    }
+
+    pub(crate) fn quoted_schema_arc(&self) -> Arc<str> {
+        Arc::clone(&self.schema)
+    }
+
+    pub(crate) fn schema_name_arc(&self) -> Arc<str> {
+        Arc::clone(&self.schema_name)
+    }
+
+    pub(crate) fn identity_arc(&self) -> Arc<str> {
+        Arc::clone(&self.identity)
     }
 
     /// The double-quoted schema identifier.
