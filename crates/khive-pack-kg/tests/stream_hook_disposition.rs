@@ -26,9 +26,22 @@ impl KindHook for ObservationHook {
     }
 }
 
+/// Fills the create fields a hooked kind derives from an object record.
+#[derive(Debug)]
+struct NamingHook;
+
+#[async_trait]
+impl KindHook for NamingHook {
+    async fn prepare_create(&self, _: &KhiveRuntime, args: &mut Value) -> Result<(), RuntimeError> {
+        args["name"] = args["title"].clone();
+        args["properties"] = json!({"prepared_by": "hook"});
+        Ok(())
+    }
+}
+
 struct HookedKg {
     inner: KgPack,
-    hook: Option<Arc<ObservationHook>>,
+    hook: Option<Arc<dyn KindHook>>,
 }
 
 impl Pack for HookedKg {
@@ -44,7 +57,7 @@ impl PackRuntime for HookedKg {
 
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn KindHook>> {
         if kind == "observation" {
-            self.hook.clone().map(|hook| hook as Arc<dyn KindHook>)
+            self.hook.clone()
         } else {
             None
         }
@@ -107,7 +120,8 @@ async fn registered_observation_hook_keeps_append_and_atomic_batch_refusals_unkn
             let mut builder = VerbRegistryBuilder::new();
             builder.register(HookedKg {
                 inner: KgPack::new(runtime.clone()),
-                hook: registered_hook.then(|| Arc::new(ObservationHook(calls.clone()))),
+                hook: registered_hook
+                    .then(|| Arc::new(ObservationHook(calls.clone())) as Arc<dyn KindHook>),
             });
             builder.with_actor_id(Some("actor:stream-hook-test".into()));
             builder.with_default_namespace("local");
@@ -159,4 +173,70 @@ async fn registered_observation_hook_keeps_append_and_atomic_batch_refusals_unkn
             writer.execute_batch("ROLLBACK").unwrap();
         }
     }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn an_atomic_batch_append_stores_the_note_a_single_append_stores() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = khive_db::StorageBackend::sqlite_for_test_with_journal_mode_in(
+        directory.path().join("streams.db"),
+        true,
+        Duration::from_millis(500),
+        directory.path().join("leases"),
+    )
+    .unwrap();
+    backend.prepare_core_schema().unwrap();
+    let runtime = KhiveRuntime::from_backend(
+        Arc::new(backend),
+        RuntimeConfig {
+            db_path: None,
+            events_split: None,
+            actor_id: Some("actor:stream-hook-test".into()),
+            packs: vec!["kg".into()],
+            ..RuntimeConfig::no_embeddings()
+        },
+    );
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(HookedKg {
+        inner: KgPack::new(runtime.clone()),
+        hook: Some(Arc::new(NamingHook)),
+    });
+    builder.with_actor_id(Some("actor:stream-hook-test".into()));
+    builder.with_default_namespace("local");
+    let registry = builder.build().unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let record = json!({"title": "quarterly filing", "amount": 3});
+
+    registry
+        .dispatch(
+            "stream.append",
+            json!({"stream":"single", "record":record, "embed":false}),
+        )
+        .await
+        .unwrap();
+    registry
+        .dispatch(
+            "stream.batch",
+            json!({"atomic":true, "ops":[
+                {"op":"append", "stream":"batched", "record":record, "embed":false}
+            ]}),
+        )
+        .await
+        .unwrap();
+
+    let notes = runtime.list_notes(&token, None, 10, 0).await.unwrap();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    for note in &notes {
+        assert_eq!(note.kind, "observation", "{note:?}");
+        assert_eq!(note.name.as_deref(), Some("quarterly filing"), "{note:?}");
+        assert_eq!(
+            note.properties.as_ref().and_then(|p| p.get("prepared_by")),
+            Some(&json!("hook")),
+            "{note:?}"
+        );
+    }
+    assert_eq!(notes[0].content, notes[1].content);
+    assert_eq!(notes[0].salience, notes[1].salience);
+    assert_eq!(notes[0].decay_factor, notes[1].decay_factor);
 }
