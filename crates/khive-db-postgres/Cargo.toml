@@ -1,0 +1,25 @@
+[package]
+name = "khive-db-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Postgres storage backend (ADR-228); its code is compiled only with the off-by-default `postgres` feature."
+publish = false
+
+[lib]
+bench = false
+
+[dependencies]
+tokio-postgres = { workspace = true, optional = true }
+postgres-types = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
+
+[features]
+default = []
+postgres = ["dep:tokio-postgres", "dep:postgres-types", "dep:tokio-postgres-rustls"]
