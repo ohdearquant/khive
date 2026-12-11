@@ -7,10 +7,13 @@ use super::{
     NamespaceToken, ProbeMessage, ProbeParams, ProbeResponse, RuntimeError, SqlValue, Utc, Value,
 };
 
-/// The page and bounded stale count share one SQL snapshot (ADR-D5). The
-/// stale-count index excludes read history and seeks directly below the cutoff.
-/// The shared bounded NoteStore counter cannot express that strict upper bound
-/// or join this statement's snapshot, so this count stays inside the probe.
+/// The page and bounded stale count share one SQL snapshot (ADR-D5). On SQLite,
+/// the stale-count index excludes read history and seeks directly below the
+/// cutoff; on Postgres, `new_rows` drives from `notes_seq_pkey` and `notes_pkey`
+/// while `stats` scans `notes` until core Postgres adds JSON-path indexes on
+/// `notes.properties`. The shared bounded NoteStore counter cannot express that
+/// strict upper bound or join this statement's snapshot, so this count stays
+/// inside the probe.
 /// `cursor_us`/`since_us` are keyed on `notes_seq.seq`, NOT `created_at` or
 /// SQLite `rowid` — both can regress/collide across concurrent writers, VACUUM,
 /// or hard-delete. Do not revert to either. See
@@ -21,7 +24,9 @@ pub const PROBE_SQL: &str = khive_runtime::sql!("probe_messages_select");
 
 /// `probe` — strictly read-only poll for new inbound message metadata and a
 /// stale-unread count capped at 1000 (ADR-D5). No read-flag mutation, no writes:
-/// the earliest unseen sequence page and stale count share one indexed statement.
+/// the earliest unseen sequence page and stale count share one SQL snapshot
+/// (both branches indexed on SQLite; `new_rows` indexed via `notes_seq_pkey`
+/// and `notes_pkey` on Postgres).
 pub(crate) async fn handle_probe_with_sql(
     runtime: &KhiveRuntime,
     sql: &dyn SqlAccess,

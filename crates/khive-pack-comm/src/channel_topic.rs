@@ -11,7 +11,7 @@
 use chrono::Utc;
 use khive_runtime::{KhiveRuntime, RuntimeError};
 use khive_storage::types::{SqlColumnError, SqlStatement, SqlValue};
-use khive_storage::{SqlAccess, SqlDialect};
+use khive_storage::{SqlAccess, SqlDialect, StorageCapability, StorageError};
 
 use crate::queries::{self, Query};
 
@@ -53,9 +53,10 @@ fn chat_params(chat: ChannelChat<'_>, last: SqlValue) -> Vec<SqlValue> {
     ]
 }
 
-/// The binding table is created by the comm schema plan; creating it here as well keeps a
-/// composition that has not applied the plan from failing on the first topic message. A reader
-/// answers whether the table is there, so a store that has it never waits for the writer here.
+/// Verify that the binding table exists. A reader checks the catalog first so a store that has
+/// the table never waits for the writer. On SQLite, a composition that has not applied the schema
+/// plan lazily creates the table; on Postgres, request paths never run DDL and refuse with the
+/// missing pack migration name instead.
 async fn ensure_schema(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
     let dialect = sql.dialect();
     let present = sql
@@ -73,16 +74,22 @@ async fn ensure_schema(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
     if matches!(present, Some(SqlValue::Integer(1))) {
         return Ok(());
     }
-    let script = match dialect {
-        SqlDialect::Sqlite => crate::vocab::COMM_CHANNEL_TOPIC_SCHEMA_STMT,
-        SqlDialect::Postgres => crate::vocab::COMM_POSTGRES_MIGRATIONS[1].text,
-    };
-    sql.writer()
-        .await
-        .map_err(RuntimeError::Storage)?
-        .execute_script(script.to_string())
-        .await
-        .map_err(RuntimeError::Storage)
+    match dialect {
+        SqlDialect::Sqlite => sql
+            .writer()
+            .await
+            .map_err(RuntimeError::Storage)?
+            .execute_script(crate::vocab::COMM_CHANNEL_TOPIC_SCHEMA_STMT.to_string())
+            .await
+            .map_err(RuntimeError::Storage),
+        SqlDialect::Postgres => Err(RuntimeError::Storage(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation: "comm_channel_topic_missing_migration".into(),
+            message: "missing Postgres pack migration: comm 002 channel_topic; apply the comm \
+                      pack migrations before calling this operation"
+                .into(),
+        })),
+    }
 }
 
 fn thread_statement(dialect: SqlDialect, chat: ChannelChat<'_>, topic_slug: &str) -> SqlStatement {

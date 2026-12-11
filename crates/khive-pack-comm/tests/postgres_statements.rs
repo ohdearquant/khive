@@ -37,19 +37,6 @@ use uuid::Uuid;
 
 const MAINTAINER: &str = "maintainer";
 
-/// The seven SQLite DDL files in `sql/` declared by `CommPack::SCHEMA_PLAN`.
-/// Postgres equivalents live under `sql/postgres/001-*.pgsql`..`004-*.pgsql` and are tested by
-/// `tests/postgres_schema.rs`.
-const SCHEMA_DDL_STEMS: &[&str] = &[
-    "channel_cursor_create",
-    "channel_topic_create",
-    "comm_suppression_create",
-    "comm_suppression_mirror_create",
-    "topic_create",
-    "topic_member_create",
-    "topic_member_current_index",
-];
-
 fn comm_postgres_migrations() -> &'static [PackPostgresMigration] {
     CommPack::SCHEMA_PLAN
         .expect("comm pack declares a schema plan")
@@ -510,9 +497,15 @@ async fn every_statement_selects_for_both_dialects_and_prepares_on_live_postgres
         return;
     };
 
-    // Confirm Query::ALL covers every runtime .sql file under sql/ (excluding the 7 DDL files).
+    // Confirm Query::ALL covers every runtime .sql file under sql/ (excluding schema-plan DDL
+    // statements declared in CommPack::SCHEMA_PLAN).
     let sql_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("sql");
-    let ddl_set: BTreeSet<&str> = SCHEMA_DDL_STEMS.iter().copied().collect();
+    let ddl_stmts: BTreeSet<&str> = CommPack::SCHEMA_PLAN
+        .expect("comm pack declares a schema plan")
+        .statements
+        .iter()
+        .copied()
+        .collect();
     let mut disk_names = BTreeSet::new();
     for entry in std::fs::read_dir(&sql_dir).expect("read sql directory") {
         let path = entry.expect("dir entry").path();
@@ -520,7 +513,8 @@ async fn every_statement_selects_for_both_dialects_and_prepares_on_live_postgres
             continue;
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).expect("stem");
-        if ddl_set.contains(stem) {
+        let text = std::fs::read_to_string(&path).expect("read sql file");
+        if ddl_stmts.contains(text.trim_ascii_end()) {
             continue;
         }
         disk_names.insert(stem.to_owned());
@@ -2948,4 +2942,426 @@ async fn split_store_refuses_forum_topic_and_read_mark_verbs_without_writes() {
     assert_eq!(sq_marked["marked_count"], 1);
 
     f.cleanup().await;
+}
+
+/// Find the plan subtree that scans `notes_seq` (the `new_rows` branch of `probe_messages_select`),
+/// or if `decoded_notes` was materialized, find the CTE Scan / Materialized CTE node feeding it,
+/// and return the total rows examined (actual rows + rows removed by filter) across every scan
+/// node inside the `new_rows` branch (and any materialized CTE it references).
+fn collect_nodes<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+    out.push(node);
+    if let Some(plans) = node.get("Plans").and_then(Value::as_array) {
+        for child in plans {
+            collect_nodes(child, out);
+        }
+    }
+}
+
+fn node_rows_examined(node: &Value) -> u64 {
+    let loops = node
+        .get("Actual Loops")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    let actual_rows = node
+        .get("Actual Rows")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let removed_filter = node
+        .get("Rows Removed by Filter")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let removed_index = node
+        .get("Rows Removed by Index Recheck")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    (loops * (actual_rows + removed_filter + removed_index)).round() as u64
+}
+
+fn find_new_rows_branch(root: &Value) -> Option<&Value> {
+    let mut nodes = Vec::new();
+    collect_nodes(root, &mut nodes);
+    // In `FROM stats LEFT JOIN new_rows ON TRUE`, the `new_rows` CTE is inlined or scanned
+    // as a Limit node (LIMIT 100) containing a scan of `notes_seq`, or as a CTE subplan named
+    // "CTE new_rows".
+    if let Some(cte) = nodes.iter().copied().find(|n| {
+        n.get("Subplan Name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "CTE new_rows")
+    }) {
+        return Some(cte);
+    }
+    // Otherwise look for the Limit node whose subtree scans `notes_seq`.
+    nodes.into_iter().find(|n| {
+        n.get("Node Type").and_then(Value::as_str) == Some("Limit") && {
+            let mut sub = Vec::new();
+            collect_nodes(n, &mut sub);
+            sub.iter()
+                .any(|c| c.get("Relation Name").and_then(Value::as_str) == Some("notes_seq"))
+        }
+    })
+}
+
+#[tokio::test]
+async fn probe_messages_select_new_rows_uses_seq_cursor_without_full_note_scan() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("probe_plan");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open Postgres store");
+    store
+        .apply_pack_migrations(CommPack::NAME, comm_postgres_migrations())
+        .await
+        .expect("apply comm Postgres migrations");
+    let stores = PostgresStores::new(store);
+    take_test_claim(&stores, &schema, "probe-plan-test").await;
+    let sql = stores.sql_access();
+
+    const TOTAL_NOTES: i64 = 3_000;
+    const CURSOR_SEQ: i64 = 2_990;
+    const EXPECTED_NEW: i64 = TOTAL_NOTES - CURSOR_SEQ;
+    const STALE_CUTOFF_US: i64 = 1_000_000 + 2_990;
+
+    {
+        let mut writer = sql.writer().await.expect("writer");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.notes \
+                 (id, namespace, kind, status, content, properties, created_at, updated_at) \
+                 SELECT \
+                     format('00000000-0000-4000-8000-%012s', g::text), \
+                     'local', \
+                     'message', \
+                     'active', \
+                     'body ' || g::text, \
+                     jsonb_build_object( \
+                         'from_actor', 'bob', \
+                         'to_actor', 'alice', \
+                         'direction', 'inbound', \
+                         'read', (g <= 2990), \
+                         'subject', 'msg ' || g::text \
+                     )::text, \
+                     1000000 + g, \
+                     1000000 + g \
+                 FROM generate_series(1, ?1) AS g",
+                vec![SqlValue::Integer(TOTAL_NOTES)],
+            ))
+            .await
+            .expect("seed notes");
+        writer
+            .execute(SqlStatement::new("ANALYZE {schema}.notes", vec![]))
+            .await
+            .expect("analyze notes");
+        writer
+            .execute(SqlStatement::new("ANALYZE {schema}.notes_seq", vec![]))
+            .await
+            .expect("analyze notes_seq");
+    }
+
+    let probe_sql = select_by_name(Query::ProbeMessagesSelect.name(), SqlDialect::Postgres)
+        .expect("probe Postgres SQL");
+    let params = vec![
+        SqlValue::Text("local".to_owned()),
+        SqlValue::Text("alice".to_owned()),
+        SqlValue::Integer(CURSOR_SEQ),
+        SqlValue::Integer(STALE_CUTOFF_US),
+    ];
+
+    let mut reader = sql.reader().await.expect("reader");
+    let text_rows = reader
+        .query_all(SqlStatement::new(
+            format!("EXPLAIN (ANALYZE, BUFFERS)\n{probe_sql}"),
+            params.clone(),
+        ))
+        .await
+        .expect("explain text");
+    let text_plan: Vec<String> = text_rows
+        .iter()
+        .map(|row| row.text("QUERY PLAN").expect("QUERY PLAN text").to_owned())
+        .collect();
+
+    let json_rows = reader
+        .query_all(SqlStatement::new(
+            format!("EXPLAIN (ANALYZE, FORMAT JSON)\n{probe_sql}"),
+            params.clone(),
+        ))
+        .await
+        .expect("explain json");
+    let plan_doc = match json_rows.first().and_then(|row| row.get("QUERY PLAN")) {
+        Some(SqlValue::Json(v)) => v.clone(),
+        other => panic!("expected JSON plan, got {other:?}"),
+    };
+    let root = &plan_doc[0]["Plan"];
+
+    // Confirm no materialized `CTE decoded_notes` subplan exists.
+    let mut all_nodes = Vec::new();
+    collect_nodes(root, &mut all_nodes);
+    let materialized_decoded = all_nodes.iter().find(|n| {
+        n.get("Subplan Name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "CTE decoded_notes")
+    });
+
+    let new_rows_branch =
+        find_new_rows_branch(root).expect("EXPLAIN JSON must contain new_rows branch");
+    let mut branch_nodes = Vec::new();
+    collect_nodes(new_rows_branch, &mut branch_nodes);
+
+    let notes_seq_examined: u64 = branch_nodes
+        .iter()
+        .filter(|n| n.get("Relation Name").and_then(Value::as_str) == Some("notes_seq"))
+        .map(|n| node_rows_examined(n))
+        .sum();
+    let notes_examined_in_new_rows: u64 = branch_nodes
+        .iter()
+        .filter(|n| n.get("Relation Name").and_then(Value::as_str) == Some("notes"))
+        .map(|n| node_rows_examined(n))
+        .sum();
+    let cte_scan_examined: u64 = branch_nodes
+        .iter()
+        .filter(|n| {
+            n.get("Node Type").and_then(Value::as_str) == Some("CTE Scan")
+                && n.get("CTE Name").and_then(Value::as_str) == Some("decoded_notes")
+        })
+        .map(|n| node_rows_examined(n))
+        .sum();
+    let decoded_cte_examined: u64 = materialized_decoded
+        .map(|cte| {
+            let mut sub = Vec::new();
+            collect_nodes(cte, &mut sub);
+            sub.iter()
+                .filter(|n| n.get("Relation Name").and_then(Value::as_str) == Some("notes"))
+                .map(|n| node_rows_examined(n))
+                .sum()
+        })
+        .unwrap_or(0);
+
+    let total_new_rows_examined = notes_seq_examined
+        .max(notes_examined_in_new_rows)
+        .max(cte_scan_examined)
+        .max(decoded_cte_examined);
+
+    // Also verify the actual query result matches the seeded data.
+    let result_rows = reader
+        .query_all(SqlStatement::new(probe_sql.as_ref(), params))
+        .await
+        .expect("execute probe_messages_select");
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&url, &schema).await;
+
+    assert_eq!(result_rows.len(), EXPECTED_NEW as usize);
+    let max_examined = (EXPECTED_NEW as u64) + 32;
+    assert!(
+        total_new_rows_examined <= max_examined,
+        "new_rows branch examined {total_new_rows_examined} rows (expected <= {max_examined} for {EXPECTED_NEW} rows after cursor out of {TOTAL_NOTES}); plan:\n{}",
+        text_plan.join("\n")
+    );
+    assert!(
+        notes_seq_examined >= EXPECTED_NEW as u64 && notes_examined_in_new_rows >= EXPECTED_NEW as u64,
+        "expected new_rows branch to scan notes_seq and notes directly (notes_seq={notes_seq_examined}, notes={notes_examined_in_new_rows}); plan:\n{}",
+        text_plan.join("\n")
+    );
+    assert!(
+        materialized_decoded.is_none(),
+        "decoded_notes CTE must not be materialized across stats and new_rows; plan:\n{}",
+        text_plan.join("\n")
+    );
+}
+
+fn assert_missing_migration_refusal(
+    err: &RuntimeError,
+    expected_operation: &str,
+    expected_migration: &str,
+) {
+    assert!(
+        matches!(
+            err,
+            RuntimeError::Storage(StorageError::Unsupported {
+                capability: StorageCapability::Sql,
+                operation,
+                message,
+            }) if operation == expected_operation && message.contains(expected_migration)
+        ),
+        "expected StorageError::Unsupported(Sql, {expected_operation:?}) naming {expected_migration:?}, got {err:?}"
+    );
+}
+
+async fn pg_catalog_object_count(sql: &dyn SqlAccess, schema: &str, relnames: &[&str]) -> i64 {
+    let mut reader = sql.reader().await.expect("catalog reader");
+    let placeholders: Vec<String> = (0..relnames.len()).map(|i| format!("?{}", i + 2)).collect();
+    let mut params = Vec::with_capacity(relnames.len() + 1);
+    params.push(SqlValue::Text(schema.to_owned()));
+    params.extend(
+        relnames
+            .iter()
+            .map(|name| SqlValue::Text((*name).to_owned())),
+    );
+    let row = reader
+        .query_row(SqlStatement::new(
+            format!(
+                "SELECT COUNT(*) AS n \
+                 FROM pg_catalog.pg_class AS c \
+                 JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = ?1 AND c.relname IN ({})",
+                placeholders.join(", ")
+            ),
+            params,
+        ))
+        .await
+        .expect("query pg_catalog.pg_class")
+        .expect("count row");
+    row.i64("n").expect("count integer")
+}
+
+#[tokio::test]
+async fn missing_channel_topic_migration_is_refused_and_creates_no_table() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("no_chan_topic");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open Postgres store");
+    // Apply only 001 (channel_cursor), leaving 002 (channel_topic) unapplied.
+    store
+        .apply_pack_migrations(CommPack::NAME, &comm_postgres_migrations()[..1])
+        .await
+        .expect("apply comm migration 001 only");
+    let stores = PostgresStores::new(store);
+    take_test_claim(&stores, &schema, "missing-002-test").await;
+    let sql = stores.sql_access();
+
+    let chat = ChannelChat {
+        namespace: "local",
+        channel_kind: "telegram",
+        chat_id: -1001,
+    };
+
+    let bind_err = bind_channel_topic_with_sql(sql.as_ref(), chat, "release", 10, "alice")
+        .await
+        .expect_err("bind_channel_topic must refuse when comm 002 channel_topic is missing");
+    assert_missing_migration_refusal(
+        &bind_err,
+        "comm_channel_topic_missing_migration",
+        "comm 002 channel_topic",
+    );
+
+    let by_slug_err = channel_topic_thread_with_sql(sql.as_ref(), chat, "release")
+        .await
+        .expect_err("channel_topic_thread must refuse when comm 002 channel_topic is missing");
+    assert_missing_migration_refusal(
+        &by_slug_err,
+        "comm_channel_topic_missing_migration",
+        "comm 002 channel_topic",
+    );
+
+    let by_thread_err = channel_topic_for_thread_with_sql(sql.as_ref(), chat, 10)
+        .await
+        .expect_err("channel_topic_for_thread must refuse when comm 002 channel_topic is missing");
+    assert_missing_migration_refusal(
+        &by_thread_err,
+        "comm_channel_topic_missing_migration",
+        "comm 002 channel_topic",
+    );
+
+    let created = pg_catalog_object_count(sql.as_ref(), &schema, &["comm_channel_topic"]).await;
+    drop(sql);
+    drop(stores);
+    drop_schema(&url, &schema).await;
+
+    assert_eq!(
+        created, 0,
+        "request path must not create comm_channel_topic when migration 002 is absent"
+    );
+}
+
+#[tokio::test]
+async fn missing_topics_migration_is_refused_and_creates_no_tables() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("no_topics");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open Postgres store");
+    // Apply migrations 001..=003, leaving 004 (topics) unapplied.
+    store
+        .apply_pack_migrations(CommPack::NAME, &comm_postgres_migrations()[..3])
+        .await
+        .expect("apply comm migrations 001..=003 only");
+    let stores = PostgresStores::new(store);
+    take_test_claim(&stores, &schema, "missing-004-test").await;
+    let sql = stores.sql_access();
+
+    let companion_packs = vec!["kg".to_owned()];
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        packs: companion_packs.clone(),
+        actor_id: Some(MAINTAINER.to_owned()),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .expect("companion runtime");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(Some(MAINTAINER.to_owned()));
+    PackRegistry::register_packs(&companion_packs, runtime.clone(), &mut builder)
+        .expect("register kg");
+    builder.register(CommPack::with_sql(runtime.clone(), Arc::clone(&sql)));
+    let registry = builder.build().expect("registry");
+
+    let members_err = registry
+        .dispatch_with_identity(
+            "comm.topic_members",
+            json!({"id": "release", "add": ["bob"]}),
+            Some(caller("alice", "local")),
+        )
+        .await
+        .expect_err("comm.topic_members must refuse when comm 004 topics is missing");
+    assert_missing_migration_refusal(
+        &members_err,
+        "comm_topics_missing_migration",
+        "comm 004 topics",
+    );
+
+    let by_slug_err = comm_topic_by_slug_with_sql(sql.as_ref(), "local", "release")
+        .await
+        .expect_err("comm_topic_by_slug must refuse when comm 004 topics is missing");
+    assert_missing_migration_refusal(
+        &by_slug_err,
+        "comm_topics_missing_migration",
+        "comm 004 topics",
+    );
+
+    let participant_err = comm_topic_has_participant_with_sql(
+        sql.as_ref(),
+        "00000000-0000-4000-8000-000000000001",
+        "alice",
+    )
+    .await
+    .expect_err("comm_topic_has_participant must refuse when comm 004 topics is missing");
+    assert_missing_migration_refusal(
+        &participant_err,
+        "comm_topics_missing_migration",
+        "comm 004 topics",
+    );
+
+    let created = pg_catalog_object_count(
+        sql.as_ref(),
+        &schema,
+        &[
+            "comm_topic",
+            "comm_topic_member",
+            "comm_topic_member_current",
+        ],
+    )
+    .await;
+    drop(registry);
+    drop(runtime);
+    drop(sql);
+    drop(stores);
+    drop_schema(&url, &schema).await;
+
+    assert_eq!(
+        created, 0,
+        "request path must not create topic tables or index when migration 004 is absent"
+    );
 }

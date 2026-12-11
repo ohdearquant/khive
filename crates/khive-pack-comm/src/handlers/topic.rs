@@ -142,10 +142,10 @@ fn over_cap(verb: &str) -> RuntimeError {
     ))
 }
 
-/// The topic tables are created by the comm schema plan; creating them here as well keeps a
-/// composition that has not applied the plan from failing on the first topic verb. A reader
-/// answers whether the two tables and the index are all there, so a store that has them never
-/// waits for the writer here.
+/// Verify that the topic tables and partial unique index exist. A reader answers whether all
+/// three objects are present so a store that has them never waits for the writer. On SQLite, a
+/// composition that has not applied the schema plan lazily creates them; on Postgres, request
+/// paths never run DDL and refuse with the missing pack migration name instead.
 #[cfg(test)]
 async fn ensure_topic_schema(runtime: &KhiveRuntime) -> Result<(), RuntimeError> {
     ensure_topic_tables(runtime.sql().as_ref()).await
@@ -168,9 +168,9 @@ async fn ensure_topic_tables(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
     if matches!(present, Some(SqlValue::Integer(3))) {
         return Ok(());
     }
-    let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
     match dialect {
         SqlDialect::Sqlite => {
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
             for create in [
                 crate::vocab::COMM_TOPIC_SCHEMA_STMT,
                 crate::vocab::COMM_TOPIC_MEMBER_SCHEMA_STMT,
@@ -181,15 +181,16 @@ async fn ensure_topic_tables(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
                     .await
                     .map_err(RuntimeError::Storage)?;
             }
+            Ok(())
         }
-        SqlDialect::Postgres => {
-            writer
-                .execute_script(crate::vocab::COMM_POSTGRES_MIGRATIONS[3].text.to_string())
-                .await
-                .map_err(RuntimeError::Storage)?;
-        }
+        SqlDialect::Postgres => Err(RuntimeError::Storage(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation: "comm_topics_missing_migration".into(),
+            message: "missing Postgres pack migration: comm 004 topics; apply the comm pack \
+                      migrations before calling this operation"
+                .into(),
+        })),
     }
-    Ok(())
 }
 
 /// The topic `id` names in the caller's namespace. A value that parses as a UUID is resolved as a

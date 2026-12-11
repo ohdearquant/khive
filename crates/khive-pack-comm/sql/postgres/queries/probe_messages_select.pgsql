@@ -1,6 +1,6 @@
--- Postgres drops SQLite INDEXED BY hints, uses jsonb extraction, and casts nullable ?3 to bigint.
+-- Postgres drops SQLite INDEXED BY hints, uses NOT MATERIALIZED jsonb decoding so new_rows drives from notes_seq_pkey, and casts nullable ?3 to bigint.
 WITH
-decoded_notes AS (
+decoded_notes AS NOT MATERIALIZED (
     SELECT
         notes.id,
         notes.namespace,

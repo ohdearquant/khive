@@ -336,4 +336,116 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn query_all_matches_sql_and_postgres_query_files_on_disk() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sql_dir = manifest_dir.join("sql");
+        let pg_queries_dir = sql_dir.join("postgres").join("queries");
+
+        // Exclusion rule: a `sql/*.sql` file is excluded from runtime queries iff its trimmed
+        // content is declared in `crate::vocab::COMM_SCHEMA_PLAN_STMTS` (SQLite schema-plan DDL
+        // statements whose Postgres equivalents live in `sql/postgres/001-*.pgsql`..`004-*.pgsql`).
+        let schema_plan_stmts: BTreeSet<&str> = crate::vocab::COMM_SCHEMA_PLAN_STMTS
+            .iter()
+            .copied()
+            .collect();
+
+        let mut disk_sql_queries = BTreeSet::new();
+        let mut excluded_schema_files = BTreeSet::new();
+        for entry in std::fs::read_dir(&sql_dir).expect("read sql/ directory") {
+            let path = entry.expect("sql/ entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("sql") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("UTF-8 .sql stem")
+                .to_owned();
+            let text = std::fs::read_to_string(&path).expect("read .sql file");
+            if schema_plan_stmts.contains(text.trim_ascii_end()) {
+                excluded_schema_files.insert(stem);
+            } else {
+                disk_sql_queries.insert(stem);
+            }
+        }
+        assert_eq!(
+            excluded_schema_files.len(),
+            schema_plan_stmts.len(),
+            "every COMM_SCHEMA_PLAN_STMTS entry must correspond to a distinct sql/*.sql DDL file"
+        );
+
+        let mut disk_pg_twins = BTreeSet::new();
+        for entry in std::fs::read_dir(&pg_queries_dir).expect("read sql/postgres/queries/") {
+            let path = entry.expect("postgres/queries/ entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("pgsql") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("UTF-8 .pgsql stem")
+                .to_owned();
+            disk_pg_twins.insert(stem);
+        }
+
+        let all_names: BTreeSet<String> = Query::ALL.iter().map(|q| q.name().to_owned()).collect();
+        let twin_names: BTreeSet<String> = Query::ALL
+            .iter()
+            .filter(|&&q| matches!(source(q), SqlSource::Twin { .. }))
+            .map(|q| q.name().to_owned())
+            .collect();
+
+        assert_eq!(
+            disk_sql_queries, all_names,
+            "sql/*.sql runtime query stems must equal Query::ALL names"
+        );
+        assert_eq!(
+            disk_pg_twins, twin_names,
+            "sql/postgres/queries/*.pgsql stems must equal Twin queries in Query::ALL"
+        );
+
+        for &query in Query::ALL {
+            let name = query.name();
+            let sqlite_path = sql_dir.join(format!("{name}.sql"));
+            assert!(
+                sqlite_path.is_file(),
+                "Query::{query:?} ({name}) missing {}",
+                sqlite_path.display()
+            );
+            let pg_path = pg_queries_dir.join(format!("{name}.pgsql"));
+            match source(query) {
+                SqlSource::Shared(embedded) => {
+                    assert_eq!(
+                        std::fs::read_to_string(&sqlite_path).expect("read shared sql"),
+                        embedded,
+                        "shared query {name} source must match sql/{name}.sql"
+                    );
+                    assert!(
+                        !pg_path.exists(),
+                        "shared query {name} has unexpected Postgres twin {}",
+                        pg_path.display()
+                    );
+                }
+                SqlSource::Twin { sqlite, postgres } => {
+                    assert!(
+                        pg_path.is_file(),
+                        "twin query {name} missing {}",
+                        pg_path.display()
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&sqlite_path).expect("read twin sqlite sql"),
+                        sqlite,
+                        "twin query {name} SQLite source must match sql/{name}.sql"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&pg_path).expect("read twin postgres sql"),
+                        postgres,
+                        "twin query {name} Postgres source must match sql/postgres/queries/{name}.pgsql"
+                    );
+                }
+            }
+        }
+    }
 }
