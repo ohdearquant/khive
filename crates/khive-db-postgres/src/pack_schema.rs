@@ -201,6 +201,11 @@ impl PostgresStore {
     /// ASCII letters, digits, and underscores only) before the store opens.
     /// Run-time pack statements instead go through [`khive_storage::render_sql`],
     /// which lexically leaves string literals and dollar-quoted bodies alone.
+    ///
+    /// Pack migrations are exempt from the single-writer project claim: they are forward-only,
+    /// idempotent DDL serialized across concurrent runners by the schema's transaction-scoped
+    /// advisory lock (`pg_advisory_xact_lock`), and run during startup before a runtime claims a
+    /// project for data writes.
     pub async fn apply_pack_migrations(
         &mut self,
         pack: &str,
@@ -335,7 +340,9 @@ impl PostgresStore {
             })
             .collect();
 
-        let transaction = self.write_transaction(PACK_MIGRATE).await?;
+        // Pack migrations serialize on the schema's transaction-scoped advisory lock rather than
+        // a project writer claim.
+        let transaction = self.write_transaction_unchecked(PACK_MIGRATE).await?;
         acquire_migration_lock(&transaction, &schema, PACK_MIGRATE).await?;
         transaction
             .batch_execute("SET LOCAL search_path = pg_catalog")

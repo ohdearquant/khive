@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{count, drop_schema, fresh_schema, live_url};
+use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
 use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
 use khive_storage::{EntityAliasOrigin, EntityFilter, EntityStore, StorageError};
 use uuid::Uuid;
@@ -328,6 +328,7 @@ async fn entity_writes_upsert_replace_and_delete_on_postgres() {
         .await
         .expect("open read-write");
     let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "entity-writes", "holder").await;
 
     // 1. Fresh upsert preserves id, timestamps, properties, tags, and starts at version 1.
     let id = Uuid::new_v4();
@@ -531,6 +532,7 @@ async fn note_writes_upsert_patch_key_and_delete_on_postgres() {
         .await
         .expect("open read-write");
     let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "note-writes", "holder").await;
     let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
         .await
         .expect("raw open");
@@ -855,6 +857,7 @@ async fn graph_edge_writes_upsert_replace_delete_and_purge_on_postgres() {
         .await
         .expect("open read-write");
     let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "graph-writes", "holder").await;
     let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
         .await
         .expect("raw open");
@@ -1089,6 +1092,7 @@ async fn event_appends_preserve_fields_and_observations_on_postgres() {
         .await
         .expect("open read-write");
     let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "event-writes", "holder").await;
     let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
         .await
         .expect("raw open");
@@ -1343,6 +1347,7 @@ async fn ndjson_export_and_import_round_trip_byte_identically_and_refuse_non_emp
             .await
             .expect("stores a"),
     );
+    take_test_claim(&stores_a, "xfer-src", "holder").await;
 
     // Populate a small graph covering every table, version > 1, tombstones, keys, aliases,
     // strict_due_key, and event observations.
@@ -1666,12 +1671,19 @@ async fn try_insert_note_deduplicates_concurrently_and_scopes_by_channel_and_liv
     // 1. 16 concurrent callers with distinct ids and one identical key tuple:
     // exactly one returns Ok(true), fifteen return Ok(false), and one row exists.
     let mut handles = Vec::with_capacity(CONCURRENT_CALLERS);
-    for _ in 0..CONCURRENT_CALLERS {
-        handles.push(PostgresStores::new(
+    for idx in 0..CONCURRENT_CALLERS {
+        let stores = PostgresStores::new(
             PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
                 .await
                 .expect("open concurrent writer"),
-        ));
+        );
+        take_test_claim(
+            &stores,
+            &format!("try-note-race-{idx}"),
+            &format!("holder-{idx}"),
+        )
+        .await;
+        handles.push(stores);
     }
     let barrier = Arc::new(Barrier::new(CONCURRENT_CALLERS));
     let mut tasks = Vec::with_capacity(CONCURRENT_CALLERS);
@@ -1720,6 +1732,7 @@ async fn try_insert_note_deduplicates_concurrently_and_scopes_by_channel_and_liv
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "try-note-seq", "holder").await;
 
     // 2. Same external_id under a different channel_slug (including case difference) inserts.
     let mut other_slug = Note::new("ns", "message", "other slug");
@@ -1963,6 +1976,7 @@ async fn ndjson_import_preserves_high_entity_versions_in_one_insert_without_leak
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "import-versions", "holder").await;
     let loaded = stores
         .get_entity(high_id)
         .await
@@ -2152,6 +2166,7 @@ async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
             .await
             .expect("open upgraded stores"),
     );
+    take_test_claim(&stores, "upgraded-schema", "holder").await;
     let mut n1 = Note::new("ns", "message", "first");
     n1.properties = Some(serde_json::json!({
         "external_id": "upg-ext-1",

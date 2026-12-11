@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
-use common::{count, drop_schema, fresh_schema, live_url};
+use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
 use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores};
 use khive_storage::note::NoteKeyAssignOutcome;
 use khive_storage::{
@@ -189,6 +189,7 @@ async fn entity_and_owned_row_roll_back_on_drop_and_persist_on_commit() {
         .await
         .expect("open store");
     let stores = PostgresStores::new(store);
+    take_test_claim(&stores, "wu-atomic", "holder").await;
     let alpha = stores
         .register_owner_statements(
             "alpha",
@@ -306,6 +307,7 @@ async fn calls_inside_one_unit_see_uncommitted_writes_while_second_connection_do
             .await
             .expect("open store 1"),
     );
+    take_test_claim(&stores1, "wu-vis", "holder").await;
     let stores2 = PostgresStores::new(
         PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
             .await
@@ -526,6 +528,7 @@ async fn handle_registered_on_one_schema_refuses_on_another_schema() {
             .await
             .expect("open stores_b"),
     );
+    take_test_claim(&stores_b, "wu-bind-b", "holder").await;
 
     let stmts_a = stores_a
         .register_owner_statements(
@@ -706,6 +709,7 @@ async fn unqualified_table_name_fails_to_resolve_under_search_path_pg_catalog() 
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "wu-spath", "holder").await;
     let alpha = stores
         .register_owner_statements(
             "alpha",
@@ -785,6 +789,7 @@ async fn all_store_traits_and_sql_value_types_and_savepoints_work_inside_write_u
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "wu-all", "holder").await;
     let alpha = stores
         .register_owner_statements(
             "alpha",
@@ -996,6 +1001,7 @@ async fn second_write_unit_on_same_stores_waits_for_first_to_commit() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "wu-wait", "holder").await;
 
     let first = stores.write_unit().await.expect("first unit");
     let started_waiting = Arc::new(Notify::new());
@@ -1046,6 +1052,7 @@ async fn every_served_trait_method_runs_inside_write_unit_under_pg_catalog_searc
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "wu-traits", "holder").await;
 
     let alpha = stores
         .register_owner_statements(
@@ -1248,6 +1255,7 @@ async fn unit_dropped_on_a_thread_without_a_runtime_is_rolled_back_before_the_ne
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "wu-nort", "holder").await;
     let alpha = stores
         .register_owner_statements(
             "alpha",

@@ -8,9 +8,10 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
-use common::{count, drop_schema, fresh_schema, live_url};
+use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
 use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores};
 use khive_storage::{
     Edge, EdgeRelation, Entity, EntityStore, Event, EventOutcome, EventStore, GraphStore, LinkId,
@@ -213,12 +214,19 @@ async fn concurrent_entity_key_creation_admits_one_winner_and_refuses_losers() {
     // PostgresStores handles race on 50 shared UUIDs. Exactly one returns Ok(true) and seven
     // return Ok(false), matching SqlEntityStore::insert_entity_if_absent on SQLite.
     let mut store_handles = Vec::with_capacity(TASKS);
-    for _ in 0..TASKS {
-        store_handles.push(PostgresStores::new(
+    for idx in 0..TASKS {
+        let stores = PostgresStores::new(
             PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
                 .await
                 .expect("open writer stores"),
-        ));
+        );
+        take_test_claim(
+            &stores,
+            &format!("race-ekey-{idx}"),
+            &format!("holder-{idx}"),
+        )
+        .await;
+        store_handles.push(stores);
     }
     let id_barriers: Arc<Vec<Barrier>> = Arc::new(
         (0..OPS_PER_TASK)
@@ -332,12 +340,19 @@ async fn concurrent_edge_natural_key_upserts_leave_one_live_row() {
         .expect("open schema");
 
     let mut handles = Vec::with_capacity(TASKS);
-    for _ in 0..TASKS {
-        handles.push(PostgresStores::new(
+    for idx in 0..TASKS {
+        let stores = PostgresStores::new(
             PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
                 .await
                 .expect("open edge writer"),
-        ));
+        );
+        take_test_claim(
+            &stores,
+            &format!("race-edge-{idx}"),
+            &format!("holder-{idx}"),
+        )
+        .await;
+        handles.push(stores);
     }
 
     // 50 distinct natural keys:
@@ -458,12 +473,19 @@ async fn concurrent_event_appends_store_every_event_once() {
         .expect("open schema");
 
     let mut handles = Vec::with_capacity(TASKS);
-    for _ in 0..TASKS {
-        handles.push(PostgresStores::new(
+    for idx in 0..TASKS {
+        let stores = PostgresStores::new(
             PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
                 .await
                 .expect("open event writer"),
-        ));
+        );
+        take_test_claim(
+            &stores,
+            &format!("race-event-{idx}"),
+            &format!("holder-{idx}"),
+        )
+        .await;
+        handles.push(stores);
     }
 
     let start_barrier = Arc::new(Barrier::new(TASKS));
@@ -593,12 +615,19 @@ async fn concurrent_entity_updates_advance_version_once_without_lost_updates() {
         .expect("open schema");
 
     let mut handles = Vec::with_capacity(TASKS);
-    for _ in 0..TASKS {
-        handles.push(PostgresStores::new(
+    for idx in 0..TASKS {
+        let stores = PostgresStores::new(
             PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
                 .await
                 .expect("open entity updater"),
-        ));
+        );
+        take_test_claim(
+            &stores,
+            &format!("race-update-{idx}"),
+            &format!("holder-{idx}"),
+        )
+        .await;
+        handles.push(stores);
     }
 
     let entity_id = Uuid::new_v4();
@@ -737,11 +766,13 @@ async fn two_schemas_hold_separate_rows_and_role_privileges_isolate_them() {
             .await
             .expect("stores one"),
     );
+    take_test_claim(&stores_one, "iso-one", "admin-holder").await;
     let stores_two = PostgresStores::new(
         PostgresStore::open(&url, &schema_two, OpenMode::ReadWrite)
             .await
             .expect("stores two"),
     );
+    take_test_claim(&stores_two, "iso-two", "admin-holder").await;
 
     // Seed identical UUIDs and table names in both schemas with distinct contents.
     let shared_entity_id = Uuid::new_v4();
@@ -918,6 +949,10 @@ async fn two_schemas_hold_separate_rows_and_role_privileges_isolate_them() {
             .await
             .map_err(|error| format!("role A failed to open schema one: {error}"))?;
         let role_a_stores = PostgresStores::new(role_a_store);
+        role_a_stores
+            .take_writer_claim("iso-role-a", "role-a@test-host", Duration::from_secs(60))
+            .await
+            .map_err(|error| format!("role A failed to take writer claim: {error}"))?;
 
         let seen_by_a = role_a_stores
             .get_entity(shared_entity_id)
