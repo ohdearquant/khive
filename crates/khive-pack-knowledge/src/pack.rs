@@ -22,7 +22,9 @@ use khive_types::{EventKind, HandlerDef, Pack};
 use crate::knowledge::util::{atom_from_row, atom_to_json, domain_from_row, domain_to_json};
 use crate::knowledge::vamana;
 use crate::knowledge::KnowledgeHandlers;
-use crate::vocab::{KNOWLEDGE_HANDLERS, KNOWLEDGE_SCHEMA_PLAN_STMTS};
+use crate::vocab::{
+    KNOWLEDGE_HANDLERS, KNOWLEDGE_POSTGRES_MIGRATIONS, KNOWLEDGE_SCHEMA_PLAN_STMTS,
+};
 
 fn atom_vector_identity(
     row: &khive_storage::types::SqlRow,
@@ -76,7 +78,7 @@ impl Pack for KnowledgePack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "knowledge",
         statements: &KNOWLEDGE_SCHEMA_PLAN_STMTS,
-        postgres: &[],
+        postgres: &KNOWLEDGE_POSTGRES_MIGRATIONS,
     });
 }
 
