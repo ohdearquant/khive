@@ -87,12 +87,26 @@
     ["role", "string", false],
     ["subject_kind", "string", false]
   ],
+  "code.coupling": [
+    ["level", "string", false],
+    ["map", "string", true],
+    ["top_n", "integer", false]
+  ],
+  "code.cycles": [
+    ["limit", "integer", false],
+    ["map", "string", true],
+    ["max_members", "integer", false]
+  ],
   "code.deps": [
     ["direction", "string", false],
     ["id", "string", true],
     ["limit", "integer", false],
     ["map", "string", true],
     ["max_depth", "integer", false]
+  ],
+  "code.health": [
+    ["map", "string", true],
+    ["top_n", "integer", false]
   ],
   "code.list": [
     ["cursor", "string", false],

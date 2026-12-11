@@ -696,6 +696,11 @@ impl VerbRegistry {
         ("code", "code.deps"),
         ("code", "code.list"),
         ("code", "code.search"),
+        // Registered-map analysis: one read transaction on a registered rollback-mode
+        // map; no domain, maintenance or event writes.
+        ("code", "code.coupling"),
+        ("code", "code.health"),
+        ("code", "code.cycles"),
         // comm
         ("comm", "comm.delivered"),
         ("comm", "comm.transport_status"),

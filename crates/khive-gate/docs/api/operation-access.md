@@ -252,6 +252,10 @@ a published version of a type, the records of the operations it names and the
 forms pack's lines, and appends one scoreboard row in the namespace the call
 writes.
 
+Revision `domain-effects-v60` classifies `code.coupling`, `code.cycles` and
+`code.health` as `Read`: they read one registered code map, named by `map`,
+through the read-only code map registry, and write nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -304,7 +308,10 @@ writes.
 | `charter.start`                   | Write  | Verb       | [khive-pack-charter/src/pack.rs](../../../khive-pack-charter/src/pack.rs)                           |
 | `charter.vocabulary`              | Write  | Verb       | [khive-pack-charter/src/pack.rs](../../../khive-pack-charter/src/pack.rs)                           |
 | `charter.waiting`                 | Read   | Verb       | [khive-pack-charter/src/pack.rs](../../../khive-pack-charter/src/pack.rs)                           |
+| `code.coupling`                   | Read   | Verb       | [khive-pack-code/src/analysis_vocab.rs](../../../khive-pack-code/src/analysis_vocab.rs)             |
+| `code.cycles`                     | Read   | Verb       | [khive-pack-code/src/analysis_vocab.rs](../../../khive-pack-code/src/analysis_vocab.rs)             |
 | `code.deps`                       | Read   | Verb       | [khive-pack-code/src/read_vocab.rs](../../../khive-pack-code/src/read_vocab.rs)                     |
+| `code.health`                     | Read   | Verb       | [khive-pack-code/src/analysis_vocab.rs](../../../khive-pack-code/src/analysis_vocab.rs)             |
 | `code.ingest`                     | Write  | Verb       | [khive-pack-code/src/vocab.rs](../../../khive-pack-code/src/vocab.rs)                               |
 | `code.list`                       | Read   | Verb       | [khive-pack-code/src/read_vocab.rs](../../../khive-pack-code/src/read_vocab.rs)                     |
 | `code.search`                     | Read   | Verb       | [khive-pack-code/src/read_vocab.rs](../../../khive-pack-code/src/read_vocab.rs)                     |
