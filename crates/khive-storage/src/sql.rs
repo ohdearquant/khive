@@ -95,13 +95,25 @@ pub enum PackPostgresMigrationError {
     /// A migration's SQL text referenced `search_path`, which Postgres stores never alter.
     #[error("pack Postgres migration {version} ({name}) must not reference search_path")]
     ContainsSearchPath { version: u32, name: String },
+    /// A `{schema}` in the SQL text was not followed by `.`: the token has no escape, and
+    /// migration text names every object `{schema}.<name>`.
+    #[error(
+        "pack Postgres migration {version} ({name}) has a {{schema}} token not followed by `.` at byte {offset}"
+    )]
+    BareSchemaToken {
+        version: u32,
+        name: String,
+        offset: usize,
+    },
 }
 
 /// Validate a pack's forward-only Postgres migration list.
 ///
 /// Checks that versions are contiguous starting at `1`, names are non-empty
-/// and unique within the list, SQL text is non-empty, and SQL text contains
-/// no `search_path` (case-insensitive).
+/// and unique within the list, SQL text is non-empty, SQL text contains
+/// no `search_path` (case-insensitive), and every `{schema}` in the text is
+/// followed by `.`, including inside string literals and function bodies,
+/// because the migrator replaces every occurrence.
 pub fn validate_pack_postgres_migrations(
     migrations: &[PackPostgresMigration],
 ) -> Result<(), PackPostgresMigrationError> {
@@ -144,8 +156,23 @@ pub fn validate_pack_postgres_migrations(
                 name: migration.name.to_owned(),
             });
         }
+        if let Some(offset) = bare_schema_token_offset(migration.text) {
+            return Err(PackPostgresMigrationError::BareSchemaToken {
+                version: migration.version,
+                name: migration.name.to_owned(),
+                offset,
+            });
+        }
     }
     Ok(())
+}
+
+/// Byte offset of the first `{schema}` in `text` that is not followed by `.`, if any.
+fn bare_schema_token_offset(text: &str) -> Option<usize> {
+    const TOKEN: &str = "{schema}";
+    text.match_indices(TOKEN)
+        .find(|(offset, _)| !text[offset + TOKEN.len()..].starts_with('.'))
+        .map(|(offset, _)| offset)
 }
 
 /// A completed storage-layer copy (ADR-100, 2026-10-24 amendment).
