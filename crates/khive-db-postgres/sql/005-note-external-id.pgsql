@@ -4,8 +4,9 @@
 -- 1. Partial unique index matching SQLite migration 042 so concurrent
 --    try_insert_note callers deduplicate atomically in the database.
 -- 2. Update entities_version_guard() so its INSERT arm admits any version >= 1
---    when the transaction-local setting khive.import_versions is 'on', while
---    leaving normal inserts (version = 1) and both UPDATE arms unchanged.
+--    when the transaction-local setting khive.import_versions is 'on' and the
+--    current role is a member of the table owner, while leaving normal inserts
+--    (version = 1), non-owner inserts, and both UPDATE arms unchanged.
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_comm_message_external_id
     ON {schema}.notes (
@@ -24,7 +25,12 @@ CREATE OR REPLACE FUNCTION {schema}.entities_version_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        IF current_setting('khive.import_versions', true) = 'on' THEN
+        IF current_setting('khive.import_versions', true) = 'on'
+           AND pg_has_role(
+               current_user,
+               (SELECT relowner FROM pg_catalog.pg_class WHERE oid = TG_RELID),
+               'MEMBER'
+           ) THEN
             IF NEW.version IS NULL OR NEW.version < 1 THEN
                 RAISE EXCEPTION 'entity insert version must be at least 1';
             END IF;
