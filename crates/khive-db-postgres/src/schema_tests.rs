@@ -153,3 +153,10 @@ fn an_identifier_is_quoted_with_its_quotes_doubled() {
     assert!(ledger_ddl("kg_one")
         .starts_with("CREATE TABLE IF NOT EXISTS \"kg_one\".khive_schema_migrations ("));
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "render_schema_sql requires a validated Postgres schema name")]
+fn render_schema_sql_debug_asserts_validated_schema_name() {
+    let _ = render_schema_sql("CREATE TABLE {schema}.t (id BIGINT);", "bad;schema");
+}

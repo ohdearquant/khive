@@ -647,18 +647,46 @@ pub struct PackTableReplacement {
     pub script: &'static str,
 }
 
+/// One forward-only Postgres migration owned by a pack (ADR-228, R10).
+///
+/// Migrations within a pack are numbered contiguously from `1` (`1, 2, ...`),
+/// carry unique names, and qualify every database object with `{schema}.<name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackPostgresMigration {
+    /// One-based contiguous version number within the owning pack.
+    pub version: u32,
+    /// Stable migration name, unique within the owning pack.
+    pub name: &'static str,
+    /// Forward-only Postgres DDL text naming every object `{schema}.<name>`.
+    pub text: &'static str,
+}
+
 /// DDL statements the pack needs applied to the auxiliary schema.
 ///
 /// Pack-auxiliary tables use idempotent `CREATE TABLE IF NOT EXISTS`; they are
 /// not part of the core versioned migration chain.  The runtime applies these
 /// statements once at pack registration time (or startup) against the active
 /// storage backend.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackSchemaPlan {
     /// The pack this schema plan belongs to (used for error reporting).
     pub pack: &'static str,
     /// Idempotent SQL statements to apply.
     pub statements: &'static [&'static str],
+    /// Forward-only Postgres migrations, numbered contiguously starting at `1`,
+    /// with every database object named `{schema}.<name>`.
+    pub postgres: &'static [PackPostgresMigration],
+}
+
+impl PackSchemaPlan {
+    /// Construct an empty `PackSchemaPlan` with no SQLite statements or Postgres migrations.
+    pub const fn empty() -> Self {
+        Self {
+            pack: "",
+            statements: &[],
+            postgres: &[],
+        }
+    }
 }
 
 /// A composable module that contributes vocabulary, verbs, and edge endpoint

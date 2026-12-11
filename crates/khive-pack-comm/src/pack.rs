@@ -97,6 +97,7 @@ impl Pack for CommPack {
         Some(khive_runtime::PackSchemaPlan {
             pack: "comm",
             statements: &COMM_SCHEMA_PLAN_STMTS,
+            postgres: &[],
         });
 }
 

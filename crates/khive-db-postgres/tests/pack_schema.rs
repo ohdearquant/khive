@@ -469,3 +469,71 @@ async fn migration_with_a_dollar_quoted_body_reaches_the_server_whole() {
 
     drop_schema(&mut store).await;
 }
+
+const DELTA_V1: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "delta_function_body",
+    text: "CREATE TABLE {schema}.delta_log (\n\
+               id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n\
+               label TEXT NOT NULL\n\
+           );\n\
+           CREATE FUNCTION {schema}.delta_record(p_label TEXT) RETURNS TEXT LANGUAGE plpgsql AS $body$\n\
+           DECLARE\n\
+             inserted_oid oid;\n\
+             actual_schema TEXT;\n\
+           BEGIN\n\
+             INSERT INTO {schema}.delta_log (label) VALUES (p_label) RETURNING tableoid INTO inserted_oid;\n\
+             SELECT n.nspname INTO actual_schema\n\
+             FROM pg_catalog.pg_class c\n\
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n\
+             WHERE c.oid = inserted_oid;\n\
+             RETURN actual_schema;\n\
+           END;\n\
+           $body$;",
+}];
+
+#[tokio::test]
+async fn migration_function_body_substitutes_schema_and_inserts_into_its_own_schema() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("pack_fn_body");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    store
+        .apply_pack_migrations("delta", DELTA_V1)
+        .await
+        .expect("apply delta");
+
+    let label = "inserted-in-own-schema".to_owned();
+    let returned_schema: String = {
+        let tx = store
+            .write_transaction("pack_fn_body_call")
+            .await
+            .expect("write tx");
+        let rows = tx
+            .query_typed(
+                &format!("SELECT \"{schema}\".delta_record($1)"),
+                &[(&label, Type::TEXT)],
+            )
+            .await
+            .expect("call delta_record");
+        assert_eq!(rows.len(), 1);
+        let target: String = rows[0].get(0);
+        tx.commit().await.expect("commit call");
+        target
+    };
+    assert_eq!(
+        returned_schema, schema,
+        "function body must substitute {{schema}} and insert into the store's own schema"
+    );
+
+    let landed = count(
+        &mut store,
+        &format!("SELECT count(*) FROM \"{schema}\".delta_log WHERE label = '{label}'"),
+    )
+    .await;
+    assert_eq!(landed, 1, "inserted row must live in the test's own schema");
+
+    drop_schema(&mut store).await;
+}

@@ -78,17 +78,29 @@ impl PostgresStore {
     /// Apply and verify a pack's forward-only Postgres migrations against this
     /// store's schema.
     ///
-    /// - On a [`OpenMode::ReadWrite`] store, each missing migration is rendered
-    ///   for the store's quoted schema and applied in its own transaction under
-    ///   the schema's transaction-scoped advisory lock, then recorded in
-    ///   `{schema}.khive_pack_migrations`. Already-applied migrations are not
-    ///   re-executed.
-    /// - On a [`OpenMode::ReadOnly`] store, no DDL runs and the ledger table is
-    ///   never created; the store verifies with `READ ONLY` queries alone and
-    ///   refuses when the ledger is absent and `migrations` is non-empty.
+    /// - On a [`OpenMode::ReadWrite`] store with non-empty `migrations`, the
+    ///   store takes the schema's transaction-scoped advisory lock, reads the
+    ///   pack's ledger rows once, validates existing versions and checksums,
+    ///   renders each missing migration for the store's quoted schema, applies
+    ///   it, and records it in `{schema}.khive_pack_migrations`. Already-applied
+    ///   migrations are not re-executed.
+    /// - On a [`OpenMode::ReadOnly`] store (or when `migrations` is empty), no
+    ///   DDL runs and the ledger table is never created; the store verifies
+    ///   with `READ ONLY` queries alone and refuses when the ledger is absent
+    ///   and `migrations` is non-empty.
     /// - In either mode, a missing migration, a checksum mismatch, or a
     ///   recorded version not present in `migrations` refuses by name, naming
     ///   both `pack` and the version.
+    ///
+    /// Migration text is rendered with [`render_schema_sql`], which replaces
+    /// **every** `{schema}` occurrence in the script, including inside string
+    /// literals and dollar-quoted function bodies, just as the core migrator
+    /// does so migration-defined functions and triggers can reference objects
+    /// in their own schema. That is safe because the store's schema name is
+    /// validated by [`khive_storage::validate_postgres_schema_name`] (lowercase
+    /// ASCII letters, digits, and underscores only) before the store opens.
+    /// Run-time pack statements instead go through [`khive_storage::render_sql`],
+    /// which lexically leaves string literals and dollar-quoted bodies alone.
     pub async fn apply_pack_migrations(
         &mut self,
         pack: &str,
@@ -109,13 +121,11 @@ impl PostgresStore {
             }
         })?;
 
-        if self.mode() == OpenMode::ReadWrite {
-            for migration in migrations {
-                self.apply_one_pack_migration(pack, migration, migrations)
-                    .await?;
-            }
+        if self.mode() == OpenMode::ReadWrite && !migrations.is_empty() {
+            self.apply_pending_pack_migrations(pack, migrations).await
+        } else {
+            self.verify_pack_migrations(pack, migrations).await
         }
-        self.verify_pack_migrations(pack, migrations).await
     }
 
     /// Return the ledger rows recorded for `pack` in `{schema}.khive_pack_migrations`,
@@ -207,16 +217,23 @@ impl PostgresStore {
         check_pack_versions(pack, migrations, &held)
     }
 
-    async fn apply_one_pack_migration(
+    async fn apply_pending_pack_migrations(
         &mut self,
         pack: &str,
-        migration: &PackPostgresMigration,
-        declared: &[PackPostgresMigration],
+        migrations: &[PackPostgresMigration],
     ) -> Result<(), StorageError> {
         let schema = self.schema().to_owned();
         let ledger = pack_ledger_name(&schema);
-        let version = i64::from(migration.version);
-        let checksum = checksum_sql(migration.text);
+        let prepared: Vec<(&PackPostgresMigration, i64, String)> = migrations
+            .iter()
+            .map(|migration| {
+                (
+                    migration,
+                    i64::from(migration.version),
+                    checksum_sql(migration.text),
+                )
+            })
+            .collect();
 
         let transaction = self.write_transaction(PACK_MIGRATE).await?;
         acquire_migration_lock(&transaction, &schema, PACK_MIGRATE).await?;
@@ -235,62 +252,68 @@ impl PostgresStore {
             .await
             .map_err(driver(PACK_MIGRATE))?;
 
-        let mut existing_checksum = None;
+        let mut held = Vec::with_capacity(rows.len().max(migrations.len()));
         for row in rows {
-            let held_version = row.try_get::<_, i64>(0).map_err(driver(PACK_MIGRATE))?;
-            let held_checksum = row.try_get::<_, String>(1).map_err(driver(PACK_MIGRATE))?;
-            if !declared
-                .iter()
-                .any(|m| i64::from(m.version) == held_version)
-            {
-                return Err(ledger_refusal(
-                    PACK_SCHEMA_VERSION_CHECK,
-                    format!(
-                        "the schema holds pack {pack} migration {held_version}, which this build does not know"
-                    ),
-                ));
-            }
-            if held_version == version {
-                existing_checksum = Some(held_checksum);
-            }
+            held.push((
+                row.try_get::<_, i64>(0).map_err(driver(PACK_MIGRATE))?,
+                row.try_get::<_, String>(1).map_err(driver(PACK_MIGRATE))?,
+            ));
         }
 
-        match existing_checksum {
-            Some(held_checksum) if held_checksum != checksum => {
-                return Err(ledger_refusal(
-                    PACK_SCHEMA_VERSION_CHECK,
-                    format!(
-                        "pack {pack} migration {} ({}) was applied from other text than this build holds",
-                        migration.version, migration.name
-                    ),
-                ));
-            }
-            Some(_) => {}
-            None => {
-                let rendered = render_schema_sql(migration.text, &schema);
-                transaction
-                    .batch_execute(&rendered)
-                    .await
-                    .map_err(driver(PACK_MIGRATE))?;
-                transaction
-                    .query_typed(
-                        &format!(
-                            "INSERT INTO {ledger} (pack, version, name, checksum) \
-                             VALUES ($1, $2, $3, $4)"
+        for &(migration, version, ref checksum) in &prepared {
+            if let Some((_, held_checksum)) = held.iter().find(|(v, _)| *v == version) {
+                if held_checksum != checksum {
+                    return Err(ledger_refusal(
+                        PACK_SCHEMA_VERSION_CHECK,
+                        format!(
+                            "pack {pack} migration {} ({}) was applied from other text than this build holds",
+                            migration.version, migration.name
                         ),
-                        &[
-                            (&pack, Type::TEXT),
-                            (&version, Type::INT8),
-                            (&migration.name, Type::TEXT),
-                            (&checksum, Type::TEXT),
-                        ],
-                    )
-                    .await
-                    .map_err(driver(PACK_MIGRATE))?;
+                    ));
+                }
             }
         }
+        if let Some((held_version, _)) = held
+            .iter()
+            .find(|(v, _)| !prepared.iter().any(|(_, version, _)| *version == *v))
+        {
+            return Err(ledger_refusal(
+                PACK_SCHEMA_VERSION_CHECK,
+                format!(
+                    "the schema holds pack {pack} migration {held_version}, which this build does not know"
+                ),
+            ));
+        }
 
-        transaction.commit().await.map_err(driver(PACK_MIGRATE))
+        for &(migration, version, ref checksum) in &prepared {
+            if held.iter().any(|(v, _)| *v == version) {
+                continue;
+            }
+            let rendered = render_schema_sql(migration.text, &schema);
+            transaction
+                .batch_execute(&rendered)
+                .await
+                .map_err(driver(PACK_MIGRATE))?;
+            transaction
+                .query_typed(
+                    &format!(
+                        "INSERT INTO {ledger} (pack, version, name, checksum) \
+                         VALUES ($1, $2, $3, $4)"
+                    ),
+                    &[
+                        (&pack, Type::TEXT),
+                        (&version, Type::INT8),
+                        (&migration.name, Type::TEXT),
+                        (checksum, Type::TEXT),
+                    ],
+                )
+                .await
+                .map_err(driver(PACK_MIGRATE))?;
+            held.push((version, checksum.clone()));
+        }
+
+        transaction.commit().await.map_err(driver(PACK_MIGRATE))?;
+        check_pack_versions(pack, migrations, &held)
     }
 }
 

@@ -81,7 +81,7 @@ macro_rules! pack_runtime_metadata {
                 ::core::option::Option::Some(plan) => $crate::SchemaPlan {
                     pack: plan.pack,
                     statements: plan.statements,
-                    postgres: &[],
+                    postgres: plan.postgres,
                 },
                 ::core::option::Option::None => $crate::SchemaPlan::empty(),
             }

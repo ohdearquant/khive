@@ -3,7 +3,8 @@
 //! Pack SQL writes tables as `{schema}.<table>` and positional parameters as
 //! 1-based `?N` placeholders. [`render_sql`] rewrites those tokens for the
 //! chosen [`SqlDialect`] while leaving single-quoted string literals (with
-//! `''` escapes), double-quoted identifiers (with `""` escapes), `--` line
+//! `''` escapes, plus backslash escapes in Postgres `E'...'`/`e'...'` escape
+//! strings), double-quoted identifiers (with `""` escapes), `--` line
 //! comments, nested `/* ... */` block comments, and Postgres dollar-quoted
 //! bodies (`$$...$$` and `$tag$...$tag$`) untouched.
 
@@ -77,12 +78,18 @@ pub fn render_sql(
         match bytes[i] {
             b'\'' => {
                 let start = i;
+                let escape_string = is_escape_string_quote(bytes, start);
                 i += 1;
                 loop {
                     if i >= len {
                         return Err(SqlRenderError::UnterminatedStringLiteral { offset: start });
                     }
-                    if bytes[i] == b'\'' {
+                    if escape_string && bytes[i] == b'\\' {
+                        i += 1;
+                        if let Some(ch) = sql[i..].chars().next() {
+                            i += ch.len_utf8();
+                        }
+                    } else if bytes[i] == b'\'' {
                         if bytes.get(i + 1) == Some(&b'\'') {
                             i += 2;
                         } else {
@@ -219,6 +226,21 @@ pub fn render_sql(
     }
 
     Ok(out)
+}
+
+/// Return whether the `'` at `quote_offset` opens a Postgres escape string
+/// (`E'...'` or `e'...'`) whose prefix is not part of a longer identifier.
+fn is_escape_string_quote(bytes: &[u8], quote_offset: usize) -> bool {
+    if quote_offset == 0 || !matches!(bytes[quote_offset - 1], b'E' | b'e') {
+        return false;
+    }
+    if quote_offset >= 2 {
+        let prev = bytes[quote_offset - 2];
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' || prev >= 0x80 {
+            return false;
+        }
+    }
+    true
 }
 
 /// If `sql[start..]` begins a Postgres dollar-quote delimiter (`$$` or

@@ -31,6 +31,7 @@ impl Pack for GtdPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "gtd",
         statements: &GTD_SCHEMA_PLAN_STMTS,
+        postgres: &[],
     });
 }
 

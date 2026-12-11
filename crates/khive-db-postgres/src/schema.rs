@@ -1,6 +1,7 @@
 //! The schema a Postgres store creates, and the ledger that records which migrations it holds
 //! (ADR-228, R10).
 
+use khive_storage::validate_postgres_schema_name;
 use sha2::{Digest, Sha256};
 
 /// One forward-only migration. Its text names every object `{schema}.<name>`; [`Migration::render`]
@@ -50,8 +51,28 @@ impl Migration {
     }
 }
 
-/// Put the quoted schema name in place of `{schema}` in a Postgres DDL script.
+/// Put the quoted schema name in place of every `{schema}` occurrence in a
+/// Postgres migration script.
+///
+/// Unlike [`khive_storage::render_sql`], which is used for run-time pack
+/// statements and lexically leaves string literals, quoted identifiers,
+/// comments, and dollar-quoted bodies untouched, migration rendering
+/// substitutes `{schema}` everywhere in the DDL text, including inside string
+/// literals and dollar-quoted function or trigger bodies. That is intentional:
+/// migration-defined functions and triggers must be able to qualify tables and
+/// other objects in their own schema, matching the core migrator's behaviour.
+///
+/// This plain text substitution is safe because Postgres store schema names are
+/// validated by [`validate_postgres_schema_name`] (lowercase ASCII letters,
+/// digits, and underscores only; starting with a letter or underscore) before
+/// any store is opened, so the quoted identifier cannot break out of quotes or
+/// inject SQL syntax. A debug assertion enforces that invariant against future
+/// callers passing an unvalidated schema name.
 pub(crate) fn render_schema_sql(sql: &str, schema: &str) -> String {
+    debug_assert!(
+        validate_postgres_schema_name(schema).is_ok(),
+        "render_schema_sql requires a validated Postgres schema name: {schema:?}"
+    );
     sql.replace("{schema}", &quote_ident(schema))
 }
 

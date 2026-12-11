@@ -76,6 +76,7 @@ impl Pack for KnowledgePack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "knowledge",
         statements: &KNOWLEDGE_SCHEMA_PLAN_STMTS,
+        postgres: &[],
     });
 }
 

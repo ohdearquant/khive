@@ -395,6 +395,7 @@ impl Pack for InstalledProbe {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
         statements: &["CREATE TABLE IF NOT EXISTS metadata_probe_state_4206 (value TEXT)"],
+        postgres: &[],
     });
     const SCHEMA_COLUMN_ADDITIONS: &'static [PackColumnAddition] = &[PackColumnAddition {
         table: "metadata_probe_state_4206",
@@ -451,10 +452,11 @@ impl PackRuntime for InstalledProbe {
     }
 
     fn schema_plan(&self) -> SchemaPlan {
+        let plan = Self::SCHEMA_PLAN.expect("probe schema");
         SchemaPlan {
             pack: Self::NAME,
-            statements: Self::SCHEMA_PLAN.expect("probe schema").statements,
-            postgres: &[],
+            statements: plan.statements,
+            postgres: plan.postgres,
         }
     }
 

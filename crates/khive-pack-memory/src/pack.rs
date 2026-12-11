@@ -101,6 +101,7 @@ impl Pack for MemoryPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "memory",
         statements: &MEMORY_SCHEMA_PLAN_STMTS,
+        postgres: &[],
     });
 }
 

@@ -306,3 +306,84 @@ fn unterminated_lexical_constructs_return_named_errors() {
         Err(SqlRenderError::UnterminatedDollarQuote { offset: 7 })
     ));
 }
+
+#[test]
+fn postgres_escape_strings_preserve_escaped_quotes_and_tokens_in_both_dialects() {
+    for prefix in ["E", "e"] {
+        let sql = format!(
+            "SELECT {prefix}'it\\'s ''ok'' \\\\ ?1 {{schema}}.x -- comment' FROM {{schema}}.items WHERE id = ?1"
+        );
+        assert_eq!(
+            render_sql(&sql, SqlDialect::Sqlite, None).expect("sqlite"),
+            format!(
+                "SELECT {prefix}'it\\'s ''ok'' \\\\ ?1 {{schema}}.x -- comment' FROM items WHERE id = ?1"
+            )
+        );
+        assert_eq!(
+            render_sql(&sql, SqlDialect::Postgres, Some("pack_s")).expect("postgres"),
+            format!(
+                "SELECT {prefix}'it\\'s ''ok'' \\\\ ?1 {{schema}}.x -- comment' FROM \"pack_s\".items WHERE id = $1"
+            )
+        );
+    }
+
+    // Escaped backslash immediately before the closing quote still closes the literal.
+    let trailing_escaped_backslash = "SELECT E'a\\\\' FROM {schema}.items WHERE id = ?1";
+    assert_eq!(
+        render_sql(trailing_escaped_backslash, SqlDialect::Postgres, Some("s")).expect("postgres"),
+        "SELECT E'a\\\\' FROM \"s\".items WHERE id = $1"
+    );
+}
+
+#[test]
+fn plain_single_quoted_literal_ending_in_backslash_still_ends_at_that_quote() {
+    let sql = "SELECT 'a\\' FROM {schema}.items WHERE id = ?1";
+    assert_eq!(
+        render_sql(sql, SqlDialect::Sqlite, None).expect("sqlite"),
+        "SELECT 'a\\' FROM items WHERE id = ?1"
+    );
+    assert_eq!(
+        render_sql(sql, SqlDialect::Postgres, Some("pack_s")).expect("postgres"),
+        "SELECT 'a\\' FROM \"pack_s\".items WHERE id = $1"
+    );
+}
+
+#[test]
+fn identifier_ending_in_e_is_not_an_escape_string_prefix() {
+    let sql = "SELECT nameE'x', nameE'a\\' FROM {schema}.items WHERE id = ?1";
+    assert_eq!(
+        render_sql(sql, SqlDialect::Sqlite, None).expect("sqlite"),
+        "SELECT nameE'x', nameE'a\\' FROM items WHERE id = ?1"
+    );
+    assert_eq!(
+        render_sql(sql, SqlDialect::Postgres, Some("pack_s")).expect("postgres"),
+        "SELECT nameE'x', nameE'a\\' FROM \"pack_s\".items WHERE id = $1"
+    );
+
+    let underscore_e = "SELECT _e'a\\' FROM {schema}.items WHERE id = ?1";
+    assert_eq!(
+        render_sql(underscore_e, SqlDialect::Postgres, Some("pack_s")).expect("postgres"),
+        "SELECT _e'a\\' FROM \"pack_s\".items WHERE id = $1"
+    );
+}
+
+#[test]
+fn unterminated_escape_string_reports_opening_quote_offset() {
+    for sql in [
+        "SELECT E'unclosed",
+        "SELECT E'it\\'s still open",
+        "SELECT e'escaped quote\\'",
+        "SELECT e'dangling backslash\\",
+    ] {
+        for (dialect, schema) in [
+            (SqlDialect::Sqlite, None),
+            (SqlDialect::Postgres, Some("s")),
+        ] {
+            assert_eq!(
+                render_sql(sql, dialect, schema),
+                Err(SqlRenderError::UnterminatedStringLiteral { offset: 8 }),
+                "expected opening-quote offset 8 for {sql:?} ({dialect:?})"
+            );
+        }
+    }
+}

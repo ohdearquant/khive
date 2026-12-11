@@ -69,19 +69,7 @@ pub enum SqlDialect {
     Postgres,
 }
 
-/// One forward-only Postgres migration owned by a pack (ADR-228, R10).
-///
-/// Migrations within a pack are numbered contiguously from `1` (`1, 2, ...`),
-/// carry unique names, and qualify every database object with `{schema}.<name>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PackPostgresMigration {
-    /// One-based contiguous version number within the owning pack.
-    pub version: u32,
-    /// Stable migration name, unique within the owning pack.
-    pub name: &'static str,
-    /// Forward-only Postgres DDL text naming every object `{schema}.<name>`.
-    pub text: &'static str,
-}
+pub use khive_types::PackPostgresMigration;
 
 /// Why a pack's Postgres migration list failed validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
