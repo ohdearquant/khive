@@ -2,7 +2,7 @@
 //! the checks forms.load runs, before anything is written, and the first failure refuses the
 //! whole document.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use khive_runtime::RuntimeError;
 use serde_json::Value;
@@ -12,7 +12,7 @@ use super::computed::{self, Line, Source, COMPUTES};
 use super::params::{self, Args};
 use crate::store::invalid;
 use crate::text::normalize;
-use crate::vocab::{FIELD, FIELD_VALUE, FORM_ITEM, FORM_SUBJECT};
+use crate::vocab::{DOCUMENT_TYPE, FIELD, FIELD_VALUE, FORM, FORM_ITEM, FORM_SUBJECT};
 
 pub(super) fn check(doc: &Args) -> Result<(), RuntimeError> {
     let nodes = params::list(doc, "nodes")?;
@@ -28,8 +28,18 @@ pub(super) fn check(doc: &Args) -> Result<(), RuntimeError> {
             .and_then(Value::as_str)
             .map(|t| t.trim().to_owned())
     };
+    let is_system = |key: &str| -> bool {
+        by_key
+            .get(key)
+            .and_then(|node| node.get("properties"))
+            .and_then(|properties| properties.get("system"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
     let mut bound: HashMap<String, String> = HashMap::new();
     let mut parent: HashMap<String, String> = HashMap::new();
+    // The form revisions a system document type contains, whose lines only state.
+    let mut system_forms: HashSet<String> = HashSet::new();
     for edge in params::list(doc, "edges")? {
         let edge = params::entry(edge, "edge")?;
         let (source, relation, target) = (
@@ -46,6 +56,13 @@ pub(super) fn check(doc: &Args) -> Result<(), RuntimeError> {
                     && type_of(&target).as_deref() == Some(FIELD_VALUE) =>
             {
                 parent.insert(target, source);
+            }
+            "contains"
+                if type_of(&source).as_deref() == Some(DOCUMENT_TYPE)
+                    && type_of(&target).as_deref() == Some(FORM)
+                    && is_system(&source) =>
+            {
+                system_forms.insert(target);
             }
             _ => {}
         }
@@ -99,6 +116,52 @@ pub(super) fn check(doc: &Args) -> Result<(), RuntimeError> {
             return Err(invalid(format!(
                 "a replayed item \"{label}\" names computed_from, which only a computing line takes"
             )));
+        }
+        if relation == COMPUTES {
+            // What forms.load refuses on a computing line (ADR-223 A12.3); a necessity and a
+            // group are refused by the replay necessity checks before this one runs.
+            let item_kind = params::opt_text(properties, "item_kind")?.unwrap_or_default();
+            if item_kind != "text" && item_kind != "choice" {
+                return Err(invalid(format!(
+                    "a replayed computing line \"{label}\" is a text or choice item, not \"{item_kind}\""
+                )));
+            }
+            for (member, why) in [
+                ("filled_by", "no subject fills it in"),
+                (
+                    "known_to",
+                    "no subject holds its value apart from the document",
+                ),
+                ("document_type", "it takes no attached document"),
+                ("selects", "it is never answered, so it selects nothing"),
+            ] {
+                if properties.get(member).is_some_and(|value| !value.is_null()) {
+                    return Err(invalid(format!(
+                        "a replayed computing line \"{label}\" names {member}, which it does not take: {why}"
+                    )));
+                }
+            }
+            if bound
+                .get(key)
+                .is_some_and(|target| type_of(target).as_deref() == Some(FIELD_VALUE))
+            {
+                return Err(invalid(format!(
+                    "a replayed computing line \"{label}\" binds a value of its field; a computing line binds the field"
+                )));
+            }
+            match form_key.as_deref() {
+                None => {
+                    return Err(invalid(format!(
+                        "a replayed computing line \"{label}\" names no form_key"
+                    )))
+                }
+                Some(form) if system_forms.contains(form) => {
+                    return Err(invalid(format!(
+                        "a replayed computing line \"{label}\" is on a revision of a system document type, whose lines only state"
+                    )))
+                }
+                Some(_) => {}
+            }
         }
         let field_key = bound
             .get(key)

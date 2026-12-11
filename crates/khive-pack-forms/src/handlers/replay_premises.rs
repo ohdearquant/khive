@@ -53,7 +53,7 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
             if let Some(channel) = &leaf.channel {
                 if !channels.contains(&normalize(channel)) {
                     return Err(invalid(format!(
-                        "grouped premise channel {channel:?} names no channel term of the document"
+                        "grouped premise channel {channel:?} names no channel term of the document by the term's own name"
                     )));
                 }
                 continue;
@@ -127,7 +127,9 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-/// Every wording of the document's channel terms, folded (ADR-223 A13.7).
+/// The own names of the document's channel terms, folded (ADR-223 A13.7). A
+/// load stores a channel leaf under its term's own name and a check compares
+/// the leaf with that name, so a leaf naming an alias would never hold.
 fn channel_terms(nodes: &[Value]) -> HashSet<String> {
     nodes
         .iter()
@@ -135,17 +137,7 @@ fn channel_terms(nodes: &[Value]) -> HashSet<String> {
             node.get("type").and_then(Value::as_str) == Some(FORM_TERM)
                 && node["properties"]["list"] == "channel"
         })
-        .flat_map(|node| {
-            let aliases = node["properties"]["aliases"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str);
-            node.get("name")
-                .and_then(Value::as_str)
-                .into_iter()
-                .chain(aliases)
-        })
+        .filter_map(|node| node.get("name").and_then(Value::as_str))
         .map(normalize)
         .collect()
 }

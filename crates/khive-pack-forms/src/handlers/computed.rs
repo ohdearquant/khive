@@ -275,32 +275,57 @@ pub(crate) fn bound_field(graph: &Graph, item: &Entity) -> Option<Uuid> {
     }
 }
 
-/// The sources a stored computing item keeps, with each field's name read from the graph.
-/// `None` when the stored member is malformed.
+/// The sources a stored item keeps, with each field's name read from the graph: none when it
+/// keeps no `computed_from`. `None` when the stored member is malformed: not a list of 1 to
+/// [`MAX_SOURCES`] entries, an entry other than `{subject, field}` with a field id, or one
+/// (subject, field) named twice.
 pub(crate) fn stored_sources(graph: &Graph, item: &Entity) -> Option<Vec<Source>> {
-    let Some(value) = prop(item, "computed_from") else {
+    let Some(value) = prop(item, "computed_from").filter(|value| !value.is_null()) else {
         return Some(Vec::new());
     };
     let entries = value.as_array()?;
-    let mut out = Vec::new();
+    if entries.is_empty() || entries.len() > MAX_SOURCES {
+        return None;
+    }
+    let mut out: Vec<Source> = Vec::new();
     for entry in entries {
+        if entry.as_object()?.len() != 2 {
+            return None;
+        }
         let subject = entry.get("subject")?.as_str()?.to_owned();
         let field = Uuid::parse_str(entry.get("field")?.as_str()?).ok()?;
         let field_name = graph
             .get(field)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| field.to_string());
-        out.push(Source {
+        let source = Source {
             subject,
             field,
             field_name,
-        });
+        };
+        if out.iter().any(|held| held.key() == source.key()) {
+            return None;
+        }
+        out.push(source);
     }
     Some(out)
 }
 
+/// The sources a stored computing item follows from, refused, naming the item, when its stored
+/// member is malformed or names no source.
+pub(crate) fn computing_sources(graph: &Graph, item: &Entity) -> Result<Vec<Source>, RuntimeError> {
+    stored_sources(graph, item)
+        .filter(|sources| !sources.is_empty())
+        .ok_or_else(|| {
+            invalid(format!(
+                "computed_source_malformed: item \"{}\" keeps a computed_from that is not a list of 1 to {MAX_SOURCES} distinct {{subject, field}}",
+                label(item)
+            ))
+        })
+}
+
 /// The lines of one stored revision, for the checks above. A computing item whose stored sources
-/// are malformed is refused, naming it.
+/// are malformed, and any other item that keeps a `computed_from`, is refused, naming it.
 pub(crate) fn stored_lines(graph: &Graph, form_key: &str) -> Result<Vec<Line>, RuntimeError> {
     let mut out = Vec::new();
     for item in graph.of_type(FORM_ITEM) {
@@ -308,15 +333,20 @@ pub(crate) fn stored_lines(graph: &Graph, form_key: &str) -> Result<Vec<Line>, R
             continue;
         }
         let field = bound_field(graph, item);
-        let computed_from = stored_sources(graph, item).ok_or_else(|| {
-            invalid(format!(
-                "computed_source_malformed: item \"{}\" keeps a computed_from that is not a list of {{subject, field}}",
+        let relation = line_relation(item);
+        let computed_from = if relation == COMPUTES {
+            computing_sources(graph, item)?
+        } else if prop(item, "computed_from").is_some_and(|value| !value.is_null()) {
+            return Err(invalid(format!(
+                "computed_from_misplaced: item \"{}\" keeps a computed_from, which only a line that computes its field takes",
                 label(item)
-            ))
-        })?;
+            )));
+        } else {
+            Vec::new()
+        };
         out.push(Line {
             label: label(item),
-            relation: line_relation(item),
+            relation,
             about: prop_text(item, "about"),
             field,
             field_name: field.and_then(|f| graph.get(f)).map(|f| f.name.clone()),

@@ -94,6 +94,27 @@ fn document(rules: Value) -> Value {
     })
 }
 
+/// A field `Residence status` this document gives one meaning.
+fn residence_field() -> Value {
+    json!({"name": "Residence status", "definition": "Whether the applicant is a resident.",
+           "value_type": "text"})
+}
+
+/// Loads another revision whose field `Residence status` means something else, so a premise
+/// of a later document naming that field waits on its wording until it is decided.
+async fn load_another_residence_status(ctx: &Ctx<'_>) {
+    let mut other = document(json!([]));
+    other["form_id"] = json!("OTHER-1");
+    other["source"]["sha256"] = json!("5".repeat(64));
+    other["fields"].as_array_mut().expect("fields").push(
+        json!({"name": "Residence status", "definition": "Where the applicant lives.",
+                     "value_type": "text"}),
+    );
+    load(ctx, json!({"document": other}))
+        .await
+        .expect("the other revision loads");
+}
+
 fn yes_leaf() -> Value {
     json!({"field": UNDER_18, "value": "Yes", "subject": "applicant"})
 }
@@ -160,6 +181,44 @@ async fn checked(ctx: &Ctx<'_>, channel: Option<&str>, under_18: Option<&str>) -
         args["answers"] = json!([{"subject": "applicant", "field": UNDER_18, "value": value}]);
     }
     check(ctx, args).await.expect("check")
+}
+
+/// What a check reply says. Ids are the namespace's own, so they are left out.
+fn said(reply: &Value) -> Value {
+    let mut findings: Vec<String> = reply["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|f| f["message"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    findings.sort();
+    let unchecked: Vec<Value> = reply["rules_unchecked"]
+        .as_array()
+        .expect("rules_unchecked")
+        .iter()
+        .map(|e| {
+            json!([
+                e["rule"],
+                e["reason"],
+                e["channels"],
+                e["when"],
+                e["pending"],
+                e["computed"]
+            ])
+        })
+        .collect();
+    json!([reply["consistent"], findings, unchecked, reply["channel"]])
+}
+
+fn rule_key(exported: &Value, text: &str) -> String {
+    exported["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["type"] == FORM_RULE && n["name"] == text)
+        .and_then(|n| n["key"].as_str())
+        .expect("the rule's key")
+        .to_owned()
 }
 
 #[tokio::test]
@@ -439,23 +498,6 @@ async fn export_selects_format_6_and_replay_gives_the_same_checks() {
     assert_eq!(again["format"], exported["format"]);
     assert_eq!(again["nodes"], exported["nodes"]);
     assert_eq!(again["edges"], exported["edges"]);
-    // Ids are the namespace's own; a reply is compared by what it says.
-    let said = |reply: &Value| -> Value {
-        let mut findings: Vec<String> = reply["findings"]
-            .as_array()
-            .expect("findings")
-            .iter()
-            .map(|f| f["message"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        findings.sort();
-        let unchecked: Vec<Value> = reply["rules_unchecked"]
-            .as_array()
-            .expect("rules_unchecked")
-            .iter()
-            .map(|e| json!([e["rule"], e["reason"], e["channels"], e["when"]]))
-            .collect();
-        json!([reply["consistent"], findings, unchecked, reply["channel"]])
-    };
     for (channel, answer) in [
         (Some("paper"), None),
         (None, Some("Yes")),
@@ -539,22 +581,329 @@ async fn a_channel_rule_on_a_computed_line_is_unchecked_as_computed_on_every_cal
         "when": {"any": [{"all": [{"channel": "paper"},
                                   {"field": "Age band", "value": "Under 18", "subject": "applicant"}]}]},
         "enables": [{"section": "Minor"}]});
-    doc["rules"] = json!([rule.clone()]);
+    // A rule that also waits on a wording is listed as computed as well: no
+    // answer, decided wording or channel makes it evaluable.
+    let worded = json!({"text": "A paper filing for a resident minor names a witness.",
+        "page": 1,
+        "when": {"any": [{"all": [{"channel": "paper"},
+                                  {"field": "Age band", "value": "Under 18", "subject": "applicant"},
+                                  {"field": "Residence status"}]}]},
+        "enables": [{"item": "Witness"}]});
+    doc["rules"] = json!([rule.clone(), worded.clone()]);
+    doc["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(residence_field());
+    load_another_residence_status(&ctx).await;
     load(&ctx, json!({"document": doc}))
         .await
         .expect("the revision loads");
     let text = text_of(&rule);
 
-    let paper = checked(&ctx, Some("paper"), None).await;
-    let entry = unchecked(&paper, &text).expect("listed");
-    assert_eq!(entry["reason"], "computed_premise", "{entry}");
-    assert!(entry.get("channels").is_none(), "{entry}");
+    let worded_text = text_of(&worded);
 
-    let none = checked(&ctx, None, None).await;
-    let entry = unchecked(&none, &text).expect("listed");
-    assert_eq!(entry["reason"], "computed_premise", "{entry}");
-    assert_eq!(entry["channels"], json!(["paper"]), "{entry}");
+    for (channel, names_none) in [(Some("paper"), false), (None, true)] {
+        let reply = checked(&ctx, channel, None).await;
+        for (rule, pending) in [(&text, 0), (&worded_text, 1)] {
+            let entry = unchecked(&reply, rule).expect("listed");
+            assert_eq!(entry["reason"], "computed_premise", "{entry}");
+            assert_eq!(
+                entry["pending"].as_array().map(Vec::len),
+                Some(pending),
+                "{entry}"
+            );
+            if names_none {
+                assert_eq!(entry["channels"], json!(["paper"]), "{entry}");
+            } else {
+                assert!(entry.get("channels").is_none(), "{entry}");
+            }
+        }
+    }
 
+    // A khive.forms/6 export holding the computed line replays with the same replies.
     let exported = export(&ctx, json!({})).await.expect("export");
     assert_eq!(exported["format"], "khive.forms/6");
+    let target = Harness::new();
+    let target_token = target.token();
+    let target_ctx = target.ctx(&target_token);
+    replay(&target_ctx, json!({"document": exported.clone()}))
+        .await
+        .expect("the document replays");
+    let again = export(&target_ctx, json!({})).await.expect("export");
+    assert_eq!(again["nodes"], exported["nodes"]);
+    assert_eq!(again["edges"], exported["edges"]);
+    for (channel, answer) in [
+        (Some("paper"), None),
+        (None, None),
+        (Some("portal"), Some("Yes")),
+    ] {
+        let before = checked(&ctx, channel, answer).await;
+        let after = checked(&target_ctx, channel, answer).await;
+        assert_eq!(said(&before), said(&after), "{channel:?} {answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_channel_leaf_is_kept_under_the_term_name_and_replay_refuses_an_alias() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let rule = json!({"text": "A signed filing names a witness.", "page": 1,
+                      "when": {"any": [{"all": [{"channel": "e-signature"}]}]},
+                      "enables": [{"item": "Witness"}]});
+    let mut doc = document(json!([rule.clone()]));
+    doc["terms"]["channels"] = json!(["paper",
+        {"name": "electronic signature", "aliases": ["e-signature"]}, "portal"]);
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    // The load keeps the leaf under the term's own name, so a check holds it.
+    let signed = checked(&ctx, Some("electronic signature"), None).await;
+    assert!(findings_name(&signed, "Witness"), "{signed}");
+    let by_alias = checked(&ctx, Some("e-signature"), None).await;
+    assert!(findings_name(&by_alias, "Witness"), "{by_alias}");
+    let portal = checked(&ctx, Some("portal"), None).await;
+    assert!(!findings_name(&portal, "Witness"), "{portal}");
+
+    let exported = export(&ctx, json!({})).await.expect("export");
+    let key = rule_key(&exported, &text_of(&rule));
+    let mut aliased = exported.clone();
+    for node in aliased["nodes"].as_array_mut().expect("nodes") {
+        if node["key"] == key.as_str() {
+            let leaf = &mut node["properties"]["premise_groups"][0][0];
+            assert_eq!(leaf["channel"], "electronic signature", "{leaf}");
+            leaf["channel"] = json!("e-signature");
+        }
+    }
+    let target = Harness::new();
+    let target_token = target.token();
+    let target_ctx = target.ctx(&target_token);
+    let message = refused(replay(&target_ctx, json!({"document": aliased})).await);
+    assert!(message.contains("by the term's own name"), "{message}");
+    let graph = Graph::load(target_ctx.runtime, target_ctx.token)
+        .await
+        .expect("graph");
+    assert!(graph.of_type(FORM).is_empty(), "nothing written");
+    assert!(graph.of_type(FORM_TERM).is_empty(), "nothing written");
+
+    replay(&target_ctx, json!({"document": exported}))
+        .await
+        .expect("the document as exported replays");
+    let replayed = checked(&target_ctx, Some("e-signature"), None).await;
+    assert!(findings_name(&replayed, "Witness"), "{replayed}");
+}
+
+#[tokio::test]
+async fn a_rule_on_channel_leaves_alone_fires_on_its_channel_only() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let witness = json!({"text": "A portal filing names a witness.", "page": 1,
+        "when": {"any": [{"all": [{"channel": "portal"}]}]}, "enables": [{"item": "Witness"}]});
+    let minor = json!({"text": "A paper filing adds the minor section.", "page": 1,
+        "when": {"any": [{"all": [{"channel": "paper"}]}]}, "enables": [{"section": "Minor"}]});
+    // depends_on takes a channel leaf as when does.
+    let consent = json!({"text": "A signed filing gives consent.", "page": 1,
+        "depends_on": [{"channel": "electronic signature"}], "enables": [{"item": "Consent"}]});
+    let rules = [witness, minor, consent];
+    load(&ctx, json!({"document": document(json!(rules))}))
+        .await
+        .expect("the revision loads");
+    let graph = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    for rule in &rules {
+        let stored = graph
+            .of_type(FORM_RULE)
+            .into_iter()
+            .find(|r| r.name == text_of(rule))
+            .expect("the rule");
+        assert!(graph.out(stored.id, EdgeRelation::DependsOn).is_empty());
+    }
+
+    let labels = ["Witness", "Guardian name", "Consent"];
+    for (channel, fires) in [
+        ("portal", "Witness"),
+        ("paper", "Guardian name"),
+        ("electronic signature", "Consent"),
+    ] {
+        let reply = checked(&ctx, Some(channel), None).await;
+        for label in labels {
+            assert_eq!(
+                findings_name(&reply, label),
+                label == fires,
+                "{channel} {label}: {reply}"
+            );
+        }
+        assert_eq!(reply["rules_unchecked"], json!([]), "{reply}");
+    }
+    let none = checked(&ctx, None, None).await;
+    for label in labels {
+        assert!(!findings_name(&none, label), "{label}: {none}");
+    }
+    assert_eq!(
+        none["rules_unchecked"].as_array().expect("list").len(),
+        3,
+        "{none}"
+    );
+    assert_eq!(none["consistent"], true, "{none}");
+}
+
+#[tokio::test]
+async fn a_rule_waiting_on_a_channel_and_a_wording_makes_consistent_false() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let rule = json!({"text": "A paper filing by a resident names a witness.", "page": 1,
+        "when": {"any": [{"all": [{"channel": "paper"}, {"field": "Residence status"}]}]},
+        "enables": [{"item": "Witness"}]});
+    let mut doc = document(json!([channel_rule(), plain_rule(), rule.clone()]));
+    doc["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(residence_field());
+    load_another_residence_status(&ctx).await;
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+
+    let none = checked(&ctx, None, Some("No")).await;
+    let entry = unchecked(&none, &text_of(&rule)).expect("listed");
+    assert_eq!(entry["reason"], "channel_not_given", "{entry}");
+    assert_eq!(entry["channels"], json!(["paper"]), "{entry}");
+    assert_eq!(
+        entry["pending"].as_array().map(Vec::len),
+        Some(1),
+        "{entry}"
+    );
+    // The channel rule beside it waits on the channel alone and is not what
+    // turns consistent false.
+    let only_channel = unchecked(&none, &text_of(&channel_rule())).expect("listed");
+    assert_eq!(only_channel["pending"], json!([]), "{only_channel}");
+    assert!(
+        none["findings"].as_array().expect("findings").is_empty(),
+        "{none}"
+    );
+    assert_eq!(none["consistent"], false, "{none}");
+
+    // With the channel given, it waits on the wording alone.
+    let paper = checked(&ctx, Some("paper"), Some("No")).await;
+    let entry = unchecked(&paper, &text_of(&rule)).expect("listed");
+    assert!(entry.get("reason").is_none(), "{entry}");
+    assert_eq!(paper["consistent"], false, "{paper}");
+}
+
+#[tokio::test]
+async fn replay_refuses_premise_edges_that_disagree_with_a_channel_rule() {
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    load(&source_ctx, json!({"document": full()}))
+        .await
+        .expect("the revision loads");
+    let exported = export(&source_ctx, json!({})).await.expect("export");
+    let channel_key = rule_key(&exported, &text_of(&channel_rule()));
+    let never_key = rule_key(&exported, &text_of(&never_rule()));
+    let is_premise_of =
+        |edge: &Value, key: &str| edge["relation"] == "depends_on" && edge["source"] == key;
+
+    // An edge from the rule whose premises are channel leaves alone.
+    let mut extra = exported.clone();
+    let mut stray = exported["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .find(|edge| is_premise_of(edge, &channel_key))
+        .cloned()
+        .expect("the channel rule's premise edge");
+    stray["source"] = json!(never_key);
+    extra["edges"].as_array_mut().expect("edges").push(stray);
+    // The channel rule without the edge of its bound leaf.
+    let mut missing = exported.clone();
+    missing["edges"]
+        .as_array_mut()
+        .expect("edges")
+        .retain(|edge| !is_premise_of(edge, &channel_key));
+
+    for (case, document) in [("extra edge", extra), ("missing edge", missing)] {
+        let target = Harness::new();
+        let target_token = target.token();
+        let target_ctx = target.ctx(&target_token);
+        let message = refused(replay(&target_ctx, json!({"document": document})).await);
+        assert!(
+            message.contains("disagree with its premise edges"),
+            "{case}: {message}"
+        );
+        let graph = Graph::load(target_ctx.runtime, target_ctx.token)
+            .await
+            .expect("graph");
+        assert!(graph.of_type(FORM).is_empty(), "{case} wrote nothing");
+    }
+}
+
+#[tokio::test]
+async fn the_leaf_bound_counts_channel_leaves() {
+    let when = |sizes: &[usize], field_leaf: bool| -> Value {
+        let mut groups: Vec<Value> = sizes
+            .iter()
+            .map(|n| json!({"all": vec![json!({"channel": "paper"}); *n]}))
+            .collect();
+        if field_leaf {
+            groups[0]["all"]
+                .as_array_mut()
+                .expect("all")
+                .push(yes_leaf());
+        }
+        json!({"any": groups})
+    };
+    let rule = |when: Value| {
+        json!({"text": "Many channel leaves.", "page": 1, "when": when,
+               "enables": [{"item": "Witness"}]})
+    };
+    let mut over = [8usize; 16];
+    over[15] = 9;
+    for (case, premise, loads) in [
+        ("128 channel leaves", when(&[8; 16], false), true),
+        ("129 channel leaves", when(&over, false), false),
+        (
+            "128 channel leaves and a field leaf",
+            when(&[8; 16], true),
+            false,
+        ),
+    ] {
+        let harness = Harness::new();
+        let token = harness.token();
+        let ctx = harness.ctx(&token);
+        let result = load(&ctx, json!({"document": document(json!([rule(premise)]))})).await;
+        if loads {
+            result.expect(case);
+            continue;
+        }
+        let before = export(&ctx, json!({})).await.expect("export");
+        assert!(refused(result).contains("at most 128 leaves"), "{case}");
+        assert_eq!(before["nodes"], json!([]), "{case} wrote nothing");
+    }
+}
+
+#[tokio::test]
+async fn a_learned_rule_with_a_channel_leaf_stays_in_learned_rules() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let learned = json!({"text": "Paper filings usually carry a witness.", "origin": "learned",
+        "evidence": ["filed copies reviewed"],
+        "when": {"any": [{"all": [{"channel": "paper"}]}]},
+        "enables": [{"item": "Witness"}]});
+    load(
+        &ctx,
+        json!({"document": document(json!([learned.clone()]))}),
+    )
+    .await
+    .expect("the revision loads");
+    for channel in [Some("paper"), Some("portal"), None] {
+        let reply = checked(&ctx, channel, None).await;
+        let rules = reply["learned_rules"].as_array().expect("learned_rules");
+        assert_eq!(rules.len(), 1, "{channel:?}: {reply}");
+        assert_eq!(rules[0]["text"], text_of(&learned), "{reply}");
+        assert_eq!(rules[0]["checked"], false, "{reply}");
+        assert!(unchecked(&reply, &text_of(&learned)).is_none(), "{reply}");
+    }
 }

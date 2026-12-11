@@ -1988,3 +1988,7 @@ mod unit_view_tests;
 #[cfg(test)]
 #[path = "frontier/inference_public_tests.rs"]
 mod inference_public_tests;
+
+#[cfg(test)]
+#[path = "frontier/computed_line_tests.rs"]
+mod computed_line_tests;

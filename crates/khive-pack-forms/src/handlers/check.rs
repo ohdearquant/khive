@@ -881,7 +881,12 @@ struct Computing<'g> {
     sources: Vec<computed::Source>,
 }
 
-fn computing_of<'g>(graph: &'g Graph, set: &[&'g Entity]) -> Vec<Computing<'g>> {
+/// The computing lines of the checked forms. A line whose stored `computed_from` cannot be read
+/// refuses the check, naming it: its sources are unknown, so no call can say they are present.
+fn computing_of<'g>(
+    graph: &'g Graph,
+    set: &[&'g Entity],
+) -> Result<Vec<Computing<'g>>, RuntimeError> {
     let mut out = Vec::new();
     for form in set.iter().copied() {
         for item in graph
@@ -897,51 +902,59 @@ fn computing_of<'g>(graph: &'g Graph, set: &[&'g Entity]) -> Vec<Computing<'g>> 
                 form,
                 subject: prop_text(item, "about").map(|s| normalize(&s)),
                 field: computed::bound_field(graph, item),
-                sources: computed::stored_sources(graph, item).unwrap_or_default(),
+                sources: computed::computing_sources(graph, item)?,
             });
         }
     }
-    out
+    Ok(out)
 }
 
-/// The (subject, field) premises of a rule that a computing line of the
-/// rule's form carries, as `{subject, field}` with the field's name.
+/// The premises of a rule that a computing line of the rule's form carries, as
+/// `{subject, field}` with the field's name. A premise that names no subject, and each premise of
+/// a rule without groups, reads its field of any subject, so it waits on every computing line of
+/// the form on that field.
 fn computed_premises(
     graph: &Graph,
     rule: &Entity,
     form: Uuid,
     computing: &[Computing<'_>],
 ) -> Vec<Value> {
-    let Ok(Some(groups)) = premises::of(rule) else {
-        return Vec::new();
+    let leaves: Vec<(Option<String>, Uuid)> = match premises::of(rule) {
+        Ok(Some(groups)) => groups
+            .iter()
+            .flatten()
+            .filter_map(|leaf| {
+                let target = Uuid::parse_str(leaf.target.as_deref()?).ok()?;
+                Some((leaf.subject.as_deref().map(normalize), target))
+            })
+            .collect(),
+        Ok(None) => graph
+            .out(rule.id, EdgeRelation::DependsOn)
+            .into_iter()
+            .map(|target| (None, target))
+            .collect(),
+        Err(_) => Vec::new(),
     };
     let mut out: Vec<Value> = Vec::new();
-    for leaf in groups.iter().flatten() {
-        let (Some(subject), Some(target)) = (
-            leaf.subject.as_deref().map(normalize),
-            leaf.target.as_deref().and_then(|s| Uuid::parse_str(s).ok()),
-        ) else {
-            continue;
-        };
+    for (subject, target) in leaves {
         let field = if graph.is(target, FIELD_VALUE) {
             graph.parent_field(target)
         } else {
             Some(target)
         };
-        let Some(line) = computing.iter().find(|c| {
+        for line in computing.iter().filter(|c| {
             c.form.id == form
-                && c.subject.as_deref() == Some(subject.as_str())
                 && c.field.is_some()
                 && c.field == field
-        }) else {
-            continue;
-        };
-        let entry = json!({
-            "subject": prop_text(line.item, "about"),
-            "field": field.and_then(|f| graph.get(f)).map(|f| f.name.clone()),
-        });
-        if !out.contains(&entry) {
-            out.push(entry);
+                && (subject.is_none() || c.subject == subject)
+        }) {
+            let entry = json!({
+                "subject": prop_text(line.item, "about"),
+                "field": field.and_then(|f| graph.get(f)).map(|f| f.name.clone()),
+            });
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
         }
     }
     out
@@ -1145,7 +1158,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }
 
     let (mut lines, unbound) = lines_of(&graph, &set);
-    let computing = computing_of(&graph, &set);
+    let computing = computing_of(&graph, &set)?;
     // The subjects each checked form declares, by folded id.
     let subjects: HashMap<Uuid, HashMap<String, Uuid>> = set
         .iter()
@@ -1455,16 +1468,48 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             .map(|groups| premises::channels(&groups))
             .unwrap_or_default();
         let waits_on_channel = channel.is_none() && !rule_channels.is_empty();
-        if !pending.is_empty() {
+        let mut waiting: Vec<String> = Vec::new();
+        for (wording, _) in pending {
+            if !waiting.contains(&wording) {
+                waiting.push(wording);
+            }
+        }
+        // A premise on a computed (subject, field) waits on a value no call
+        // gives, so the rule is listed rather than evaluated as false. No
+        // answer, decided wording or channel makes it evaluable, so it is
+        // tested before the other reasons (ADR-223 A13.5); any wording it also
+        // waits on stays in pending.
+        let computed_on = computed_premises(&graph, rule, form.id, &computing);
+        if !computed_on.is_empty() {
+            let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
+            let mut detail = json!({
+                "rule": text,
+                "form": cite(form),
+                "page": prop(rule, "source_page"),
+                "pending": waiting,
+                "reason": "computed_premise",
+                "computed": computed_on,
+                "message": format!(
+                    "{} states \"{text}\"; it waits on a computed line, and no call evaluates a computed line",
+                    form_name(form)
+                ),
+            });
+            if let Some(groups) = premises::of(rule)? {
+                detail["when"] = premises::view(&graph, &groups)?;
+                if !waiting.is_empty() {
+                    detail["pending_groups"] = json!(premises::pending_details(&groups));
+                }
+            }
+            if waits_on_channel {
+                detail["channels"] = json!(rule_channels);
+            }
+            unchecked.push(detail);
+            continue;
+        }
+        if !waiting.is_empty() {
             // Its bound premises are only part of the printed rule, so it is
             // not evaluated until every premise names a field, and what it
             // enables is not asked meanwhile.
-            let mut waiting: Vec<String> = Vec::new();
-            for (wording, _) in pending {
-                if !waiting.contains(&wording) {
-                    waiting.push(wording);
-                }
-            }
             let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
             let mut detail = json!({
                 "rule": text,
@@ -1483,32 +1528,6 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             }
             if waits_on_channel {
                 detail["reason"] = json!("channel_not_given");
-                detail["channels"] = json!(rule_channels);
-            }
-            unchecked.push(detail);
-            continue;
-        }
-        // A premise on a computed (subject, field) waits on a value no call
-        // gives, so the rule is listed rather than evaluated as false.
-        let computed_on = computed_premises(&graph, rule, form.id, &computing);
-        if !computed_on.is_empty() {
-            let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
-            let mut detail = json!({
-                "rule": text,
-                "form": cite(form),
-                "page": prop(rule, "source_page"),
-                "pending": [],
-                "reason": "computed_premise",
-                "computed": computed_on,
-                "message": format!(
-                    "{} states \"{text}\"; it waits on a computed line, and no call evaluates a computed line",
-                    form_name(form)
-                ),
-            });
-            if let Some(groups) = premises::of(rule)? {
-                detail["when"] = premises::view(&graph, &groups)?;
-            }
-            if waits_on_channel {
                 detail["channels"] = json!(rule_channels);
             }
             unchecked.push(detail);
