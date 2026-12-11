@@ -27,8 +27,8 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
     // A namespace's goal list and word list (ADR-222 A15.2), each versioned as a source order
     // is, kept in one table told apart by `list`.
     include_str!("../sql/007-operation-namespace-lists.sql"),
-    // The version 1 proposals made from trace groups (ADR-222 A23.1), each named by its kg
-    // proposal, kept to find the same change made again.
+    // The proposals of a version 1 read from trace groups (ADR-222 A23.1) and of later versions
+    // (A37.3), each named by its kg proposal, kept to find the same change made again.
     include_str!("../sql/008-operation-proposals.sql"),
     // The approvals of contract parts (ADR-222 section 11, A15.7, A21), matched by part digest.
     include_str!("../sql/009-operation-approvals.sql"),
@@ -44,7 +44,9 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
 /// state; an operation an earlier build opened holds null there. A definition keeps its author in
 /// `published_by`: the actor whose `define` call published it or, when an approval published it,
 /// the proposal's proposer, with the proposal in `proposal_id` (ADR-222 A21.3, A23.1). A definition
-/// an earlier build published holds null in both.
+/// an earlier build published holds null in both. A proposal keeps the version it changes in
+/// `base_version` and that version's digest in `base_digest`, both null for a version 1 (ADR-222
+/// A37.3).
 pub(crate) const OPERATION_COLUMN_ADDITIONS: &[khive_types::PackColumnAddition] = &[
     khive_types::PackColumnAddition {
         table: "operations",
@@ -61,13 +63,29 @@ pub(crate) const OPERATION_COLUMN_ADDITIONS: &[khive_types::PackColumnAddition] 
         column: "proposal_id",
         affinity: khive_types::PackColumnAffinity::Text,
     },
+    khive_types::PackColumnAddition {
+        table: "operation_proposals",
+        column: "base_version",
+        affinity: khive_types::PackColumnAffinity::Integer,
+    },
+    khive_types::PackColumnAddition {
+        table: "operation_proposals",
+        column: "base_digest",
+        affinity: khive_types::PackColumnAffinity::Text,
+    },
 ];
 
 /// The record kind check took `goal` after 0.25.0. A store created before that keeps the old
 /// check in its stored `operation_records`, so the pack rebuilds that table, and
 /// `operation_record_actors` whose rows reference it, once; the marker is the new kind's literal.
-pub(crate) const OPERATION_TABLE_REPLACEMENTS: &[khive_types::PackTableReplacement] =
-    &[khive_types::PackTableReplacement {
+///
+/// `operation_proposals` took later versions (ADR-222 A37.3). A store whose table was created for
+/// version 1 proposals alone keeps goal, trace and mode required, so the pack rebuilds that table
+/// once, after the column additions have given it `base_version` and `base_digest`. The marker is
+/// a phrase of the new row-shape check: a column addition writes `base_digest` into the stored
+/// statement itself, so the column's name cannot mark the new shape.
+pub(crate) const OPERATION_TABLE_REPLACEMENTS: &[khive_types::PackTableReplacement] = &[
+    khive_types::PackTableReplacement {
         table: "operation_records",
         marker: "'goal'",
         columns: &[
@@ -84,4 +102,25 @@ pub(crate) const OPERATION_TABLE_REPLACEMENTS: &[khive_types::PackTableReplaceme
         ],
         rebuilds: &["operation_records", "operation_record_actors"],
         script: include_str!("../sql/replace-operation-records.sql"),
-    }];
+    },
+    khive_types::PackTableReplacement {
+        table: "operation_proposals",
+        marker: "version = base_version + 1",
+        columns: &[
+            "proposal_id",
+            "namespace",
+            "type_id",
+            "version",
+            "goal",
+            "trace",
+            "voided",
+            "candidate_digest",
+            "set_digest",
+            "created_at_us",
+            "base_version",
+            "base_digest",
+        ],
+        rebuilds: &["operation_proposals"],
+        script: include_str!("../sql/replace-operation-proposals.sql"),
+    },
+];

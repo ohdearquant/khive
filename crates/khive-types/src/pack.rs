@@ -437,6 +437,7 @@ impl HandlerDef {
                 VerbPresentationPolicy::StructuralRootArrays(&["groups", "refused"])
             }
             "operation.propose" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "diff",
                 "order_not_observed",
                 "partial",
                 "sources",

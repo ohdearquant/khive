@@ -438,6 +438,10 @@ impl OperationPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
+        // A later version from a change is the second of propose's calls (A37.1).
+        if super::changing::is_change_call(&params)? {
+            return self.propose_change(params, registry, token).await;
+        }
         let goal = params.str("goal")?;
         let trace = params.str("trace")?;
         let voided = read_voided(&params)?;
@@ -649,15 +653,22 @@ impl OperationPack {
             &params,
             registry,
             token,
-            [
-                &namespace,
-                &type_id,
-                &goal,
-                &trace,
-                voided.as_str(),
-                &candidate_digest,
-            ],
+            stmt(
+                include_str!("../sql/operation-proposals-same.sql"),
+                [
+                    namespace.as_str(),
+                    type_id.as_str(),
+                    goal.as_str(),
+                    trace.as_str(),
+                    voided.as_str(),
+                    candidate_digest.as_str(),
+                ]
+                .into_iter()
+                .map(text)
+                .collect(),
+            ),
             &set_digest,
+            "from the same goal, trace and mode",
         )
         .await?;
 
@@ -743,49 +754,73 @@ impl OperationPack {
             "counted": counted,
         });
 
-        let submitted = as_caller(
-            registry,
-            token,
-            "propose",
-            // Named: a dispatch with no namespace of its own writes local, not the namespace
-            // this call writes.
-            json!({
-                "namespace": namespace,
-                "title": format!("{type_id} version 1"),
-                "description": format!(
-                    "Version 1 of {type_id}, read from the trace group {trace} of goal {goal} (voided={}): {n} of {of} operations.",
-                    voided.as_str()
-                ),
-                "changeset": {
-                    "kind": "add_note",
-                    "note": {
-                        "kind": "observation",
-                        "content": format!("Version 1 of operation type {type_id}, proposed from a trace group of goal {goal}."),
-                        "properties": { "operation_proposal": proposal },
+        let proposal_id = self
+            .submit_proposal(
+                &params,
+                registry,
+                token,
+                json!({
+                    "namespace": namespace,
+                    "title": format!("{type_id} version 1"),
+                    "description": format!(
+                        "Version 1 of {type_id}, read from the trace group {trace} of goal {goal} (voided={}): {n} of {of} operations.",
+                        voided.as_str()
+                    ),
+                    "changeset": {
+                        "kind": "add_note",
+                        "note": {
+                            "kind": "observation",
+                            "content": format!("Version 1 of operation type {type_id}, proposed from a trace group of goal {goal}."),
+                            "properties": { "operation_proposal": proposal },
+                        },
                     },
+                }),
+                |proposal_id| {
+                    vec![
+                        text(proposal_id),
+                        text(&namespace),
+                        text(&type_id),
+                        SqlValue::Integer(1),
+                        text(&goal),
+                        text(&trace),
+                        text(voided.as_str()),
+                        text(&candidate_digest),
+                        text(&set_digest),
+                        SqlValue::Integer(counted_at),
+                        // A version 1 names no base version (A37.3).
+                        SqlValue::Null,
+                        SqlValue::Null,
+                    ]
                 },
-            }),
-        )
-        .await?;
+            )
+            .await?;
+
+        let mut reply = proposal;
+        reply["proposal"] = json!(proposal_id);
+        Ok(reply)
+    }
+
+    /// Submit the kg proposal `submission` describes, as the caller, and write the
+    /// `operation_proposals` row `row` gives for its id (A23.1). `submission` names the namespace
+    /// the call writes: a dispatch with no namespace of its own writes local. A kg proposal whose
+    /// row cannot be written is withdrawn, and the call fails with the row's error.
+    pub(super) async fn submit_proposal(
+        &self,
+        params: &Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        submission: Value,
+        row: impl FnOnce(&str) -> Vec<SqlValue>,
+    ) -> Result<String, RuntimeError> {
+        let namespace = submission["namespace"].clone();
+        let submitted = as_caller(registry, token, "propose", submission).await?;
         let proposal_id = submitted["full_id"]
             .as_str()
             .ok_or_else(|| {
                 RuntimeError::Internal(format!("kg propose returned no full_id: {submitted}"))
             })?
             .to_owned();
-
-        let row = vec![
-            text(&proposal_id),
-            text(&namespace),
-            text(&type_id),
-            SqlValue::Integer(1),
-            text(&goal),
-            text(&trace),
-            text(voided.as_str()),
-            text(&candidate_digest),
-            text(&set_digest),
-            SqlValue::Integer(counted_at),
-        ];
+        let row = row(&proposal_id);
         let verb = params.verb.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
@@ -826,10 +861,7 @@ impl OperationPack {
                 )),
             });
         }
-
-        let mut reply = proposal;
-        reply["proposal"] = json!(proposal_id);
-        Ok(reply)
+        Ok(proposal_id)
     }
 
     /// Whether `namespace` publishes a version of the operation type `type_id`.
@@ -849,26 +881,24 @@ impl OperationPack {
         Ok(false)
     }
 
-    /// Refuse `proposal_repeated` (A23.1) when a proposal for the same type in the same
-    /// namespace, from the same goal, trace and mode, with the same candidate digest, is open, or
-    /// was rejected over the same set counted. A withdrawn one does not refuse. For a proposal kg
-    /// no longer lists, the decision is read from kg's event log, which keeps it after cleanup;
-    /// one whose log holds no decision refuses as an open one would.
-    async fn check_repeated(
+    /// Refuse `proposal_repeated` (A23.1, A37.3) when a proposal `same` selects (for a version 1,
+    /// one for the same type in the same namespace, from the same goal, trace and mode, with the
+    /// same candidate digest; for a later version, one for the same type in the same namespace
+    /// against the same base version, with the same candidate digest) is open, or was rejected
+    /// over the same set counted. A withdrawn one does not refuse. For a proposal kg no longer
+    /// lists, the decision is read from kg's event log, which keeps it after cleanup; one whose
+    /// log holds no decision refuses as an open one would. `alike` says what the two share.
+    pub(super) async fn check_repeated(
         &self,
         params: &Params,
         registry: &VerbRegistry,
         token: &NamespaceToken,
-        same: [&str; 6],
+        same: khive_storage::SqlStatement,
         set_digest: &str,
+        alike: &str,
     ) -> Result<(), RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/operation-proposals-same.sql"),
-                same.iter().map(|value| text(value)).collect(),
-            ))
-            .await?;
+        let rows = reader.query_all(same).await?;
         drop(reader);
         if rows.is_empty() {
             return Ok(());
@@ -901,7 +931,7 @@ impl OperationPack {
                 return Err(params.refused(Refusal::new(
                     "proposal_repeated",
                     format!(
-                        "proposal {id} ({}) is the same change from the same goal, trace and mode; it is made again once it is withdrawn, or after a rejection once the set counted changes",
+                        "proposal {id} ({}) is the same change {alike}; it is made again once it is withdrawn, or after a rejection once the set counted changes",
                         status.unwrap_or("no decision logged")
                     ),
                 )));

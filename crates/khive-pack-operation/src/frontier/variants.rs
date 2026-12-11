@@ -31,6 +31,12 @@ impl Selection {
         !self.excluded.contains(step)
     }
 
+    /// The kind of the gap that left no variant selected: `variant_undecided` or
+    /// `variant_none`; none once one is selected.
+    pub fn gap_kind(&self) -> Option<&str> {
+        self.gap.as_ref().and_then(|gap| gap["kind"].as_str())
+    }
+
     fn choose(&mut self, definition: &OperationType, name: &str) -> Result<(), String> {
         let variant = definition
             .variants
