@@ -1359,8 +1359,8 @@ values `Yes` and `No`:
 
 ## Amendment 14 (2026-12-11): a premise on a yes/no answer
 
-**Status**: Proposed 2026-12-11. It does not change the status of the base ADR or of any accepted
-amendment.
+**Status**: Accepted 2026-12-11 (#7766). It does not change the status of the base ADR or of any
+accepted amendment.
 
 ### A14.1 Context
 
