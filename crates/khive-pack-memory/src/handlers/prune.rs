@@ -207,6 +207,35 @@ impl MemoryPack {
             }));
         }
 
+        if to_delete.is_empty() {
+            return Ok(json!({
+                "pruned": 0,
+                "dry_run": false,
+                "namespace": namespace,
+            }));
+        }
+
+        if !self.sql_matches_runtime() {
+            let pack_dialect = self.sql.dialect();
+            let runtime_dialect = self.runtime.sql().dialect();
+            let detail = if pack_dialect != runtime_dialect {
+                format!(
+                    "the pack's SQL store ({pack_dialect:?}) and the runtime's store \
+                     ({runtime_dialect:?}) differ"
+                )
+            } else {
+                "the pack's SQL store and the runtime's store differ".to_owned()
+            };
+            return Err(khive_storage::StorageError::Unsupported {
+                capability: khive_storage::StorageCapability::Sql,
+                operation: "memory_prune_delete".into(),
+                message: format!(
+                    "memory.prune cannot delete {count} candidate(s) because {detail}"
+                ),
+            }
+            .into());
+        }
+
         // Soft-delete each candidate through the runtime's coherent delete path
         // (`KhiveRuntime::delete_note`, ADR-014), not the raw `NoteStore::delete_note`
         // used before #50: `delete_note` marks the row deleted AND cleans that note's
@@ -1091,5 +1120,171 @@ mod vacuum_write_queue_tests {
             "VACUUM via execute_script_top_level must succeed under \
              KHIVE_WRITE_QUEUE (no BEGIN IMMEDIATE wrap); got {result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod prune_split_store_tests {
+    use khive_pack_kg::KgPack;
+    use khive_runtime::{
+        KhiveRuntime, Namespace, RuntimeConfig, RuntimeError, VerbRegistryBuilder,
+    };
+    use khive_storage::{Note, SqlStatement, StorageCapability, StorageError};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn make_memory_note(
+        id: Uuid,
+        content: &str,
+        salience: f64,
+        expires_at: Option<i64>,
+        now: i64,
+    ) -> Note {
+        Note {
+            id,
+            namespace: "local".to_owned(),
+            kind: "memory".to_owned(),
+            status: "active".to_owned(),
+            name: None,
+            content: content.to_owned(),
+            salience: Some(salience),
+            decay_factor: Some(0.02),
+            expires_at,
+            properties: Some(json!({"memory_type": "semantic"})),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+            key: None,
+            version: 1,
+        }
+    }
+
+    async fn table_count(rt: &KhiveRuntime, table: &str) -> i64 {
+        let sql = rt.sql();
+        let mut reader = sql.reader().await.expect("sql reader");
+        let row = reader
+            .query_row(SqlStatement::new(
+                format!("SELECT COUNT(*) AS cnt FROM {table}"),
+                vec![],
+            ))
+            .await
+            .expect("count query")
+            .expect("count row");
+        row.i64_or_none("cnt").expect("integer count")
+    }
+
+    #[tokio::test]
+    async fn prune_refuses_when_pack_sql_and_runtime_store_differ() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_rt = KhiveRuntime::new_for_test(RuntimeConfig {
+            db_path: Some(dir.path().join("source.db")),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("file-backed source runtime");
+        let mem_rt = KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("in-memory companion runtime");
+
+        let ns = Namespace::parse("local").expect("local");
+        let file_token = file_rt.authorize(ns.clone()).expect("authorize file");
+        let mem_token = mem_rt.authorize(ns).expect("authorize mem");
+
+        let now = chrono::Utc::now().timestamp_micros();
+        let past = now - 60_000_000;
+        let future = now + 3_600_000_000;
+
+        let low = make_memory_note(Uuid::now_v7(), "split low salience", 0.1, None, now);
+        let expired = make_memory_note(Uuid::now_v7(), "split expired", 0.9, Some(past), now);
+        let survivor = make_memory_note(Uuid::now_v7(), "split survivor", 0.9, Some(future), now);
+
+        let file_notes = file_rt.notes(&file_token).expect("file notes");
+        for note in [&low, &expired, &survivor] {
+            file_notes
+                .upsert_note(note.clone())
+                .await
+                .expect("seed file note");
+        }
+        // Seed a copy of the low-salience ID in the companion store as well: before the
+        // split-store guard, delete_note would delete it there and emit an event while leaving
+        // the source store untouched.
+        let mem_notes = mem_rt.notes(&mem_token).expect("mem notes");
+        mem_notes
+            .upsert_note(low.clone())
+            .await
+            .expect("seed companion note");
+        assert_eq!(table_count(&mem_rt, "events").await, 0);
+
+        let mut builder = VerbRegistryBuilder::new();
+        builder.register(KgPack::new(mem_rt.clone()));
+        builder.register(crate::MemoryPack::with_sql(mem_rt.clone(), file_rt.sql()));
+        let registry = builder.build().expect("registry");
+
+        // Dry run still counts candidates in the pack's SQL store.
+        let dry = registry
+            .dispatch(
+                "memory.prune",
+                json!({"min_salience": 0.5, "dry_run": true}),
+            )
+            .await
+            .expect("dry_run prune");
+        assert_eq!(dry["would_prune"], 2);
+
+        // Zero-candidate non-dry-run still answers pruned: 0.
+        let zero = registry
+            .dispatch(
+                "memory.prune",
+                json!({
+                    "namespace": "empty-ns",
+                    "min_salience": 0.5,
+                    "before": 0,
+                    "dry_run": false
+                }),
+            )
+            .await
+            .expect("zero-candidate prune");
+        assert_eq!(zero["pruned"], 0);
+
+        // Non-dry-run with candidates must refuse by name and touch neither store.
+        let err = registry
+            .dispatch(
+                "memory.prune",
+                json!({"min_salience": 0.5, "dry_run": false}),
+            )
+            .await
+            .expect_err("split SQLite prune with candidates must refuse");
+        match err {
+            RuntimeError::Storage(StorageError::Unsupported {
+                capability: StorageCapability::Sql,
+                operation,
+                message,
+            }) => {
+                assert_eq!(operation, "memory_prune_delete");
+                assert!(
+                    message.contains("differ"),
+                    "expected message stating stores differ, got: {message}"
+                );
+            }
+            other => panic!(
+                "expected StorageError::Unsupported(Sql, memory_prune_delete), got: {other:?}"
+            ),
+        }
+
+        for id in [low.id, expired.id, survivor.id] {
+            let live = file_notes
+                .get_note(id)
+                .await
+                .expect("file get_note")
+                .expect("source note must remain live");
+            assert!(live.deleted_at.is_none());
+        }
+        let companion_live = mem_notes
+            .get_note(low.id)
+            .await
+            .expect("mem get_note")
+            .expect("companion note must remain untouched");
+        assert!(companion_live.deleted_at.is_none());
+        assert_eq!(table_count(&mem_rt, "events").await, 0);
     }
 }

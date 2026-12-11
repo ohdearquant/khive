@@ -198,6 +198,36 @@ impl BackendInstance {
         }
     }
 
+    async fn seed_recallable_note(&self, note: Note) {
+        self.seed_note(note.clone()).await;
+        if self.pg_stores.is_none() {
+            let token = self
+                .runtime
+                .authorize(Namespace::parse(&note.namespace).expect("valid namespace"))
+                .expect("authorize sqlite namespace");
+            self.runtime
+                .text_for_notes(&token)
+                .expect("sqlite note text index")
+                .upsert_document(khive_runtime::note_fts_document(&note))
+                .await
+                .expect("index note for SQLite recall");
+        }
+    }
+
+    async fn runtime_table_count(&self, table: &str) -> i64 {
+        let sql = self.runtime.sql();
+        let mut reader = sql.reader().await.expect("companion reader");
+        let row = reader
+            .query_row(SqlStatement::new(
+                format!("SELECT COUNT(*) AS cnt FROM {table}"),
+                vec![],
+            ))
+            .await
+            .expect("companion table count query")
+            .expect("companion table count row");
+        row.i64_or_none("cnt").expect("integer count")
+    }
+
     async fn call(&self, namespace: &str, verb: &str, params: Value) -> Value {
         self.registry
             .dispatch_with_identity(verb, params.clone(), Some(caller_identity(namespace)))
@@ -240,6 +270,11 @@ impl ParityFixture {
 
     async fn seed_note_both(&self, note: Note) {
         self.sqlite.seed_note(note.clone()).await;
+        self.pg.seed_note(note).await;
+    }
+
+    async fn seed_recallable_note_both(&self, note: Note) {
+        self.sqlite.seed_recallable_note(note.clone()).await;
         self.pg.seed_note(note).await;
     }
 
@@ -1197,4 +1232,305 @@ async fn read_only_postgres_store_serves_reads_and_refuses_writes() {
     drop(ro_sql);
     drop(ro_stores);
     drop_schema(&url, &schema).await;
+}
+
+#[tokio::test]
+async fn prune_non_dry_run_with_candidates_refuses_on_split_postgres_and_prunes_on_sqlite() {
+    let Some(f) = ParityFixture::open("prune_split").await else {
+        return;
+    };
+
+    let now = chrono::Utc::now().timestamp_micros();
+    let past = now - 60_000_000;
+    let future = now + 3_600_000_000;
+
+    let low_salience = make_note(
+        "local",
+        "memory",
+        "splitprunealpha low salience candidate",
+        Some(0.1),
+        Some(0.02),
+        None,
+        now,
+        None,
+        Some(json!({"memory_type": "semantic"})),
+    );
+    let expired = make_note(
+        "local",
+        "memory",
+        "splitprunebeta expired candidate",
+        Some(0.9),
+        Some(0.02),
+        Some(past),
+        now,
+        None,
+        Some(json!({"memory_type": "semantic"})),
+    );
+    let survivor = make_note(
+        "local",
+        "memory",
+        "splitprunegamma surviving memory",
+        Some(0.9),
+        Some(0.02),
+        Some(future),
+        now,
+        None,
+        Some(json!({"memory_type": "semantic"})),
+    );
+
+    for note in [&low_salience, &expired, &survivor] {
+        f.seed_recallable_note_both(note.clone()).await;
+    }
+
+    // Sanity: on SQLite, the non-expired notes are recallable before pruning (expired notes are
+    // already hidden by recall's view-layer expiry filter, so verify the expired note is live in
+    // notes and indexed in FTS before prune) so the post-prune absence checks are non-vacuous.
+    for (label, query_term, id) in [
+        ("low_salience", "splitprunealpha", low_salience.id),
+        ("survivor", "splitprunegamma", survivor.id),
+    ] {
+        let hits = f
+            .sqlite
+            .call(
+                "local",
+                "memory.recall",
+                json!({
+                    "query": query_term,
+                    "limit": 10,
+                    "fusion_strategy": "keyword_only"
+                }),
+            )
+            .await;
+        let ids: Vec<&str> = hits
+            .as_array()
+            .expect("recall returns array")
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&id.to_string().as_str()),
+            "SQLite recall must find {label} before prune, got {hits:?}"
+        );
+    }
+    let sq_token = f
+        .sqlite
+        .runtime
+        .authorize(Namespace::parse("local").expect("local"))
+        .expect("authorize local");
+    let sq_notes = f.sqlite.runtime.notes(&sq_token).expect("sqlite notes");
+    let sq_text = f
+        .sqlite
+        .runtime
+        .text_for_notes(&sq_token)
+        .expect("sqlite text index");
+    assert!(
+        sq_notes
+            .get_note(expired.id)
+            .await
+            .expect("get expired before prune")
+            .is_some(),
+        "SQLite expired note must be live before prune"
+    );
+    assert!(
+        sq_text
+            .get_document("local", expired.id)
+            .await
+            .expect("get expired fts before prune")
+            .is_some(),
+        "SQLite expired note must have an FTS document before prune"
+    );
+
+    // Companion SQLite store attached to the Postgres pack starts empty.
+    assert_eq!(f.pg.runtime_table_count("notes").await, 0);
+    assert_eq!(f.pg.runtime_table_count("events").await, 0);
+
+    // Dry run sees the two candidates identically on both backends.
+    let (sq_dry, pg_dry) = f
+        .call_both(
+            "local",
+            "memory.prune",
+            json!({
+                "min_salience": 0.5,
+                "dry_run": true
+            }),
+        )
+        .await;
+    assert_eq!(sq_dry, pg_dry);
+    assert_eq!(pg_dry["would_prune"], 2);
+
+    // Non-dry-run with zero matching candidates still answers pruned: 0 on both backends.
+    let (sq_zero, pg_zero) = f
+        .call_both(
+            "empty-ns",
+            "memory.prune",
+            json!({
+                "namespace": "empty-ns",
+                "min_salience": 0.5,
+                "before": 0,
+                "dry_run": false
+            }),
+        )
+        .await;
+    assert_eq!(sq_zero, pg_zero);
+    assert_eq!(pg_zero["pruned"], 0);
+    assert_eq!(pg_zero["dry_run"], false);
+
+    // Non-dry-run with real candidates on the split Postgres harness must refuse by name
+    // before deleting anything.
+    let pg_err =
+        f.pg.dispatch_result(
+            "local",
+            "memory.prune",
+            json!({
+                "min_salience": 0.5,
+                "dry_run": false
+            }),
+        )
+        .await
+        .expect_err("split Postgres prune with candidates must be refused by name");
+    match pg_err {
+        RuntimeError::Storage(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation,
+            message,
+        }) => {
+            assert_eq!(operation, "memory_prune_delete");
+            assert!(
+                message.contains("differ"),
+                "expected refusal message explaining that stores differ, got: {message}"
+            );
+        }
+        other => {
+            panic!("expected StorageError::Unsupported(Sql, memory_prune_delete), got: {other:?}")
+        }
+    }
+
+    // Every seeded row in Postgres must still be present and live.
+    let mut pg_reader = f.pg.sql.reader().await.expect("pg reader");
+    for (label, id) in [
+        ("low_salience", low_salience.id),
+        ("expired", expired.id),
+        ("survivor", survivor.id),
+    ] {
+        let row = pg_reader
+            .query_row(SqlStatement::new(
+                "SELECT id, deleted_at FROM {schema}.notes WHERE id = ?1",
+                vec![SqlValue::Text(id.to_string())],
+            ))
+            .await
+            .expect("pg note lookup")
+            .unwrap_or_else(|| panic!("Postgres {label} note must remain present after refusal"));
+        assert!(
+            matches!(row.get("deleted_at"), Some(SqlValue::Null)),
+            "Postgres {label} note must remain live (deleted_at IS NULL), got {:?}",
+            row.get("deleted_at")
+        );
+    }
+    drop(pg_reader);
+
+    // Nothing was written to the companion SQLite store.
+    assert_eq!(f.pg.runtime_table_count("notes").await, 0);
+    assert_eq!(f.pg.runtime_table_count("events").await, 0);
+
+    // On SQLite, where pack and runtime share one store, the same seeded rows are pruned and
+    // disappear from recall while the survivor remains.
+    let sq_pruned = f
+        .sqlite
+        .call(
+            "local",
+            "memory.prune",
+            json!({
+                "min_salience": 0.5,
+                "dry_run": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        sq_pruned,
+        json!({
+            "pruned": 2,
+            "dry_run": false,
+            "namespace": "local"
+        })
+    );
+
+    for (label, id) in [("low_salience", low_salience.id), ("expired", expired.id)] {
+        assert!(
+            sq_notes.get_note(id).await.expect("get_note").is_none(),
+            "SQLite {label} note must be soft-deleted after prune"
+        );
+        assert!(
+            sq_text
+                .get_document("local", id)
+                .await
+                .expect("get_document after prune")
+                .is_none(),
+            "SQLite {label} FTS document must be removed after prune"
+        );
+        let deleted = sq_notes
+            .get_note_including_deleted(id)
+            .await
+            .expect("get_note_including_deleted")
+            .unwrap_or_else(|| panic!("SQLite {label} row must remain soft-deleted"));
+        assert!(deleted.deleted_at.is_some());
+    }
+    let sq_survivor = sq_notes
+        .get_note(survivor.id)
+        .await
+        .expect("get_note survivor")
+        .expect("SQLite survivor must remain live");
+    assert!(sq_survivor.deleted_at.is_none());
+
+    for (label, query_term, id) in [
+        ("low_salience", "splitprunealpha", low_salience.id),
+        ("expired", "splitprunebeta", expired.id),
+    ] {
+        let hits = f
+            .sqlite
+            .call(
+                "local",
+                "memory.recall",
+                json!({
+                    "query": query_term,
+                    "limit": 10,
+                    "fusion_strategy": "keyword_only"
+                }),
+            )
+            .await;
+        let ids: Vec<&str> = hits
+            .as_array()
+            .expect("recall returns array")
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert!(
+            !ids.contains(&id.to_string().as_str()),
+            "SQLite recall must not return pruned {label} note, got {hits:?}"
+        );
+    }
+
+    let survivor_hits = f
+        .sqlite
+        .call(
+            "local",
+            "memory.recall",
+            json!({
+                "query": "splitprunegamma",
+                "limit": 10,
+                "fusion_strategy": "keyword_only"
+            }),
+        )
+        .await;
+    let survivor_ids: Vec<&str> = survivor_hits
+        .as_array()
+        .expect("recall returns array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(
+        survivor_ids.contains(&survivor.id.to_string().as_str()),
+        "SQLite recall must still return surviving note, got {survivor_hits:?}"
+    );
+
+    f.cleanup().await;
 }
