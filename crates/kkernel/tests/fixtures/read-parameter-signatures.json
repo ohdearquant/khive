@@ -88,13 +88,13 @@
     ["subject_kind", "string", false]
   ],
   "code.coupling": [
-    ["db", "string", true],
     ["level", "string", false],
+    ["map", "string", true],
     ["top_n", "integer", false]
   ],
   "code.cycles": [
-    ["db", "string", true],
     ["limit", "integer", false],
+    ["map", "string", true],
     ["max_members", "integer", false]
   ],
   "code.deps": [
@@ -105,7 +105,7 @@
     ["max_depth", "integer", false]
   ],
   "code.health": [
-    ["db", "string", true],
+    ["map", "string", true],
     ["top_n", "integer", false]
   ],
   "code.list": [

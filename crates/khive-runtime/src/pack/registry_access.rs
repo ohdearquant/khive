@@ -696,8 +696,8 @@ impl VerbRegistry {
         ("code", "code.deps"),
         ("code", "code.list"),
         ("code", "code.search"),
-        // Explicit dedicated-map analysis: one read-only open of a caller-named
-        // map that is not a production database; no domain, maintenance or event writes.
+        // Registered-map analysis: one read transaction on a registered rollback-mode
+        // map; no domain, maintenance or event writes.
         ("code", "code.coupling"),
         ("code", "code.health"),
         ("code", "code.cycles"),

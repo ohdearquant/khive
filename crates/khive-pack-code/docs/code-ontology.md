@@ -86,8 +86,8 @@ Both the project and module endpoints of `project contains module` carry the sam
 
 ## Map analysis
 
-`code.coupling`, `code.health`, and `code.cycles` analyze an explicitly named dedicated
-map database through the guarded read-only path. See [analysis parameters and results](api/analysis.md)
+`code.coupling`, `code.health`, and `code.cycles` analyze one operator-registered map,
+named by `map`, through the same read-only registry as the reads below. See [analysis parameters and results](api/analysis.md)
 for degree ranking, coherent health snapshots, cyclic components and bounded responses.
 
 ## Registered map reads

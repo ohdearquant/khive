@@ -964,7 +964,7 @@ only cannot pass unnoticed.
 - tool: `tool.suggest`, `tool.describe`, `tool.list`, `tool.requests`, `tool.policies`.
 
 `code.coupling`, `code.cycles` and `code.health` are on the list because each makes one read-only
-open of a caller-named dedicated code map, refuses a production database, and writes nothing.
+read of a registered code map, named by `map`, and writes nothing.
 
 The cross-pack source census classifies every current public Assertive handler exactly once.
 `memory.recall` (serve-ledger/accounting writes), `db_diagnostics` (PASSIVE checkpoint I/O),

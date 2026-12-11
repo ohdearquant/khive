@@ -1,14 +1,9 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use khive_db::file_identity::{database_file_identity, DatabaseFileIdentity};
-use khive_db::StorageBackend;
-use khive_runtime::RuntimeError;
-use rusqlite::Connection;
+use khive_runtime::{CodeMapRegistry, FileIdentity, RuntimeError};
 use serde_json::Value;
 
-use crate::db_target::{configured_production_bases, resolve_target_db, validate_explicit_db_path};
 use crate::read_common::invalid;
 use crate::CodePack;
 
@@ -46,20 +41,19 @@ fn parse(verb: &str, value: Value) -> Result<(String, Analysis), RuntimeError> {
         .as_object()
         .ok_or_else(|| invalid(format!("{verb} arguments must be an object")))?;
     let allowed: &[&str] = match verb {
-        "code.coupling" => &["db", "level", "top_n"],
-        "code.health" => &["db", "top_n"],
-        "code.cycles" => &["db", "limit", "max_members"],
+        "code.coupling" => &["map", "level", "top_n"],
+        "code.health" => &["map", "top_n"],
+        "code.cycles" => &["map", "limit", "max_members"],
         _ => return Err(invalid("unknown code analysis verb")),
     };
     if let Some(key) = args.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(invalid(format!("unknown {verb} argument {key:?}")));
     }
-    let db = args
-        .get("db")
+    let map = args
+        .get("map")
         .and_then(Value::as_str)
-        .filter(|db| !db.trim().is_empty())
-        .ok_or_else(|| invalid("db is required and must be a non-empty string"))?;
-    validate_explicit_db_path(db).map_err(invalid)?;
+        .filter(|map| !map.trim().is_empty())
+        .ok_or_else(|| invalid("map is required and must be a non-empty string"))?;
     let analysis = match verb {
         "code.coupling" => {
             let top_n = bound(args, "top_n", 50, 500)?;
@@ -79,7 +73,7 @@ fn parse(verb: &str, value: Value) -> Result<(String, Analysis), RuntimeError> {
         },
         _ => unreachable!("verb validated above"),
     };
-    Ok((db.to_owned(), analysis))
+    Ok((map.to_owned(), analysis))
 }
 
 impl CodePack {
@@ -88,45 +82,28 @@ impl CodePack {
         verb: &str,
         params: Value,
     ) -> Result<Value, RuntimeError> {
-        let (db, analysis) = parse(verb, params)?;
-        let runtime_db = self.runtime.config().db_path.clone();
-        let declared = self.runtime.declared_backend_db_paths().to_vec();
-        tokio::task::spawn_blocking(move || {
-            let path =
-                resolve_target_db(Some(&db), Path::new(""), runtime_db.as_deref(), &declared)
-                    .map_err(invalid)?;
-            let bases =
-                configured_production_bases(runtime_db.as_deref(), &declared).map_err(invalid)?;
-            let protected = bases
-                .into_iter()
-                .flat_map(|base| {
-                    [
-                        khive_runtime::events_split::events_db_path_beside(&base),
-                        base,
-                    ]
-                })
-                .collect::<Vec<_>>();
-            run(&path, &protected, analysis)
-        })
-        .await
-        .map_err(|_| RuntimeError::Internal("code analysis could not finish".into()))?
+        let (map, analysis) = parse(verb, params)?;
+        self.runtime.code_map_registry().resolve(&map)?;
+        let runtime = self.runtime.clone();
+        tokio::task::spawn_blocking(move || run(runtime.code_map_registry(), &map, analysis))
+            .await
+            .map_err(|_| RuntimeError::Internal("code analysis could not finish".into()))?
     }
 }
 
-static RUNNING: OnceLock<Mutex<HashSet<DatabaseFileIdentity>>> = OnceLock::new();
+static RUNNING: OnceLock<Mutex<HashSet<FileIdentity>>> = OnceLock::new();
 
-struct Admission(DatabaseFileIdentity);
+struct Admission(FileIdentity);
 
 impl Admission {
-    fn acquire(identity: DatabaseFileIdentity, path: &Path) -> Result<Self, RuntimeError> {
+    fn acquire(identity: FileIdentity, map: &str) -> Result<Self, RuntimeError> {
         let mut running = RUNNING
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|_| RuntimeError::Internal("code analysis admission unavailable".into()))?;
         if !running.insert(identity) {
             return Err(invalid(format!(
-                "code analysis busy for database {}; retry after the running analysis finishes",
-                path.display()
+                "code analysis busy for code map {map:?}; retry after the running analysis finishes"
             )));
         }
         Ok(Self(identity))
@@ -143,27 +120,16 @@ impl Drop for Admission {
     }
 }
 
-fn open(path: &Path, protected: &[PathBuf]) -> Result<(Connection, Admission), RuntimeError> {
-    let identity = database_file_identity(path).map_err(|error| {
-        invalid(format!(
-            "cannot identify code map {}: {error}",
-            path.display()
-        ))
-    })?;
-    // Success proves this expected identity against SQLite's actual retained handle.
-    // The analysis guard must never trust a pathname sampled after the guarded open.
-    let connection = StorageBackend::open_code_map_read_only(path, identity, protected)
-        .map_err(|error| invalid(format!("opening code map {}: {error}", path.display())))?;
-    let admission = Admission::acquire(identity, path)?;
-    Ok((connection, admission))
-}
-
-fn run(path: &Path, protected: &[PathBuf], analysis: Analysis) -> Result<Value, RuntimeError> {
-    let (mut connection, _admission) = open(path, protected)?;
-    let snapshot = snapshot::read(&mut connection, analysis)?;
-    // Keep the verified main handle alive with its identity guard, without a read transaction.
-    let report = graph::report(snapshot, analysis);
-    drop(connection);
+fn run(registry: &CodeMapRegistry, map: &str, analysis: Analysis) -> Result<Value, RuntimeError> {
+    let identity = registry.resolve(map)?.identity();
+    let _admission = Admission::acquire(identity, map)?;
+    // The registry's read transaction commits before ranking and cycle detection start.
+    let snapshot = registry.with_read(map, |connection| snapshot::load(connection, analysis))?;
+    let mut report = graph::report(snapshot, analysis);
+    // Each result names the registered map it read, as `code.list` and `code.deps` do.
+    if let Some(object) = report.as_object_mut() {
+        object.insert("map".to_owned(), Value::String(map.to_owned()));
+    }
     Ok(report)
 }
 

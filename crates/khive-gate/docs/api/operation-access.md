@@ -253,8 +253,8 @@ forms pack's lines, and appends one scoreboard row in the namespace the call
 writes.
 
 Revision `domain-effects-v60` classifies `code.coupling`, `code.cycles` and
-`code.health` as `Read`: they open one caller-named dedicated code map through
-the guarded read-only path, refuse production databases, and write nothing.
+`code.health` as `Read`: they read one registered code map, named by `map`,
+through the read-only code map registry, and write nothing.
 
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |

@@ -64,17 +64,9 @@ fn counts(connection: &Connection, sql: &str) -> Result<BTreeMap<String, u64>, R
         .map_err(db_error)
 }
 
-pub(super) fn read(
-    connection: &mut Connection,
-    analysis: Analysis,
-) -> Result<Snapshot, RuntimeError> {
-    let transaction = connection.transaction().map_err(db_error)?;
-    let snapshot = load(&transaction, analysis)?;
-    transaction.commit().map_err(db_error)?;
-    Ok(snapshot)
-}
-
-fn load(connection: &Connection, analysis: Analysis) -> Result<Snapshot, RuntimeError> {
+/// Read every table one analysis needs. The caller holds one read transaction
+/// around this call, so all of its statements see the same snapshot.
+pub(super) fn load(connection: &Connection, analysis: Analysis) -> Result<Snapshot, RuntimeError> {
     let mut snapshot = Snapshot::default();
     if matches!(analysis, Analysis::Health { .. }) {
         snapshot.entities_by_kind = counts(

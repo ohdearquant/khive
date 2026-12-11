@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use khive_pack_code::CodePack;
 use khive_pack_kg::KgPack;
-use khive_runtime::{KhiveRuntime, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder};
+use khive_runtime::{
+    CodeMapConfig, KhiveRuntime, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
+};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -40,16 +42,24 @@ fn private_home_child() -> bool {
     true
 }
 
-fn registry(declared_backend_db_paths: Vec<PathBuf>) -> VerbRegistry {
+/// A runtime whose only code map is `workspace`, naming `map` under `root`.
+fn registry(root: &Path, map: &Path, protected: Vec<PathBuf>) -> VerbRegistry {
     let runtime = KhiveRuntime::new(RuntimeConfig {
         db_path: None,
         packs: vec!["kg".into(), "code".into()],
         brain_profile: None,
         actor_id: None,
+        code_map_root: Some(root.display().to_string()),
+        code_maps: vec![CodeMapConfig {
+            name: Some("workspace".into()),
+            path: Some(map.display().to_string()),
+            source_root: Some(root.display().to_string()),
+            ..CodeMapConfig::default()
+        }],
+        code_map_protected_database_paths: protected,
         ..RuntimeConfig::no_embeddings()
     })
-    .unwrap()
-    .with_declared_backend_db_paths(declared_backend_db_paths.into());
+    .unwrap();
     let mut builder = VerbRegistryBuilder::new();
     builder.register(KgPack::new(runtime.clone()));
     builder.register(CodePack::new(runtime.clone()));
@@ -79,7 +89,7 @@ impl Fixture {
              CREATE TABLE entities(id TEXT PRIMARY KEY, kind TEXT, entity_type TEXT, name TEXT, deleted_at INTEGER);
              CREATE TABLE graph_edges(id TEXT PRIMARY KEY, source_id TEXT, target_id TEXT, relation TEXT, deleted_at INTEGER, target_backend TEXT);",
         ).unwrap();
-        let registry = registry(Vec::new());
+        let registry = registry(root.path(), &db, Vec::new());
         Self {
             root,
             db,
@@ -122,8 +132,14 @@ impl Fixture {
     }
 
     async fn read(&self, verb: &str, mut args: Value) -> Value {
-        args["db"] = json!(self.db);
-        self.registry.dispatch(verb, args).await.unwrap()
+        args["map"] = json!("workspace");
+        let mut result = self.registry.dispatch(verb, args).await.unwrap();
+        // Every analysis result names the map it read.
+        let echoed = result
+            .as_object_mut()
+            .and_then(|object| object.remove("map"));
+        assert_eq!(echoed, Some(json!("workspace")), "{verb}: {result}");
+        result
     }
 
     fn snapshot(&self) -> (Vec<u8>, Vec<PathBuf>) {
@@ -318,36 +334,49 @@ async fn cycles_keep_full_component_sizes_and_drop_tombstoned_closing_edges() {
 }
 
 #[tokio::test]
-async fn analysis_validates_explicit_targets_and_numeric_bounds_before_open() {
+async fn analysis_reads_only_registered_maps_and_validates_bounds_before_open() {
     if private_home_child() {
         return;
     }
     let f = Fixture::new();
     let missing = f.root.path().join("missing.db");
+    let missing_text = missing.to_str().unwrap();
     let before = f.snapshot();
-    let protected = registry(vec![f.db.clone()]);
+    // A map entry naming a protected production database never registers.
+    let protected = registry(f.root.path(), &f.db, vec![f.db.clone()]);
     for verb in ["code.coupling", "code.health", "code.cycles"] {
         let error = protected
-            .dispatch(verb, json!({"db": f.db}))
+            .dispatch(verb, json!({"map": "workspace"}))
             .await
-            .expect_err("declared production store must be refused");
+            .expect_err("a map naming a production store must not register");
         assert!(
             matches!(&error, RuntimeError::InvalidInput(message)
-                if message.contains("shared production database")),
+                if message.contains("unknown code map")),
             "{verb}: {error:?}"
         );
-        f.refuse(verb, json!({}), "db").await;
-        f.refuse(verb, json!({"db": missing}), "missing.db").await;
-        f.refuse(
-            verb,
-            json!({"db": f.root.path()}),
-            f.root.path().to_str().unwrap(),
-        )
-        .await;
+        f.refuse(verb, json!({}), "map").await;
+        f.refuse(verb, json!({"map": " "}), "map").await;
+        f.refuse(verb, json!({"map": "absent"}), "unknown code map")
+            .await;
+        // A filesystem path is not a map name, and `db` is not an argument.
+        f.refuse(verb, json!({"map": missing}), "unknown code map")
+            .await;
+        for args in [
+            json!({"db": missing}),
+            json!({"map": "absent", "db": missing}),
+            json!({"map": "workspace", "db": missing}),
+        ] {
+            let error = f.registry.dispatch(verb, args).await.unwrap_err();
+            assert!(
+                matches!(&error, RuntimeError::InvalidInput(message)
+                    if message.contains("\"db\"") && !message.contains(missing_text)),
+                "{verb}: {error:?}"
+            );
+        }
     }
     f.refuse(
         "code.coupling",
-        json!({"db": f.db, "level": "symbol"}),
+        json!({"map": "workspace", "level": "symbol"}),
         "level",
     )
     .await;
@@ -366,13 +395,13 @@ async fn analysis_validates_explicit_targets_and_numeric_bounds_before_open() {
             json!(true),
             json!(null),
         ] {
-            let mut args = json!({"db": missing});
+            let mut args = json!({"map": "absent"});
             args[parameter] = invalid;
             let error = f.registry.dispatch(verb, args).await.unwrap_err();
             assert!(
                 matches!(&error, RuntimeError::InvalidInput(message)
                 if message.contains(parameter) && message.contains(&maximum.to_string())),
-                "numeric validation must precede opening missing db: {error:?}"
+                "numeric validation must precede resolving the map: {error:?}"
             );
         }
         for boundary in [1, maximum] {
