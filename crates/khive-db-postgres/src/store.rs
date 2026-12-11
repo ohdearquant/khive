@@ -7,10 +7,121 @@ use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Transaction};
 
 use crate::connect::{connect, settings};
-use crate::schema::{advisory_key, ledger_ddl, ledger_name, quote_ident, Migration, MIGRATIONS};
+use crate::schema::{
+    advisory_key, ledger_ddl, ledger_name, quote_ident, Migration, LEDGER_TABLE, MIGRATIONS,
+};
 
 const MIGRATE: &str = "postgres_migrate";
 const SCHEMA_VERSION_CHECK: &str = "postgres_schema_version";
+const DROP_SCHEMA: &str = "drop_schema_checked";
+/// Bound on how long the drop waits for its table locks; local to the drop transaction.
+const DROP_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '10s'";
+/// Savepoint name reused for each `DROP ... RESTRICT` attempt inside the drop transaction.
+const DROP_STEP_SAVEPOINT: &str = "khive_drop_step";
+
+/// Find any object outside schema `$1` that depends on an object inside schema `$1`,
+/// excluding Postgres's internal `pg_toast` tables owned by tables in `$1`.
+const EXTERNAL_DEPENDENTS_SQL: &str = "\
+WITH target AS ( \
+    SELECT oid AS nsp_oid FROM pg_catalog.pg_namespace WHERE nspname = $1 \
+), \
+owned AS ( \
+    SELECT 'pg_catalog.pg_namespace'::regclass AS classid, nsp_oid AS objid FROM target \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_class'::regclass, c.oid \
+    FROM pg_catalog.pg_class c, target WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_proc'::regclass, p.oid \
+    FROM pg_catalog.pg_proc p, target WHERE p.pronamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_type'::regclass, t.oid \
+    FROM pg_catalog.pg_type t, target WHERE t.typnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_constraint'::regclass, c.oid \
+    FROM pg_catalog.pg_constraint c, target WHERE c.connamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_rewrite'::regclass, r.oid \
+    FROM pg_catalog.pg_rewrite r \
+    JOIN pg_catalog.pg_class c ON c.oid = r.ev_class, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_attrdef'::regclass, a.oid \
+    FROM pg_catalog.pg_attrdef a \
+    JOIN pg_catalog.pg_class c ON c.oid = a.adrelid, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_trigger'::regclass, tg.oid \
+    FROM pg_catalog.pg_trigger tg \
+    JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_policy'::regclass, pol.oid \
+    FROM pg_catalog.pg_policy pol \
+    JOIN pg_catalog.pg_class c ON c.oid = pol.polrelid, target \
+    WHERE c.relnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_default_acl'::regclass, a.oid \
+    FROM pg_catalog.pg_default_acl a, target WHERE a.defaclnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_extension'::regclass, e.oid \
+    FROM pg_catalog.pg_extension e, target WHERE e.extnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_operator'::regclass, o.oid \
+    FROM pg_catalog.pg_operator o, target WHERE o.oprnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_opclass'::regclass, o.oid \
+    FROM pg_catalog.pg_opclass o, target WHERE o.opcnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_opfamily'::regclass, o.oid \
+    FROM pg_catalog.pg_opfamily o, target WHERE o.opfnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_collation'::regclass, c.oid \
+    FROM pg_catalog.pg_collation c, target WHERE c.collnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_conversion'::regclass, c.oid \
+    FROM pg_catalog.pg_conversion c, target WHERE c.connamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_config'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_config c, target WHERE c.cfgnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_dict'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_dict c, target WHERE c.dictnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_parser'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_parser c, target WHERE c.prsnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_ts_template'::regclass, c.oid \
+    FROM pg_catalog.pg_ts_template c, target WHERE c.tmplnamespace = target.nsp_oid \
+    UNION ALL \
+    SELECT 'pg_catalog.pg_statistic_ext'::regclass, s.oid \
+    FROM pg_catalog.pg_statistic_ext s, target WHERE s.stxnamespace = target.nsp_oid \
+) \
+SELECT DISTINCT \
+    COALESCE( \
+        pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid), \
+        d.classid::regclass::text || ':' || d.objid::text \
+    ) AS dependent \
+FROM pg_catalog.pg_depend d \
+JOIN owned o \
+  ON d.refclassid = o.classid \
+ AND d.refobjid = o.objid \
+WHERE NOT EXISTS ( \
+    SELECT 1 FROM owned dep \
+    WHERE dep.classid = d.classid \
+      AND dep.objid = d.objid \
+) \
+AND NOT ( \
+    d.deptype = 'i' \
+    AND d.classid = 'pg_catalog.pg_class'::regclass \
+    AND EXISTS ( \
+        SELECT 1 FROM pg_catalog.pg_class tc \
+        WHERE tc.oid = d.objid \
+          AND tc.relkind = 't' \
+          AND tc.relnamespace = 'pg_toast'::regnamespace \
+    ) \
+) \
+ORDER BY dependent \
+LIMIT 10";
 
 /// How a store is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +204,371 @@ pub(crate) fn check_writable(mode: OpenMode, operation: &'static str) -> Result<
             message: "the store is open read-only".to_owned(),
         }),
     }
+}
+
+/// The refusal when the drop confirmation string is not exactly the store's schema name.
+pub(crate) fn check_drop_confirmation(schema: &str, confirm: &str) -> Result<(), StorageError> {
+    if confirm == schema {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            operation: DROP_SCHEMA.into(),
+            message: format!("confirmation must exactly match schema name {schema:?}"),
+        })
+    }
+}
+
+/// Build the `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` statement for `tables` in `schema`,
+/// preserving the caller's ordering and quoting every identifier. Returns `None` when `tables`
+/// is empty.
+pub(crate) fn lock_tables_sql(schema: &str, tables: &[String]) -> Option<String> {
+    if tables.is_empty() {
+        return None;
+    }
+    let quoted_schema = quote_ident(schema);
+    let targets: Vec<String> = tables
+        .iter()
+        .map(|name| format!("{quoted_schema}.{}", quote_ident(name)))
+        .collect();
+    Some(format!(
+        "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        targets.join(", ")
+    ))
+}
+
+/// Build a `DROP <kind> <schema>.<name>, ... RESTRICT` statement quoting every identifier.
+/// Returns `None` when `names` is empty.
+pub(crate) fn drop_qualified_sql(kind: &str, schema: &str, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let quoted_schema = quote_ident(schema);
+    let targets: Vec<String> = names
+        .iter()
+        .map(|name| format!("{quoted_schema}.{}", quote_ident(name)))
+        .collect();
+    Some(format!("DROP {kind} {} RESTRICT", targets.join(", ")))
+}
+
+/// Build a `DROP ROUTINE <schema>.<name>(<identity_args>), ... RESTRICT` statement quoting every
+/// schema and routine identifier. Returns `None` when `routines` is empty.
+pub(crate) fn drop_routines_sql(schema: &str, routines: &[(String, String)]) -> Option<String> {
+    if routines.is_empty() {
+        return None;
+    }
+    let quoted_schema = quote_ident(schema);
+    let targets: Vec<String> = routines
+        .iter()
+        .map(|(name, args)| format!("{quoted_schema}.{}({args})", quote_ident(name)))
+        .collect();
+    Some(format!("DROP ROUTINE {} RESTRICT", targets.join(", ")))
+}
+
+/// Whether `error` is a Postgres dependency-class error (SQLSTATE class `2B`, such as `2BP01`
+/// `dependent_objects_still_exist`), which the fixpoint drop retries in a later pass.
+fn is_dependency_error(error: &tokio_postgres::Error) -> bool {
+    error
+        .code()
+        .is_some_and(|code| code.code().starts_with("2B"))
+}
+
+enum DropAttempt {
+    Dropped,
+    Dependent(tokio_postgres::Error),
+}
+
+struct DroppableObject {
+    sql: String,
+    table_name: Option<String>,
+}
+
+/// Execute one `DROP ... RESTRICT` statement inside its own savepoint within the open drop
+/// transaction. Releases the savepoint on success, rolls back to and releases the savepoint on
+/// a dependency-class error, and aborts immediately on any other error.
+async fn try_drop_in_savepoint(
+    transaction: &Transaction<'_>,
+    sql: &str,
+) -> Result<DropAttempt, StorageError> {
+    transaction
+        .batch_execute(&format!("SAVEPOINT {DROP_STEP_SAVEPOINT}"))
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    match transaction.batch_execute(sql).await {
+        Ok(()) => {
+            transaction
+                .batch_execute(&format!("RELEASE SAVEPOINT {DROP_STEP_SAVEPOINT}"))
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
+            Ok(DropAttempt::Dropped)
+        }
+        Err(err) if is_dependency_error(&err) => {
+            transaction
+                .batch_execute(&format!("ROLLBACK TO SAVEPOINT {DROP_STEP_SAVEPOINT}"))
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
+            transaction
+                .batch_execute(&format!("RELEASE SAVEPOINT {DROP_STEP_SAVEPOINT}"))
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
+            Ok(DropAttempt::Dependent(err))
+        }
+        Err(err) => Err(driver(DROP_SCHEMA)(err)),
+    }
+}
+
+/// List every remaining top-level droppable object in `schema` in deterministic order: views,
+/// materialized views, ordinary and partitioned tables, foreign tables, routines (by identity
+/// arguments), domains, standalone types, and standalone sequences.
+///
+/// Objects automatically dropped by Postgres with a parent object in the same schema (partitions
+/// of a same-schema partitioned table, sequences owned by a same-schema table, auto-generated
+/// range/multirange constructor routines, row types of non-composite relations, array types, and
+/// multirange types) are omitted so they are dropped together with their owner.
+async fn list_remaining_objects(
+    transaction: &Transaction<'_>,
+    schema: &str,
+) -> Result<Vec<DroppableObject>, StorageError> {
+    let class_rows = transaction
+        .query_typed(
+            "SELECT c.relkind::text, c.relname::text \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+             WHERE n.nspname = $1 \
+               AND c.relkind IN ('v', 'm', 'r', 'p', 'f', 'S') \
+               AND NOT EXISTS ( \
+                   SELECT 1 \
+                   FROM pg_catalog.pg_depend d \
+                   JOIN pg_catalog.pg_class rc ON rc.oid = d.refobjid \
+                   WHERE d.classid = 'pg_catalog.pg_class'::regclass \
+                     AND d.objid = c.oid \
+                     AND d.refclassid = 'pg_catalog.pg_class'::regclass \
+                     AND d.refobjid <> c.oid \
+                     AND d.deptype IN ('a', 'i') \
+                     AND rc.relnamespace = n.oid \
+               ) \
+             ORDER BY c.relname::text COLLATE \"C\"",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+
+    let mut views = Vec::new();
+    let mut matviews = Vec::new();
+    let mut tables = Vec::new();
+    let mut foreign_tables = Vec::new();
+    let mut sequences = Vec::new();
+    for row in class_rows {
+        let kind = row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?;
+        let name = row.try_get::<_, String>(1).map_err(driver(DROP_SCHEMA))?;
+        match kind.as_str() {
+            "v" => {
+                if let Some(sql) = drop_qualified_sql("VIEW", schema, std::slice::from_ref(&name)) {
+                    views.push(DroppableObject {
+                        sql,
+                        table_name: None,
+                    });
+                }
+            }
+            "m" => {
+                if let Some(sql) =
+                    drop_qualified_sql("MATERIALIZED VIEW", schema, std::slice::from_ref(&name))
+                {
+                    matviews.push(DroppableObject {
+                        sql,
+                        table_name: None,
+                    });
+                }
+            }
+            "r" | "p" => {
+                if let Some(sql) = drop_qualified_sql("TABLE", schema, std::slice::from_ref(&name))
+                {
+                    tables.push(DroppableObject {
+                        sql,
+                        table_name: Some(name),
+                    });
+                }
+            }
+            "f" => {
+                if let Some(sql) =
+                    drop_qualified_sql("FOREIGN TABLE", schema, std::slice::from_ref(&name))
+                {
+                    foreign_tables.push(DroppableObject {
+                        sql,
+                        table_name: None,
+                    });
+                }
+            }
+            "S" => {
+                if let Some(sql) =
+                    drop_qualified_sql("SEQUENCE", schema, std::slice::from_ref(&name))
+                {
+                    sequences.push(DroppableObject {
+                        sql,
+                        table_name: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let routine_rows = transaction
+        .query_typed(
+            "SELECT p.proname::text, pg_catalog.pg_get_function_identity_arguments(p.oid) \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid \
+             WHERE n.nspname = $1 \
+               AND p.prokind IN ('f', 'p', 'a', 'w') \
+               AND NOT EXISTS ( \
+                   SELECT 1 \
+                   FROM pg_catalog.pg_depend d \
+                   JOIN pg_catalog.pg_type rt ON rt.oid = d.refobjid \
+                   WHERE d.classid = 'pg_catalog.pg_proc'::regclass \
+                     AND d.objid = p.oid \
+                     AND d.refclassid = 'pg_catalog.pg_type'::regclass \
+                     AND d.deptype IN ('a', 'i') \
+                     AND rt.typnamespace = n.oid \
+               ) \
+             ORDER BY p.proname::text COLLATE \"C\", p.oid",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut routines = Vec::with_capacity(routine_rows.len());
+    for row in routine_rows {
+        let name = row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?;
+        let args = row.try_get::<_, String>(1).map_err(driver(DROP_SCHEMA))?;
+        if let Some(sql) = drop_routines_sql(schema, &[(name, args)]) {
+            routines.push(DroppableObject {
+                sql,
+                table_name: None,
+            });
+        }
+    }
+
+    let type_rows = transaction
+        .query_typed(
+            "SELECT t.typtype::text, t.typname::text \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_type t ON t.typnamespace = n.oid \
+             LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid \
+             WHERE n.nspname = $1 \
+               AND (t.typrelid = 0 OR c.relkind = 'c') \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_type elem WHERE elem.typarray = t.oid \
+               ) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_range r WHERE r.rngmultitypid = t.oid \
+               ) \
+             ORDER BY t.typname::text COLLATE \"C\"",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(driver(DROP_SCHEMA))?;
+    let mut domains = Vec::new();
+    let mut types = Vec::new();
+    for row in type_rows {
+        let typtype = row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?;
+        let name = row.try_get::<_, String>(1).map_err(driver(DROP_SCHEMA))?;
+        if typtype == "d" {
+            if let Some(sql) = drop_qualified_sql("DOMAIN", schema, std::slice::from_ref(&name)) {
+                domains.push(DroppableObject {
+                    sql,
+                    table_name: None,
+                });
+            }
+        } else if let Some(sql) = drop_qualified_sql("TYPE", schema, std::slice::from_ref(&name)) {
+            types.push(DroppableObject {
+                sql,
+                table_name: None,
+            });
+        }
+    }
+
+    let total = views.len()
+        + matviews.len()
+        + tables.len()
+        + foreign_tables.len()
+        + routines.len()
+        + domains.len()
+        + types.len()
+        + sequences.len();
+    let mut objects = Vec::with_capacity(total);
+    objects.extend(views);
+    objects.extend(matviews);
+    objects.extend(tables);
+    objects.extend(foreign_tables);
+    objects.extend(routines);
+    objects.extend(domains);
+    objects.extend(types);
+    objects.extend(sequences);
+    Ok(objects)
+}
+
+/// Drop a schema's contents with `RESTRICT` semantics via a savepoint-guarded fixpoint inside
+/// one open transaction, then drop the schema itself with `RESTRICT`. Never issues `CASCADE`.
+///
+/// Each pass lists every remaining object of every supported kind and tries to drop each one
+/// inside its own savepoint, retrying only dependency-class errors (SQLSTATE class `2B`). For
+/// `N` objects in the schema, the loop runs at most `N` passes in the worst case before either
+/// emptying the schema or stalling on the first remaining dependent object.
+async fn drop_schema_contents_restrict(
+    transaction: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), StorageError> {
+    loop {
+        let objects = list_remaining_objects(transaction, schema).await?;
+        if objects.is_empty() {
+            break;
+        }
+
+        let mut dropped_any = false;
+        let mut first_dep_err: Option<tokio_postgres::Error> = None;
+
+        for object in &objects {
+            match try_drop_in_savepoint(transaction, &object.sql).await? {
+                DropAttempt::Dropped => dropped_any = true,
+                DropAttempt::Dependent(err) => {
+                    if first_dep_err.is_none() {
+                        first_dep_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if !dropped_any {
+            // If two or more tables remain (for example, mutual foreign keys inside the schema),
+            // try dropping them together with RESTRICT inside one savepoint before refusing.
+            let remaining_tables: Vec<String> = objects
+                .iter()
+                .filter_map(|obj| obj.table_name.clone())
+                .collect();
+            if remaining_tables.len() >= 2 {
+                if let Some(sql) = drop_qualified_sql("TABLE", schema, &remaining_tables) {
+                    if matches!(
+                        try_drop_in_savepoint(transaction, &sql).await?,
+                        DropAttempt::Dropped
+                    ) {
+                        dropped_any = true;
+                    }
+                }
+            }
+        }
+
+        if !dropped_any {
+            if let Some(err) = first_dep_err {
+                return Err(driver(DROP_SCHEMA)(err));
+            }
+            break;
+        }
+    }
+
+    // The schema itself, refusing if any unlisted object remains.
+    transaction
+        .batch_execute(&format!("DROP SCHEMA {} RESTRICT", quote_ident(schema)))
+        .await
+        .map_err(driver(DROP_SCHEMA))
 }
 
 /// Whether the ledger rows a schema holds are exactly this build's migrations: each one
@@ -320,6 +796,171 @@ impl PostgresStore {
                 .map_err(driver(MIGRATE))?;
         }
         transaction.commit().await.map_err(driver(MIGRATE))
+    }
+
+    /// Drop this store's schema safely, for deleting one tenant.
+    ///
+    /// Refuses before making any change when:
+    /// - the store was opened read-only (`StorageError::Unsupported`);
+    /// - `confirm` is not exactly this store's schema name (`StorageError::InvalidInput`);
+    /// - the schema does not exist or does not hold the khive migration ledger table
+    ///   (`StorageError::Conflict`);
+    /// - any object outside the schema depends on an object inside it (`StorageError::Conflict`).
+    ///
+    /// Inside one `READ COMMITTED` transaction, this takes the same transaction-scoped advisory
+    /// lock the migrator takes, verifies the ledger table, locks every ordinary and partitioned
+    /// table in the schema `IN ACCESS EXCLUSIVE MODE` in name order, checks `pg_depend` for
+    /// external dependents, and then drops the schema's contents with `RESTRICT` semantics,
+    /// never a schema-level `CASCADE`, finishing with `DROP SCHEMA <schema> RESTRICT`.
+    ///
+    /// The whole drop runs inside that single transaction. Rather than assuming a fixed order
+    /// across object kinds, it runs a fixpoint over every remaining view, materialized view,
+    /// table, foreign table, routine (by identity arguments), domain, standalone type, and
+    /// standalone sequence: each pass tries to drop every remaining object with `RESTRICT`
+    /// inside its own `SAVEPOINT`, releasing on success and rolling back to the savepoint on a
+    /// dependency-class error (SQLSTATE class `2B`, such as `2BP01`). Any other error aborts at
+    /// once with that error. When a pass drops no individual object while two or more tables
+    /// remain, it also attempts one `DROP TABLE ... RESTRICT` over those tables inside its own
+    /// savepoint so mutual foreign keys inside the schema can drop together. Passes repeat until
+    /// nothing remains or a pass drops nothing: for `N` remaining objects in the schema, the
+    /// fixpoint takes at most `N` passes in the worst case (when each pass drops one object
+    /// along a reverse-ordered dependency chain, or `N - K` progress passes plus one stalled
+    /// pass when `K >= 1` objects remain blocked), for at most `N * (N + 1) / 2` individual
+    /// drop attempts (and `0` passes when the schema is already empty).
+    ///
+    /// Because every `DROP` statement uses `RESTRICT`, an external dependent on a table, view,
+    /// function, type, domain, or sequence committed after the up-front dependency check leaves
+    /// that object undroppable after the fixpoint stalls; the whole transaction rolls back with
+    /// nothing in the schema changed, and the call returns a driver error naming the first
+    /// remaining object and carrying the server's dependency error (`2BP01`). Likewise, an
+    /// object kind the fixpoint does not enumerate makes the final `DROP SCHEMA <schema>
+    /// RESTRICT` fail closed and roll back the whole transaction.
+    ///
+    /// Locking every table before the dependency check closes the race for external dependents
+    /// on tables (such as views, materialized views, foreign keys, and SQL-standard functions
+    /// referencing tables), which is where a tenant's data and anything derived from it live:
+    /// creating such a dependent takes a lock on the table that conflicts with `ACCESS EXCLUSIVE`,
+    /// so any concurrent creator either commits before the lock is acquired (and is then seen by
+    /// the `READ COMMITTED` dependency check) or waits until the drop commits and fails.
+    ///
+    /// The table locks wait at most ten seconds (`SET LOCAL lock_timeout`), so a long reader on
+    /// one table cannot leave a queued `ACCESS EXCLUSIVE` request blocking that tenant's later
+    /// readers. When the wait times out, or when Postgres aborts this transaction to break a
+    /// deadlock with a writer that holds row locks in another order, the call returns a driver
+    /// error and nothing is dropped; calling it again is the remedy.
+    ///
+    /// Note that an outside function whose string body names an object in this schema is never
+    /// recorded as a dependent by Postgres.
+    pub async fn drop_schema_checked(&mut self, confirm: &str) -> Result<(), StorageError> {
+        self.drop_schema_checked_inner(confirm, true).await
+    }
+
+    /// Runs `drop_schema_checked` without the up-front `pg_depend` external-dependents check.
+    ///
+    /// Exists only so integration tests can show that the final `RESTRICT` drop statements refuse
+    /// external dependents on their own without relying on a timing race.
+    #[doc(hidden)]
+    pub async fn drop_schema_checked_skipping_dependents_check_for_tests(
+        &mut self,
+        confirm: &str,
+    ) -> Result<(), StorageError> {
+        self.drop_schema_checked_inner(confirm, false).await
+    }
+
+    async fn drop_schema_checked_inner(
+        &mut self,
+        confirm: &str,
+        check_external_dependents: bool,
+    ) -> Result<(), StorageError> {
+        check_writable(self.mode, DROP_SCHEMA)?;
+        check_drop_confirmation(&self.schema, confirm)?;
+
+        let schema = self.schema.clone();
+        let key = advisory_key(&schema);
+        let transaction = self.write_transaction(DROP_SCHEMA).await?;
+        transaction
+            .query_typed("SELECT pg_advisory_xact_lock($1)", &[(&key, Type::INT8)])
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+
+        let ledger_rows = transaction
+            .query_typed(
+                "SELECT 1 \
+                 FROM pg_catalog.pg_namespace n \
+                 JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+                 WHERE n.nspname = $1 \
+                   AND c.relname = $2 \
+                   AND c.relkind IN ('r', 'p')",
+                &[(&schema, Type::TEXT), (&LEDGER_TABLE, Type::TEXT)],
+            )
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+        if ledger_rows.is_empty() {
+            return Err(StorageError::Conflict {
+                capability: StorageCapability::Sql,
+                operation: DROP_SCHEMA.into(),
+                message: format!(
+                    "schema {schema:?} does not hold the khive migration ledger table \
+                     ({LEDGER_TABLE})"
+                ),
+            });
+        }
+
+        // Lock every ordinary and partitioned table in name order before reading pg_depend so
+        // no concurrent session can commit a new external dependent on a table before the drop.
+        let table_rows = transaction
+            .query_typed(
+                "SELECT c.relname::text \
+                 FROM pg_catalog.pg_namespace n \
+                 JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+                 WHERE n.nspname = $1 \
+                   AND c.relkind IN ('r', 'p') \
+                 ORDER BY c.relname::text COLLATE \"C\"",
+                &[(&schema, Type::TEXT)],
+            )
+            .await
+            .map_err(driver(DROP_SCHEMA))?;
+        let mut table_names = Vec::with_capacity(table_rows.len());
+        for row in table_rows {
+            table_names.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+        }
+        if let Some(lock_sql) = lock_tables_sql(&schema, &table_names) {
+            transaction
+                .batch_execute(DROP_LOCK_TIMEOUT_SQL)
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
+            transaction
+                .batch_execute(&lock_sql)
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
+        }
+
+        if check_external_dependents {
+            let dependent_rows = transaction
+                .query_typed(EXTERNAL_DEPENDENTS_SQL, &[(&schema, Type::TEXT)])
+                .await
+                .map_err(driver(DROP_SCHEMA))?;
+            if !dependent_rows.is_empty() {
+                let mut dependents = Vec::with_capacity(dependent_rows.len());
+                for row in dependent_rows {
+                    dependents.push(row.try_get::<_, String>(0).map_err(driver(DROP_SCHEMA))?);
+                }
+                return Err(StorageError::Conflict {
+                    capability: StorageCapability::Sql,
+                    operation: DROP_SCHEMA.into(),
+                    message: format!(
+                        "schema {schema:?} has external dependents: {}",
+                        dependents.join(", ")
+                    ),
+                });
+            }
+        }
+
+        if let Err(err) = drop_schema_contents_restrict(&transaction, &schema).await {
+            let _ = transaction.rollback().await;
+            return Err(err);
+        }
+        transaction.commit().await.map_err(driver(DROP_SCHEMA))
     }
 }
 
