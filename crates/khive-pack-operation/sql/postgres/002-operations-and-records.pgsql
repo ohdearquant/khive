@@ -52,6 +52,10 @@ CREATE OR REPLACE TRIGGER operations_no_delete
 BEFORE DELETE ON {schema}.operations
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operations are append-only');
 
+CREATE OR REPLACE TRIGGER operations_no_truncate
+BEFORE TRUNCATE ON {schema}.operations
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operations is append-only and cannot be truncated');
+
 CREATE TABLE IF NOT EXISTS {schema}.operation_records (
     operation_id        TEXT COLLATE "C" NOT NULL,
     sequence            BIGINT NOT NULL CHECK (sequence > 0),
@@ -104,7 +108,7 @@ BEGIN
         RAISE EXCEPTION 'operation records are immutable';
     END IF;
 
-    SELECT COALESCE(MAX(sequence), 0) + 1 INTO next_seq
+    SELECT COALESCE(pg_catalog.max(sequence), 0) + 1 INTO next_seq
     FROM {schema}.operation_records
     WHERE operation_id = NEW.operation_id;
 
@@ -127,6 +131,10 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation reco
 CREATE OR REPLACE TRIGGER operation_records_no_delete
 BEFORE DELETE ON {schema}.operation_records
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation records are immutable');
+
+CREATE OR REPLACE TRIGGER operation_records_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_records
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_records is immutable and cannot be truncated');
 
 CREATE TABLE IF NOT EXISTS {schema}.operation_record_actors (
     operation_id TEXT COLLATE "C" NOT NULL,
@@ -173,3 +181,7 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation reco
 CREATE OR REPLACE TRIGGER operation_record_actors_no_delete
 BEFORE DELETE ON {schema}.operation_record_actors
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation record actors are immutable');
+
+CREATE OR REPLACE TRIGGER operation_record_actors_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_record_actors
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_record_actors is immutable and cannot be truncated');

@@ -34,9 +34,9 @@ CREATE TABLE IF NOT EXISTS {schema}.operation_definitions (
 CREATE OR REPLACE FUNCTION {schema}.operation_definitions_before_insert() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    PERFORM pg_advisory_xact_lock(
-        hashtext('khive_operation_definitions_one_kind'),
-        hashtext(json_build_array(TG_TABLE_SCHEMA, NEW.namespace, NEW.definition_id)::text)
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtext('khive_operation_definitions_one_kind'),
+        pg_catalog.hashtext(pg_catalog.json_build_array(TG_TABLE_SCHEMA, NEW.namespace, NEW.definition_id)::text)
     );
 
     IF EXISTS (
@@ -72,3 +72,7 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation defi
 CREATE OR REPLACE TRIGGER operation_definitions_no_delete
 BEFORE DELETE ON {schema}.operation_definitions
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation definitions are immutable');
+
+CREATE OR REPLACE TRIGGER operation_definitions_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_definitions
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_definitions is immutable and cannot be truncated');

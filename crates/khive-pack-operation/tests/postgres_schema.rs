@@ -107,6 +107,13 @@ fn open_sqlite_runtime() -> KhiveRuntime {
     runtime
 }
 
+fn render_postgres_sql(schema: &str, template: &str) -> String {
+    let prefix = format!("\"{schema}\".");
+    template
+        .replace("{schema}.", &prefix)
+        .replace("{blob}", "'\\x7b7d'::bytea")
+}
+
 struct DualStore {
     sqlite: KhiveRuntime,
     postgres: PostgresStore,
@@ -141,10 +148,7 @@ impl DualStore {
     }
 
     fn render_postgres(&self, template: &str) -> String {
-        let prefix = format!("\"{}\".", self.schema);
-        template
-            .replace("{schema}.", &prefix)
-            .replace("{blob}", "'\\x7b7d'::bytea")
+        render_postgres_sql(&self.schema, template)
     }
 
     async fn run_sqlite(&self, template: &str) -> Result<(), String> {
@@ -1810,3 +1814,698 @@ invariant_test!(
     accept: [SEED_SCOREBOARD],
     refuse: ["DELETE FROM {schema}.operation_scoreboards WHERE scoreboard_id = 'sb-1'"]
 );
+
+// ---------------------------------------------------------------------------
+// TRUNCATE guards (statement-level BEFORE TRUNCATE on every append-only table)
+// ---------------------------------------------------------------------------
+
+async fn check_truncate_guard(
+    url: &PostgresUrl,
+    label: &str,
+    table: &str,
+    cascade: bool,
+    setup: &[&str],
+    expected_message: &str,
+) {
+    let schema = fresh_schema(label);
+    let mut store = PostgresStore::open(url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open Postgres store");
+    if let Err(err) = store
+        .apply_pack_migrations(OperationPack::NAME, postgres_migrations())
+        .await
+    {
+        drop_schema(&mut store).await;
+        panic!("apply operation pack Postgres migrations: {err}");
+    }
+
+    let mut failure: Option<String> = None;
+
+    'run: {
+        for stmt in setup {
+            let sql = render_postgres_sql(&schema, stmt);
+            let tx = match store.write_transaction("truncate_setup").await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    failure = Some(format!("setup transaction failed: {err}"));
+                    break 'run;
+                }
+            };
+            if let Err(err) = tx.batch_execute(&sql).await {
+                let _ = tx.rollback().await;
+                failure = Some(format!("setup failed on `{stmt}`: {err}"));
+                break 'run;
+            }
+            if let Err(err) = tx.commit().await {
+                failure = Some(format!("setup commit failed: {err}"));
+                break 'run;
+            }
+        }
+
+        let count_sql = format!("SELECT count(*) FROM \"{schema}\".{table}");
+        let before_count: i64 = {
+            let tx = match store.read_transaction().await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    failure = Some(format!("pre-truncate read transaction failed: {err}"));
+                    break 'run;
+                }
+            };
+            let rows = match tx.query_typed(&count_sql, &[]).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    failure = Some(format!("pre-truncate count failed: {err}"));
+                    break 'run;
+                }
+            };
+            let count: i64 = rows[0].get(0);
+            if let Err(err) = tx.commit().await {
+                failure = Some(format!("pre-truncate count commit failed: {err}"));
+                break 'run;
+            }
+            count
+        };
+        if before_count == 0 {
+            failure = Some(format!("expected seeded rows in {table}, found 0"));
+            break 'run;
+        }
+
+        let truncate_sql = if cascade {
+            format!("TRUNCATE \"{schema}\".{table} CASCADE")
+        } else {
+            format!("TRUNCATE \"{schema}\".{table}")
+        };
+        let tx = match store.write_transaction("truncate_attempt").await {
+            Ok(tx) => tx,
+            Err(err) => {
+                failure = Some(format!("truncate transaction failed: {err}"));
+                break 'run;
+            }
+        };
+        match tx.batch_execute(&truncate_sql).await {
+            Ok(()) => {
+                let _ = tx.commit().await;
+                failure = Some(format!("Postgres unexpectedly accepted `{truncate_sql}`"));
+                break 'run;
+            }
+            Err(err) => {
+                let message = err
+                    .as_db_error()
+                    .map(|db| db.message().to_owned())
+                    .unwrap_or_else(|| err.to_string());
+                let _ = tx.rollback().await;
+                if message != expected_message {
+                    failure = Some(format!(
+                        "expected TRUNCATE refusal `{expected_message}`, got `{message}`"
+                    ));
+                    break 'run;
+                }
+            }
+        }
+
+        let after_count: i64 = {
+            let tx = match store.read_transaction().await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    failure = Some(format!("post-truncate read transaction failed: {err}"));
+                    break 'run;
+                }
+            };
+            let rows = match tx.query_typed(&count_sql, &[]).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    failure = Some(format!("post-truncate count failed: {err}"));
+                    break 'run;
+                }
+            };
+            let count: i64 = rows[0].get(0);
+            if let Err(err) = tx.commit().await {
+                failure = Some(format!("post-truncate count commit failed: {err}"));
+                break 'run;
+            }
+            count
+        };
+        if after_count != before_count {
+            failure = Some(format!(
+                "expected {before_count} rows to remain in {table} after refused TRUNCATE, found {after_count}"
+            ));
+        }
+    }
+
+    drop_schema(&mut store).await;
+    if let Some(message) = failure {
+        panic!("{message}");
+    }
+}
+
+macro_rules! truncate_guard_test {
+    (
+        $name:ident,
+        table: $table:expr,
+        cascade: $cascade:expr,
+        setup: [$($setup:expr),+ $(,)?],
+        message: $message:expr $(,)?
+    ) => {
+        #[tokio::test]
+        async fn $name() {
+            let Some(url) = live_url() else { return };
+            check_truncate_guard(
+                &url,
+                stringify!($name),
+                $table,
+                $cascade,
+                &[$($setup),+],
+                $message,
+            )
+            .await;
+        }
+    };
+}
+
+truncate_guard_test!(
+    operation_definitions_no_truncate,
+    table: "operation_definitions",
+    cascade: true,
+    setup: [SEED_DEF],
+    message: "operation_definitions is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operations_no_truncate,
+    table: "operations",
+    cascade: true,
+    setup: [SEED_OP],
+    message: "operations is append-only and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_records_no_truncate,
+    table: "operation_records",
+    cascade: true,
+    setup: [SEED_OP, SEED_REC_1],
+    message: "operation_records is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_record_actors_no_truncate,
+    table: "operation_record_actors",
+    cascade: false,
+    setup: [SEED_OP, SEED_REC_1, SEED_ACTOR_1],
+    message: "operation_record_actors is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_slot_decisions_no_truncate,
+    table: "operation_slot_decisions",
+    cascade: false,
+    setup: [SEED_DECISION],
+    message: "operation_slot_decisions is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_source_orders_no_truncate,
+    table: "operation_source_orders",
+    cascade: false,
+    setup: [SEED_SOURCE_ORDER],
+    message: "operation_source_orders is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_namespace_lists_no_truncate,
+    table: "operation_namespace_lists",
+    cascade: false,
+    setup: [SEED_NS_LIST],
+    message: "operation_namespace_lists is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_proposals_no_truncate,
+    table: "operation_proposals",
+    cascade: false,
+    setup: [SEED_PROPOSAL],
+    message: "operation_proposals is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_approvals_no_truncate,
+    table: "operation_approvals",
+    cascade: false,
+    setup: [SEED_APPROVAL],
+    message: "operation_approvals is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_approver_lists_no_truncate,
+    table: "operation_approver_lists",
+    cascade: false,
+    setup: [SEED_APPROVER_LIST],
+    message: "operation_approver_lists is immutable and cannot be truncated"
+);
+
+truncate_guard_test!(
+    operation_scoreboards_no_truncate,
+    table: "operation_scoreboards",
+    cascade: false,
+    setup: [SEED_SCOREBOARD],
+    message: "operation_scoreboards is immutable and cannot be truncated"
+);
+
+// ---------------------------------------------------------------------------
+// Search-path independence (SET LOCAL search_path = pg_catalog vs '')
+// ---------------------------------------------------------------------------
+
+enum GuardedStepExpectation {
+    Accept,
+    Refuse(&'static str),
+}
+
+struct GuardedStep {
+    label: &'static str,
+    sql: &'static str,
+    expected: GuardedStepExpectation,
+}
+
+const GUARDED_PATH_STEPS: &[GuardedStep] = &[
+    // operation_definitions (advisory lock + hashtext + json_build_array + immutability)
+    GuardedStep {
+        label: "definitions_insert_v1",
+        sql: SEED_DEF,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "definitions_insert_v2_same_kind",
+        sql: "INSERT INTO {schema}.operation_definitions \
+              (namespace, definition_id, version, kind, digest, definition_bytes, source_bytes, created_at_us) \
+              VALUES ('types', 'permit', 2, 'operation_type', 'dig-2', {blob}, '{}', 101)",
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "definitions_duplicate_refused",
+        sql: SEED_DEF,
+        expected: GuardedStepExpectation::Refuse("operation definitions are immutable"),
+    },
+    GuardedStep {
+        label: "definitions_kind_change_refused",
+        sql: "INSERT INTO {schema}.operation_definitions \
+              (namespace, definition_id, version, kind, digest, definition_bytes, source_bytes, created_at_us) \
+              VALUES ('types', 'permit', 3, 'step_type', 'dig-3', {blob}, '{}', 102)",
+        expected: GuardedStepExpectation::Refuse("an operation definition id keeps one kind"),
+    },
+    GuardedStep {
+        label: "definitions_update_refused",
+        sql: "UPDATE {schema}.operation_definitions SET digest = 'changed' \
+              WHERE namespace = 'types' AND definition_id = 'permit' AND version = 1",
+        expected: GuardedStepExpectation::Refuse("operation definitions are immutable"),
+    },
+    GuardedStep {
+        label: "definitions_delete_refused",
+        sql: "DELETE FROM {schema}.operation_definitions \
+              WHERE namespace = 'types' AND definition_id = 'permit' AND version = 1",
+        expected: GuardedStepExpectation::Refuse("operation definitions are immutable"),
+    },
+    GuardedStep {
+        label: "definitions_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_definitions CASCADE",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_definitions is immutable and cannot be truncated",
+        ),
+    },
+    // operations
+    GuardedStep {
+        label: "operations_insert",
+        sql: SEED_OP,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "operations_duplicate_refused",
+        sql: SEED_OP,
+        expected: GuardedStepExpectation::Refuse("operations are append-only"),
+    },
+    GuardedStep {
+        label: "operations_update_refused",
+        sql: "UPDATE {schema}.operations SET opened_by = 'actor-2' WHERE operation_id = 'op-1'",
+        expected: GuardedStepExpectation::Refuse("operations are append-only"),
+    },
+    GuardedStep {
+        label: "operations_delete_refused",
+        sql: "DELETE FROM {schema}.operations WHERE operation_id = 'op-1'",
+        expected: GuardedStepExpectation::Refuse("operations are append-only"),
+    },
+    GuardedStep {
+        label: "operations_truncate_refused",
+        sql: "TRUNCATE {schema}.operations CASCADE",
+        expected: GuardedStepExpectation::Refuse(
+            "operations is append-only and cannot be truncated",
+        ),
+    },
+    // operation_records (row lock + max(sequence) + dense sequence + immutability)
+    GuardedStep {
+        label: "records_insert_seq1",
+        sql: SEED_REC_1,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "records_insert_seq2",
+        sql: "INSERT INTO {schema}.operation_records \
+              (operation_id, sequence, namespace, kind, caller_key, payload_digest, payload_bytes, observed_at_us, recorded_at_us) \
+              VALUES ('op-1', 2, 'work', 'fact', 'key-2', 'pd-2', {blob}, 101, 101)",
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "records_non_dense_refused",
+        sql: "INSERT INTO {schema}.operation_records \
+              (operation_id, sequence, namespace, kind, caller_key, payload_digest, payload_bytes, observed_at_us, recorded_at_us) \
+              VALUES ('op-1', 4, 'work', 'fact', 'key-4', 'pd-4', {blob}, 102, 102)",
+        expected: GuardedStepExpectation::Refuse("operation record sequence must be dense"),
+    },
+    GuardedStep {
+        label: "records_duplicate_refused",
+        sql: SEED_REC_1,
+        expected: GuardedStepExpectation::Refuse("operation records are immutable"),
+    },
+    GuardedStep {
+        label: "records_wrong_namespace_refused",
+        sql: "INSERT INTO {schema}.operation_records \
+              (operation_id, sequence, namespace, kind, caller_key, payload_digest, payload_bytes, observed_at_us, recorded_at_us) \
+              VALUES ('op-1', 3, 'other-ns', 'fact', 'key-3', 'pd-3', {blob}, 102, 102)",
+        expected: GuardedStepExpectation::Refuse(
+            "an operation record lives in its operation's namespace",
+        ),
+    },
+    GuardedStep {
+        label: "records_update_refused",
+        sql: "UPDATE {schema}.operation_records SET payload_digest = 'changed' \
+              WHERE operation_id = 'op-1' AND sequence = 1",
+        expected: GuardedStepExpectation::Refuse("operation records are immutable"),
+    },
+    GuardedStep {
+        label: "records_delete_refused",
+        sql: "DELETE FROM {schema}.operation_records WHERE operation_id = 'op-1' AND sequence = 1",
+        expected: GuardedStepExpectation::Refuse("operation records are immutable"),
+    },
+    GuardedStep {
+        label: "records_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_records CASCADE",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_records is immutable and cannot be truncated",
+        ),
+    },
+    // operation_record_actors
+    GuardedStep {
+        label: "record_actors_insert",
+        sql: SEED_ACTOR_1,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "record_actors_duplicate_refused",
+        sql: SEED_ACTOR_1,
+        expected: GuardedStepExpectation::Refuse("operation record actors are immutable"),
+    },
+    GuardedStep {
+        label: "record_actors_wrong_namespace_refused",
+        sql: "INSERT INTO {schema}.operation_record_actors \
+              (operation_id, sequence, namespace, recorded_by) \
+              VALUES ('op-1', 2, 'other-ns', 'actor-1')",
+        expected: GuardedStepExpectation::Refuse(
+            "an operation record actor names a record in its namespace",
+        ),
+    },
+    GuardedStep {
+        label: "record_actors_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_record_actors",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_record_actors is immutable and cannot be truncated",
+        ),
+    },
+    // operation_slot_decisions
+    GuardedStep {
+        label: "slot_decisions_insert",
+        sql: SEED_DECISION,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "slot_decisions_duplicate_refused",
+        sql: SEED_DECISION,
+        expected: GuardedStepExpectation::Refuse("operation slot decisions are immutable"),
+    },
+    GuardedStep {
+        label: "slot_decisions_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_slot_decisions",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_slot_decisions is immutable and cannot be truncated",
+        ),
+    },
+    // operation_source_orders
+    GuardedStep {
+        label: "source_orders_insert",
+        sql: SEED_SOURCE_ORDER,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "source_orders_duplicate_refused",
+        sql: SEED_SOURCE_ORDER,
+        expected: GuardedStepExpectation::Refuse("operation source orders are immutable"),
+    },
+    GuardedStep {
+        label: "source_orders_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_source_orders",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_source_orders is immutable and cannot be truncated",
+        ),
+    },
+    // operation_namespace_lists
+    GuardedStep {
+        label: "namespace_lists_insert",
+        sql: SEED_NS_LIST,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "namespace_lists_duplicate_refused",
+        sql: SEED_NS_LIST,
+        expected: GuardedStepExpectation::Refuse("operation namespace lists are immutable"),
+    },
+    GuardedStep {
+        label: "namespace_lists_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_namespace_lists",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_namespace_lists is immutable and cannot be truncated",
+        ),
+    },
+    // operation_approver_lists
+    GuardedStep {
+        label: "approver_lists_insert",
+        sql: SEED_APPROVER_LIST,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "approver_lists_duplicate_refused",
+        sql: SEED_APPROVER_LIST,
+        expected: GuardedStepExpectation::Refuse("operation approver lists are immutable"),
+    },
+    GuardedStep {
+        label: "approver_lists_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_approver_lists",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_approver_lists is immutable and cannot be truncated",
+        ),
+    },
+    // operation_proposals
+    GuardedStep {
+        label: "proposals_insert",
+        sql: SEED_PROPOSAL,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "proposals_duplicate_refused",
+        sql: SEED_PROPOSAL,
+        expected: GuardedStepExpectation::Refuse("operation proposals are immutable"),
+    },
+    GuardedStep {
+        label: "proposals_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_proposals",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_proposals is immutable and cannot be truncated",
+        ),
+    },
+    // operation_approvals
+    GuardedStep {
+        label: "approvals_insert",
+        sql: SEED_APPROVAL,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "approvals_duplicate_refused",
+        sql: SEED_APPROVAL,
+        expected: GuardedStepExpectation::Refuse("operation approvals are immutable"),
+    },
+    GuardedStep {
+        label: "approvals_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_approvals",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_approvals is immutable and cannot be truncated",
+        ),
+    },
+    // operation_scoreboards
+    GuardedStep {
+        label: "scoreboards_insert",
+        sql: SEED_SCOREBOARD,
+        expected: GuardedStepExpectation::Accept,
+    },
+    GuardedStep {
+        label: "scoreboards_duplicate_refused",
+        sql: SEED_SCOREBOARD,
+        expected: GuardedStepExpectation::Refuse("operation scoreboards are immutable"),
+    },
+    GuardedStep {
+        label: "scoreboards_truncate_refused",
+        sql: "TRUNCATE {schema}.operation_scoreboards",
+        expected: GuardedStepExpectation::Refuse(
+            "operation_scoreboards is immutable and cannot be truncated",
+        ),
+    },
+];
+
+async fn run_guarded_paths_under_search_path(
+    url: &PostgresUrl,
+    label: &str,
+    search_path_sql: &str,
+) -> Vec<(&'static str, Result<(), String>)> {
+    let schema = fresh_schema(label);
+    let mut store = PostgresStore::open(url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open Postgres store");
+    if let Err(err) = store
+        .apply_pack_migrations(OperationPack::NAME, postgres_migrations())
+        .await
+    {
+        drop_schema(&mut store).await;
+        panic!("apply operation pack Postgres migrations: {err}");
+    }
+
+    let mut outcomes = Vec::with_capacity(GUARDED_PATH_STEPS.len());
+    let mut failure: Option<String> = None;
+
+    'run: {
+        let tx = match store.write_transaction("search_path_guarded").await {
+            Ok(tx) => tx,
+            Err(err) => {
+                failure = Some(format!("open write transaction failed: {err}"));
+                break 'run;
+            }
+        };
+
+        if let Err(err) = tx
+            .batch_execute(&format!("SET LOCAL search_path = {search_path_sql}"))
+            .await
+        {
+            let _ = tx.rollback().await;
+            failure = Some(format!(
+                "SET LOCAL search_path = {search_path_sql} failed: {err}"
+            ));
+            break 'run;
+        }
+
+        for step in GUARDED_PATH_STEPS {
+            if let Err(err) = tx.batch_execute("SAVEPOINT guarded_step").await {
+                let _ = tx.rollback().await;
+                failure = Some(format!("savepoint before {} failed: {err}", step.label));
+                break 'run;
+            }
+
+            let sql = render_postgres_sql(&schema, step.sql);
+            let outcome = match tx.batch_execute(&sql).await {
+                Ok(()) => {
+                    if let Err(err) = tx.batch_execute("RELEASE SAVEPOINT guarded_step").await {
+                        let _ = tx.rollback().await;
+                        failure = Some(format!(
+                            "release savepoint after {} failed: {err}",
+                            step.label
+                        ));
+                        break 'run;
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let msg = err
+                        .as_db_error()
+                        .map(|db| db.message().to_owned())
+                        .unwrap_or_else(|| err.to_string());
+                    if let Err(rb_err) = tx
+                        .batch_execute(
+                            "ROLLBACK TO SAVEPOINT guarded_step; RELEASE SAVEPOINT guarded_step",
+                        )
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        failure = Some(format!(
+                            "rollback savepoint after {} failed: {rb_err}",
+                            step.label
+                        ));
+                        break 'run;
+                    }
+                    Err(msg)
+                }
+            };
+
+            match (&step.expected, &outcome) {
+                (GuardedStepExpectation::Accept, Ok(())) => {}
+                (GuardedStepExpectation::Accept, Err(msg)) => {
+                    let _ = tx.rollback().await;
+                    failure = Some(format!(
+                        "search_path={search_path_sql}: step {} unexpectedly refused: {msg}",
+                        step.label
+                    ));
+                    break 'run;
+                }
+                (GuardedStepExpectation::Refuse(expected), Ok(())) => {
+                    let _ = tx.rollback().await;
+                    failure = Some(format!(
+                        "search_path={search_path_sql}: step {} unexpectedly accepted (expected refusal containing `{expected}`)",
+                        step.label
+                    ));
+                    break 'run;
+                }
+                (GuardedStepExpectation::Refuse(expected), Err(msg)) => {
+                    if msg != expected {
+                        let _ = tx.rollback().await;
+                        failure = Some(format!(
+                            "search_path={search_path_sql}: step {} refused with `{msg}`, expected `{expected}`",
+                            step.label
+                        ));
+                        break 'run;
+                    }
+                }
+            }
+
+            outcomes.push((step.label, outcome));
+        }
+
+        if let Err(err) = tx.commit().await {
+            failure = Some(format!(
+                "commit under search_path={search_path_sql} failed: {err}"
+            ));
+        }
+    }
+
+    drop_schema(&mut store).await;
+    if let Some(message) = failure {
+        panic!("{message}");
+    }
+    outcomes
+}
+
+#[tokio::test]
+async fn guarded_paths_behave_identically_under_pg_catalog_and_empty_search_path() {
+    let Some(url) = live_url() else { return };
+
+    let pg_catalog_outcomes =
+        run_guarded_paths_under_search_path(&url, "sp_pg_catalog", "pg_catalog").await;
+    let empty_path_outcomes = run_guarded_paths_under_search_path(&url, "sp_empty", "''").await;
+
+    assert_eq!(
+        pg_catalog_outcomes, empty_path_outcomes,
+        "guarded paths must produce identical outcomes under search_path = pg_catalog and search_path = ''"
+    );
+}

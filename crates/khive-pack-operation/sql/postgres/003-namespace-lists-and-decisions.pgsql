@@ -1,6 +1,6 @@
 -- Slot decisions and versioned namespace lists (source orders, goal/word lists,
 -- and approver lists). Every table is append-only and refuses replacement,
--- update, and deletion by trigger.
+-- update, deletion, and truncation by trigger.
 
 CREATE TABLE IF NOT EXISTS {schema}.operation_slot_decisions (
     namespace     TEXT COLLATE "C" NOT NULL CHECK (length(namespace) > 0),
@@ -49,6 +49,10 @@ CREATE OR REPLACE TRIGGER operation_slot_decisions_no_delete
 BEFORE DELETE ON {schema}.operation_slot_decisions
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation slot decisions are immutable');
 
+CREATE OR REPLACE TRIGGER operation_slot_decisions_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_slot_decisions
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_slot_decisions is immutable and cannot be truncated');
+
 CREATE TABLE IF NOT EXISTS {schema}.operation_source_orders (
     namespace     TEXT COLLATE "C" NOT NULL CHECK (length(namespace) > 0),
     version       BIGINT NOT NULL CHECK (version > 0),
@@ -84,6 +88,10 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation sour
 CREATE OR REPLACE TRIGGER operation_source_orders_no_delete
 BEFORE DELETE ON {schema}.operation_source_orders
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation source orders are immutable');
+
+CREATE OR REPLACE TRIGGER operation_source_orders_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_source_orders
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_source_orders is immutable and cannot be truncated');
 
 CREATE TABLE IF NOT EXISTS {schema}.operation_namespace_lists (
     namespace     TEXT COLLATE "C" NOT NULL CHECK (length(namespace) > 0),
@@ -123,6 +131,10 @@ CREATE OR REPLACE TRIGGER operation_namespace_lists_no_delete
 BEFORE DELETE ON {schema}.operation_namespace_lists
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation namespace lists are immutable');
 
+CREATE OR REPLACE TRIGGER operation_namespace_lists_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_namespace_lists
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_namespace_lists is immutable and cannot be truncated');
+
 CREATE TABLE IF NOT EXISTS {schema}.operation_approver_lists (
     namespace     TEXT COLLATE "C" NOT NULL CHECK (length(namespace) > 0),
     version       BIGINT NOT NULL CHECK (version > 0),
@@ -158,3 +170,7 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation appr
 CREATE OR REPLACE TRIGGER operation_approver_lists_no_delete
 BEFORE DELETE ON {schema}.operation_approver_lists
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation approver lists are immutable');
+
+CREATE OR REPLACE TRIGGER operation_approver_lists_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_approver_lists
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_approver_lists is immutable and cannot be truncated');

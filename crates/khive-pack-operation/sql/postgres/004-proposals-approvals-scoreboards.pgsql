@@ -1,6 +1,6 @@
 -- Trace proposals, contract-part approvals, and replay scoreboards.
--- Every table is append-only and refuses replacement, update, and deletion by
--- trigger.
+-- Every table is append-only and refuses replacement, update, deletion, and
+-- truncation by trigger.
 
 CREATE TABLE IF NOT EXISTS {schema}.operation_proposals (
     proposal_id      TEXT COLLATE "C" NOT NULL PRIMARY KEY CHECK (length(proposal_id) > 0),
@@ -42,6 +42,10 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation prop
 CREATE OR REPLACE TRIGGER operation_proposals_no_delete
 BEFORE DELETE ON {schema}.operation_proposals
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation proposals are immutable');
+
+CREATE OR REPLACE TRIGGER operation_proposals_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_proposals
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_proposals is immutable and cannot be truncated');
 
 CREATE TABLE IF NOT EXISTS {schema}.operation_approvals (
     namespace      TEXT COLLATE "C" NOT NULL CHECK (length(namespace) > 0),
@@ -90,6 +94,10 @@ CREATE OR REPLACE TRIGGER operation_approvals_no_delete
 BEFORE DELETE ON {schema}.operation_approvals
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation approvals are immutable');
 
+CREATE OR REPLACE TRIGGER operation_approvals_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_approvals
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_approvals is immutable and cannot be truncated');
+
 CREATE TABLE IF NOT EXISTS {schema}.operation_scoreboards (
     scoreboard_id     TEXT COLLATE "C" PRIMARY KEY NOT NULL CHECK (length(scoreboard_id) > 0),
     namespace         TEXT COLLATE "C" NOT NULL CHECK (length(namespace) > 0),
@@ -131,3 +139,7 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation scor
 CREATE OR REPLACE TRIGGER operation_scoreboards_no_delete
 BEFORE DELETE ON {schema}.operation_scoreboards
 FOR EACH ROW EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation scoreboards are immutable');
+
+CREATE OR REPLACE TRIGGER operation_scoreboards_no_truncate
+BEFORE TRUNCATE ON {schema}.operation_scoreboards
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.operation_refuse_mutation('operation_scoreboards is immutable and cannot be truncated');
