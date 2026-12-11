@@ -1164,3 +1164,53 @@ async fn a_format_5_document_carrying_format_2_3_and_4_content_replays() {
         computed_entry(&after, "Age band").map(|e| e["missing_sources"].clone())
     );
 }
+
+/// How many computing lines the deep-chain revisions below hold.
+const DEPTH: usize = 100_000;
+
+/// A revision of `len` computing lines about the applicant, line i following from the field of
+/// line i - 1. Line 0 follows from the last line's field when `closed`, else from a field no line
+/// carries.
+fn deep_chain(len: usize, closed: bool) -> Vec<super::Line> {
+    let field = |i: usize| Uuid::from_u128(i as u128 + 1);
+    (0..len)
+        .map(|i| {
+            let from = match (i, closed) {
+                (0, true) => field(len - 1),
+                (0, false) => Uuid::from_u128(0),
+                _ => field(i - 1),
+            };
+            super::Line {
+                label: format!("line {i}"),
+                relation: super::COMPUTES.to_owned(),
+                about: Some("applicant".to_owned()),
+                field: Some(field(i)),
+                field_name: Some(format!("field {i}")),
+                computed_from: vec![super::Source {
+                    subject: "applicant".to_owned(),
+                    field: from,
+                    field_name: format!("source of line {i}"),
+                }],
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_chain_as_long_as_the_revision_has_no_cycle_and_keeps_the_stack_flat() {
+    let lines = deep_chain(DEPTH, false);
+    let computing: Vec<&super::Line> = lines.iter().collect();
+    assert_eq!(super::find_cycle(&computing), None);
+}
+
+#[test]
+fn a_cycle_through_every_line_of_a_long_chain_names_each_label_once() {
+    let lines = deep_chain(DEPTH, true);
+    let computing: Vec<&super::Line> = lines.iter().collect();
+    let cycle = super::find_cycle(&computing).expect("the closed chain is a cycle");
+    assert_eq!(cycle.len(), DEPTH + 1);
+    assert_eq!(cycle[0], "line 0");
+    assert_eq!(cycle[1], format!("line {}", DEPTH - 1));
+    assert_eq!(cycle[DEPTH - 1], "line 1");
+    assert_eq!(cycle[DEPTH], "line 0");
+}

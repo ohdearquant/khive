@@ -219,46 +219,41 @@ fn find_cycle(computing: &[&Line]) -> Option<Vec<String>> {
         .collect();
     // 0 unvisited, 1 on the path, 2 done.
     let mut state = vec![0u8; computing.len()];
-    let mut path: Vec<usize> = Vec::new();
-    fn visit(
-        node: usize,
-        computing: &[&Line],
-        by_key: &HashMap<(String, Uuid), usize>,
-        state: &mut [u8],
-        path: &mut Vec<usize>,
-    ) -> Option<Vec<String>> {
-        state[node] = 1;
-        path.push(node);
-        for source in &computing[node].computed_from {
+    // The path as an explicit stack, each line with the index of the next source to follow, so
+    // a chain as long as the revision never deepens the thread's own stack.
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    for root in 0..computing.len() {
+        if state[root] != 0 {
+            continue;
+        }
+        state[root] = 1;
+        path.push((root, 0));
+        while let Some(&(node, cursor)) = path.last() {
+            let Some(source) = computing[node].computed_from.get(cursor) else {
+                path.pop();
+                state[node] = 2;
+                continue;
+            };
+            let top = path.len() - 1;
+            path[top].1 = cursor + 1;
             let Some(&next) = by_key.get(&source.key()) else {
                 continue;
             };
             match state[next] {
                 1 => {
-                    let start = path.iter().position(|n| *n == next).unwrap_or(0);
+                    let start = path.iter().position(|(n, _)| *n == next).unwrap_or(0);
                     let mut labels: Vec<String> = path[start..]
                         .iter()
-                        .map(|n| computing[*n].label.clone())
+                        .map(|(n, _)| computing[*n].label.clone())
                         .collect();
                     labels.push(computing[next].label.clone());
                     return Some(labels);
                 }
                 0 => {
-                    if let Some(cycle) = visit(next, computing, by_key, state, path) {
-                        return Some(cycle);
-                    }
+                    state[next] = 1;
+                    path.push((next, 0));
                 }
                 _ => {}
-            }
-        }
-        path.pop();
-        state[node] = 2;
-        None
-    }
-    for node in 0..computing.len() {
-        if state[node] == 0 {
-            if let Some(cycle) = visit(node, computing, &by_key, &mut state, &mut path) {
-                return Some(cycle);
             }
         }
     }
