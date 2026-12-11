@@ -708,3 +708,459 @@ async fn replay_refuses_a_cycle_before_any_write() {
         "nothing written"
     );
 }
+
+/// A change made to an exported document before it is replayed.
+type DocumentChange = Box<dyn FnOnce(&mut Value)>;
+
+/// The `computed_from` a damaged store keeps, made from the one the revision loaded with.
+type StoredMember = Box<dyn Fn(&Value) -> Value>;
+
+/// The export of a namespace holding `doc` and nothing else.
+async fn exported(doc: Value) -> Value {
+    let source = Harness::new();
+    let token = source.token();
+    let ctx = source.ctx(&token);
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    export(&ctx, json!({})).await.expect("export")
+}
+
+fn node_mut<'v>(doc: &'v mut Value, kind: &str, name: &str) -> &'v mut Value {
+    doc["nodes"]
+        .as_array_mut()
+        .expect("nodes")
+        .iter_mut()
+        .find(|n| n["type"] == kind && n["name"] == name)
+        .unwrap_or_else(|| panic!("{kind} {name}"))
+}
+
+/// A stored member of the item labelled `item_label` replaced in place, as a damaged store
+/// would hold it.
+async fn store_member(ctx: &Ctx<'_>, item_label: &str, member: &str, value: Value) {
+    let held = graph(ctx).await;
+    let item = held
+        .of_type(FORM_ITEM)
+        .into_iter()
+        .find(|i| label(i) == item_label)
+        .unwrap_or_else(|| panic!("{item_label}"));
+    let mut properties = props(item);
+    properties.insert(member.to_owned(), value);
+    let mut writes = Writes::new(ctx.token);
+    writes
+        .update_entity(item, None, None, Some(properties))
+        .expect("update");
+    writes
+        .commit(ctx.runtime, ctx.registry, ctx.token)
+        .await
+        .expect("the stored member is replaced");
+}
+
+#[tokio::test]
+async fn replay_refuses_what_load_refuses_on_a_computing_line_and_writes_nothing() {
+    let source = exported(document(json!([dob(), age_band()]))).await;
+    let set = |member: &'static str, value: Value| {
+        move |doc: &mut Value| {
+            node_mut(doc, FORM_ITEM, "Age band")["properties"][member] = value;
+        }
+    };
+    let cases: Vec<(&str, DocumentChange, &str)> = vec![
+        (
+            "a writer",
+            Box::new(set("filled_by", json!("applicant"))),
+            "names filled_by",
+        ),
+        (
+            "a holder",
+            Box::new(set("known_to", json!("applicant"))),
+            "names known_to",
+        ),
+        (
+            "an attached document type",
+            Box::new(set("document_type", json!("permit"))),
+            "names document_type",
+        ),
+        (
+            "a selection",
+            Box::new(set("selects", json!(["applicant"]))),
+            "names selects",
+        ),
+        (
+            "a signature",
+            Box::new(set("item_kind", json!("signature"))),
+            "text or choice item",
+        ),
+        (
+            "a necessity",
+            Box::new(set("necessity", json!("required"))),
+            "a replayed computing line has no necessity",
+        ),
+        (
+            "a group",
+            Box::new(set("group", json!("bands"))),
+            "only a replayed one_of line has a group",
+        ),
+        (
+            "no form_key",
+            Box::new(|doc: &mut Value| {
+                node_mut(doc, FORM_ITEM, "Age band")["properties"]
+                    .as_object_mut()
+                    .expect("properties")
+                    .remove("form_key");
+            }),
+            "form_key",
+        ),
+        (
+            "a bound value",
+            Box::new(|doc: &mut Value| {
+                let item = node_mut(doc, FORM_ITEM, "Age band")["key"].clone();
+                let value = doc["nodes"]
+                    .as_array()
+                    .expect("nodes")
+                    .iter()
+                    .find(|n| n["type"] == "field_value" && n["name"] == "Under 18")
+                    .map(|n| n["key"].clone())
+                    .expect("the value Under 18");
+                let edge = doc["edges"]
+                    .as_array_mut()
+                    .expect("edges")
+                    .iter_mut()
+                    .find(|e| e["source"] == item && e["relation"] == "variant_of")
+                    .expect("the item's binding");
+                edge["target"] = value;
+            }),
+            "binds a value of its field",
+        ),
+        (
+            "a system document type",
+            Box::new(|doc: &mut Value| {
+                let document_type = doc["nodes"]
+                    .as_array_mut()
+                    .expect("nodes")
+                    .iter_mut()
+                    .find(|n| n["type"] == "document_type")
+                    .expect("the revision's document type");
+                document_type["properties"]["system"] = json!(true);
+            }),
+            "system document type",
+        ),
+    ];
+    for (case, change, expected) in cases {
+        let mut doc = source.clone();
+        change(&mut doc);
+        let target = Harness::new();
+        let token = target.token();
+        let ctx = target.ctx(&token);
+        let message = refused(replay(&ctx, json!({"document": doc})).await);
+        assert!(message.contains(expected), "{case}: {message}");
+        let held = graph(&ctx).await;
+        assert!(held.of_type(FORM).is_empty(), "{case} wrote a form");
+        assert!(held.of_type(FORM_ITEM).is_empty(), "{case} wrote an item");
+    }
+    let target = Harness::new();
+    let token = target.token();
+    let ctx = target.ctx(&token);
+    replay(&ctx, json!({"document": source}))
+        .await
+        .expect("the unchanged document replays");
+}
+
+#[tokio::test]
+async fn check_refuses_a_computing_line_whose_stored_sources_cannot_be_read() {
+    for (case, stored) in [
+        ("not a list", json!("Date of birth")),
+        ("an empty list", json!([])),
+    ] {
+        let harness = Harness::new();
+        let token = harness.token();
+        let ctx = harness.ctx(&token);
+        load(
+            &ctx,
+            json!({"document": document(json!([dob(), age_band()]))}),
+        )
+        .await
+        .expect("the revision loads");
+        check(&ctx, json!({"forms": ["CL-1"]}))
+            .await
+            .expect("the undamaged revision checks");
+        store_member(&ctx, "Age band", "computed_from", stored).await;
+        let message = refused(check(&ctx, json!({"forms": ["CL-1"]})).await);
+        assert!(
+            message.contains("computed_source_malformed") && message.contains("Age band"),
+            "{case}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lint_flags_each_malformed_or_misplaced_stored_computed_from() {
+    let many: Vec<Value> = (0..17)
+        .map(|_| json!({"subject": "applicant", "field": Uuid::new_v4().to_string()}))
+        .collect();
+    let cases: Vec<(&str, &str, StoredMember, &str)> = vec![
+        (
+            "an empty list",
+            "Age band",
+            Box::new(|_| json!([])),
+            "computed_source_malformed",
+        ),
+        (
+            "seventeen entries",
+            "Age band",
+            Box::new(move |_| json!(many.clone())),
+            "computed_source_malformed",
+        ),
+        (
+            "an extra member",
+            "Age band",
+            Box::new(|held| {
+                let mut entry = held[0].clone();
+                entry["note"] = json!("x");
+                json!([entry])
+            }),
+            "computed_source_malformed",
+        ),
+        (
+            "one source twice",
+            "Age band",
+            Box::new(|held| json!([held[0].clone(), held[0].clone()])),
+            "computed_source_malformed",
+        ),
+        (
+            "an asking line",
+            "Date of birth",
+            Box::new(|held| held.clone()),
+            "computed_from_misplaced",
+        ),
+    ];
+    for (case, item_label, stored, expected) in cases {
+        let harness = Harness::new();
+        let token = harness.token();
+        let ctx = harness.ctx(&token);
+        let mut doc = document(json!([dob(), age_band()]));
+        doc.as_object_mut().expect("document").remove("sections");
+        load(&ctx, json!({"document": doc}))
+            .await
+            .expect("the revision loads");
+        let clean = lint(&ctx, json!({})).await.expect("lint");
+        assert_eq!(clean["computed_lines"], json!([]), "{case}: {clean}");
+        let held = graph(&ctx).await;
+        let sources = held
+            .of_type(FORM_ITEM)
+            .into_iter()
+            .find(|i| label(i) == "Age band")
+            .map(|i| props(i)["computed_from"].clone())
+            .expect("Age band keeps its sources");
+        store_member(&ctx, item_label, "computed_from", stored(&sources)).await;
+        let flagged = lint(&ctx, json!({})).await.expect("lint");
+        let problems = flagged["computed_lines"]
+            .as_array()
+            .expect("computed_lines");
+        assert_eq!(problems.len(), 1, "{case}: {flagged}");
+        let problem = problems[0]["problem"].as_str().expect("problem");
+        assert!(
+            problem.contains(expected) && problem.contains(item_label),
+            "{case}: {problem}"
+        );
+        assert_eq!(flagged["clean"], false, "{case}: {flagged}");
+    }
+}
+
+#[tokio::test]
+async fn a_premise_with_no_subject_on_a_computed_field_is_a_computed_premise() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut doc = document(json!([dob(), age_band(),
+        {"label": "Guardian name", "page": 1, "order": 3, "item_kind": "text", "about": "applicant",
+         "filled_by": "applicant", "field": "guardian name", "necessity": "optional"}]));
+    doc["rules"] = json!([
+        {"text": "A minor names a guardian.", "page": 1, "necessity": "required",
+         "when": {"any": [{"all": [{"field": "Age band", "value": "Under 18"}]}]},
+         "enables": [{"item": "Guardian name"}]},
+        {"text": "Any minor names a guardian.", "page": 2,
+         "depends_on": [{"field": "Age band", "value": "Under 18"}],
+         "enables": [{"item": "Guardian name"}]}
+    ]);
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    let reply = check(&ctx, json!({"forms": ["CL-1"]}))
+        .await
+        .expect("check");
+    let unchecked = reply["rules_unchecked"]
+        .as_array()
+        .expect("rules_unchecked");
+    assert_eq!(unchecked.len(), 2, "{reply}");
+    for entry in unchecked {
+        assert_eq!(entry["reason"], "computed_premise", "{reply}");
+        assert_eq!(
+            entry["computed"],
+            json!([{"subject": "applicant", "field": "Age band"}]),
+            "{reply}"
+        );
+    }
+    assert_eq!(reply["consistent"], false, "{reply}");
+}
+
+#[tokio::test]
+async fn a_constraint_naming_a_computed_line_is_unchecked() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut doc = document(json!([dob(), age_band(), asks("Alpha", 3, "alpha")]));
+    doc["constraints"] = json!([
+        {"must": "match", "text": "The band matches alpha",
+         "lines": [{"subject": "applicant", "field": "Age band"}, {"subject": "applicant", "field": "alpha"}]}
+    ]);
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    let reply = check(
+        &ctx,
+        json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "alpha", "value": "a"}]}),
+    )
+    .await
+    .expect("check");
+    let unchecked = reply["constraints_unchecked"]
+        .as_array()
+        .expect("constraints_unchecked");
+    assert_eq!(unchecked.len(), 1, "{reply}");
+    assert!(
+        unchecked[0]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("computed"),
+        "{reply}"
+    );
+    assert_eq!(reply["consistent"], false, "{reply}");
+}
+
+#[tokio::test]
+async fn a_stating_source_is_available_without_an_answer() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let items = json!([
+        {"label": "Sigma", "page": 1, "order": 1, "item_kind": "text",
+         "about": "applicant", "field": "sigma", "relation": "states"},
+        computes("Epsilon", 2, "epsilon", &["sigma"])
+    ]);
+    load(&ctx, json!({"document": document(items)}))
+        .await
+        .expect("the revision loads");
+    let reply = check(&ctx, json!({"forms": ["CL-1"]}))
+        .await
+        .expect("check");
+    assert!(missing_of(&reply, "Epsilon").is_empty(), "{reply}");
+}
+
+#[tokio::test]
+async fn consistent_turns_true_once_the_source_is_answered() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut required = dob();
+    required["necessity"] = json!("required");
+    load(
+        &ctx,
+        json!({"document": document(json!([required, age_band()]))}),
+    )
+    .await
+    .expect("the revision loads");
+    let empty = check(&ctx, json!({"forms": ["CL-1"]}))
+        .await
+        .expect("check");
+    assert_eq!(empty["consistent"], false, "{empty}");
+    assert_eq!(
+        missing_of(&empty, "Age band"),
+        vec!["Date of birth"],
+        "{empty}"
+    );
+    let answered = check(
+        &ctx,
+        json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "Date of birth", "value": "2010-01-01"}]}),
+    )
+    .await
+    .expect("check");
+    assert!(missing_of(&answered, "Age band").is_empty(), "{answered}");
+    assert_eq!(answered["findings"], json!([]), "{answered}");
+    assert_eq!(answered["consistent"], true, "{answered}");
+}
+
+#[tokio::test]
+async fn a_format_5_document_carrying_format_2_3_and_4_content_replays() {
+    let mut doc = document(json!([
+        dob(),
+        age_band(),
+        {"label": "Guardian name", "page": 1, "order": 3, "item_kind": "text", "about": "applicant",
+         "filled_by": "applicant", "field": "guardian name", "necessity": "not_stated"}
+    ]));
+    doc["terms"]["roles"] = json!([{"name": "applicant", "issuer_classes": ["agency"]}]);
+    doc["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!({"name": "consent", "definition": "Whether the applicant consents.", "value_type": "boolean"}));
+    doc["rules"] = json!([
+        {"text": "An applicant born on a given date names a guardian.", "page": 1,
+         "when": {"any": [{"all": [{"field": "Date of birth", "subject": "applicant"}]}]},
+         "enables": [{"item": "Guardian name"}]}
+    ]);
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    load(&source_ctx, json!({"document": doc}))
+        .await
+        .expect("the revision loads");
+    let exported = export(&source_ctx, json!({})).await.expect("export");
+    assert_eq!(
+        exported["format"], "khive.forms/5",
+        "{}",
+        exported["format"]
+    );
+    let nodes = exported["nodes"].as_array().expect("nodes");
+    let carries = |test: &dyn Fn(&Value) -> bool| nodes.iter().any(test);
+    assert!(
+        carries(&|n| n["properties"]["necessity"] == "not_stated"),
+        "format 2: an explicit not_stated"
+    );
+    assert!(
+        carries(&|n| n["properties"].get("premise_groups").is_some()),
+        "format 2: grouped premises"
+    );
+    assert!(
+        carries(&|n| n["type"] == "field" && n["properties"]["value_type"] == "boolean"),
+        "format 3: a boolean field"
+    );
+    assert!(
+        carries(&|n| n["properties"].get("role_issuer_classes").is_some()),
+        "format 4: role issuer classes"
+    );
+
+    let target = Harness::new();
+    let target_token = target.token();
+    let target_ctx = target.ctx(&target_token);
+    replay(&target_ctx, json!({"document": exported.clone()}))
+        .await
+        .expect("the document replays");
+    let again = export(&target_ctx, json!({})).await.expect("export");
+    assert_eq!(again["format"], exported["format"]);
+    assert_eq!(again["nodes"], exported["nodes"]);
+    assert_eq!(again["edges"], exported["edges"]);
+    let answers = json!({"forms": ["CL-1"], "answers": [{"subject": "applicant", "field": "Date of birth", "value": "2010-01-01"}]});
+    let before = check(&source_ctx, answers.clone()).await.expect("check");
+    let after = check(&target_ctx, answers).await.expect("check");
+    assert_eq!(before["consistent"], after["consistent"]);
+    // Ids are the namespace's own; the lists are compared by length.
+    for member in ["findings", "rules_unchecked", "constraints_unchecked"] {
+        assert_eq!(
+            before[member].as_array().map(Vec::len),
+            after[member].as_array().map(Vec::len),
+            "{member}"
+        );
+    }
+    assert_eq!(
+        computed_entry(&before, "Age band").map(|e| e["missing_sources"].clone()),
+        computed_entry(&after, "Age band").map(|e| e["missing_sources"].clone())
+    );
+}
