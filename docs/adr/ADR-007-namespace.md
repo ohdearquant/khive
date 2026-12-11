@@ -29,6 +29,9 @@ accepted 2026-12-06, #7527).
 lets an embedding host that holds a `VerbRegistry` dispatch one call as a verified actor with a read set it names
 for that call. A call made through any other entry keeps every rule as written (proposed 2026-12-07; accepted
 2026-12-07, #7567).
+**Qualified (proposed)**: 2026-12-11, [by-ID reach bounded by the caller's read set](#qualification-by-id-reach-bounded-by-the-callers-read-set)
+would resolve an id argument within the call's read set, changing Rule 2 and Rule 9 points 1, 3 and 6. Until it is
+accepted every rule stays as written.
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -807,6 +810,183 @@ stored in `scope.write` and is read by a recipient whose read set holds it, and 
 
 ---
 
+### Qualification: by-ID reach bounded by the caller's read set
+
+**Status**: proposed 2026-12-11. It changes Rule 2, Rule 9 points 1, 3 and 6, point 5 of the
+qualification on namespace bindings, and point 9 and arm (viii) of the qualification on a read set
+chosen per request. Until it is accepted every one of them stands as written, and no code changes.
+
+**Context.** Rule 2 resolves an id with no namespace predicate, and Rule 9 states the consequence:
+two namespaces in one store reach each other's records by id, and the only boundary is the store.
+Two later qualifications bound what a call reads everywhere except by id. The bindings
+qualification names who may read and write a namespace, and its point 5 has to say that a binding
+covers nothing reached by id. The host-scope qualification lets one registry serve many projects
+with a read set per request, and its point 9 tells the host to check every id a request carries
+itself. A deployment that serves several projects or several actors from one store therefore has a
+boundary on lists, searches, recalls and traversals and none on `get`, `update`, `delete`, `link`
+or `merge` by id, unless every host writes the same check again.
+
+**Decision.** The read set here is the call's read set as the token reports it: the named
+namespace when the call names one, the default-visible set otherwise, and `scope.read` under a host
+scope.
+
+1. **A read by id answers within the read set.** An id argument on a parameter that carries the
+   by-ID contract resolves within the read set. A record whose namespace is outside it answers
+   `NotFound`, the same answer as an id that names no record, so the reply does not say that the
+   record exists.
+2. **A write by id refuses outside the read set.** `update`, `delete`, `restore`, `merge` (both
+   ids), `link` (both endpoints), the gtd lifecycle ids and the brain feedback target refuse as not
+   found, and write nothing, when a record they name is outside the read set. The comparisons that
+   already follow resolution (`restore`'s ownership comparison, the memory-row edge rules of
+   ADR-021 Deltas 3 and 4) run after this one and are unchanged.
+3. **A prefix resolves inside the read set.** A short prefix matches only records in the read
+   set, and ambiguity is counted among those records alone. A prefix whose only matches are outside
+   the set answers as no match.
+4. **comm is unchanged.** Message notes and their direct references keep the
+   [mailbox-view qualification](#qualification-mailbox-scoped-generic-message-reads), and comm
+   verbs keep their actor-addressed delivery (Rule 8, ADR-063).
+5. **Where the check lives.** One place: the resolver behind every parameter that declares the
+   by-ID contract, which hands the read set to the store lookup the same way multi-record reads
+   hand it today, on SQLite and Postgres alike. A handler receives a resolved record or `NotFound`;
+   no handler compares namespaces itself. A parameter added later joins by declaring the contract,
+   as Rule 9 has it, so it cannot be the verb someone forgot.
+6. **Internal reads are not parameters.** Work that runs without a request (curation and its
+   workers, reindex, import and export, administration through `kkernel`) resolves as it does
+   today. The rule bounds what a caller reaches through a verb argument.
+
+**What changes in the rules above.**
+
+- Rule 2: by-ID ops resolve within the caller's read set instead of with no namespace predicate.
+- Rule 9 point 1: the gate's input stays request-side and still cannot refuse a target; a target
+  outside the read set is no longer reached, because resolution does not find it.
+- Rule 9 point 3: a namespace-scoped credential over a shared store bounds by-id reach to the
+  caller's read set. That is a boundary between namespaces whose callers' read sets are bounded, by
+  a binding under `enforce` or by a host scope. Tenants that must not share a database keep point 4,
+  one store per tenant.
+- Rule 9 point 6: one check is added, at resolution (point 5 above). The objection that stands
+  against a per-record equality check is that it lands in some handlers and not others; a check in
+  the one resolver every by-ID parameter declares does not.
+- Bindings point 5: a read by id of a record in a bound namespace answers `NotFound`, and a write
+  by id refuses, for an actor whose read set cannot hold that namespace (bindings point 3). In
+  observe mode, where such a read set can stand, `would_refuse_by_id` keeps recording what it
+  records today.
+- Host-scope point 9 and arm (viii): under scope `[P]`, `get` with the id of a record in Q answers
+  `NotFound` and `update` by that id refuses with nothing written. The host no longer has to check
+  ids itself.
+
+**Tests whose expected result changes.** Each asserts today that a by-id call reaches a record
+outside the caller's read set.
+
+- `khive-runtime` `operations_tests.rs`: `get_entity_cross_namespace_no_longer_denied`,
+  `get_entity_cross_namespace_succeeds` and `get_edge_cross_namespace_succeeds` return the record
+  today and answer `NotFound` after; `delete_entity_cross_namespace_no_longer_denied`,
+  `update_entity_cross_namespace_succeeds`, `delete_entity_cross_namespace_succeeds`,
+  `delete_note_cross_namespace_succeeds` and `link_supersedes_cross_namespace_source_succeeds`
+  write today and refuse after, with nothing written; `namespace_preserved_on_entity_after_cross_namespace_get`
+  keeps its assertion on a get inside the read set.
+- `khive-runtime` `curation_tests.rs`: `update_entity_cross_namespace_succeeds` refuses;
+  `merge_entity_cross_namespace_ids_fail_at_sql_layer` answers `NotFound` before the store.
+- `khive-runtime` `tests/integration_tests/cross_namespace_mutation_tests.rs`, all four: they write
+  today with the audit row in the record's namespace, and refuse after with no write audited.
+- `khive-runtime` `pack/binding_enforce_tests.rs`
+  `reads_and_writes_by_id_are_admitted_and_report_nothing`: the read answers `NotFound` and the
+  write refuses.
+- `khive-mcp` `tests/request_scope.rs` `a_scoped_call_reaches_a_record_outside_its_set_by_id`
+  (arm viii): `NotFound` for the read, refused for the update.
+- `khive-pack-kg` `tests/integration.rs`: `get_event_uuid_cross_namespace_succeeds` and
+  `get_entity_by_full_uuid_cross_namespace_still_succeeds` answer `NotFound`;
+  `get_edge_cross_namespace_omits_annotation_outside_read_scope` answers `NotFound` when the edge
+  is outside the read set; `update_edge_cross_namespace_weight_update_succeeds`,
+  `update_edge_cross_namespace_weight_update_symmetric_succeeds`,
+  `update_edge_cross_namespace_relation_change_succeeds`, `update_note_cross_namespace_succeeds`,
+  `delete_note_cross_namespace_succeeds`, `hard_delete_soft_deleted_entity_cross_namespace_succeeds`,
+  `hard_delete_soft_deleted_note_cross_namespace_succeeds`,
+  `link_entities_cross_namespace_endpoints_succeeds` and
+  `link_supersedes_notes_cross_namespace_succeeds` refuse; the prefix tests
+  `get_entity_by_prefix_cross_namespace_succeeds`, `update_entity_by_prefix_cross_namespace_succeeds`,
+  `soft_delete_entity_by_prefix_cross_namespace_succeeds`,
+  `hard_delete_entity_by_prefix_cross_namespace_succeeds`,
+  `link_by_short_prefix_cross_namespace_endpoints_resolves` and
+  `merge_entities_by_prefix_cross_namespace_resolves_then_hits_ownership_check` find no match.
+- `khive-pack-gtd` `tests/integration.rs` `lifecycle_by_id_cross_namespace_supports_legacy_tasks`:
+  refused.
+- `khive-pack-brain` `src/tests.rs` `brain_auto_feedback_resolves_short_prefix_across_namespaces`:
+  no match.
+- `khive-pack-memory` `tests/integration_tests/namespace_visibility_tests.rs`
+  `adr007_rev4_get_byid_is_namespace_agnostic`: `NotFound`.
+- `khive-pack-knowledge` `tests/integration_tests/prefix_and_namespace_get_tests.rs`
+  `get_by_id_is_namespace_agnostic_and_loads_sections_from_stored_namespace`: `NotFound`.
+- `khive-pack-git` `tests/acceptance_tests/digest_receipt_tests.rs`
+  `digest_receipt_discovery_uses_explicit_namespace_but_get_is_namespace_agnostic`: the get answers
+  `NotFound`.
+- `khive-pack-tool` `tests/tool_call.rs` `a_receipt_is_readable_by_id_outside_the_calling_namespace`:
+  `NotFound`.
+- `khive-pack-web` `tests/backend_routing.rs`
+  `routed_delete_preserves_kind_guards_and_namespace_agnostic_lookup` and `tests/entity_namespace.rs`
+  `runtime_by_id_is_global_and_duplicate_id_insert_preserves_namespace_attribution`: `NotFound` or
+  refused.
+
+The parity tests of the Postgres-bound runtime follow the same rows on both backends.
+
+**Tests whose result depends on their fixture.** These cross namespaces by id, but whether the
+other namespace is in the read set is a property of the fixture, read when the code lands:
+`khive-runtime` `cross_namespace_hard_delete_entity_purges_all_incident_edges` and
+`restore_edge_allows_memory_target_in_another_namespace`; `khive-runtime`
+`pack/binding_observe_tests.rs` `a_record_returned_by_id_is_recorded_with_its_parameter` and
+`a_write_by_id_outside_the_write_list_is_applied_and_recorded`; `khive-pack-kg`
+`create_note_annotates_by_short_prefix_cross_namespace_succeeds`,
+`create_entity_with_edges_target_by_short_prefix_cross_namespace_succeeds` and
+`link_depends_on_project_to_project_cross_namespace_infers_dependency_kind`; `khive-pack-gtd`
+`context_edges_cross_namespace_uuid_updates_keep_annotation_ownership_stable`,
+`edge_cycle_pages_equal_weights_past_excluded_rows_and_keeps_by_id_namespace_semantics` and
+`repair_is_namespace_agnostic_and_retains_first_original_without_touching_updated_at`.
+
+**Tests that stay as they are.** Store-layer tests (`khive-db`, for example
+`get_event_by_id_is_namespace_agnostic`): the store takes the filter it is handed. Gate unit
+tests (`khive-gate` `bindings_tests.rs`): the gate input does not change. Internal workers
+(`khive-pack-kg` `approved_supersession_applies_cross_namespace_and_restored_entities`,
+`khive-runtime` `merge_entity_rewires_edges_from_other_namespaces`). Tests that already expect
+`NotFound` across namespaces (`merge_note_cross_namespace_either_id_returns_not_found`,
+`resolve_prefix_invisible_across_namespaces`).
+
+**Arms.** Each must-refuse arm has a control on the same fixture.
+
+- (i) Read. `get` by the full id of a record in Q from a caller whose read set is `[P]` answers
+  `NotFound`, the same error an unused id gets. Control: with Q added to the read set, it returns
+  the record.
+- (ii) Write. `update`, `delete`, `restore`, `merge`, `link` and the gtd lifecycle verbs naming a
+  record in Q refuse and change no row and no audit. Control: the same calls with Q in the set
+  write.
+- (iii) Prefix. A prefix that matches one record in P and one in Q resolves to the record in P;
+  one that matches only a record in Q is no match. Control: with Q in the set, the first prefix is
+  ambiguous.
+- (iv) Scope. Under host scope `[P]`, arm (i) and arm (ii) hold. Control: scope `[P, Q]`.
+- (v) Backends. Arms (i) to (iii) on a Postgres-bound runtime give the same answers.
+- (vi) comm. A message read by id keeps the mailbox-view answers of today.
+
+**Alternatives considered.**
+
+- Keep Rule 2 and leave the check to hosts. Rejected: every host writes it again, and a host that
+  forgets reaches every project of the store.
+- Check in each handler. Rejected for the reason Rule 9 point 6 gives: present on the verbs someone
+  remembered, absent on the next.
+- Answer a record outside the set with a distinct refusal. Rejected: the reply would say the
+  record exists.
+- Bound writes by the write namespace instead of the read set. Rejected for now: an actor that may
+  read a record it cannot write is the bindings qualification's job, and it already refuses by the
+  `write` list.
+
+**Consequences.** By-id reach follows the same read set as every other read, on both backends, so
+one store can hold several projects or actors without each host checking ids. Rule 9 point 4 stays
+the shape for tenants that must not share a database. Callers that today reach records outside
+their read set by id stop reaching them: an operator who relies on that widens the read set
+(`[actor] visible_namespaces`) instead.
+
+**Refs.** ADR-018, ADR-021, ADR-063, ADR-228, the qualifications on namespace bindings and on a
+read set chosen per request.
+
+---
+
 ## Decision
 
 ### Rule 8 — Pack backends with principal-scoped isolation (additive carve-out)
@@ -868,6 +1048,8 @@ The following constraints apply:
 specified in ADR-063.
 
 ### Rule 9 — Tenant isolation is a storage-layer property, not a property of this surface (Rev 8, additive)
+
+_Points 1, 3 and 6 would change under the proposed [qualification on by-ID reach](#qualification-by-id-reach-bounded-by-the-callers-read-set). Until it is accepted they stand as written._
 
 Rules 1 and 2 make by-ID resolution namespace-agnostic: a globally unique id resolves without a
 namespace check at the store, the runtime or the handler. Rule 9 states the deployment consequence,
@@ -1194,6 +1376,8 @@ No inline namespace == checks in handlers or stores are permitted. No per-namesp
 partitioning. These make the Gate redundant — the exact regression this seam exists to prevent.
 
 ### Rule 2 — By-ID ops are namespace-agnostic (SHIPPED, PR-A1)
+
+_The proposed [qualification on by-ID reach](#qualification-by-id-reach-bounded-by-the-callers-read-set) would bound this rule to the caller's read set. Until it is accepted the rule stands as written._
 
 get, update, delete by UUID resolve a globally-unique UUID with no namespace check at any
 layer: not in the store SQL, not in the runtime post-fetch check, not in the pack handler.
