@@ -297,10 +297,18 @@ For local development, install Rust via [rustup](https://rustup.rs) if needed, t
 
 ```bash
 git clone https://github.com/ohdearquant/khive.git && cd khive
-cargo install --path crates/kkernel --locked
+cargo install --path crates/kkernel --locked --features full
 ```
 
+`--features full` links every production pack: kg, gtd, memory, brain, comm, schedule,
+knowledge, session, forms, operation and the rest. Without a feature flag the build links the
+kg pack alone; `--features operations` links kg, forms and operation.
+
 `kkernel` is the single shipped binary; `kkernel mcp` serves the MCP `request` surface.
+
+The first write that embeds text downloads the default embedding model (all-MiniLM-L6-v2) from
+Hugging Face, so that write needs network access. To run without embeddings, put
+`engines = []` in the config file ([Configuration](docs/configuration.md)).
 
 **Add to your MCP config** (`.mcp.json` in your project):
 
