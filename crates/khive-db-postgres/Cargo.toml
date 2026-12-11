@@ -24,6 +24,9 @@ tokio-postgres-rustls = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
@@ -39,4 +42,7 @@ postgres = [
     "dep:rustls",
     "dep:webpki-roots",
     "dep:sha2",
+    "dep:async-trait",
+    "dep:serde_json",
+    "dep:uuid",
 ]

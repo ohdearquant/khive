@@ -9,8 +9,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use khive_db_postgres::{OpenMode, PostgresStore, LEDGER_TABLE, MIGRATIONS};
-use khive_storage::{PostgresUrl, StorageError};
+use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
+use khive_storage::{EntityAliasOrigin, EntityFilter, EntityStore, PostgresUrl, StorageError};
+use uuid::Uuid;
 
 fn live_url() -> Option<PostgresUrl> {
     match std::env::var("KHIVE_TEST_POSTGRES_URL") {
@@ -275,4 +276,94 @@ async fn the_schema_keeps_the_entity_and_note_rules_sqlite_keeps() {
         drop(transaction);
     }
     drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serve() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("stores");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let live = Uuid::new_v4();
+    let gone = Uuid::new_v4();
+    let seed = format!(
+        r#"INSERT INTO "{schema}".entities
+             (id, namespace, kind, entity_type, name, description, properties, tags,
+              created_at, updated_at)
+           VALUES ('{live}', 'ns', 'concept', 'term', 'Rate', 'a rate', '{{"unit":"pct"}}',
+                   '["a","b"]', 10, 20),
+                  ('{gone}', 'ns', 'concept', NULL, 'Gone', NULL, NULL, '[]', 1, 2);
+           UPDATE "{schema}".entities SET deleted_at = 30, version = 2 WHERE id = '{gone}';
+           INSERT INTO "{schema}".entity_aliases (namespace, entity_id, alias, origin, created_at)
+           VALUES ('ns', '{live}', 'rate', 'caller', 11), ('ns', '{live}', 'Pace', 'rename', 12);"#
+    );
+    let transaction = writer.write_transaction("test_seed").await.expect("seed");
+    transaction.batch_execute(&seed).await.expect("seed rows");
+    transaction.commit().await.expect("commit the seed");
+
+    let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    let stores = PostgresStores::new(reader);
+    let entity = stores
+        .get_entity(live)
+        .await
+        .expect("read")
+        .expect("the live entity");
+    assert_eq!(entity.id, live);
+    assert_eq!(
+        (
+            entity.namespace.as_str(),
+            entity.kind.as_str(),
+            entity.name.as_str()
+        ),
+        ("ns", "concept", "Rate")
+    );
+    assert_eq!(entity.entity_type.as_deref(), Some("term"));
+    assert_eq!(entity.description.as_deref(), Some("a rate"));
+    assert_eq!(entity.properties, Some(serde_json::json!({"unit": "pct"})));
+    assert_eq!(entity.tags, vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(
+        (entity.created_at, entity.updated_at, entity.version),
+        (10, 20, 1)
+    );
+    let aliases: Vec<(&str, EntityAliasOrigin)> = entity
+        .aliases
+        .iter()
+        .map(|alias| (alias.alias.as_str(), alias.origin))
+        .collect();
+    assert_eq!(
+        aliases,
+        vec![
+            ("Pace", EntityAliasOrigin::Rename),
+            ("rate", EntityAliasOrigin::Caller)
+        ]
+    );
+
+    assert!(
+        stores.get_entity(gone).await.expect("read").is_none(),
+        "a deleted entity is not live"
+    );
+    let kept = stores
+        .get_entity_including_deleted(gone)
+        .await
+        .expect("read")
+        .expect("the deleted entity");
+    assert_eq!((kept.deleted_at, kept.version), (Some(30), 2));
+    assert!(kept.aliases.is_empty());
+    assert!(stores
+        .get_entity_including_deleted(Uuid::new_v4())
+        .await
+        .expect("read")
+        .is_none());
+
+    match stores.count_entities("ns", EntityFilter::default()).await {
+        Err(StorageError::Unsupported { operation, .. }) => {
+            assert_eq!(operation, "count_entities")
+        }
+        other => panic!("expected a named refusal, got {other:?}"),
+    }
+    drop(stores);
+    drop_schema(&mut writer).await;
 }
