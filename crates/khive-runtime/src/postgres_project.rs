@@ -28,8 +28,12 @@ const BACKEND: &str = "postgres";
 
 /// The lease of the writer claim a read-write binding holds. The binding renews it every third
 /// of the lease. A process that ends without releasing leaves its claim live for at most one
-/// lease, so a second read-write bind of the same schema inside that time is refused.
+/// lease, which is how long a read-write bind of the same schema waits for it.
 const WRITER_CLAIM_LEASE: Duration = Duration::from_secs(60);
+
+/// How long past one lease a read-write bind still waits for a claim another holder keeps,
+/// to cover the clock and renewal skew between the two processes.
+const WRITER_CLAIM_WAIT_MARGIN: Duration = Duration::from_secs(5);
 
 /// The verbs each pack serves from a Postgres project. A pack not listed is not served there.
 const SERVED_VERBS: &[(&str, &[&str])] = &[("kg", &["get", "neighbors", "context"])];
@@ -120,8 +124,9 @@ fn host_name() -> String {
 impl KhiveRuntime {
     /// Open `project` and return a runtime whose core stores are that schema, serving the
     /// verbs of `packs` there. A read-write open applies the migrations the schema lacks and
-    /// then takes the schema's writer claim, labelled `hostname:pid`; it is refused while
-    /// another holder's claim on the schema is live. A read-only open runs no DDL and takes no
+    /// then takes the schema's writer claim, labelled `hostname:pid`. While another holder's
+    /// claim on the schema is live it waits up to one lease plus a margin for it, and is refused
+    /// naming that holder if the claim is still held. A read-only open runs no DDL and takes no
     /// claim. The returned runtime's binding
     /// ([`Self::core_store_binding`]) is the one a registry built over it gives each of
     /// `packs`. Register only `packs` on the returned runtime: every typed accessor of it
@@ -143,10 +148,24 @@ impl KhiveRuntime {
         if matches!(project.access, OpenMode::ReadWrite) {
             // One writer per project schema: the read-write open takes the schema's writer claim
             // before it serves anything, and renews it every third of its lease for as long as
-            // this binding is held. A live claim held by anyone else refuses the bind, naming
-            // that holder. A read-only open takes no claim.
+            // this binding is held. A claim another holder keeps live is waited on for at most
+            // one lease plus a margin, so a restart inside the lease of the process it replaces
+            // binds once that lease runs out; a claim still held then refuses the bind, naming
+            // its holder. A read-only open takes no claim.
+            let schema = project.schema.as_str();
             stores
-                .take_writer_claim(&project.schema, &writer_claim_label(), WRITER_CLAIM_LEASE)
+                .take_writer_claim_waiting(
+                    schema,
+                    &writer_claim_label(),
+                    WRITER_CLAIM_LEASE,
+                    WRITER_CLAIM_LEASE + WRITER_CLAIM_WAIT_MARGIN,
+                    |refusal| {
+                        tracing::warn!(
+                            schema,
+                            "waiting up to one lease for the Postgres writer claim: {refusal}"
+                        );
+                    },
+                )
                 .await?;
             // The renewal task stops by itself once every clone of `stores` is dropped.
             drop(stores.spawn_writer_claim_renewal());

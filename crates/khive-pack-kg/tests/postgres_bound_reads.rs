@@ -13,10 +13,10 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeZone, Utc};
-use khive_db_postgres::{OpenMode, PostgresStore, LEDGER_TABLE, MIGRATIONS};
+use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
 use khive_pack_kg as _;
 use khive_runtime::{
     KhiveRuntime, Namespace, PackRegistry, PostgresProject, RuntimeConfig, RuntimeError,
@@ -693,38 +693,6 @@ async fn read_write_binding_migrates_fresh_schema_and_serves_reads() {
             .expect("bind read-write Postgres project on fresh schema");
         assert!(!bound.is_read_only());
 
-        // The read-write binding holds the schema's writer claim. A second read-write bind of
-        // the same schema is refused and names this process (`hostname:pid`) as the holder; a
-        // read-only bind takes no claim and still opens.
-        let second = runtime_under(data.path())
-            .bind_postgres_project(
-                &["kg"],
-                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadWrite),
-            )
-            .await;
-        match second {
-            Err(RuntimeError::Storage(StorageError::Conflict {
-                operation, message, ..
-            })) => {
-                assert_eq!(operation, "take_writer_claim");
-                assert!(
-                    message.contains(&format!(":{}'", std::process::id())),
-                    "the refusal names this process as the holder: {message}"
-                );
-            }
-            Err(other) => panic!("expected the writer claim refusal, got {other:?}"),
-            Ok(_) => panic!("a second read-write bind of a claimed schema must be refused"),
-        }
-        let reader = runtime_under(data.path())
-            .bind_postgres_project(
-                &["kg"],
-                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadOnly),
-            )
-            .await
-            .expect("a read-only bind opens beside the writer");
-        assert!(reader.is_read_only());
-        drop(reader);
-
         // Core migrations were applied and recorded in the ledger.
         let mut inspector = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
             .await
@@ -772,6 +740,87 @@ async fn read_write_binding_migrates_fresh_schema_and_serves_reads() {
             .expect("get by prefix on rw binding");
         assert_eq!(by_prefix["id"], json!(seeded.entity_a));
         assert_eq!(by_prefix["name"], "Alpha");
+
+        assert!(
+            entries_under(data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(data.path())
+        );
+    })
+    .await;
+}
+
+/// A read-write bind waits out a claim whose holder stopped renewing it, then holds the claim
+/// under this process's `hostname:pid` label; a read-only bind takes no claim and opens beside it.
+#[tokio::test]
+async fn read_write_binding_waits_out_a_stopped_holders_claim() {
+    let Some(url) = live_url("read_write_binding_waits_out_a_stopped_holders_claim") else {
+        return;
+    };
+
+    run_in_schema(url, "rw_claim_wait", true, |url, schema| async move {
+        // A holder that takes the claim with a short lease and stops without renewing or
+        // releasing it, as a process that crashed would.
+        let stopped = PostgresStores::new(
+            PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                .await
+                .expect("open the stopped holder"),
+        );
+        stopped
+            .take_writer_claim(&schema, "stopped-host:1", Duration::from_secs(2))
+            .await
+            .expect("the stopped holder takes the claim");
+        drop(stopped);
+
+        let data = tempfile::tempdir().expect("data directory");
+        let started = Instant::now();
+        let bound = runtime_under(data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadWrite),
+            )
+            .await
+            .expect("the bind takes the claim once the stopped holder's lease runs out");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(1) && waited < Duration::from_secs(30),
+            "the bind waited {waited:?} on a 2 s lease"
+        );
+        assert!(!bound.is_read_only());
+
+        // The claim is the bind's now, under this process's label.
+        let contender = PostgresStores::new(
+            PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                .await
+                .expect("open a contender"),
+        );
+        match contender
+            .take_writer_claim(&schema, "contender:2", Duration::from_secs(10))
+            .await
+        {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) => {
+                assert_eq!(operation, "take_writer_claim");
+                assert!(
+                    message.contains(&format!(":{}'", std::process::id())),
+                    "the claim names this process: {message}"
+                );
+            }
+            other => panic!("expected the bind's claim to refuse the contender, got {other:?}"),
+        }
+        drop(contender);
+
+        let reader = runtime_under(data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadOnly),
+            )
+            .await
+            .expect("a read-only bind opens beside the writer");
+        assert!(reader.is_read_only());
+        drop(reader);
+        drop(bound);
 
         assert!(
             entries_under(data.path()).is_empty(),

@@ -29,6 +29,9 @@ pub(crate) const TAKE_WRITER_CLAIM: &str = "take_writer_claim";
 pub(crate) const RENEW_WRITER_CLAIM: &str = "renew_writer_claim";
 pub(crate) const RELEASE_WRITER_CLAIM: &str = "release_writer_claim";
 
+/// How often [`PostgresStores::take_writer_claim_waiting`] tries a refused take again.
+const WRITER_CLAIM_WAIT_POLL: Duration = Duration::from_secs(1);
+
 /// The writer-claim state currently remembered by a [`PostgresStores`] handle and shared across
 /// all of its clones.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,6 +657,48 @@ impl PostgresStores {
             operation: TAKE_WRITER_CLAIM.into(),
             message,
         })
+    }
+
+    /// [`Self::take_writer_claim`], waiting while another holder's live claim refuses it.
+    ///
+    /// While this handle holds no claim, a take that another holder's live claim refuses is
+    /// tried again every second until it succeeds or `wait` has passed since the first try, and
+    /// then the last refusal is returned; it names the holder. `on_wait` runs once, with the
+    /// first such refusal, so the caller can say whom it is waiting on. A claim this handle
+    /// already holds is renewed as [`Self::take_writer_claim`] renews it, with no wait, and every
+    /// other refusal returns at once.
+    pub async fn take_writer_claim_waiting(
+        &self,
+        project: &str,
+        label: &str,
+        lease: Duration,
+        wait: Duration,
+        on_wait: impl FnOnce(&StorageError),
+    ) -> StorageResult<()> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut on_wait = Some(on_wait);
+        loop {
+            // With no claim held here, a take can refuse with a conflict only because another
+            // holder's claim on `project` is live.
+            let held_here = self.writer_claim_status().is_held();
+            let error = match self.take_writer_claim(project, label, lease).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let held_by_other = !held_here
+                && matches!(
+                    &error,
+                    StorageError::Conflict { operation, .. } if operation == TAKE_WRITER_CLAIM
+                );
+            let now = tokio::time::Instant::now();
+            if !held_by_other || now >= deadline {
+                return Err(error);
+            }
+            if let Some(on_wait) = on_wait.take() {
+                on_wait(&error);
+            }
+            tokio::time::sleep(WRITER_CLAIM_WAIT_POLL.min(deadline - now)).await;
+        }
     }
 
     /// Extend the held writer claim's heartbeat and expiry on the database clock.
