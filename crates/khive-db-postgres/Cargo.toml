@@ -27,9 +27,13 @@ sha2 = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+icu_normalizer = { workspace = true, optional = true }
+khive-score = { version = "0.28.0", path = "../khive-score", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+khive-db = { version = "0.28.0", path = "../khive-db" }
 
 [features]
 default = []
@@ -45,4 +49,7 @@ postgres = [
     "dep:async-trait",
     "dep:serde_json",
     "dep:uuid",
+    "dep:chrono",
+    "dep:icu_normalizer",
+    "dep:khive-score",
 ]

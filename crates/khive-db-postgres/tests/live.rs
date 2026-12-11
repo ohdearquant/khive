@@ -367,3 +367,6 @@ async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serv
     drop(stores);
     drop_schema(&mut writer).await;
 }
+
+#[path = "text_live/mod.rs"]
+mod text_live;

@@ -1,7 +1,7 @@
 use super::*;
 
-/// The tables the core and knowledge graph migration creates.
-const TABLES: [&str; 10] = [
+/// The tables the Postgres migrations create.
+const TABLES: [&str; 11] = [
     "entities",
     "entities_seq",
     "entity_keys",
@@ -12,6 +12,7 @@ const TABLES: [&str; 10] = [
     "notes_seq",
     "events",
     "event_observations",
+    "text_documents",
 ];
 
 fn without_comments(sql: &str) -> String {
@@ -132,4 +133,16 @@ fn an_identifier_is_quoted_with_its_quotes_doubled() {
     assert_eq!(ledger_name("kg_one"), "\"kg_one\".khive_schema_migrations");
     assert!(ledger_ddl("kg_one")
         .starts_with("CREATE TABLE IF NOT EXISTS \"kg_one\".khive_schema_migrations ("));
+}
+
+#[test]
+fn the_text_search_migration_guards_pg_trgm_creation_with_a_clear_refusal() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.name == "text-search")
+        .expect("text-search migration");
+    let sql = without_comments(migration.sql);
+    assert!(sql.contains("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
+    assert!(sql.contains("WHEN insufficient_privilege THEN"));
+    assert!(sql.contains("requires the pg_trgm extension"));
 }
