@@ -187,3 +187,50 @@ async fn the_flag_routes_writes_and_reads_to_the_named_namespace() {
     assert!(!in_local.contains(&"flag-probe".to_owned()), "{in_local:?}");
     assert!(!in_local.contains(&"own-probe".to_owned()), "{in_local:?}");
 }
+
+#[tokio::test]
+async fn a_configured_actor_without_the_flag_leaves_ops_file_writes_in_local() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
+    let store = Store::new();
+    std::fs::write(
+        &store.config,
+        "engines = []\n\n[actor]\nid = \"lambda:configured\"\n",
+    )
+    .expect("write configured actor");
+    let ops_file = store.root.path().join("batch.jsonl");
+    std::fs::write(
+        &ops_file,
+        concat!(
+            r#"{"tool":"create","args":{"kind":"concept","name":"config-probe"}}"#,
+            "\n",
+        ),
+    )
+    .expect("write ops file");
+    let args = ExecArgs::try_parse_from([
+        "exec",
+        "--ops-file",
+        ops_file.to_str().unwrap(),
+        "--db",
+        &store.db,
+        "--config",
+        &store.config,
+        "--strict",
+    ])
+    .expect("exec arguments");
+    run_exec(args).await.expect("ops file runs");
+
+    let listed = |namespace: &str| format!(r#"list(kind="concept", namespace="{namespace}")"#);
+    let in_local = store
+        .exec("config-list-local", &listed("local"), None)
+        .await;
+    let in_local = in_local["result"]["items"].to_string();
+    assert!(in_local.contains("config-probe"), "{in_local}");
+    let in_actor = store
+        .exec("config-list-actor", &listed("lambda:configured"), None)
+        .await;
+    assert!(in_actor["result"]["items"].is_array(), "{in_actor}");
+    let in_actor = in_actor["result"]["items"].to_string();
+    assert!(!in_actor.contains("config-probe"), "{in_actor}");
+}

@@ -34,7 +34,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   flag set only the namespace the gate saw, and an operation that named no namespace still read
   and wrote `local`. Now every operation that names no `namespace` is sent with `namespace=<ns>`
   and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
-  default) sends nothing (#7758).
+  default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
+  than storage, such as the brain binding verbs, receives it too.
+
+### Upgrade notes
+
+- **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
+  than `local` and relies on its operations writing to `local` now writes to `<ns>`, including
+  each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name
+  `namespace="local"` on the operation. Configuration still never chooses where an operation
+  writes: an `[actor]` in a config file leaves writes in `local` when the flag is absent.
 
 ### Security
 

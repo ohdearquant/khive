@@ -220,6 +220,7 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
                     args.atomic,
                     args.atomic_max_ops,
                     args.strict,
+                    args.namespace,
                 )
             })
             .await
@@ -2070,6 +2071,7 @@ pub(super) async fn run_exec_ops_file(
     atomic: bool,
     atomic_max_ops: Option<usize>,
     strict: bool,
+    namespace_flag: String,
 ) -> Result<()> {
     if serial && atomic {
         anyhow::bail!("--serial conflicts with --atomic");
@@ -2078,8 +2080,9 @@ pub(super) async fn run_exec_ops_file(
     // Validate the whole file and spool a stable bounded snapshot before any
     // runtime construction or writes. Non-atomic dispatch retains only one
     // request chunk plus ordered result envelopes in memory.
-    let fill_namespace = (cfg.default_namespace.as_str() != Namespace::LOCAL)
-        .then(|| cfg.default_namespace.as_str().to_owned());
+    // The fill comes from the `--namespace` flag itself, never from the resolved
+    // configuration: configuration does not route storage (ADR-007 Rule 0).
+    let fill_namespace = (namespace_flag != Namespace::LOCAL).then_some(namespace_flag);
     let mut validated = match validate_ops_file_filling_namespace(&path, fill_namespace.as_deref())
     {
         Ok(validated) => validated,
