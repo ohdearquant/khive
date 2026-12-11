@@ -4,9 +4,9 @@
 use serde_json::json;
 
 use super::{
-    col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text,
-    validate_identity_kind, AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params,
-    Payload, Refusal, RuntimeError, SqlRow, SqlValue, StorageResult, Value,
+    col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, query_stmt, refuse,
+    text, validate_identity_kind, AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack,
+    Params, Payload, Query, Refusal, RuntimeError, SqlRow, SqlValue, StorageResult, Value,
 };
 use crate::definition::canonical_json;
 
@@ -559,7 +559,8 @@ impl OperationPack {
             ));
         }
         let namespace = token.namespace().as_str().to_owned();
-        let mut reader = self.runtime.sql().reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
         let mut rows = match (ids, type_id) {
             (Some(ids), _) => {
                 let unique: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
@@ -577,10 +578,7 @@ impl OperationPack {
                         continue;
                     }
                     let row = reader
-                        .query_row(stmt(
-                            include_str!("../sql/operation-get.sql"),
-                            vec![text(&id)],
-                        ))
+                        .query_row(query_stmt(Query::OperationGet, dialect, vec![text(&id)]))
                         .await?;
                     match row {
                         Some(row) if visible.contains(&col_text(&row, "namespace")?.as_str()) => {
@@ -593,8 +591,9 @@ impl OperationPack {
             }
             (None, Some(type_id)) => {
                 let published = reader
-                    .query_row(stmt(
-                        include_str!("../sql/definition-versions.sql"),
+                    .query_row(query_stmt(
+                        Query::DefinitionVersions,
+                        dialect,
                         vec![text(&namespace), text(&type_id)],
                     ))
                     .await?;
@@ -605,8 +604,9 @@ impl OperationPack {
                     ));
                 }
                 reader
-                    .query_all(stmt(
-                        include_str!("../sql/operations-of-type.sql"),
+                    .query_all(query_stmt(
+                        Query::OperationsOfType,
+                        dialect,
                         vec![
                             text(&namespace),
                             text(&type_id),
@@ -617,8 +617,9 @@ impl OperationPack {
             }
             (None, None) => {
                 let publishes = reader
-                    .query_row(stmt(
-                        include_str!("../sql/definition-any.sql"),
+                    .query_row(query_stmt(
+                        Query::DefinitionAny,
+                        dialect,
                         vec![text(&namespace)],
                     ))
                     .await?;
@@ -629,8 +630,9 @@ impl OperationPack {
                     ));
                 }
                 reader
-                    .query_all(stmt(
-                        include_str!("../sql/operations-in-namespace.sql"),
+                    .query_all(query_stmt(
+                        Query::OperationsInNamespace,
+                        dialect,
                         vec![
                             text(&namespace),
                             SqlValue::Integer((MAX_DOCUMENT_OPERATIONS + 1) as i64),
@@ -659,8 +661,9 @@ impl OperationPack {
         let (mut records, mut payload_bytes) = (0usize, 0usize);
         for (_, operation_id, _) in &keyed {
             let Some(totals) = reader
-                .query_row(stmt(
-                    include_str!("../sql/record-totals.sql"),
+                .query_row(query_stmt(
+                    Query::RecordTotals,
+                    dialect,
                     vec![text(operation_id)],
                 ))
                 .await?
@@ -693,8 +696,9 @@ impl OperationPack {
                 _ => Value::Null,
             };
             let held = reader
-                .query_all(stmt(
-                    include_str!("../sql/records-for-operation.sql"),
+                .query_all(query_stmt(
+                    Query::RecordsForOperation,
+                    dialect,
                     vec![text(operation_id)],
                 ))
                 .await?;
@@ -787,12 +791,14 @@ impl OperationPack {
                 },
             ));
         }
-        let mut reader = self.runtime.sql().reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
         // A namespace that publishes types holds no operation, typed or not (ADR-222 A10.5,
         // Amendment 19).
         let publishes = reader
-            .query_row(stmt(
-                include_str!("../sql/definition-any.sql"),
+            .query_row(query_stmt(
+                Query::DefinitionAny,
+                self.dialect(),
                 vec![text(&namespace)],
             ))
             .await?
@@ -835,8 +841,9 @@ impl OperationPack {
             }
             let held = if visible.contains(pinned.namespace.as_str()) {
                 reader
-                    .query_row(stmt(
-                        include_str!("../sql/definition-get.sql"),
+                    .query_row(query_stmt(
+                        Query::DefinitionGet,
+                        self.dialect(),
                         vec![
                             text(&pinned.namespace),
                             text(&pinned.id),
@@ -900,7 +907,7 @@ impl OperationPack {
             .sum();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
-                let get = |id: &str| stmt(include_str!("../sql/operation-get.sql"), vec![text(id)]);
+                let get = |id: &str| query_stmt(Query::OperationGet, dialect, vec![text(id)]);
                 // Check every global id before the first insert. A hidden collision returns
                 // the same NotFound as export, without committing an earlier imported row.
                 // Global identity stays unique; a genuinely new id can still be imported.
@@ -954,8 +961,9 @@ impl OperationPack {
                         ),
                     };
                     writer
-                        .execute(stmt(
-                            include_str!("../sql/operation-insert.sql"),
+                        .execute(query_stmt(
+                            Query::OperationInsert,
+                            dialect,
                             vec![
                                 text(id),
                                 text(&namespace),
@@ -972,8 +980,9 @@ impl OperationPack {
                         .await?;
                     for record in &operation.records {
                         writer
-                            .execute(stmt(
-                                include_str!("../sql/record-import.sql"),
+                            .execute(query_stmt(
+                                Query::RecordImport,
+                                dialect,
                                 vec![
                                     text(id),
                                     SqlValue::Integer(record.sequence),
@@ -990,8 +999,9 @@ impl OperationPack {
                             .await?;
                         if let Some(recorded_by) = &record.recorded_by {
                             writer
-                                .execute(stmt(
-                                    include_str!("../sql/record-actor-insert.sql"),
+                                .execute(query_stmt(
+                                    Query::RecordActorInsert,
+                                    dialect,
                                     vec![
                                         text(id),
                                         SqlValue::Integer(record.sequence),
@@ -1007,7 +1017,7 @@ impl OperationPack {
                 Ok(Box::new(ImportOutcome::Written) as Box<dyn std::any::Any + Send>)
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         match *out.downcast::<ImportOutcome>().map_err(|_| {
             RuntimeError::Internal(format!("{}: invalid transaction outcome", params.verb))
         })? {

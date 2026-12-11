@@ -11,6 +11,7 @@ mod graph;
 mod graph_write;
 mod pack;
 mod propose;
+pub mod queries;
 mod replay;
 mod resolve;
 mod schema;

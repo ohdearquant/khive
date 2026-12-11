@@ -8,9 +8,9 @@ use serde_json::json;
 use super::conforming::{departures, pins, population, record_limit, Reading, Tally, Version};
 use super::{
     boxed, document_types_sought, evaluate, format_time, forms_named, missing_sought, now_us,
-    read_requiring, stmt, text, unit_value, Applied, AtomicUnitOp, GroupBy, Loaded, NamespaceToken,
-    OperationPack, OperationSelection, Params, Payload, Places, RuntimeError, SqlValue, Target,
-    Value, VerbRegistry,
+    query_stmt, read_requiring, text, unit_value, Applied, AtomicUnitOp, GroupBy, Loaded,
+    NamespaceToken, OperationPack, OperationSelection, Params, Payload, Places, Query,
+    RuntimeError, SqlValue, Target, Value, VerbRegistry,
 };
 use crate::definition::{canonical_json, digest};
 use crate::replay::{check_label_unread, label_results, LabelTally, Owed};
@@ -144,15 +144,16 @@ impl OperationPack {
             SqlValue::Integer(observed_us),
             text(&recorded_by),
         ];
+        let dialect = self.dialect();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 writer
-                    .execute(stmt(include_str!("../sql/scoreboard-insert.sql"), row))
+                    .execute(query_stmt(Query::ScoreboardInsert, dialect, row))
                     .await?;
                 Ok(boxed(Value::Null))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         unit_value(out, &verb)?;
         Ok(json!({
             "scoreboard": {
@@ -231,10 +232,11 @@ impl OperationPack {
     /// The highest record sequence of one operation, 0 for one with no record: with the
     /// operation's id it makes the population digest, which a record added anywhere changes.
     pub(super) async fn highest_sequence(&self, operation_id: &str) -> Result<i64, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let Some(SqlValue::Integer(next)) = reader
-            .query_scalar(stmt(
-                include_str!("../sql/next-record-sequence.sql"),
+            .query_scalar(query_stmt(
+                Query::NextRecordSequence,
+                self.dialect(),
                 vec![text(operation_id)],
             ))
             .await?

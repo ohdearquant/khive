@@ -1,22 +1,27 @@
 //! Rows of the pack's own tables: source orders, namespace lists, definitions and records.
 
+use khive_storage::{SqlAccess, SqlDialect};
 use serde_json::json;
 
+use crate::queries::{statement as query_stmt, Query};
+
 use super::{
-    col_bytes, col_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text, ApproverList,
-    GoalList, KhiveRuntime, Prepared, Refusal, RuntimeError, SqlValue, SqlWriter, StorageResult,
-    Stored, Value, WordList,
+    col_bytes, col_i64, col_opt_text, col_text, corrupt, digest, refuse, text, ApproverList,
+    GoalList, Prepared, Refusal, RuntimeError, SqlValue, SqlWriter, StorageResult, Stored, Value,
+    WordList,
 };
 
 pub(super) async fn insert_source_order(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     namespace: &str,
     stored: &Stored,
     now: i64,
 ) -> StorageResult<()> {
     writer
-        .execute(stmt(
-            include_str!("../sql/source-order-insert.sql"),
+        .execute(query_stmt(
+            Query::SourceOrderInsert,
+            dialect,
             vec![
                 text(namespace),
                 SqlValue::Integer(stored.version),
@@ -34,13 +39,15 @@ pub(super) async fn insert_source_order(
 /// different order under a held version is refused.
 pub(super) async fn held_order(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     verb: &str,
     namespace: &str,
     stored: &Stored,
 ) -> StorageResult<bool> {
     let held = writer
-        .query_row(stmt(
-            include_str!("../sql/source-order-get.sql"),
+        .query_row(query_stmt(
+            Query::SourceOrderGet,
+            dialect,
             vec![text(namespace), SqlValue::Integer(stored.version)],
         ))
         .await?;
@@ -65,13 +72,15 @@ pub(super) async fn held_order(
 
 pub(super) async fn insert_namespace_list(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     namespace: &str,
     stored: &Stored,
     now: i64,
 ) -> StorageResult<()> {
     writer
-        .execute(stmt(
-            include_str!("../sql/namespace-list-insert.sql"),
+        .execute(query_stmt(
+            Query::NamespaceListInsert,
+            dialect,
             vec![
                 text(namespace),
                 text(stored.kind),
@@ -90,13 +99,15 @@ pub(super) async fn insert_namespace_list(
 /// same digest; a different list under a held version is refused.
 pub(super) async fn held_namespace_list(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     verb: &str,
     namespace: &str,
     stored: &Stored,
 ) -> StorageResult<bool> {
     let held = writer
-        .query_row(stmt(
-            include_str!("../sql/namespace-list-get.sql"),
+        .query_row(query_stmt(
+            Query::NamespaceListGet,
+            dialect,
             vec![
                 text(namespace),
                 text(stored.kind),
@@ -125,31 +136,32 @@ pub(super) async fn held_namespace_list(
 
 /// The newest goal list `namespace` publishes, read back against its digest, or none.
 pub(super) async fn newest_goal_list(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     namespace: &str,
 ) -> Result<Option<(String, GoalList)>, RuntimeError> {
-    newest_namespace_list(runtime, namespace, "goal_list").await
+    newest_namespace_list(sql, namespace, "goal_list").await
 }
 
 /// The newest word list `namespace` publishes, read back against its digest, or none.
 pub(super) async fn newest_word_list(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     namespace: &str,
 ) -> Result<Option<(String, WordList)>, RuntimeError> {
-    newest_namespace_list(runtime, namespace, "word_list").await
+    newest_namespace_list(sql, namespace, "word_list").await
 }
 
 /// The newest version of `list` that `namespace` publishes, read back against its digest, or
 /// none.
 pub(super) async fn newest_namespace_list<T: serde::de::DeserializeOwned>(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     namespace: &str,
     list: &str,
 ) -> Result<Option<(String, T)>, RuntimeError> {
-    let mut reader = runtime.sql().reader().await?;
+    let mut reader = sql.reader().await?;
     let Some(row) = reader
-        .query_row(stmt(
-            include_str!("../sql/namespace-list-newest.sql"),
+        .query_row(query_stmt(
+            Query::NamespaceListNewest,
+            sql.dialect(),
             vec![text(namespace), text(list)],
         ))
         .await?
@@ -183,14 +195,16 @@ pub(super) struct Publisher<'a> {
 
 pub(super) async fn insert_definition(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     namespace: &str,
     stored: &Stored,
     now: i64,
     publisher: &Publisher<'_>,
 ) -> StorageResult<()> {
     writer
-        .execute(stmt(
-            include_str!("../sql/definition-insert.sql"),
+        .execute(query_stmt(
+            Query::DefinitionInsert,
+            dialect,
             vec![
                 text(namespace),
                 text(&stored.id),
@@ -210,13 +224,15 @@ pub(super) async fn insert_definition(
 
 pub(super) async fn insert_approver_list(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     namespace: &str,
     stored: &Stored,
     now: i64,
 ) -> StorageResult<()> {
     writer
-        .execute(stmt(
-            include_str!("../sql/approver-list-insert.sql"),
+        .execute(query_stmt(
+            Query::ApproverListInsert,
+            dialect,
             vec![
                 text(namespace),
                 SqlValue::Integer(stored.version),
@@ -234,13 +250,15 @@ pub(super) async fn insert_approver_list(
 /// different list under a held version is refused.
 pub(super) async fn held_approver_list(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     verb: &str,
     namespace: &str,
     stored: &Stored,
 ) -> StorageResult<bool> {
     let held = writer
-        .query_row(stmt(
-            include_str!("../sql/approver-list-get.sql"),
+        .query_row(query_stmt(
+            Query::ApproverListGet,
+            dialect,
             vec![text(namespace), SqlValue::Integer(stored.version)],
         ))
         .await?;
@@ -268,11 +286,13 @@ pub(super) async fn held_approver_list(
 /// against.
 pub(super) async fn newest_approver_list(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     namespace: &str,
 ) -> StorageResult<Option<ApproverList>> {
     let Some(row) = writer
-        .query_row(stmt(
-            include_str!("../sql/approver-list-newest.sql"),
+        .query_row(query_stmt(
+            Query::ApproverListNewest,
+            dialect,
             vec![text(namespace)],
         ))
         .await?
@@ -296,13 +316,15 @@ pub(super) async fn newest_approver_list(
 /// the same id and version is refused.
 pub(super) async fn held_same(
     writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     verb: &str,
     namespace: &str,
     stored: &crate::definition::Stored,
 ) -> StorageResult<bool> {
     let held = writer
-        .query_row(stmt(
-            include_str!("../sql/definition-get.sql"),
+        .query_row(query_stmt(
+            Query::DefinitionGet,
+            dialect,
             vec![
                 text(namespace),
                 text(&stored.id),
@@ -359,40 +381,48 @@ pub(super) fn source_names(kind: &str, source: &str) -> Vec<crate::graph::NameSp
         .unwrap_or_default()
 }
 
+/// Parameters for writing one operation record and its recording actor.
+pub(super) struct RecordWrite<'a> {
+    pub dialect: SqlDialect,
+    pub operation_id: &'a str,
+    pub namespace: &'a str,
+    pub sequence: i64,
+    pub record: &'a Prepared,
+    pub now: i64,
+    pub recorded_by: &'a str,
+}
+
 /// Writes a record and the actor whose call wrote it (ADR-222 A11.1), in the caller's unit.
 pub(super) async fn insert_record(
     writer: &mut dyn SqlWriter,
-    operation_id: &str,
-    namespace: &str,
-    sequence: i64,
-    record: &Prepared,
-    now: i64,
-    recorded_by: &str,
+    write: &RecordWrite<'_>,
 ) -> StorageResult<()> {
     writer
-        .execute(stmt(
-            include_str!("../sql/record-insert.sql"),
+        .execute(query_stmt(
+            Query::RecordInsert,
+            write.dialect,
             vec![
-                text(operation_id),
-                SqlValue::Integer(sequence),
-                text(namespace),
-                text(record.payload.kind()),
-                text(&record.key),
-                text(&record.digest),
-                SqlValue::Blob(record.bytes.clone()),
-                SqlValue::Integer(record.observed_at_us.unwrap_or(now)),
-                SqlValue::Integer(now),
+                text(write.operation_id),
+                SqlValue::Integer(write.sequence),
+                text(write.namespace),
+                text(write.record.payload.kind()),
+                text(&write.record.key),
+                text(&write.record.digest),
+                SqlValue::Blob(write.record.bytes.clone()),
+                SqlValue::Integer(write.record.observed_at_us.unwrap_or(write.now)),
+                SqlValue::Integer(write.now),
             ],
         ))
         .await?;
     writer
-        .execute(stmt(
-            include_str!("../sql/record-actor-insert.sql"),
+        .execute(query_stmt(
+            Query::RecordActorInsert,
+            write.dialect,
             vec![
-                text(operation_id),
-                SqlValue::Integer(sequence),
-                text(namespace),
-                text(recorded_by),
+                text(write.operation_id),
+                SqlValue::Integer(write.sequence),
+                text(write.namespace),
+                text(write.recorded_by),
             ],
         ))
         .await?;

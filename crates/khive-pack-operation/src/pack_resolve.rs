@@ -6,11 +6,11 @@ use serde_json::json;
 use super::forms_reads::{field_lines, stated_by, subject_ids};
 use super::{
     boxed, check_type_namespace_readable, checked_definition, col_bytes, col_i64, col_opt_text,
-    col_text, corrupt, digest, fold, format_time, forms_read, now_us, reads_form, resolve, stmt,
-    text, type_not_found, unit_value, visible_namespaces_json, AtomicUnitOp, BTreeMap, BTreeSet,
-    Decision, Entry, Found, HashMap, Loaded, NamespaceToken, OperationPack, OperationType, Params,
-    Payload, Places, Refusal, RuntimeError, SourceOrder, SqlValue, StorageResult, Subject, Target,
-    Terms, Value, VerbRegistry,
+    col_text, corrupt, digest, fold, format_time, forms_read, now_us, query_stmt, reads_form,
+    resolve, text, type_not_found, unit_value, visible_namespaces_json, AtomicUnitOp, BTreeMap,
+    BTreeSet, Decision, Entry, Found, HashMap, Loaded, NamespaceToken, OperationPack,
+    OperationType, Params, Payload, Places, Query, Refusal, RuntimeError, SourceOrder, SqlValue,
+    StorageResult, Subject, Target, Terms, Value, VerbRegistry,
 };
 use crate::resolve::{resolve_bindings, BoundSlot};
 
@@ -45,10 +45,11 @@ impl OperationPack {
         type_id: &str,
         form_id: &str,
     ) -> Result<Vec<Decision>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/decisions-for.sql"),
+            .query_all(query_stmt(
+                Query::DecisionsFor,
+                self.dialect(),
                 vec![text(namespace), text(type_id), text(form_id)],
             ))
             .await?;
@@ -82,10 +83,11 @@ impl OperationPack {
         if sought.is_empty() {
             return Ok((Places::new(), Value::Null, Vec::new()));
         }
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/source-order-newest.sql"),
+            .query_all(query_stmt(
+                Query::SourceOrderNewest,
+                self.dialect(),
                 vec![text(&loaded.type_namespace)],
             ))
             .await?;
@@ -364,10 +366,11 @@ impl OperationPack {
         check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
         let form = params.str("form")?;
         let revision = params.opt_str("revision")?;
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-find.sql"),
+            .query_all(query_stmt(
+                Query::DefinitionFind,
+                self.dialect(),
                 vec![
                     text(&type_id),
                     text(&visible_namespaces_json(token)),
@@ -456,10 +459,11 @@ impl OperationPack {
                 )));
             }
         };
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/bindings-for-append.sql"),
+            .query_all(query_stmt(
+                Query::BindingsForAppend,
+                self.dialect(),
                 vec![text(&operation_id)],
             ))
             .await?;
@@ -529,10 +533,11 @@ impl OperationPack {
             return Err(params.invalid("give exactly one of slot and not_this_type"));
         }
         let namespace = token.namespace().as_str().to_owned();
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-find.sql"),
+            .query_all(query_stmt(
+                Query::DefinitionFind,
+                self.dialect(),
                 vec![
                     text(&type_id),
                     text(&json!([namespace]).to_string()),
@@ -609,11 +614,13 @@ impl OperationPack {
             decided_by.clone(),
         );
         let (unit_version, unit_revision) = (definition.version, form_revision.clone());
+        let dialect = self.dialect();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 let earlier = writer
-                    .query_all(stmt(
-                        include_str!("../sql/decisions-for.sql"),
+                    .query_all(query_stmt(
+                        Query::DecisionsFor,
+                        dialect,
                         vec![text(&unit_ns), text(&unit_type), text(&unit_form)],
                     ))
                     .await?;
@@ -628,8 +635,9 @@ impl OperationPack {
                     }
                 }
                 writer
-                    .execute(stmt(
-                        include_str!("../sql/decision-insert.sql"),
+                    .execute(query_stmt(
+                        Query::DecisionInsert,
+                        dialect,
                         vec![
                             text(&unit_ns),
                             text(&unit_id),
@@ -649,7 +657,7 @@ impl OperationPack {
                 Ok(boxed(json!(supersedes)))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         let supersedes = unit_value(out, &verb)?;
         Ok(json!({
             "decision": {

@@ -2,6 +2,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -10,8 +11,8 @@ use khive_runtime::{
     KhiveRuntime, NamespaceToken, PackRuntime, RequestIdentity, RuntimeError, VerbRegistry,
 };
 use khive_storage::{
-    AtomicUnitOp, SqlRow, SqlStatement, SqlValue, SqlWriter, StorageCapability, StorageError,
-    StorageResult,
+    AtomicUnitOp, SqlAccess, SqlDialect, SqlRow, SqlValue, SqlWriter, StorageCapability,
+    StorageError, StorageResult,
 };
 use khive_types::{
     HandlerDef, IdResolutionMode, Pack, PackSchemaPlan, ParamDef, VerbCategory, Visibility,
@@ -28,6 +29,7 @@ use crate::frontier::{
     Found, GroupBy, Identity, IdentityKey, Payload, Placed, Placement, Places, Requiring,
     RequiringLine,
 };
+use crate::queries::{statement as query_stmt, Query};
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
 const fn param(
@@ -317,6 +319,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 19] = [
 /// frontier of what each operation owes.
 pub struct OperationPack {
     runtime: KhiveRuntime,
+    sql: Arc<dyn SqlAccess>,
 }
 
 impl Pack for OperationPack {
@@ -382,7 +385,18 @@ impl Pack for OperationPack {
 
 impl OperationPack {
     pub fn new(runtime: KhiveRuntime) -> Self {
-        Self { runtime }
+        let sql = runtime.sql();
+        Self { runtime, sql }
+    }
+
+    /// Construct an operation pack backed by an explicit [`SqlAccess`] handle for its own tables
+    /// while retaining `runtime` for cross-pack reads and writes (graph projection and KG events).
+    pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
+        Self { runtime, sql }
+    }
+
+    pub(crate) fn dialect(&self) -> SqlDialect {
+        self.sql.dialect()
     }
 }
 
@@ -594,8 +608,9 @@ fn now_us() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }
 
-pub(crate) fn stmt(sql: &str, params: Vec<SqlValue>) -> SqlStatement {
-    SqlStatement::new(sql, params)
+#[cfg(test)]
+pub(crate) fn stmt(sql: &str, params: Vec<SqlValue>) -> khive_storage::SqlStatement {
+    khive_storage::SqlStatement::new(sql, params)
 }
 
 pub(crate) fn text(value: &str) -> SqlValue {
@@ -845,11 +860,6 @@ mod forms_reads;
 mod untyped_frontier;
 #[path = "pack_untyped_places.rs"]
 mod untyped_places;
-// Statements the two files above read. They import this module's names with a glob, under which
-// the static SQL census cannot tell `include_str!` from a shadowing import, so the statements
-// are loaded here.
-const OPERATION_GET_SQL: &str = include_str!("../sql/operation-get.sql");
-const SOURCE_ORDER_NEWEST_SQL: &str = include_str!("../sql/source-order-newest.sql");
 use forms_reads::{
     check_document_types, check_places, check_terms, check_value_types, document_type_node,
     outline_items, read_fields, read_requiring, summary,
@@ -862,6 +872,7 @@ use store_rows::{
     held_approver_list, held_namespace_list, held_order, held_same, insert_approver_list,
     insert_definition, insert_namespace_list, insert_record, insert_source_order,
     newest_approver_list, newest_goal_list, newest_word_list, stored_summary, Publisher,
+    RecordWrite,
 };
 
 #[path = "pack_resolve.rs"]
@@ -917,6 +928,7 @@ impl OperationPack {
         let now = now_us();
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
+        let dialect = self.dialect();
         // The actor whose call publishes a version is its author (ADR-222 A21.3).
         let published_by = token.actor().id.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
@@ -928,18 +940,25 @@ impl OperationPack {
                 let mut step_types_published = Vec::new();
                 let mut step_types_already = Vec::new();
                 for stored in &document.step_types {
-                    if held_same(&mut *writer, &unit_verb, &namespace, stored).await? {
+                    if held_same(&mut *writer, dialect, &unit_verb, &namespace, stored).await? {
                         step_types_already.push(stored_summary(stored));
                         continue;
                     }
-                    insert_definition(&mut *writer, &namespace, stored, now, &publisher).await?;
+                    insert_definition(&mut *writer, dialect, &namespace, stored, now, &publisher)
+                        .await?;
                     step_types_published.push(stored_summary(stored));
                 }
                 let mut published = Vec::new();
                 let mut already = Vec::new();
                 for type_ in &document.operation_types {
-                    if held_same(&mut *writer, &unit_verb, &namespace, &type_.operation_type)
-                        .await?
+                    if held_same(
+                        &mut *writer,
+                        dialect,
+                        &unit_verb,
+                        &namespace,
+                        &type_.operation_type,
+                    )
+                    .await?
                     {
                         already.push(summary(type_));
                         continue;
@@ -950,12 +969,20 @@ impl OperationPack {
                         .chain(std::iter::once(&type_.operation_type))
                     {
                         if stored.kind == "step_type"
-                            && held_same(&mut *writer, &unit_verb, &namespace, stored).await?
+                            && held_same(&mut *writer, dialect, &unit_verb, &namespace, stored)
+                                .await?
                         {
                             continue;
                         }
-                        insert_definition(&mut *writer, &namespace, stored, now, &publisher)
-                            .await?;
+                        insert_definition(
+                            &mut *writer,
+                            dialect,
+                            &namespace,
+                            stored,
+                            now,
+                            &publisher,
+                        )
+                        .await?;
                     }
                     published.push(summary(type_));
                 }
@@ -963,10 +990,10 @@ impl OperationPack {
                 let mut order_already = Value::Null;
                 if let Some((stored, _)) = &document.source_order {
                     let summary = json!({"version": stored.version, "digest": stored.digest});
-                    if held_order(&mut *writer, &unit_verb, &namespace, stored).await? {
+                    if held_order(&mut *writer, dialect, &unit_verb, &namespace, stored).await? {
                         order_already = summary;
                     } else {
-                        insert_source_order(&mut *writer, &namespace, stored, now).await?;
+                        insert_source_order(&mut *writer, dialect, &namespace, stored, now).await?;
                         order_published = summary;
                     }
                 }
@@ -979,11 +1006,19 @@ impl OperationPack {
                     let (mut list_published, mut list_already) = (Value::Null, Value::Null);
                     if let Some(stored) = stored {
                         let summary = json!({"version": stored.version, "digest": stored.digest});
-                        if held_namespace_list(&mut *writer, &unit_verb, &namespace, stored).await?
+                        if held_namespace_list(
+                            &mut *writer,
+                            dialect,
+                            &unit_verb,
+                            &namespace,
+                            stored,
+                        )
+                        .await?
                         {
                             list_already = summary;
                         } else {
-                            insert_namespace_list(&mut *writer, &namespace, stored, now).await?;
+                            insert_namespace_list(&mut *writer, dialect, &namespace, stored, now)
+                                .await?;
                             list_published = summary;
                         }
                     }
@@ -994,10 +1029,13 @@ impl OperationPack {
                 let (mut approvers_published, mut approvers_already) = (Value::Null, Value::Null);
                 if let Some((stored, _)) = &document.approver_list {
                     let summary = json!({"version": stored.version, "digest": stored.digest});
-                    if held_approver_list(&mut *writer, &unit_verb, &namespace, stored).await? {
+                    if held_approver_list(&mut *writer, dialect, &unit_verb, &namespace, stored)
+                        .await?
+                    {
                         approvers_already = summary;
                     } else {
-                        insert_approver_list(&mut *writer, &namespace, stored, now).await?;
+                        insert_approver_list(&mut *writer, dialect, &namespace, stored, now)
+                            .await?;
                         approvers_published = summary;
                     }
                 }
@@ -1018,11 +1056,18 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         let mut reply = unit_value(out, &verb)?;
         // The publish has committed and stands whatever the graph write does (A2.10).
         reply["graph"] = Value::Array(
-            crate::graph_write::write_graphs(&self.runtime, registry, token, &targets).await,
+            crate::graph_write::write_graphs(
+                &self.runtime,
+                self.sql.as_ref(),
+                registry,
+                token,
+                &targets,
+            )
+            .await,
         );
         Ok(reply)
     }
@@ -1039,11 +1084,13 @@ impl OperationPack {
         if refs.is_empty() {
             return Ok(available);
         }
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
+        let dialect = self.dialect();
         for (id, version) in refs {
             let Some(row) = reader
-                .query_row(stmt(
-                    include_str!("../sql/definition-get.sql"),
+                .query_row(query_stmt(
+                    Query::DefinitionGet,
+                    dialect,
                     vec![text(namespace), text(id), SqlValue::Integer(*version)],
                 ))
                 .await?
@@ -1093,13 +1140,15 @@ impl OperationPack {
             ),
             None => None,
         };
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
+        let dialect = self.dialect();
         // A typed open in the namespace holding its type is refused in pin_type. Any other open
         // is refused in a namespace that publishes a definition, typed or not: a namespace that
         // publishes types holds no operation (ADR-222 A15.1, Amendment 19).
         if reader
-            .query_row(stmt(
-                include_str!("../sql/definition-any.sql"),
+            .query_row(query_stmt(
+                Query::DefinitionAny,
+                dialect,
                 vec![text(&namespace)],
             ))
             .await?
@@ -1118,10 +1167,7 @@ impl OperationPack {
         }
         if let Some(parent) = &parent {
             let held = reader
-                .query_row(stmt(
-                    include_str!("../sql/operation-get.sql"),
-                    vec![text(parent)],
-                ))
+                .query_row(query_stmt(Query::OperationGet, dialect, vec![text(parent)]))
                 .await?;
             let visible = token.visible_namespace_strs();
             match held {
@@ -1256,8 +1302,9 @@ impl OperationPack {
                     ),
                 };
                 writer
-                    .execute(stmt(
-                        include_str!("../sql/operation-insert.sql"),
+                    .execute(query_stmt(
+                        Query::OperationInsert,
+                        dialect,
                         vec![
                             text(&unit_id),
                             text(&unit_ns),
@@ -1275,19 +1322,22 @@ impl OperationPack {
                 for (index, record) in records.iter().enumerate() {
                     insert_record(
                         &mut *writer,
-                        &unit_id,
-                        &unit_ns,
-                        index as i64 + 1,
-                        record,
-                        now,
-                        &unit_opened_by,
+                        &RecordWrite {
+                            dialect,
+                            operation_id: &unit_id,
+                            namespace: &unit_ns,
+                            sequence: index as i64 + 1,
+                            record,
+                            now,
+                            recorded_by: &unit_opened_by,
+                        },
                     )
                     .await?;
                 }
                 Ok(boxed(Value::Null))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         unit_value(out, &verb)?;
 
         let slots: Vec<Value> = pinned
@@ -1374,7 +1424,7 @@ impl OperationPack {
         namespace: &str,
         goals: &[String],
     ) -> Result<Value, RuntimeError> {
-        let Some((held, list)) = newest_goal_list(&self.runtime, namespace).await? else {
+        let Some((held, list)) = newest_goal_list(self.sql.as_ref(), namespace).await? else {
             return Err(params.refused(Refusal::new(
                 "unknown_goal",
                 format!(
@@ -1563,12 +1613,14 @@ impl OperationPack {
         operation_id: &str,
         items: &[Prepared],
     ) -> Result<HashSet<String>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
+        let dialect = self.dialect();
         let mut held = HashSet::new();
         for item in items {
             let row = reader
-                .query_row(stmt(
-                    include_str!("../sql/record-by-key.sql"),
+                .query_row(query_stmt(
+                    Query::RecordByKey,
+                    dialect,
                     vec![text(operation_id), text(&item.key)],
                 ))
                 .await?;
@@ -1607,10 +1659,11 @@ impl OperationPack {
         }
         // Read before the records, so a record written between the two reads makes the write
         // refuse the call rather than go unseen.
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let Some(SqlValue::Integer(next)) = reader
-            .query_scalar(stmt(
-                include_str!("../sql/next-record-sequence.sql"),
+            .query_scalar(query_stmt(
+                Query::NextRecordSequence,
+                self.dialect(),
                 vec![text(&loaded.operation_id)],
             ))
             .await?
@@ -1832,7 +1885,7 @@ impl OperationPack {
         let Some(&(first_key, first_word, _)) = observations.first() else {
             return Ok(());
         };
-        let Some((_, list)) = newest_word_list(&self.runtime, namespace).await? else {
+        let Some((_, list)) = newest_word_list(self.sql.as_ref(), namespace).await? else {
             return Err(params.refused(Refusal::new(
                 "unknown_word",
                 format!(
@@ -2011,11 +2064,13 @@ impl OperationPack {
         token: &NamespaceToken,
         selection: OperationSelection,
     ) -> Result<Target, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
+        let dialect = self.dialect();
         let not_found = || RuntimeError::NotFound(format!("operation {operation_id}"));
         let Some(row) = reader
-            .query_row(stmt(
-                include_str!("../sql/operation-get.sql"),
+            .query_row(query_stmt(
+                Query::OperationGet,
+                dialect,
                 vec![text(operation_id)],
             ))
             .await?
@@ -2040,8 +2095,9 @@ impl OperationPack {
             // that record on (A15.9). The operation row is never changed.
             _ => {
                 let typing = reader
-                    .query_all(stmt(
-                        include_str!("../sql/typing-for-operation.sql"),
+                    .query_all(query_stmt(
+                        Query::TypingForOperation,
+                        dialect,
                         vec![text(operation_id)],
                     ))
                     .await?;
@@ -2093,9 +2149,11 @@ impl OperationPack {
                 .to_string(),
             ));
         }
+        let dialect = self.dialect();
         let get = |id: &str, version: i64| {
-            stmt(
-                include_str!("../sql/definition-get.sql"),
+            query_stmt(
+                Query::DefinitionGet,
+                dialect,
                 vec![text(&type_namespace), text(id), SqlValue::Integer(version)],
             )
         };
@@ -2219,11 +2277,13 @@ impl OperationPack {
         // On an operation typed by a typing record, a binding written before it is read on the
         // version's slot that carries its role (A15.9).
         let retyped = EarlierBindings::of(target);
+        let dialect = self.dialect();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 let rows = writer
-                    .query_all(stmt(
-                        include_str!("../sql/bindings-for-append.sql"),
+                    .query_all(query_stmt(
+                        Query::BindingsForAppend,
+                        dialect,
                         vec![text(&unit_id)],
                     ))
                     .await?;
@@ -2259,8 +2319,9 @@ impl OperationPack {
                     }
                 }
                 let Some(SqlValue::Integer(mut next)) = writer
-                    .query_scalar(stmt(
-                        include_str!("../sql/next-record-sequence.sql"),
+                    .query_scalar(query_stmt(
+                        Query::NextRecordSequence,
+                        dialect,
                         vec![text(&unit_id)],
                     ))
                     .await?
@@ -2282,8 +2343,9 @@ impl OperationPack {
                 let mut typed_since: Option<bool> = None;
                 for item in &items {
                     let held = writer
-                        .query_row(stmt(
-                            include_str!("../sql/record-by-key.sql"),
+                        .query_row(query_stmt(
+                            Query::RecordByKey,
+                            dialect,
                             vec![text(&unit_id), text(&item.key)],
                         ))
                         .await?;
@@ -2333,8 +2395,9 @@ impl OperationPack {
                             Some(since) => since,
                             None => {
                                 let held = writer
-                                    .query_all(stmt(
-                                        include_str!("../sql/typing-for-operation.sql"),
+                                    .query_all(query_stmt(
+                                        Query::TypingForOperation,
+                                        dialect,
                                         vec![text(&unit_id)],
                                     ))
                                     .await?;
@@ -2413,8 +2476,9 @@ impl OperationPack {
                             }
                             if let Some(document) = document {
                                 let kind = match writer
-                                    .query_row(stmt(
-                                        include_str!("../sql/record-by-key.sql"),
+                                    .query_row(query_stmt(
+                                        Query::RecordByKey,
+                                        dialect,
                                         vec![text(&unit_id), text(document)],
                                     ))
                                     .await?
@@ -2515,8 +2579,9 @@ impl OperationPack {
                         } => {
                             for named in about {
                                 let kind = match writer
-                                    .query_row(stmt(
-                                        include_str!("../sql/record-by-key.sql"),
+                                    .query_row(query_stmt(
+                                        Query::RecordByKey,
+                                        dialect,
                                         vec![text(&unit_id), text(named)],
                                     ))
                                     .await?
@@ -2542,8 +2607,9 @@ impl OperationPack {
                         // call read the operation refuses this one.
                         Payload::Typing { .. } => {
                             let held = writer
-                                .query_all(stmt(
-                                    include_str!("../sql/typing-for-operation.sql"),
+                                .query_all(query_stmt(
+                                    Query::TypingForOperation,
+                                    dialect,
                                     vec![text(&unit_id)],
                                 ))
                                 .await?;
@@ -2565,12 +2631,15 @@ impl OperationPack {
                     }
                     insert_record(
                         &mut *writer,
-                        &unit_id,
-                        &namespace,
-                        next,
-                        item,
-                        now,
-                        &recorded_by,
+                        &RecordWrite {
+                            dialect,
+                            operation_id: &unit_id,
+                            namespace: &namespace,
+                            sequence: next,
+                            record: item,
+                            now,
+                            recorded_by: &recorded_by,
+                        },
                     )
                     .await?;
                     let mut entry = json!({
@@ -2598,7 +2667,7 @@ impl OperationPack {
                 ))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         unit_value(out, &verb)
     }
 
@@ -2841,12 +2910,13 @@ impl OperationPack {
         as_of: i64,
         by_recorded: bool,
     ) -> Result<Vec<Applied>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         #[cfg(test)]
         crate::placement_work_tests::record_list_read();
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/records-for-operation.sql"),
+            .query_all(query_stmt(
+                Query::RecordsForOperation,
+                self.dialect(),
                 vec![text(operation_id)],
             ))
             .await?;

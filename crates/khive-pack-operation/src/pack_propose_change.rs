@@ -13,9 +13,9 @@ use super::conforming::{
 use super::proposing::digest_of;
 use super::traces::Lines;
 use super::{
-    col_text, format_time, now_us, stmt, text, BTreeMap, Loaded, NamespaceToken, OperationPack,
-    OperationSelection, OperationType, Params, Refusal, RuntimeError, SqlValue, StepType, Target,
-    Value, VerbRegistry,
+    col_text, format_time, now_us, query_stmt, text, BTreeMap, Loaded, NamespaceToken,
+    OperationPack, OperationSelection, OperationType, Params, Query, Refusal, RuntimeError,
+    SqlValue, StepType, Target, Value, VerbRegistry,
 };
 use crate::definition::{contract_parts, part_diff};
 use crate::replay::{check_label_unread, label_results, LabelTally};
@@ -391,8 +391,9 @@ impl OperationPack {
             &params,
             registry,
             token,
-            stmt(
-                include_str!("../sql/operation-proposals-later-same.sql"),
+            query_stmt(
+                Query::OperationProposalsLaterSame,
+                self.dialect(),
                 vec![
                     text(&namespace),
                     text(&type_id),
@@ -474,10 +475,11 @@ impl OperationPack {
         namespace: &str,
         type_id: &str,
     ) -> Result<Option<i64>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-versions.sql"),
+            .query_all(query_stmt(
+                Query::DefinitionVersions,
+                self.dialect(),
                 vec![text(namespace), text(type_id)],
             ))
             .await?;
@@ -498,10 +500,11 @@ impl OperationPack {
         namespace: &str,
         type_id: &str,
     ) -> Result<Vec<String>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/operations-typed-to.sql"),
+            .query_all(query_stmt(
+                Query::OperationsTypedTo,
+                self.dialect(),
                 vec![
                     text(&super::visible_namespaces_json(token)),
                     text(namespace),

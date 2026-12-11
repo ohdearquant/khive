@@ -5,9 +5,9 @@ use serde_json::json;
 
 use super::forms_reads::{document_type_node, field_lines, stated_by};
 use super::{
-    col_bytes, col_i64, col_text, format_time, forms_named, forms_read, outline_items, reads_form,
-    stmt, text, Applied, BTreeMap, BTreeSet, HashMap, NamespaceToken, OperationPack, Params,
-    Payload, Refusal, RuntimeError, SqlRow, SqlValue, Target, Value, VerbRegistry,
+    col_bytes, col_i64, col_text, format_time, forms_named, forms_read, outline_items, query_stmt,
+    reads_form, text, Applied, BTreeMap, BTreeSet, HashMap, NamespaceToken, OperationPack, Params,
+    Payload, Query, Refusal, RuntimeError, SqlRow, SqlValue, Target, Value, VerbRegistry,
 };
 use crate::trace::{self, Element, Filter, Read, TraceRecord, TypedSteps, Voided};
 
@@ -360,12 +360,13 @@ impl OperationPack {
         &self,
         operation_id: &str,
     ) -> Result<Vec<TraceRecord>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         #[cfg(test)]
         count_record_read();
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/records-for-operation.sql"),
+            .query_all(query_stmt(
+                Query::RecordsForOperation,
+                self.dialect(),
                 vec![text(operation_id)],
             ))
             .await?;
@@ -409,15 +410,16 @@ impl OperationPack {
     ) -> Result<HashMap<String, Vec<SqlRow>>, RuntimeError> {
         debug_assert!(!operations.is_empty() && operations.len() <= TRACE_RECORD_BATCH_SIZE);
         let mut grouped: HashMap<String, Vec<SqlRow>> = HashMap::new();
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let ids: Vec<&str> = operations.iter().map(|(_, id)| id.as_str()).collect();
         let ids = serde_json::to_string(&ids)
             .map_err(|error| RuntimeError::Internal(format!("trace operation ids: {error}")))?;
         #[cfg(test)]
         count_record_read();
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/records-for-operations.sql"),
+            .query_all(query_stmt(
+                Query::RecordsForOperations,
+                self.dialect(),
                 vec![text(&ids)],
             ))
             .await?;
@@ -570,7 +572,8 @@ impl OperationPack {
         // document_type and act_type are read from the records, through the pinned step types
         // on a typed operation, after the operations are read (A20.6).
         let mut operations: Vec<(i64, String)> = Vec::new();
-        let mut reader = self.runtime.sql().reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
         let selection = if params.verb == "operation.propose" {
             super::OperationSelection::ReadSet
         } else {
@@ -579,8 +582,9 @@ impl OperationPack {
         let namespaces = selection.namespaces(token);
         for namespace in namespaces {
             let rows = reader
-                .query_all(stmt(
-                    include_str!("../sql/operations-to-trace.sql"),
+                .query_all(query_stmt(
+                    Query::OperationsToTrace,
+                    dialect,
                     vec![
                         text(namespace),
                         typed.map_or(SqlValue::Null, |typed| SqlValue::Integer(i64::from(typed))),

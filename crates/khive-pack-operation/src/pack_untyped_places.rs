@@ -59,9 +59,13 @@ impl OperationPack {
         if sought.is_empty() {
             return Ok((Places::new(), Value::Null, Vec::new()));
         }
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(SOURCE_ORDER_NEWEST_SQL, vec![text(namespace)]))
+            .query_all(query_stmt(
+                Query::SourceOrderNewest,
+                self.dialect(),
+                vec![text(namespace)],
+            ))
             .await?;
         drop(reader);
         let (order, order_view) = match rows.first() {
