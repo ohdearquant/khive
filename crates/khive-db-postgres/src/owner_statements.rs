@@ -972,7 +972,7 @@ impl PostgresStores {
             .map_err(|error| invalid_registration(format!("owner {owner}: {error}")))?;
 
         {
-            let mut store = self.store().await;
+            let mut store = self.store().await?;
             store.verify_pack_migrations(owner, migrations).await?;
         }
 
@@ -1032,7 +1032,7 @@ impl PostgresStores {
         statement.check_store(self.identity(), QUERY_OWNED_OP)?;
         statement.check_params(params, QUERY_OWNED_OP)?;
 
-        let mut store = self.store().await;
+        let mut store = self.store().await?;
         let transaction = store.read_transaction().await?;
         transaction
             .batch_execute("SET LOCAL search_path = pg_catalog")

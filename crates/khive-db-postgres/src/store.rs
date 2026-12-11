@@ -7,7 +7,7 @@ use khive_storage::{validate_postgres_schema_name, PostgresUrl, StorageCapabilit
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Transaction};
 
-use crate::connect::{connect, settings};
+use crate::connect::{connect, settings, Settings};
 use crate::schema::{advisory_key, ledger_ddl, ledger_name, quote_ident, Migration, MIGRATIONS};
 use crate::writer_claim::{verify_writer_claim_in_tx, writer_claim_lost_error, WriterClaimCell};
 
@@ -59,6 +59,7 @@ impl Maintenance {
 /// the store works through a transaction-mode pooler.
 pub struct PostgresStore {
     client: Client,
+    settings: Settings,
     schema: String,
     mode: OpenMode,
     identity: String,
@@ -221,9 +222,11 @@ impl PostgresStore {
             operation: "postgres_open".into(),
             message: error.to_string(),
         })?;
-        let client = connect(&settings(url)?).await?;
+        let settings = settings(url)?;
+        let client = connect(&settings).await?;
         let mut store = Self {
             client,
+            settings,
             schema: schema.to_owned(),
             mode,
             identity: format!("postgres://{}#{schema}", url.server_identity()),
@@ -235,6 +238,31 @@ impl PostgresStore {
                 store.apply(migration).await?;
             }
         }
+        store.verify_schema().await?;
+        Ok(store)
+    }
+
+    /// Open an additional or replacement connection for a [`crate::PostgresStores`] pool.
+    ///
+    /// Uses the same connection settings, mode, schema, identity, and shared writer claim cell as
+    /// the first connection, and verifies the schema version without re-running migrations.
+    pub(crate) async fn open_pooled(
+        settings: Settings,
+        schema: String,
+        mode: OpenMode,
+        identity: String,
+        writer_claim: WriterClaimCell,
+    ) -> Result<Self, StorageError> {
+        let client = connect(&settings).await?;
+        let mut store = Self {
+            client,
+            settings,
+            schema,
+            mode,
+            identity,
+            abandoned_transaction: AtomicBool::new(false),
+            writer_claim,
+        };
         store.verify_schema().await?;
         Ok(store)
     }
@@ -258,6 +286,14 @@ impl PostgresStore {
         &self.client
     }
 
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
     pub(crate) fn writer_claim(&self) -> &WriterClaimCell {
         &self.writer_claim
     }
@@ -267,16 +303,22 @@ impl PostgresStore {
         self.abandoned_transaction.store(true, Ordering::Release);
     }
 
+    pub(crate) fn has_abandoned_transaction(&self) -> bool {
+        self.abandoned_transaction.load(Ordering::Acquire)
+    }
+
     /// Roll back a transaction a dropped write unit left open, if there is one.
     ///
-    /// Every path that takes the store lock calls this first, so a unit dropped where no
-    /// runtime could run its rollback never leaks its writes into the next caller's commit.
-    pub(crate) async fn roll_back_abandoned_transaction(&self) {
+    /// Returns `true` when the connection is clean (either no transaction was abandoned or the
+    /// rollback succeeded), and `false` when rollback failed and the connection must be discarded.
+    pub(crate) async fn roll_back_abandoned_transaction(&self) -> bool {
         if self.abandoned_transaction.swap(false, Ordering::AcqRel)
             && self.client.batch_execute("ROLLBACK").await.is_err()
         {
             self.abandoned_transaction.store(true, Ordering::Release);
+            return false;
         }
+        true
     }
 
     /// A `READ ONLY` transaction, in either mode.
@@ -307,10 +349,11 @@ impl PostgresStore {
     /// A `READ COMMITTED` transaction that may write. A store opened read-only refuses it
     /// before anything reaches the database.
     ///
-    /// When this store has an active writer claim, the transaction runs the `FOR SHARE` claim
-    /// check as its first statement after `BEGIN`. If the claim is gone or expired, the
-    /// transaction is rolled back, the claim is marked lost, and the call refuses. Once marked
-    /// lost, every later write refuses before touching the database.
+    /// When this store has an active writer claim, the transaction verifies the claim as its first
+    /// step after `BEGIN`: locking an unexpired own row `FOR KEY SHARE`, or renewing an expired own
+    /// row in place in the same transaction. If the claim row is missing or held by another
+    /// holder, the transaction is rolled back, the claim is marked lost, and the call refuses.
+    /// Once marked lost, every later write refuses before touching the database.
     pub async fn write_transaction(
         &mut self,
         operation: &'static str,
@@ -324,13 +367,14 @@ impl PostgresStore {
             .start()
             .await
             .map_err(driver(operation))?;
-        if let Some((project, holder)) = active_claim {
+        if let Some((project, holder, lease)) = active_claim {
             let quoted_schema = quote_ident(&self.schema);
             match verify_writer_claim_in_tx(
                 transaction.client(),
                 &quoted_schema,
                 &project,
                 &holder,
+                lease,
                 operation,
             )
             .await

@@ -1,38 +1,52 @@
 //! A multi-operation write transaction over one [`PostgresStores`] handle.
 //!
-//! [`PgWriteUnit`] holds the store's connection lock and an open `READ COMMITTED` read-write
-//! transaction with `SET LOCAL search_path = pg_catalog` until [`PgWriteUnit::commit`] is called.
-//! Dropping the unit without committing rolls the transaction back: on the current runtime when
-//! there is one, otherwise by the next caller that takes the store lock, before it uses the client.
+//! [`PgWriteUnit`] holds the handle's per-handle write gate, one checked-out connection from the
+//! handle's pool, and an open `READ COMMITTED` read-write transaction with
+//! `SET LOCAL search_path = pg_catalog` until [`PgWriteUnit::commit`] is called. Other writes on
+//! the same handle (another `write_unit()` or a per-call write) wait on the write gate; reads and
+//! writer-claim operations (including background renewal) proceed concurrently on other pooled
+//! connections. Dropping the unit without committing rolls the transaction back: on the current
+//! runtime when there is one, otherwise by the pool before the next checkout hands out that
+//! connection.
 
 use std::fmt;
-use std::sync::Arc;
 
 use khive_storage::{StorageError, StorageResult};
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
-use crate::store::{check_writable, driver, PostgresStore};
+use crate::pool::PooledStore;
+use crate::store::{check_writable, driver};
 use crate::stores::{PgTx, PostgresStores};
 use crate::writer_claim::{verify_writer_claim_in_tx, writer_claim_lost_error};
 
 const WRITE_UNIT_BEGIN: &str = "write_unit";
 const WRITE_UNIT_COMMIT: &str = "write_unit_commit";
 
-/// An open read-write transaction over a [`PostgresStores`], holding its single connection lock
-/// until [`Self::commit`] completes or the unit is dropped.
+/// Resources held for the lifetime of an open [`PgWriteUnit`].
+///
+/// Field declaration order guarantees `store` returns to the pool before `_write_gate` releases,
+/// so a queued writer wakes after the connection is already idle.
+struct HeldUnit {
+    store: PooledStore,
+    _write_gate: OwnedMutexGuard<()>,
+}
+
+/// An open read-write transaction over a [`PostgresStores`], holding the handle's write gate and
+/// one checked-out connection from the handle's pool until [`Self::commit`] completes or the unit
+/// is dropped.
 ///
 /// The transaction starts with `SET LOCAL search_path = pg_catalog`, so every statement run
 /// through the unit must reference schema-qualified relations. Both core storage trait calls
 /// (`EntityStore`, `NoteStore`, `GraphStore`, `EventStore`) and registered owner statements
 /// (`execute_owned`, `query_owned`) share this transaction and commit or roll back together.
 ///
-/// Dropping a `PgWriteUnit` without calling [`Self::commit`] rolls the transaction back. Because
-/// [`PostgresStores`] shares one connection without a pool, any concurrent call on the same
-/// [`PostgresStores`] (including another [`PostgresStores::write_unit`]) waits until this unit
-/// commits or its rollback finishes.
+/// Dropping a `PgWriteUnit` without calling [`Self::commit`] rolls the transaction back. While a
+/// unit is open, other writes on the same handle wait on the write gate, while reads and
+/// writer-claim operations (including background renewal) proceed on other connections from the
+/// pool.
 pub struct PgWriteUnit<'a> {
     stores: &'a PostgresStores,
-    guard: Mutex<Option<OwnedMutexGuard<PostgresStore>>>,
+    guard: Mutex<Option<HeldUnit>>,
 }
 
 impl fmt::Debug for PgWriteUnit<'_> {
@@ -45,34 +59,41 @@ impl fmt::Debug for PgWriteUnit<'_> {
 
 impl Drop for PgWriteUnit<'_> {
     fn drop(&mut self) {
-        if let Some(guard) = self.guard.get_mut().take() {
-            // Marked first: if no runtime is current, or the spawned task never runs, the next
-            // caller to take the store lock rolls the transaction back before using the client.
-            guard.mark_abandoned_transaction();
+        if let Some(held) = self.guard.get_mut().take() {
+            // Marked first: if no runtime is current, or the spawned task never runs, the pool
+            // heals (or discards) this connection before handing it to the next caller.
+            held.store.mark_abandoned_transaction();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    guard.roll_back_abandoned_transaction().await;
-                    drop(guard);
+                    let HeldUnit { store, _write_gate } = held;
+                    if !store.roll_back_abandoned_transaction().await {
+                        store.discard();
+                    } else {
+                        drop(store);
+                    }
+                    drop(_write_gate);
                 });
             }
+            // With no current runtime, `held` drops here: `store` returns to the pool marked
+            // abandoned, and `_write_gate` releases immediately after.
         }
     }
 }
 
 pub(crate) struct UnitTxGuard<'a> {
-    guard: MutexGuard<'a, Option<OwnedMutexGuard<PostgresStore>>>,
+    guard: MutexGuard<'a, Option<HeldUnit>>,
 }
 
 impl UnitTxGuard<'_> {
     pub(crate) fn tx(&mut self, operation: &'static str) -> StorageResult<PgTx<'_>> {
-        let store = self
+        let held = self
             .guard
             .as_ref()
             .ok_or_else(|| StorageError::Transaction {
                 operation: operation.into(),
                 message: "write unit transaction is no longer active".to_owned(),
             })?;
-        Ok(PgTx::new(store.client()))
+        Ok(PgTx::new(held.store.client()))
     }
 }
 
@@ -91,70 +112,88 @@ impl<'a> PgWriteUnit<'a> {
         }
     }
 
-    /// Commit the unit's transaction and release the store lock.
+    /// Commit the unit's transaction, return its connection to the pool, and release the write
+    /// gate.
     pub async fn commit(mut self) -> StorageResult<()> {
-        let guard = self
-            .guard
-            .get_mut()
-            .take()
-            .ok_or_else(|| StorageError::Transaction {
-                operation: WRITE_UNIT_COMMIT.into(),
-                message: "write unit transaction is no longer active".to_owned(),
-            })?;
-        guard
-            .client()
-            .batch_execute("COMMIT")
-            .await
-            .map_err(driver(WRITE_UNIT_COMMIT))?;
-        drop(guard);
+        let HeldUnit { store, _write_gate } =
+            self.guard
+                .get_mut()
+                .take()
+                .ok_or_else(|| StorageError::Transaction {
+                    operation: WRITE_UNIT_COMMIT.into(),
+                    message: "write unit transaction is no longer active".to_owned(),
+                })?;
+        if let Err(error) = store.client().batch_execute("COMMIT").await {
+            store.mark_abandoned_transaction();
+            if !store.roll_back_abandoned_transaction().await {
+                store.discard();
+            } else {
+                drop(store);
+            }
+            drop(_write_gate);
+            return Err(driver(WRITE_UNIT_COMMIT)(error));
+        }
+        drop(store);
+        drop(_write_gate);
         Ok(())
     }
 }
 
 async fn rollback_unit(unit: &mut PgWriteUnit<'_>) {
-    if let Some(guard) = unit.guard.get_mut().take() {
-        if guard.client().batch_execute("ROLLBACK").await.is_err() {
-            guard.mark_abandoned_transaction();
+    if let Some(HeldUnit { store, _write_gate }) = unit.guard.get_mut().take() {
+        if store.client().batch_execute("ROLLBACK").await.is_err() {
+            store.mark_abandoned_transaction();
+            store.discard();
+        } else {
+            drop(store);
         }
-        drop(guard);
+        drop(_write_gate);
     }
 }
 
 impl PostgresStores {
     /// Open a multi-operation write unit over this store.
     ///
-    /// Takes the store's connection lock, starts a `READ COMMITTED` read-write transaction, and
-    /// runs `SET LOCAL search_path = pg_catalog`. When this handle holds a writer claim, the
-    /// transaction also locks and verifies the live claim row `FOR SHARE` before returning the
-    /// unit; if the claim is gone or expired, the transaction is rolled back, the claim is marked
-    /// lost, and this refuses. Once marked lost, later calls refuse before acquiring the lock.
+    /// Takes the handle's per-handle write gate, checks out one connection from the pool, starts a
+    /// `READ COMMITTED` read-write transaction, and runs `SET LOCAL search_path = pg_catalog`.
+    /// When this handle holds a writer claim, the transaction verifies the claim before returning
+    /// the unit: locking an unexpired own row `FOR KEY SHARE`, or renewing an expired own row in
+    /// place in the same transaction. If the claim row is missing or held by another holder, the
+    /// transaction is rolled back, the claim is marked lost, and this refuses. Once marked lost,
+    /// later calls refuse before waiting on the write gate or checking out a connection.
     ///
-    /// Both lock and transaction stay held until [`PgWriteUnit::commit`] completes; dropping the
-    /// unit without committing rolls back the transaction.
+    /// The write gate, checked-out connection, and transaction stay held until
+    /// [`PgWriteUnit::commit`] completes; dropping the unit without committing rolls back the
+    /// transaction and releases the gate.
     ///
     /// On a store opened [`crate::OpenMode::ReadOnly`], this refuses with
-    /// [`StorageError::Unsupported`] before acquiring the lock or sending `BEGIN`.
+    /// [`StorageError::Unsupported`] before waiting on the write gate, checking out a connection,
+    /// or sending `BEGIN`.
     ///
-    /// Concurrency: [`PostgresStores`] owns a single connection without a client pool, so a
-    /// second `write_unit()` call on the same handle (or a clone of it) waits until the active
-    /// unit commits or finishes rolling back.
+    /// Concurrency: one handle admits one writer at a time via the per-handle write gate, so other
+    /// `write_unit()` calls and per-call writes on the same handle wait for this unit to finish.
+    /// Reads and writer-claim operations (including background renewal) never take the write gate
+    /// and proceed concurrently on other connections from the pool.
     pub async fn write_unit(&self) -> StorageResult<PgWriteUnit<'_>> {
         check_writable(self.mode(), WRITE_UNIT_BEGIN)?;
         let _ = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
-        let guard = Arc::clone(self.store_arc()).lock_owned().await;
-        guard.roll_back_abandoned_transaction().await;
+        let write_gate = self.acquire_write_gate().await?;
         let active_claim = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
+        let store = self.store().await?;
         let mut unit = PgWriteUnit {
             stores: self,
-            guard: Mutex::new(Some(guard)),
+            guard: Mutex::new(Some(HeldUnit {
+                store,
+                _write_gate: write_gate,
+            })),
         };
         let begin_result = {
-            let store = unit
+            let held = unit
                 .guard
                 .get_mut()
                 .as_ref()
                 .expect("write unit guard initialized");
-            store
+            held.store
                 .client()
                 .batch_execute(
                     "START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE; \
@@ -166,18 +205,19 @@ impl PostgresStores {
             rollback_unit(&mut unit).await;
             return Err(driver(WRITE_UNIT_BEGIN)(error));
         }
-        if let Some((project, holder)) = active_claim {
+        if let Some((project, holder, lease)) = active_claim {
             let check_result = {
-                let store = unit
+                let held = unit
                     .guard
                     .get_mut()
                     .as_ref()
                     .expect("write unit guard initialized");
                 verify_writer_claim_in_tx(
-                    store.client(),
+                    held.store.client(),
                     self.quoted_schema(),
                     &project,
                     &holder,
+                    lease,
                     WRITE_UNIT_BEGIN,
                 )
                 .await

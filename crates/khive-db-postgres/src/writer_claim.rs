@@ -2,20 +2,24 @@
 //!
 //! One Postgres project admits at most one read-write runtime at a time via a row in
 //! `{schema}.khive_writer_claim`. Once a [`PostgresStores`] handle acquires a claim, every write
-//! transaction it opens locks its live claim row `FOR SHARE` as its first statement after `BEGIN`.
-//! A concurrent contender attempting to take the claim blocks on that shared lock until the
-//! in-flight transaction finishes, so writes never overlap across holders.
+//! transaction it opens verifies the row as its first step after `BEGIN`: an unexpired row naming
+//! this holder is locked `FOR KEY SHARE` (allowing concurrent heartbeat renewal on another pooled
+//! connection), and an expired row that still names this holder is renewed in place in the same
+//! transaction (holding its row lock to commit). A concurrent contender attempting to take the
+//! claim (`FOR UPDATE`) blocks on that row lock until the in-flight transaction finishes, so writes
+//! never overlap across holders.
 
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use khive_storage::{StorageCapability, StorageError, StorageResult};
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
 
+use crate::pool::WeakPostgresPool;
 use crate::schema::WRITER_CLAIM_TABLE;
-use crate::store::{check_writable, driver, OpenMode, PostgresStore};
+use crate::store::{check_writable, driver, OpenMode};
 use crate::stores::PostgresStores;
 
 pub(crate) const TAKE_WRITER_CLAIM: &str = "take_writer_claim";
@@ -35,8 +39,8 @@ pub enum WriterClaimStatus {
         lease: Duration,
     },
     /// This handle previously held the writer claim for `project` as `holder`, but a write or
-    /// renewal observed that it was gone or expired. Every subsequent write and renewal on this
-    /// handle refuses without querying the database.
+    /// renewal observed that the claim row was missing or held by another holder. Every subsequent
+    /// write and renewal on this handle refuses without querying the database.
     Lost { project: String, holder: String },
 }
 
@@ -85,12 +89,13 @@ impl WriterClaimCell {
 
     /// Inspect the claim before opening a write transaction.
     ///
-    /// Returns `Ok(None)` when no claim is tracked, `Ok(Some((project, holder)))` when held, and
-    /// `Err` immediately without touching the database when the claim is already marked lost.
+    /// Returns `Ok(None)` when no claim is tracked, `Ok(Some((project, holder, lease)))` when
+    /// held, and `Err` immediately without touching the database when the claim is already marked
+    /// lost.
     pub(crate) fn prepare_write_check(
         &self,
         operation: &'static str,
-    ) -> StorageResult<Option<(String, String)>> {
+    ) -> StorageResult<Option<(String, String, Duration)>> {
         let guard = self
             .state
             .lock()
@@ -98,8 +103,10 @@ impl WriterClaimCell {
         match &*guard {
             WriterClaimStatus::None => Ok(None),
             WriterClaimStatus::Held {
-                project, holder, ..
-            } => Ok(Some((project.clone(), holder.clone()))),
+                project,
+                holder,
+                lease,
+            } => Ok(Some((project.clone(), holder.clone(), *lease))),
             WriterClaimStatus::Lost { project, .. } => {
                 Err(writer_claim_lost_error(operation, project))
             }
@@ -223,33 +230,86 @@ fn renewal_interval(lease: Duration) -> Duration {
     (lease / 3).max(Duration::from_millis(1))
 }
 
+/// Renew a writer claim row keyed on `(project, holder)` inside an already-started write
+/// transaction, whether or not its lease has expired.
+///
+/// Updates `heartbeat_at` to `clock_timestamp()` and `expires_at` to `clock_timestamp() + lease`,
+/// returning `Ok(true)` when the row still named `holder` (holding its row lock until commit), or
+/// `Ok(false)` when the row is missing or now names another holder.
+pub(crate) async fn renew_writer_claim_in_tx(
+    client: &Client,
+    quoted_schema: &str,
+    project: &str,
+    holder: &str,
+    lease: Duration,
+    operation: &'static str,
+) -> StorageResult<bool> {
+    let lease_secs = lease.as_secs_f64();
+    let table = PostgresStores::table_for(quoted_schema, WRITER_CLAIM_TABLE);
+    let sql = format!(
+        "UPDATE {table} \
+         SET heartbeat_at = clock_timestamp(), \
+             expires_at = clock_timestamp() + ($3 * interval '1 second') \
+         WHERE project = $1 \
+           AND holder = $2 \
+         RETURNING holder"
+    );
+    let rows = client
+        .query_typed(
+            &sql,
+            &[
+                (&project, Type::TEXT),
+                (&holder, Type::TEXT),
+                (&lease_secs, Type::FLOAT8),
+            ],
+        )
+        .await
+        .map_err(driver(operation))?;
+    Ok(!rows.is_empty())
+}
+
 /// Lock and verify the active writer claim inside an already-started write transaction.
 ///
 /// Runs `SELECT 1 FROM {schema}.khive_writer_claim WHERE project = $1 AND holder = $2 AND
-/// expires_at > clock_timestamp() FOR SHARE`. Returns `Ok(true)` when the claim is live and locked
-/// for the remainder of the transaction, or `Ok(false)` when the claim is gone or expired.
+/// expires_at > clock_timestamp() FOR KEY SHARE`. When the row names `holder` and is unexpired,
+/// its `FOR KEY SHARE` lock is held to commit and this returns `Ok(true)`. Using `FOR KEY SHARE`
+/// lets the handle's background renewal (`UPDATE` of non-key heartbeat/expiry columns,
+/// `FOR NO KEY UPDATE`) proceed on another pooled connection while a long write unit is open,
+/// while still blocking any contender taking over (`FOR UPDATE`) or releasing (`DELETE`) the row
+/// until this transaction completes.
+///
+/// Otherwise, attempts an in-place renewal keyed on `(project, holder)` in the same transaction.
+/// If the row still names `holder` (expired while no other writer took the project), the update
+/// refreshes `heartbeat_at` and `expires_at`, holds its row lock to commit, and returns
+/// `Ok(true)`. If the row is missing or names another holder, returns `Ok(false)`.
 pub(crate) async fn verify_writer_claim_in_tx(
     client: &Client,
     quoted_schema: &str,
     project: &str,
     holder: &str,
+    lease: Duration,
     operation: &'static str,
 ) -> StorageResult<bool> {
     let table = PostgresStores::table_for(quoted_schema, WRITER_CLAIM_TABLE);
     let sql = format!(
         "SELECT 1 FROM {table} \
          WHERE project = $1 AND holder = $2 AND expires_at > clock_timestamp() \
-         FOR SHARE"
+         FOR KEY SHARE"
     );
     let rows = client
         .query_typed(&sql, &[(&project, Type::TEXT), (&holder, Type::TEXT)])
         .await
         .map_err(driver(operation))?;
-    Ok(!rows.is_empty())
+    if !rows.is_empty() {
+        return Ok(true);
+    }
+    renew_writer_claim_in_tx(client, quoted_schema, project, holder, lease, operation).await
 }
 
 struct WeakPostgresStores {
-    store: Weak<Mutex<PostgresStore>>,
+    pool: WeakPostgresPool,
+    write_gate: Weak<AsyncMutex<()>>,
+    checkout_timeout: Duration,
     schema: Arc<str>,
     schema_name: Arc<str>,
     mode: OpenMode,
@@ -259,10 +319,13 @@ struct WeakPostgresStores {
 
 impl WeakPostgresStores {
     fn upgrade(&self) -> Option<PostgresStores> {
-        let store = self.store.upgrade()?;
+        let pool = self.pool.upgrade()?;
+        let write_gate = self.write_gate.upgrade()?;
         let writer_claim = WriterClaimCell::from_arc(self.writer_claim.upgrade()?);
         Some(PostgresStores::from_parts(
-            store,
+            pool,
+            write_gate,
+            self.checkout_timeout,
             Arc::clone(&self.schema),
             Arc::clone(&self.schema_name),
             self.mode,
@@ -328,8 +391,64 @@ impl PostgresStores {
              RETURNING holder"
         );
 
-        let mut store = self.store().await;
+        let precheck_sql = format!(
+            "SELECT holder, host, \
+                    FLOOR(GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - claimed_at))))::BIGINT, \
+                    FLOOR(GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - heartbeat_at))))::BIGINT, \
+                    (expires_at > clock_timestamp() AND holder <> $2) \
+             FROM {table} \
+             WHERE project = $1"
+        );
+        let lock_sql = format!("SELECT 1 FROM {table} WHERE project = $1 FOR UPDATE");
+
+        let mut store = self.store().await?;
         let transaction = store.write_transaction_unchecked(TAKE_WRITER_CLAIM).await?;
+
+        // If another holder currently owns a live claim, refuse immediately without waiting on
+        // their in-flight write transaction's `FOR KEY SHARE` lock.
+        let precheck_rows = match transaction
+            .query_typed(
+                &precheck_sql,
+                &[(&project, Type::TEXT), (&holder, Type::TEXT)],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                return Err(driver(TAKE_WRITER_CLAIM)(error));
+            }
+        };
+        if let Some(row) = precheck_rows.first() {
+            let actively_held_by_other: bool = row.try_get(4).map_err(driver(TAKE_WRITER_CLAIM))?;
+            if actively_held_by_other {
+                let current_holder: String = row.try_get(0).map_err(driver(TAKE_WRITER_CLAIM))?;
+                let current_host: String = row.try_get(1).map_err(driver(TAKE_WRITER_CLAIM))?;
+                let claimed_ago: i64 = row.try_get(2).map_err(driver(TAKE_WRITER_CLAIM))?;
+                let heartbeat_ago: i64 = row.try_get(3).map_err(driver(TAKE_WRITER_CLAIM))?;
+                let _ = transaction.rollback().await;
+                return Err(StorageError::Conflict {
+                    capability: StorageCapability::Sql,
+                    operation: TAKE_WRITER_CLAIM.into(),
+                    message: format!(
+                        "writer claim for project '{project}' is held by '{current_holder}' on host \
+                         '{current_host}' (claimed {claimed_ago}s ago, last heartbeat {heartbeat_ago}s ago)"
+                    ),
+                });
+            }
+        }
+
+        // Before superseding an expired row, acquire `FOR UPDATE` so takeover waits until any
+        // in-flight write transaction holding `FOR KEY SHARE` on the old claim commits or rolls
+        // back.
+        if let Err(error) = transaction
+            .query_typed(&lock_sql, &[(&project, Type::TEXT)])
+            .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(driver(TAKE_WRITER_CLAIM)(error));
+        }
+
         let rows = match transaction
             .query_typed(
                 &claim_sql,
@@ -402,49 +521,38 @@ impl PostgresStores {
 
     /// Extend the held writer claim's heartbeat and expiry on the database clock.
     ///
-    /// If the claim row is gone, expired, or now owned by another holder, marks this handle's
-    /// claim [`WriterClaimStatus::Lost`] and refuses with [`StorageError::Conflict`]. Once marked
-    /// lost, subsequent calls refuse immediately without touching the database.
+    /// Renews the row whether or not its lease has expired, as long as it still names this
+    /// handle's holder. If the claim row is missing or now owned by another holder, marks this
+    /// handle's claim [`WriterClaimStatus::Lost`] and refuses with [`StorageError::Conflict`].
+    /// Once marked lost, subsequent calls refuse immediately without touching the database.
     pub async fn renew_writer_claim(&self) -> StorageResult<()> {
         check_writable(self.mode(), RENEW_WRITER_CLAIM)?;
         let _ = self.writer_claim().held_for_renewal(RENEW_WRITER_CLAIM)?;
 
-        let mut store = self.store().await;
+        let mut store = self.store().await?;
         let (project, holder, lease) = self.writer_claim().held_for_renewal(RENEW_WRITER_CLAIM)?;
-        let lease_secs = lease.as_secs_f64();
-        let table = Self::table_for(self.quoted_schema(), WRITER_CLAIM_TABLE);
-        let sql = format!(
-            "UPDATE {table} \
-             SET heartbeat_at = clock_timestamp(), \
-                 expires_at = clock_timestamp() + ($3 * interval '1 second') \
-             WHERE project = $1 \
-               AND holder = $2 \
-               AND expires_at > clock_timestamp() \
-             RETURNING 1"
-        );
 
         let transaction = store
             .write_transaction_unchecked(RENEW_WRITER_CLAIM)
             .await?;
-        let rows = match transaction
-            .query_typed(
-                &sql,
-                &[
-                    (&project, Type::TEXT),
-                    (&holder, Type::TEXT),
-                    (&lease_secs, Type::FLOAT8),
-                ],
-            )
-            .await
+        let renewed = match renew_writer_claim_in_tx(
+            transaction.client(),
+            self.quoted_schema(),
+            &project,
+            &holder,
+            lease,
+            RENEW_WRITER_CLAIM,
+        )
+        .await
         {
-            Ok(rows) => rows,
+            Ok(renewed) => renewed,
             Err(error) => {
                 let _ = transaction.rollback().await;
-                return Err(driver(RENEW_WRITER_CLAIM)(error));
+                return Err(error);
             }
         };
 
-        if rows.is_empty() {
+        if !renewed {
             let _ = transaction.rollback().await;
             self.writer_claim().mark_lost(&project, &holder);
             return Err(writer_claim_lost_error(RENEW_WRITER_CLAIM, &project));
@@ -464,7 +572,9 @@ impl PostgresStores {
     /// connection alive after callers drop their handles.
     pub fn spawn_writer_claim_renewal(&self) -> tokio::task::JoinHandle<()> {
         let weak = WeakPostgresStores {
-            store: Arc::downgrade(self.store_arc()),
+            pool: self.pool().downgrade(),
+            write_gate: self.write_gate_downgrade(),
+            checkout_timeout: self.checkout_timeout(),
             schema: self.quoted_schema_arc(),
             schema_name: self.schema_name_arc(),
             mode: self.mode(),
@@ -506,7 +616,10 @@ impl PostgresStores {
     /// until it takes a new claim.
     pub async fn release_writer_claim(&self) -> StorageResult<()> {
         check_writable(self.mode(), RELEASE_WRITER_CLAIM)?;
-        let mut store = self.store().await;
+        if self.writer_claim().project_and_holder().is_none() {
+            return Ok(());
+        }
+        let mut store = self.store().await?;
         let Some((project, holder)) = self.writer_claim().project_and_holder() else {
             return Ok(());
         };
@@ -551,7 +664,7 @@ mod tests {
         assert!(cell.status().is_held());
         assert_eq!(
             cell.prepare_write_check("upsert").unwrap(),
-            Some(("proj-a".to_owned(), "holder-1".to_owned()))
+            Some(("proj-a".to_owned(), "holder-1".to_owned(), lease))
         );
 
         // Mismatched project/holder does not flip the state.

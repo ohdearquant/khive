@@ -1,31 +1,75 @@
-//! The storage traits over one Postgres store (ADR-228 slice 1).
+//! The storage traits over a pooled Postgres store (ADR-228).
 //!
-//! [`PostgresStores`] shares one [`PostgresStore`] among the callers of a runtime. Callers take
-//! turns on its client and each operation runs in a transaction of its own, so nothing is kept
-//! between operations and the store still works through a transaction-mode pooler. Each trait is
-//! implemented in its own file (`entity.rs`, `note.rs`, `graph.rs`, `event.rs`). An operation
-//! this backend does not serve yet refuses with [`StorageError::Unsupported`] before any
-//! statement runs.
+//! [`PostgresStores`] owns a lazy bounded pool of [`PostgresStore`] connections for one schema of
+//! one database. Each operation checks out a connection and runs in a transaction of its own, so
+//! nothing is kept between operations and every connection works through a transaction-mode
+//! pooler. Each trait is implemented in its own file (`entity.rs`, `note.rs`, `graph.rs`,
+//! `event.rs`). An operation this backend does not serve yet refuses with
+//! [`StorageError::Unsupported`] before any statement runs.
 
 use std::fmt;
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
-use khive_storage::{StorageCapability, StorageError};
-use tokio::sync::{Mutex, MutexGuard};
+use khive_storage::{StorageCapability, StorageError, StorageResult};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row};
 
+use crate::pool::{
+    format_wait, PoolStatus, PooledStore, PostgresPool, DEFAULT_CHECKOUT_TIMEOUT, DEFAULT_POOL_CAP,
+};
 use crate::schema::quote_ident;
-use crate::store::{OpenMode, PostgresStore};
+use crate::store::{check_writable, OpenMode, PostgresStore};
 use crate::writer_claim::WriterClaimCell;
 
 /// The message of every refusal of an operation the Postgres backend does not serve yet.
 pub(crate) const UNSERVED: &str = "the Postgres backend does not serve this operation yet";
 
-/// The storage traits over one Postgres store. Clones share the store.
+/// The operation name reported when waiting for a handle's per-handle write gate times out.
+pub(crate) const WRITE_GATE_WAIT: &str = "postgres_write_gate";
+
+/// Checked-out connection paired with the handle's per-handle write gate for one per-call write.
+///
+/// Field declaration order guarantees `store` returns to the pool before `_write_gate` releases,
+/// so a queued writer wakes after the connection is already idle.
+pub(crate) struct PooledWriteStore {
+    store: PooledStore,
+    _write_gate: OwnedMutexGuard<()>,
+}
+
+impl Deref for PooledWriteStore {
+    type Target = PostgresStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+
+impl DerefMut for PooledWriteStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.store
+    }
+}
+
+pub(crate) fn write_gate_timeout_error(wait: Duration) -> StorageError {
+    StorageError::Pool {
+        operation: WRITE_GATE_WAIT.into(),
+        message: format!(
+            "postgres write gate busy: timed out after {} waiting for another write on this handle to finish",
+            format_wait(wait)
+        ),
+    }
+}
+
+/// The storage traits over a pooled Postgres store. Clones share the pool, write gate, and writer
+/// claim.
 #[derive(Clone)]
 pub struct PostgresStores {
-    store: Arc<Mutex<PostgresStore>>,
+    pool: PostgresPool,
+    write_gate: Arc<AsyncMutex<()>>,
+    checkout_timeout: Duration,
     schema: Arc<str>,
     schema_name: Arc<str>,
     mode: OpenMode,
@@ -38,26 +82,58 @@ impl fmt::Debug for PostgresStores {
         f.debug_struct("PostgresStores")
             .field("identity", &self.identity)
             .field("mode", &self.mode)
+            .field("pool", &self.pool.status())
             .finish_non_exhaustive()
     }
 }
 
 impl PostgresStores {
-    /// Serve the storage traits over `store`, in the mode it was opened in.
+    /// Serve the storage traits over `store`, in the mode it was opened in, with the default pool
+    /// cap of 4 connections opened lazily and a 30-second checkout timeout.
     pub fn new(store: PostgresStore) -> Self {
+        Self::with_pool_cap(store, DEFAULT_POOL_CAP)
+    }
+
+    /// Serve the storage traits over `store`, in the mode it was opened in, with a pool cap of
+    /// `cap` connections opened lazily (minimum 1; values below 1 are raised to 1) and a
+    /// 30-second checkout timeout.
+    pub fn with_pool_cap(store: PostgresStore, cap: usize) -> Self {
         let writer_claim = store.writer_claim().clone();
+        let schema: Arc<str> = quote_ident(store.schema()).into();
+        let schema_name: Arc<str> = store.schema().into();
+        let mode = store.mode();
+        let identity: Arc<str> = store.identity().into();
+        let pool = PostgresPool::new(store, cap);
         Self {
-            schema: quote_ident(store.schema()).into(),
-            schema_name: store.schema().into(),
-            mode: store.mode(),
-            identity: store.identity().into(),
-            store: Arc::new(Mutex::new(store)),
+            pool,
+            write_gate: Arc::new(AsyncMutex::new(())),
+            checkout_timeout: DEFAULT_CHECKOUT_TIMEOUT,
+            schema,
+            schema_name,
+            mode,
+            identity,
             writer_claim,
         }
     }
 
+    /// Return a handle sharing the same pool, write gate, and writer claim with a bounded wait of
+    /// `timeout`.
+    pub fn with_checkout_timeout(&self, timeout: Duration) -> Self {
+        let mut handle = self.clone();
+        handle.checkout_timeout = timeout;
+        handle
+    }
+
+    /// Report the pool's current open, idle, and cap connection counts.
+    pub fn pool_status(&self) -> PoolStatus {
+        self.pool.status()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
-        store: Arc<Mutex<PostgresStore>>,
+        pool: PostgresPool,
+        write_gate: Arc<AsyncMutex<()>>,
+        checkout_timeout: Duration,
         schema: Arc<str>,
         schema_name: Arc<str>,
         mode: OpenMode,
@@ -65,7 +141,9 @@ impl PostgresStores {
         writer_claim: WriterClaimCell,
     ) -> Self {
         Self {
-            store,
+            pool,
+            write_gate,
+            checkout_timeout,
             schema,
             schema_name,
             mode,
@@ -83,15 +161,54 @@ impl PostgresStores {
         &self.identity
     }
 
-    /// The store, held by this caller until the guard drops.
-    pub(crate) async fn store(&self) -> MutexGuard<'_, PostgresStore> {
-        let guard = self.store.lock().await;
-        guard.roll_back_abandoned_transaction().await;
-        guard
+    /// Check out a pooled connection, waiting at most this handle's checkout timeout.
+    pub(crate) async fn store(&self) -> StorageResult<PooledStore> {
+        self.pool.checkout(self.checkout_timeout).await
     }
 
-    pub(crate) fn store_arc(&self) -> &Arc<Mutex<PostgresStore>> {
-        &self.store
+    /// Acquire this handle's per-handle write gate, waiting at most `self.checkout_timeout`.
+    ///
+    /// Serializes writes (`write_unit()` and per-call writes) on one [`PostgresStores`] handle
+    /// without blocking reads or writer-claim operations.
+    pub(crate) async fn acquire_write_gate(&self) -> StorageResult<OwnedMutexGuard<()>> {
+        match Arc::clone(&self.write_gate).try_lock_owned() {
+            Ok(guard) => Ok(guard),
+            Err(_) => tokio::time::timeout(
+                self.checkout_timeout,
+                Arc::clone(&self.write_gate).lock_owned(),
+            )
+            .await
+            .map_err(|_| write_gate_timeout_error(self.checkout_timeout)),
+        }
+    }
+
+    /// Check read-only mode and any lost writer claim, take this handle's write gate, and check
+    /// out a pooled connection for one per-call write operation.
+    pub(crate) async fn store_for_write(
+        &self,
+        operation: &'static str,
+    ) -> StorageResult<PooledWriteStore> {
+        check_writable(self.mode, operation)?;
+        let _ = self.writer_claim.prepare_write_check(operation)?;
+        let write_gate = self.acquire_write_gate().await?;
+        let _ = self.writer_claim.prepare_write_check(operation)?;
+        let store = self.store().await?;
+        Ok(PooledWriteStore {
+            store,
+            _write_gate: write_gate,
+        })
+    }
+
+    pub(crate) fn pool(&self) -> &PostgresPool {
+        &self.pool
+    }
+
+    pub(crate) fn write_gate_downgrade(&self) -> Weak<AsyncMutex<()>> {
+        Arc::downgrade(&self.write_gate)
+    }
+
+    pub(crate) fn checkout_timeout(&self) -> Duration {
+        self.checkout_timeout
     }
 
     pub(crate) fn writer_claim(&self) -> &WriterClaimCell {
@@ -204,5 +321,23 @@ pub(crate) fn unserved(capability: StorageCapability, operation: &'static str) -
         capability,
         operation: operation.into(),
         message: UNSERVED.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_gate_timeout_error_names_operation_and_wait() {
+        let err = write_gate_timeout_error(Duration::from_millis(250));
+        match err {
+            StorageError::Pool { operation, message } => {
+                assert_eq!(operation, WRITE_GATE_WAIT);
+                assert!(message.contains("write gate"), "{message}");
+                assert!(message.contains("250ms"), "{message}");
+            }
+            other => panic!("expected Pool error, got {other:?}"),
+        }
     }
 }

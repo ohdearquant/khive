@@ -846,13 +846,13 @@ pub async fn import_ndjson(
 impl PostgresStores {
     /// Export the schema behind this handle as deterministic NDJSON.
     pub async fn export_ndjson(&self) -> StorageResult<String> {
-        let mut store = self.store().await;
+        let mut store = self.store().await?;
         export_ndjson(&mut store).await
     }
 
     /// Import an NDJSON stream into the empty schema behind this handle.
     pub async fn import_ndjson(&self, ndjson: &str) -> StorageResult<TransferSummary> {
-        let mut store = self.store().await;
+        let mut store = self.store_for_write(IMPORT_OP).await?;
         import_ndjson(&mut store, ndjson).await
     }
 }

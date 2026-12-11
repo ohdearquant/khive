@@ -25,6 +25,8 @@ mod pack_schema;
 #[cfg(feature = "postgres")]
 mod pg_error;
 #[cfg(feature = "postgres")]
+mod pool;
+#[cfg(feature = "postgres")]
 mod schema;
 #[cfg(feature = "postgres")]
 mod store;
@@ -43,6 +45,8 @@ pub use owner_statements::{OwnerStatement, OwnerStatements};
 pub use pack_schema::{
     AppliedPackMigration, PACK_LEDGER_TABLE, PACK_MIGRATE, PACK_SCHEMA_VERSION_CHECK,
 };
+#[cfg(feature = "postgres")]
+pub use pool::PoolStatus;
 #[cfg(feature = "postgres")]
 pub use schema::WRITER_CLAIM_TABLE;
 #[cfg(feature = "postgres")]

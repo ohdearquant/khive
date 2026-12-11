@@ -512,7 +512,7 @@ impl EventStore for PostgresStores {
     async fn append_event(&self, event: Event) -> StorageResult<()> {
         const OP: &str = "append_event";
         let result = async {
-            let mut store = self.store().await;
+            let mut store = self.store_for_write(OP).await?;
             let transaction = store.write_transaction(OP).await?;
             let mut tx = PgTx::new(transaction.client());
             execute_event_insert(&mut tx, self.quoted_schema(), OP, &event).await?;
@@ -527,7 +527,7 @@ impl EventStore for PostgresStores {
     async fn append_events(&self, events: Vec<Event>) -> StorageResult<BatchWriteSummary> {
         const OP: &str = "append_events";
         let result = async {
-            let mut store = self.store().await;
+            let mut store = self.store_for_write(OP).await?;
             let transaction = store.write_transaction(OP).await?;
             let mut tx = PgTx::new(transaction.client());
             let summary = append_events_in_tx(&mut tx, self.quoted_schema(), &events).await?;
