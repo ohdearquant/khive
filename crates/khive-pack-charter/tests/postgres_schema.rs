@@ -2090,3 +2090,652 @@ async fn waiting_changes_triggers_and_snapshot_json_match_sqlite() {
 
     f.cleanup().await;
 }
+
+// =============================================================================
+// 11. BEFORE TRUNCATE guards on immutable and append-only tables
+// =============================================================================
+
+async fn open_pg_charter(label: &str) -> Option<(PostgresStore, String)> {
+    let url = live_url()?;
+    let schema = fresh_schema(label);
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open Postgres store");
+    store
+        .apply_pack_migrations(CharterPack::NAME, charter_postgres_migrations())
+        .await
+        .expect("apply charter Postgres migrations");
+    Some((store, schema))
+}
+
+async fn pg_exec(store: &mut PostgresStore, schema: &str, template: &str) -> Result<(), String> {
+    let sql = render_for_postgres(template, schema);
+    let tx = store
+        .write_transaction("charter_pg_exec")
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.batch_execute(&sql).await.map_err(|e| {
+        e.as_db_error()
+            .map(|db| db.message().to_owned())
+            .unwrap_or_else(|| e.to_string())
+    })?;
+    tx.commit().await.map_err(|e| {
+        e.as_db_error()
+            .map(|db| db.message().to_owned())
+            .unwrap_or_else(|| e.to_string())
+    })
+}
+
+async fn pg_row_count(store: &mut PostgresStore, schema: &str, table: &str) -> i64 {
+    let tx = store.read_transaction().await.expect("pg read tx");
+    let rows = tx
+        .query_typed(
+            &format!("SELECT pg_catalog.count(*) FROM \"{schema}\".{table}"),
+            &[],
+        )
+        .await
+        .expect("count rows");
+    let total: i64 = rows[0].get(0);
+    tx.commit().await.expect("commit");
+    total
+}
+
+async fn assert_truncate_refused_and_rows_preserved(
+    store: &mut PostgresStore,
+    schema: &str,
+    table: &str,
+    cascade: bool,
+    expected_message: &str,
+) {
+    let before = pg_row_count(store, schema, table).await;
+    assert!(
+        before > 0,
+        "expected seeded rows in {table} before TRUNCATE"
+    );
+
+    let stmt = if cascade {
+        format!("TRUNCATE {{s}}{table} CASCADE")
+    } else {
+        format!("TRUNCATE {{s}}{table}")
+    };
+    let err = pg_exec(store, schema, &stmt)
+        .await
+        .expect_err(&format!("TRUNCATE on {table} must be refused"));
+    assert_eq!(
+        err, expected_message,
+        "unexpected TRUNCATE error on {table}"
+    );
+
+    let after = pg_row_count(store, schema, table).await;
+    assert_eq!(
+        after, before,
+        "rows in {table} must remain after refused TRUNCATE"
+    );
+}
+
+async fn pg_seed_run_stack(store: &mut PostgresStore, schema: &str) {
+    pg_exec(
+        store,
+        schema,
+        "INSERT INTO {s}charter_definitions \
+         (policy_domain, charter_id, version, namespace, schema_version, template_id, \
+          definition_digest, definition_bytes, gate_registry_digest, action_contract_version, created_at_us) \
+         VALUES ('policy-a', 'merge', 1, 'test', 1, 'tmpl/1', 'merge-1', X'7B7D', 'reg-1', 'act/1', 10)",
+    )
+    .await
+    .expect("seed definition");
+    pg_exec(
+        store,
+        schema,
+        "INSERT INTO {s}charter_subjects \
+         (policy_domain, subject_id, namespace, subject_kind, subject_ref, \
+          candidate_digest, candidate_bytes, created_at_us, updated_at_us) \
+         VALUES ('policy-a', 'subject-a', 'test', 'pull_request', 'pr-1', 'cand-1', X'7B7D', 10, 10)",
+    )
+    .await
+    .expect("seed subject");
+    pg_exec(
+        store,
+        schema,
+        "INSERT INTO {s}charter_runs \
+         (policy_domain, run_id, namespace, run_key, subject_id, subject_epoch, \
+          charter_id, definition_version, definition_digest, candidate_digest, \
+          candidate_bytes, state, created_at_us, updated_at_us) \
+         VALUES ('policy-a', 'run-a', 'test', 'key-a', 'subject-a', 0, \
+                 'merge', 1, 'merge-1', 'cand-1', X'7B7D', 'open', 10, 10)",
+    )
+    .await
+    .expect("seed run");
+}
+
+#[tokio::test]
+async fn definitions_trigger_no_truncate() {
+    let Some((mut store, schema)) = open_pg_charter("trunc_def").await else {
+        return;
+    };
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_definitions \
+         (policy_domain, charter_id, version, namespace, schema_version, template_id, \
+          definition_digest, definition_bytes, gate_registry_digest, action_contract_version, created_at_us) \
+         VALUES ('policy-a', 'merge', 1, 'test', 1, 'tmpl/1', 'merge-1', X'7B7D', 'reg-1', 'act/1', 10)",
+    )
+    .await
+    .expect("seed definition");
+
+    assert_truncate_refused_and_rows_preserved(
+        &mut store,
+        &schema,
+        "charter_definitions",
+        true,
+        "charter_definitions is immutable and cannot be truncated",
+    )
+    .await;
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn vocabularies_trigger_no_truncate() {
+    let Some((mut store, schema)) = open_pg_charter("trunc_voc").await else {
+        return;
+    };
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_vocabularies \
+         (policy_domain, name, version, namespace, source_digest, source_bytes, created_at_us) \
+         VALUES ('policy-a', 'core', 1, 'test', 'dig-1', X'7B7D', 10)",
+    )
+    .await
+    .expect("seed vocabulary");
+
+    assert_truncate_refused_and_rows_preserved(
+        &mut store,
+        &schema,
+        "charter_vocabularies",
+        false,
+        "charter_vocabularies is immutable and cannot be truncated",
+    )
+    .await;
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn subjects_trigger_no_truncate() {
+    let Some((mut store, schema)) = open_pg_charter("trunc_sub").await else {
+        return;
+    };
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_subjects \
+         (policy_domain, subject_id, namespace, subject_kind, subject_ref, \
+          candidate_digest, candidate_bytes, created_at_us, updated_at_us) \
+         VALUES ('policy-a', 'subject-a', 'test', 'pull_request', 'pr-1', 'cand-1', X'7B7D', 10, 10)",
+    )
+    .await
+    .expect("seed subject");
+
+    assert_truncate_refused_and_rows_preserved(
+        &mut store,
+        &schema,
+        "charter_subjects",
+        true,
+        "charter_subjects identity is immutable and cannot be truncated",
+    )
+    .await;
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn runs_trigger_no_truncate() {
+    let Some((mut store, schema)) = open_pg_charter("trunc_run").await else {
+        return;
+    };
+    pg_seed_run_stack(&mut store, &schema).await;
+
+    assert_truncate_refused_and_rows_preserved(
+        &mut store,
+        &schema,
+        "charter_runs",
+        true,
+        "charter_runs identity is immutable and cannot be truncated",
+    )
+    .await;
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn evidence_trigger_no_truncate() {
+    let Some((mut store, schema)) = open_pg_charter("trunc_ev").await else {
+        return;
+    };
+    pg_seed_run_stack(&mut store, &schema).await;
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_evidence \
+         (policy_domain, run_id, sequence, namespace, kind, producer, \
+          source_identity, source_event_id, payload_digest, payload_bytes, received_at_us) \
+         VALUES ('policy-a', 'run-a', 1, 'test', 'eval', 'prod-1', \
+                 'src-1', 'evt-1', 'pay-1', X'7B7D', 10)",
+    )
+    .await
+    .expect("seed evidence");
+
+    assert_truncate_refused_and_rows_preserved(
+        &mut store,
+        &schema,
+        "charter_evidence",
+        true,
+        "charter_evidence is immutable and cannot be truncated",
+    )
+    .await;
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn attempts_trigger_no_truncate() {
+    let Some((mut store, schema)) = open_pg_charter("trunc_att").await else {
+        return;
+    };
+    pg_seed_run_stack(&mut store, &schema).await;
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_phases \
+         (policy_domain, run_id, phase_id, namespace, ordinal, state, \
+          assignee_kind, assignee, round, created_at_us, updated_at_us) \
+         VALUES ('policy-a', 'run-a', 'validate', 'test', 1, \
+                 'waiting_gate', 'role', 'reviewer', 0, 10, 10)",
+    )
+    .await
+    .expect("seed phase");
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_evidence \
+         (policy_domain, run_id, sequence, namespace, kind, producer, \
+          source_identity, source_event_id, payload_digest, payload_bytes, received_at_us) \
+         VALUES ('policy-a', 'run-a', 1, 'test', 'eval', 'prod-1', \
+                 'src-1', 'evt-1', 'pay-1', X'7B7D', 10)",
+    )
+    .await
+    .expect("seed evidence");
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_attempts \
+         (policy_domain, attempt_id, namespace, subject_id, run_id, phase_id, state, \
+          descriptor_digest, descriptor_bytes, evaluation_sequence, executor, deadline_at_us, created_at_us) \
+         VALUES ('policy-a', 'att-a', 'test', 'subject-a', 'run-a', 'validate', 'claimed', \
+                 'desc-1', X'7B7D', 1, 'exec', 100, 10)",
+    )
+    .await
+    .expect("seed attempt");
+
+    assert_truncate_refused_and_rows_preserved(
+        &mut store,
+        &schema,
+        "charter_attempts",
+        true,
+        "charter_attempts history is immutable and cannot be truncated",
+    )
+    .await;
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn commands_trigger_no_truncate() {
+    let Some((mut store, schema)) = open_pg_charter("trunc_cmd").await else {
+        return;
+    };
+    pg_exec(
+        &mut store,
+        &schema,
+        "INSERT INTO {s}charter_commands \
+         (policy_domain, caller, request_id, namespace, verb, request_digest, \
+          disposition, result_bytes, created_at_us) \
+         VALUES ('policy-a', 'caller-a', 'req-1', 'test', 'charter.start', 'dig-1', \
+                 'recorded', X'7B7D', 10)",
+    )
+    .await
+    .expect("seed command");
+
+    assert_truncate_refused_and_rows_preserved(
+        &mut store,
+        &schema,
+        "charter_commands",
+        false,
+        "charter_commands receipts are immutable and cannot be truncated",
+    )
+    .await;
+
+    drop_schema(&mut store).await;
+}
+
+// =============================================================================
+// 12. Search-path independence for triggers and snapshot view
+// =============================================================================
+
+async fn exec_with_search_path(
+    store: &mut PostgresStore,
+    schema: &str,
+    search_path_sql: &str,
+    template: &str,
+) -> Result<(), String> {
+    let sql = render_for_postgres(template, schema);
+    let tx = store
+        .write_transaction("charter_search_path_test")
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.batch_execute(search_path_sql).await.map_err(|e| {
+        e.as_db_error()
+            .map(|db| db.message().to_owned())
+            .unwrap_or_else(|| e.to_string())
+    })?;
+    tx.batch_execute(&sql).await.map_err(|e| {
+        e.as_db_error()
+            .map(|db| db.message().to_owned())
+            .unwrap_or_else(|| e.to_string())
+    })?;
+    tx.commit().await.map_err(|e| {
+        e.as_db_error()
+            .map(|db| db.message().to_owned())
+            .unwrap_or_else(|| e.to_string())
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GuardedPathRun {
+    refusals: Vec<(&'static str, String)>,
+    waiting_changes: Vec<Value>,
+    snapshot_views: Vec<Value>,
+}
+
+async fn exercise_guarded_paths_under_search_path(
+    label: &str,
+    search_path_sql: &str,
+) -> Option<GuardedPathRun> {
+    let (mut store, schema) = open_pg_charter(label).await?;
+
+    // Accepted writes exercising CHECK constraints, dense evidence sequence, mutable updates,
+    // and waiting-change snapshot triggers.
+    for stmt in [
+        "INSERT INTO {s}charter_definitions \
+         (policy_domain, charter_id, version, namespace, schema_version, template_id, \
+          definition_digest, definition_bytes, gate_registry_digest, action_contract_version, created_at_us) \
+         VALUES ('policy-a', 'merge', 1, 'test', 1, 'tmpl/1', 'merge-1', X'7B7D', 'reg-1', 'act/1', 10)",
+        "INSERT INTO {s}charter_vocabularies \
+         (policy_domain, name, version, namespace, source_digest, source_bytes, created_at_us) \
+         VALUES ('policy-a', 'core', 1, 'test', 'dig-1', X'7B7D', 10)",
+        "INSERT INTO {s}charter_subjects \
+         (policy_domain, subject_id, namespace, subject_kind, subject_ref, \
+          candidate_digest, candidate_bytes, created_at_us, updated_at_us) \
+         VALUES ('policy-a', 'subject-a', 'test', 'pull_request', 'pr-1', 'cand-1', X'7B7D', 10, 10)",
+        "UPDATE {s}charter_subjects SET revision = 1, updated_at_us = 15 WHERE subject_id = 'subject-a'",
+        "INSERT INTO {s}charter_runs \
+         (policy_domain, run_id, namespace, run_key, subject_id, subject_epoch, \
+          charter_id, definition_version, definition_digest, candidate_digest, \
+          candidate_bytes, state, created_at_us, updated_at_us) \
+         VALUES ('policy-a', 'run-a', 'test', 'key-a', 'subject-a', 0, \
+                 'merge', 1, 'merge-1', 'cand-1', X'7B7D', 'open', 10, 10)",
+        "INSERT INTO {s}charter_phases \
+         (policy_domain, run_id, phase_id, namespace, ordinal, state, \
+          assignee_kind, assignee, round, created_at_us, updated_at_us) \
+         VALUES ('policy-a', 'run-a', 'validate', 'test', 1, \
+                 'waiting_gate', 'role', 'reviewer', 0, 10, 10)",
+        "INSERT INTO {s}charter_evidence \
+         (policy_domain, run_id, sequence, namespace, kind, producer, \
+          source_identity, source_event_id, payload_digest, payload_bytes, received_at_us) \
+         VALUES ('policy-a', 'run-a', 1, 'test', 'eval', 'prod-1', \
+                 'src-1', 'evt-1', 'pay-1', X'7B7D', 10)",
+        "INSERT INTO {s}charter_evidence \
+         (policy_domain, run_id, sequence, namespace, kind, producer, \
+          source_identity, source_event_id, payload_digest, payload_bytes, received_at_us) \
+         VALUES ('policy-a', 'run-a', 2, 'test', 'eval', 'prod-1', \
+                 'src-1', 'evt-2', 'pay-2', X'7B7D', 11)",
+        "INSERT INTO {s}charter_attempts \
+         (policy_domain, attempt_id, namespace, subject_id, run_id, phase_id, state, \
+          descriptor_digest, descriptor_bytes, evaluation_sequence, executor, deadline_at_us, created_at_us) \
+         VALUES ('policy-a', 'att-a', 'test', 'subject-a', 'run-a', 'validate', 'claimed', \
+                 'desc-1', X'7B7D', 1, 'exec', 100, 10)",
+        "UPDATE {s}charter_attempts \
+         SET state = 'resolved', outcome_bytes = X'7B7D', revision = 1, resolved_at_us = 20 \
+         WHERE attempt_id = 'att-a'",
+        "INSERT INTO {s}charter_commands \
+         (policy_domain, caller, request_id, namespace, verb, request_digest, \
+          disposition, result_bytes, run_id, created_at_us) \
+         VALUES ('policy-a', 'caller-a', 'req-1', 'test', 'charter.start', 'dig-1', \
+                 'recorded', X'7B7D', 'run-a', 10)",
+        "UPDATE {s}charter_runs \
+         SET current_phase_id = 'validate', revision = 1, updated_at_us = 20 \
+         WHERE policy_domain = 'policy-a' AND run_id = 'run-a'",
+        r#"UPDATE {s}charter_phases
+           SET round = 1,
+               waiting_on = '{"blocked":[{"require":"ci.green"},{"require":"review.ok"}]}',
+               revision = 1,
+               updated_at_us = 30
+           WHERE policy_domain = 'policy-a' AND run_id = 'run-a' AND phase_id = 'validate'"#,
+    ] {
+        exec_with_search_path(&mut store, &schema, search_path_sql, stmt)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("accepted statement failed under {search_path_sql}: {stmt}\nerror: {e}")
+            });
+    }
+
+    // Refused writes exercising every immutability, dense-sequence, and TRUNCATE guard.
+    let refused_cases: &[(&'static str, &str, &str)] = &[
+        (
+            "def_update",
+            "UPDATE {s}charter_definitions SET definition_bytes = X'00' WHERE charter_id = 'merge'",
+            "charter definitions are immutable",
+        ),
+        (
+            "def_delete",
+            "DELETE FROM {s}charter_definitions WHERE charter_id = 'merge'",
+            "charter definitions are immutable",
+        ),
+        (
+            "def_truncate",
+            "TRUNCATE {s}charter_definitions CASCADE",
+            "charter_definitions is immutable and cannot be truncated",
+        ),
+        (
+            "voc_update",
+            "UPDATE {s}charter_vocabularies SET source_digest = 'other' WHERE name = 'core'",
+            "charter vocabularies are immutable",
+        ),
+        (
+            "voc_delete",
+            "DELETE FROM {s}charter_vocabularies WHERE name = 'core'",
+            "charter vocabularies are immutable",
+        ),
+        (
+            "voc_truncate",
+            "TRUNCATE {s}charter_vocabularies",
+            "charter_vocabularies is immutable and cannot be truncated",
+        ),
+        (
+            "sub_update",
+            "UPDATE {s}charter_subjects SET subject_ref = 'pr-99' WHERE subject_id = 'subject-a'",
+            "charter subject identity is immutable",
+        ),
+        (
+            "sub_delete",
+            "DELETE FROM {s}charter_subjects WHERE subject_id = 'subject-a'",
+            "charter subject identity is immutable",
+        ),
+        (
+            "sub_truncate",
+            "TRUNCATE {s}charter_subjects CASCADE",
+            "charter_subjects identity is immutable and cannot be truncated",
+        ),
+        (
+            "run_update",
+            "UPDATE {s}charter_runs SET charter_id = 'other' WHERE run_id = 'run-a'",
+            "charter run pins are immutable",
+        ),
+        (
+            "run_delete",
+            "DELETE FROM {s}charter_runs WHERE run_id = 'run-a'",
+            "charter run identity is immutable",
+        ),
+        (
+            "run_truncate",
+            "TRUNCATE {s}charter_runs CASCADE",
+            "charter_runs identity is immutable and cannot be truncated",
+        ),
+        (
+            "ev_gap",
+            "INSERT INTO {s}charter_evidence \
+             (policy_domain, run_id, sequence, namespace, kind, producer, \
+              source_identity, source_event_id, payload_digest, payload_bytes, received_at_us) \
+             VALUES ('policy-a', 'run-a', 4, 'test', 'eval', 'prod-1', \
+                     'src-1', 'evt-4', 'pay-4', X'7B7D', 12)",
+            "charter evidence sequence must be dense",
+        ),
+        (
+            "ev_update",
+            "UPDATE {s}charter_evidence SET payload_bytes = X'00' WHERE sequence = 1",
+            "charter evidence is immutable",
+        ),
+        (
+            "ev_delete",
+            "DELETE FROM {s}charter_evidence WHERE sequence = 1",
+            "charter evidence is immutable",
+        ),
+        (
+            "ev_truncate",
+            "TRUNCATE {s}charter_evidence CASCADE",
+            "charter_evidence is immutable and cannot be truncated",
+        ),
+        (
+            "att_update",
+            "UPDATE {s}charter_attempts SET executor = 'other' WHERE attempt_id = 'att-a'",
+            "charter attempt pins are immutable",
+        ),
+        (
+            "att_delete",
+            "DELETE FROM {s}charter_attempts WHERE attempt_id = 'att-a'",
+            "charter attempt history is immutable",
+        ),
+        (
+            "att_truncate",
+            "TRUNCATE {s}charter_attempts CASCADE",
+            "charter_attempts history is immutable and cannot be truncated",
+        ),
+        (
+            "cmd_update",
+            "UPDATE {s}charter_commands SET request_digest = 'other' WHERE request_id = 'req-1'",
+            "charter command receipts are immutable",
+        ),
+        (
+            "cmd_delete",
+            "DELETE FROM {s}charter_commands WHERE request_id = 'req-1'",
+            "charter command receipts are immutable",
+        ),
+        (
+            "cmd_truncate",
+            "TRUNCATE {s}charter_commands",
+            "charter_commands receipts are immutable and cannot be truncated",
+        ),
+    ];
+
+    let mut refusals = Vec::with_capacity(refused_cases.len());
+    for (case, stmt, expected) in refused_cases {
+        let err = exec_with_search_path(&mut store, &schema, search_path_sql, stmt)
+            .await
+            .expect_err(&format!(
+                "expected refusal for {case} under {search_path_sql}"
+            ));
+        assert_eq!(
+            err, *expected,
+            "case {case} under {search_path_sql}: unexpected refusal message"
+        );
+        refusals.push((*case, err));
+    }
+
+    // Read waiting changes and query the snapshot view under the same search_path.
+    let (waiting_changes, snapshot_views) = {
+        let tx = store.read_transaction().await.expect("read tx");
+        tx.batch_execute(search_path_sql)
+            .await
+            .expect("set local search_path in read tx");
+        let change_rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT view_bytes FROM \"{schema}\".charter_waiting_changes ORDER BY commit_order"
+                ),
+                &[],
+            )
+            .await
+            .expect("read waiting changes");
+        let waiting_changes = change_rows
+            .into_iter()
+            .map(|r| {
+                let text: String = r.get(0);
+                serde_json::from_str(&text).expect("valid waiting change json")
+            })
+            .collect();
+        let snap_rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT view_bytes FROM \"{schema}\".charter_waiting_snapshot ORDER BY run_id"
+                ),
+                &[],
+            )
+            .await
+            .expect("read waiting snapshot view");
+        let snapshot_views = snap_rows
+            .into_iter()
+            .map(|r| {
+                let text: String = r.get(0);
+                serde_json::from_str(&text).expect("valid snapshot json")
+            })
+            .collect();
+        tx.commit().await.expect("commit read tx");
+        (waiting_changes, snapshot_views)
+    };
+
+    drop_schema(&mut store).await;
+
+    Some(GuardedPathRun {
+        refusals,
+        waiting_changes,
+        snapshot_views,
+    })
+}
+
+#[tokio::test]
+async fn guarded_paths_behave_identically_under_pg_catalog_and_empty_search_path() {
+    let Some(pg_catalog_run) =
+        exercise_guarded_paths_under_search_path("sp_pgcat", "SET LOCAL search_path = pg_catalog")
+            .await
+    else {
+        return;
+    };
+    let empty_run =
+        exercise_guarded_paths_under_search_path("sp_empty", "SET LOCAL search_path = ''")
+            .await
+            .expect("live Postgres URL remained available");
+
+    assert_eq!(pg_catalog_run.waiting_changes.len(), 2);
+    assert_eq!(pg_catalog_run.snapshot_views.len(), 1);
+    assert_eq!(
+        pg_catalog_run.waiting_changes[1]["evaluation"]["failing_gate_ids"],
+        serde_json::json!(["ci.green", "review.ok"])
+    );
+    assert_eq!(
+        pg_catalog_run, empty_run,
+        "guarded paths must behave identically under search_path = pg_catalog and search_path = ''"
+    );
+}

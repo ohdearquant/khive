@@ -6,8 +6,8 @@
 -- back-referencing deferrable foreign keys are added immediately after.
 
 CREATE TABLE IF NOT EXISTS {schema}.charter_subjects (
-    policy_domain        TEXT COLLATE "C" NOT NULL CHECK (length(policy_domain) > 0),
-    subject_id           TEXT COLLATE "C" NOT NULL CHECK (length(subject_id) > 0),
+    policy_domain        TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(policy_domain) > 0),
+    subject_id           TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(subject_id) > 0),
     namespace            TEXT COLLATE "C" NOT NULL,
     subject_kind         TEXT COLLATE "C",
     subject_ref          TEXT COLLATE "C",
@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS {schema}.charter_subjects (
     target               TEXT COLLATE "C",
     revision             BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
     subject_epoch        BIGINT NOT NULL DEFAULT 0 CHECK (subject_epoch >= 0),
-    candidate_digest     TEXT COLLATE "C" NOT NULL CHECK (length(candidate_digest) > 0),
+    candidate_digest     TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(candidate_digest) > 0),
     candidate_bytes      BYTEA NOT NULL,
     eligible_run_id      TEXT COLLATE "C",
     in_flight_attempt_id TEXT COLLATE "C",
@@ -25,8 +25,8 @@ CREATE TABLE IF NOT EXISTS {schema}.charter_subjects (
     updated_at_us        BIGINT NOT NULL CHECK (updated_at_us >= created_at_us),
     PRIMARY KEY (subject_id),
     CHECK (
-        subject_kind IS NOT NULL AND length(subject_kind) > 0
-        AND subject_ref IS NOT NULL AND length(subject_ref) > 0
+        subject_kind IS NOT NULL AND pg_catalog.length(subject_kind) > 0
+        AND subject_ref IS NOT NULL AND pg_catalog.length(subject_ref) > 0
     )
 );
 
@@ -64,17 +64,28 @@ CREATE OR REPLACE TRIGGER charter_subjects_no_delete
 BEFORE DELETE ON {schema}.charter_subjects
 FOR EACH ROW EXECUTE FUNCTION {schema}.charter_subjects_no_delete();
 
+CREATE OR REPLACE FUNCTION {schema}.charter_subjects_no_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'charter_subjects identity is immutable and cannot be truncated';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER charter_subjects_no_truncate
+BEFORE TRUNCATE ON {schema}.charter_subjects
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.charter_subjects_no_truncate();
+
 CREATE TABLE IF NOT EXISTS {schema}.charter_runs (
     policy_domain      TEXT COLLATE "C" NOT NULL,
-    run_id             TEXT COLLATE "C" NOT NULL CHECK (length(run_id) > 0),
+    run_id             TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(run_id) > 0),
     namespace          TEXT COLLATE "C" NOT NULL,
-    run_key            TEXT COLLATE "C" NOT NULL UNIQUE CHECK (length(run_key) > 0),
+    run_key            TEXT COLLATE "C" NOT NULL UNIQUE CHECK (pg_catalog.length(run_key) > 0),
     subject_id         TEXT COLLATE "C" NOT NULL,
     subject_epoch      BIGINT NOT NULL CHECK (subject_epoch >= 0),
     charter_id         TEXT COLLATE "C" NOT NULL,
     definition_version BIGINT NOT NULL,
     definition_digest  TEXT COLLATE "C" NOT NULL,
-    candidate_digest   TEXT COLLATE "C" NOT NULL CHECK (length(candidate_digest) > 0),
+    candidate_digest   TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(candidate_digest) > 0),
     candidate_bytes    BYTEA NOT NULL,
     assurance          TEXT COLLATE "C" NOT NULL DEFAULT 'recording_only' CHECK (assurance = 'recording_only'),
     state              TEXT COLLATE "C" NOT NULL CHECK (state IN ('open', 'completed', 'cancelled', 'superseded', 'invalidated', 'failed')),
@@ -136,15 +147,26 @@ CREATE OR REPLACE TRIGGER charter_runs_no_delete
 BEFORE DELETE ON {schema}.charter_runs
 FOR EACH ROW EXECUTE FUNCTION {schema}.charter_runs_no_delete();
 
+CREATE OR REPLACE FUNCTION {schema}.charter_runs_no_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'charter_runs identity is immutable and cannot be truncated';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER charter_runs_no_truncate
+BEFORE TRUNCATE ON {schema}.charter_runs
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.charter_runs_no_truncate();
+
 CREATE TABLE IF NOT EXISTS {schema}.charter_phases (
     policy_domain    TEXT COLLATE "C" NOT NULL,
     run_id           TEXT COLLATE "C" NOT NULL,
-    phase_id         TEXT COLLATE "C" NOT NULL CHECK (length(phase_id) > 0),
+    phase_id         TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(phase_id) > 0),
     namespace        TEXT COLLATE "C" NOT NULL,
     ordinal          BIGINT NOT NULL CHECK (ordinal > 0),
     state            TEXT COLLATE "C" NOT NULL CHECK (state IN ('dormant', 'waiting_trigger', 'waiting_gate', 'waiting_actor', 'ready', 'executing', 'uncertain', 'completed')),
     assignee_kind    TEXT COLLATE "C" NOT NULL CHECK (assignee_kind IN ('actor', 'role')),
-    assignee         TEXT COLLATE "C" NOT NULL CHECK (length(assignee) > 0),
+    assignee         TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(assignee) > 0),
     round            BIGINT CHECK (round IS NOT NULL AND round >= 0),
     entered_sequence BIGINT,
     waiting_on       TEXT,
@@ -162,14 +184,14 @@ CREATE TABLE IF NOT EXISTS {schema}.charter_evidence (
     run_id              TEXT COLLATE "C" NOT NULL,
     sequence            BIGINT NOT NULL CHECK (sequence > 0),
     namespace           TEXT COLLATE "C" NOT NULL,
-    kind                TEXT COLLATE "C" NOT NULL CHECK (length(kind) > 0),
-    producer            TEXT COLLATE "C" NOT NULL CHECK (length(producer) > 0),
-    source_identity     TEXT COLLATE "C" NOT NULL CHECK (length(source_identity) > 0),
-    source_event_id     TEXT COLLATE "C" NOT NULL CHECK (length(source_event_id) > 0),
+    kind                TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(kind) > 0),
+    producer            TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(producer) > 0),
+    source_identity     TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(source_identity) > 0),
+    source_event_id     TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(source_event_id) > 0),
     observed_from_us    BIGINT,
     observed_until_us   BIGINT,
     completeness        TEXT COLLATE "C" CHECK (completeness IN ('complete', 'partial', 'unavailable')),
-    payload_digest      TEXT COLLATE "C" NOT NULL CHECK (length(payload_digest) > 0),
+    payload_digest      TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(payload_digest) > 0),
     payload_bytes       BYTEA NOT NULL,
     supersedes_sequence BIGINT CHECK (supersedes_sequence > 0 AND supersedes_sequence < sequence),
     received_at_us      BIGINT NOT NULL CHECK (received_at_us >= 0),
@@ -207,7 +229,7 @@ BEGIN
       AND run_id = NEW.run_id
     FOR NO KEY UPDATE;
 
-    SELECT COALESCE(MAX(sequence), 0) + 1
+    SELECT COALESCE(pg_catalog.max(sequence), 0) + 1
     INTO expected_sequence
     FROM {schema}.charter_evidence
     WHERE policy_domain = NEW.policy_domain
@@ -239,19 +261,30 @@ CREATE OR REPLACE TRIGGER charter_evidence_no_delete
 BEFORE DELETE ON {schema}.charter_evidence
 FOR EACH ROW EXECUTE FUNCTION {schema}.charter_evidence_immutable();
 
+CREATE OR REPLACE FUNCTION {schema}.charter_evidence_no_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'charter_evidence is immutable and cannot be truncated';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER charter_evidence_no_truncate
+BEFORE TRUNCATE ON {schema}.charter_evidence
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.charter_evidence_no_truncate();
+
 CREATE TABLE IF NOT EXISTS {schema}.charter_attempts (
     policy_domain               TEXT COLLATE "C" NOT NULL,
-    attempt_id                  TEXT COLLATE "C" NOT NULL CHECK (length(attempt_id) > 0),
+    attempt_id                  TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(attempt_id) > 0),
     namespace                   TEXT COLLATE "C" NOT NULL,
     subject_id                  TEXT COLLATE "C" NOT NULL,
     run_id                      TEXT COLLATE "C" NOT NULL,
     phase_id                    TEXT COLLATE "C" NOT NULL,
     state                       TEXT COLLATE "C" NOT NULL CHECK (state IN ('claimed', 'dispatching', 'uncertain', 'resolved')),
-    descriptor_digest           TEXT COLLATE "C" NOT NULL CHECK (length(descriptor_digest) > 0),
+    descriptor_digest           TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(descriptor_digest) > 0),
     descriptor_bytes            BYTEA NOT NULL,
     evaluation_sequence         BIGINT NOT NULL,
     grant_consumption_reference TEXT COLLATE "C",
-    executor                    TEXT COLLATE "C" NOT NULL CHECK (length(executor) > 0),
+    executor                    TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(executor) > 0),
     deadline_at_us              BIGINT NOT NULL CHECK (deadline_at_us >= 0),
     git_receipt_reference       TEXT COLLATE "C",
     outcome_bytes               BYTEA,
@@ -324,6 +357,17 @@ CREATE OR REPLACE TRIGGER charter_attempts_no_delete
 BEFORE DELETE ON {schema}.charter_attempts
 FOR EACH ROW EXECUTE FUNCTION {schema}.charter_attempts_no_delete();
 
+CREATE OR REPLACE FUNCTION {schema}.charter_attempts_no_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'charter_attempts history is immutable and cannot be truncated';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER charter_attempts_no_truncate
+BEFORE TRUNCATE ON {schema}.charter_attempts
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.charter_attempts_no_truncate();
+
 -- Back-referencing deferrable foreign keys across subjects, runs, phases and attempts.
 ALTER TABLE {schema}.charter_runs
     ADD CONSTRAINT charter_runs_current_phase_fkey
@@ -344,13 +388,13 @@ ALTER TABLE {schema}.charter_subjects
     DEFERRABLE INITIALLY DEFERRED;
 
 CREATE TABLE IF NOT EXISTS {schema}.charter_commands (
-    policy_domain  TEXT COLLATE "C" NOT NULL CHECK (length(policy_domain) > 0),
-    caller         TEXT COLLATE "C" NOT NULL CHECK (length(caller) > 0),
-    request_id     TEXT COLLATE "C" NOT NULL CHECK (length(request_id) > 0),
+    policy_domain  TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(policy_domain) > 0),
+    caller         TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(caller) > 0),
+    request_id     TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(request_id) > 0),
     namespace      TEXT COLLATE "C" NOT NULL,
-    verb           TEXT COLLATE "C" NOT NULL CHECK (length(verb) > 0),
-    request_digest TEXT COLLATE "C" NOT NULL CHECK (length(request_digest) > 0),
-    disposition    TEXT COLLATE "C" NOT NULL CHECK (length(disposition) > 0),
+    verb           TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(verb) > 0),
+    request_digest TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(request_digest) > 0),
+    disposition    TEXT COLLATE "C" NOT NULL CHECK (pg_catalog.length(disposition) > 0),
     result_bytes   BYTEA NOT NULL,
     run_id         TEXT COLLATE "C",
     created_at_us  BIGINT NOT NULL CHECK (created_at_us >= 0),
@@ -373,3 +417,14 @@ FOR EACH ROW EXECUTE FUNCTION {schema}.charter_commands_immutable();
 CREATE OR REPLACE TRIGGER charter_commands_no_delete
 BEFORE DELETE ON {schema}.charter_commands
 FOR EACH ROW EXECUTE FUNCTION {schema}.charter_commands_immutable();
+
+CREATE OR REPLACE FUNCTION {schema}.charter_commands_no_truncate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'charter_commands receipts are immutable and cannot be truncated';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER charter_commands_no_truncate
+BEFORE TRUNCATE ON {schema}.charter_commands
+FOR EACH STATEMENT EXECUTE FUNCTION {schema}.charter_commands_no_truncate();

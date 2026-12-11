@@ -21,35 +21,35 @@ SELECT
     r.namespace,
     r.run_id,
     r.revision,
-    json_build_object(
+    pg_catalog.json_build_object(
         'run_id', r.run_id,
         'charter', r.charter_id,
         'version', r.definition_version,
         'assurance', r.assurance,
         'parent_run_id', r.parent_run_id,
-        'subject', json_build_object('kind', s.subject_kind, 'ref', s.subject_ref),
+        'subject', pg_catalog.json_build_object('kind', s.subject_kind, 'ref', s.subject_ref),
         'phase', p.phase_id,
         'state', COALESCE(r.terminal_outcome, r.state),
         'round', COALESCE(p.round, 0),
         'assignee_kind', p.assignee_kind,
         'assignee', p.assignee,
         'owed_by', '[]'::json,
-        'candidate', convert_from(r.candidate_bytes, 'UTF8')::json,
+        'candidate', pg_catalog.convert_from(r.candidate_bytes, 'UTF8')::json,
         'waiting_on', CASE WHEN p.waiting_on IS NULL THEN NULL::json ELSE p.waiting_on::json END,
         'since_us', COALESCE(p.updated_at_us, r.updated_at_us),
         'revision', r.revision,
-        'evaluation', json_build_object(
+        'evaluation', pg_catalog.json_build_object(
             'phase', p.phase_id,
             'status', CASE
                 WHEN r.state <> 'open' THEN COALESCE(r.terminal_outcome, r.state)
                 ELSE COALESCE(p.state, 'waiting')
             END,
             'failing_gate_ids', COALESCE((
-                SELECT json_agg(blocked.value -> 'require')
-                FROM jsonb_array_elements(
+                SELECT pg_catalog.json_agg(blocked.value -> 'require')
+                FROM pg_catalog.jsonb_array_elements(
                     CASE
                         WHEN p.waiting_on IS NOT NULL
-                            AND jsonb_typeof(p.waiting_on::jsonb -> 'blocked') = 'array'
+                            AND pg_catalog.jsonb_typeof(p.waiting_on::jsonb -> 'blocked') = 'array'
                         THEN p.waiting_on::jsonb -> 'blocked'
                         ELSE '[]'::jsonb
                     END
