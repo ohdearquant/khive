@@ -1,0 +1,752 @@
+//! End-to-end knowledge-graph reads through a runtime bound to a live Postgres project (ADR-228).
+//!
+//! Each test reads the database URL from `KHIVE_TEST_POSTGRES_URL`. When unset, the test prints a
+//! skip line and returns, unless `KHIVE_TEST_POSTGRES_REQUIRED=1` is set, which fails the test.
+//! Each test runs in its own uniquely named schema and drops it even when an assertion fails.
+//!
+//! At this commit, `PostgresStores` serves reads only (`upsert_entity`, `upsert_note`, and
+//! `upsert_edge` all refuse as unserved), so fixtures are seeded via plain SQL through a
+//! read-write `PostgresStore` transaction.
+
+#![cfg(feature = "postgres")]
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{TimeZone, Utc};
+use khive_db_postgres::{OpenMode, PostgresStore, LEDGER_TABLE, MIGRATIONS};
+use khive_pack_kg::KgPack;
+use khive_runtime::{
+    KhiveRuntime, Namespace, PostgresProject, RuntimeConfig, RuntimeError, VerbRegistry,
+    VerbRegistryBuilder,
+};
+use khive_storage::types::{Edge, LinkId};
+use khive_storage::{EdgeRelation, Entity, Note, PostgresUrl, StorageError};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+fn live_url(test_name: &str) -> Option<PostgresUrl> {
+    match std::env::var("KHIVE_TEST_POSTGRES_URL") {
+        Ok(text) if !text.is_empty() => {
+            Some(PostgresUrl::parse(&text).expect("KHIVE_TEST_POSTGRES_URL is a Postgres URL"))
+        }
+        _ => {
+            assert!(
+                std::env::var("KHIVE_TEST_POSTGRES_REQUIRED").as_deref() != Ok("1"),
+                "KHIVE_TEST_POSTGRES_REQUIRED=1 is set and KHIVE_TEST_POSTGRES_URL is not"
+            );
+            eprintln!("skipping {test_name}: KHIVE_TEST_POSTGRES_URL is not set");
+            None
+        }
+    }
+}
+
+/// A schema name no other test or run uses.
+fn fresh_schema(label: &str) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    format!(
+        "khive_test_kg_{label}_{}_{nanos}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+async fn drop_schema(store: &mut PostgresStore) {
+    let statement = format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", store.schema());
+    let transaction = store
+        .write_transaction("test_cleanup")
+        .await
+        .expect("cleanup transaction");
+    transaction
+        .batch_execute(&statement)
+        .await
+        .expect("drop schema");
+    transaction.commit().await.expect("commit schema drop");
+}
+
+/// Run `body` against a freshly named schema and drop that schema afterward even if `body` panics.
+/// When `pre_migrate` is true, the schema is created and migrated before `body` runs.
+async fn run_in_schema<F, Fut>(url: PostgresUrl, label: &str, pre_migrate: bool, body: F)
+where
+    F: FnOnce(PostgresUrl, String) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let schema = fresh_schema(label);
+    let mut pre_opened = if pre_migrate {
+        Some(
+            PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                .await
+                .expect("open read-write schema"),
+        )
+    } else {
+        None
+    };
+
+    let outcome = tokio::spawn(body(url.clone(), schema.clone())).await;
+
+    if let Some(mut admin) = pre_opened.take() {
+        drop_schema(&mut admin).await;
+    } else {
+        match PostgresStore::open(&url, &schema, OpenMode::ReadWrite).await {
+            Ok(mut admin) => drop_schema(&mut admin).await,
+            Err(cleanup_error) if outcome.is_ok() => {
+                panic!("cleanup open for schema {schema} failed: {cleanup_error}");
+            }
+            Err(_) => {}
+        }
+    }
+
+    if let Err(join_error) = outcome {
+        if join_error.is_panic() {
+            std::panic::resume_unwind(join_error.into_panic());
+        }
+        panic!("test task failed: {join_error}");
+    }
+}
+
+/// Every entry under `dir`, as paths relative to it, sorted.
+fn entries_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("list data directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                pending.push(path.clone());
+            }
+            found.push(
+                path.strip_prefix(dir)
+                    .expect("under data directory")
+                    .to_path_buf(),
+            );
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A runtime whose configured paths all lie under `data`, with an in-memory SQLite backend.
+fn runtime_under(data: &Path) -> KhiveRuntime {
+    KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        volume_lock_dir: Some(data.join("locks")),
+        code_map_root: Some(data.join("maps").to_string_lossy().into_owned()),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .expect("runtime")
+}
+
+/// Build a registry over `runtime`, binding `kg` to its core-store binding when present.
+fn registry_over(runtime: &KhiveRuntime) -> VerbRegistry {
+    let mut builder = VerbRegistryBuilder::new();
+    builder
+        .with_default_namespace(Namespace::local().as_str())
+        .with_visible_namespaces(Vec::new())
+        .with_read_only_audit_store();
+    if let Some(binding) = runtime.core_store_binding() {
+        builder.with_pack_core_stores("kg", Some(binding.clone()));
+    }
+    builder.register(KgPack::new(runtime.clone()));
+    let registry = builder.build().expect("registry");
+    runtime.install_edge_rules(registry.all_edge_rules());
+    registry.call_register_entity_type_validators(runtime);
+    registry
+}
+
+#[derive(Clone, Debug)]
+struct Seeded {
+    entity_a: Uuid,
+    entity_b: Uuid,
+    edge_ab: Uuid,
+    note_a: Uuid,
+    annotates_edge: Uuid,
+    other_ns_entity: Uuid,
+    created_at_micros: i64,
+}
+
+/// Generate six UUIDs whose 8-character hex prefixes are pairwise distinct.
+fn distinct_prefix_ids() -> [Uuid; 6] {
+    let mut ids = Vec::with_capacity(6);
+    while ids.len() < 6 {
+        let candidate = Uuid::new_v4();
+        let prefix = candidate.to_string()[..8].to_owned();
+        if ids
+            .iter()
+            .all(|existing: &Uuid| existing.to_string()[..8] != prefix)
+        {
+            ids.push(candidate);
+        }
+    }
+    ids.try_into().expect("six ids")
+}
+
+/// Seed two entities in `local` joined by one edge, one note annotating the first entity, and one
+/// entity in namespace `other`. Uses plain SQL because `PostgresStores` write methods are unserved.
+async fn seed_postgres(url: &PostgresUrl, schema: &str) -> Seeded {
+    let [entity_a, entity_b, edge_ab, note_a, annotates_edge, other_ns_entity] =
+        distinct_prefix_ids();
+    let created_at_micros = Utc::now().timestamp_micros();
+    let seeded = Seeded {
+        entity_a,
+        entity_b,
+        edge_ab,
+        note_a,
+        annotates_edge,
+        other_ns_entity,
+        created_at_micros,
+    };
+
+    let mut writer = PostgresStore::open(url, schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write store for seeding");
+    let ts = seeded.created_at_micros;
+    let sql = format!(
+        r#"INSERT INTO "{schema}".entities
+             (id, namespace, kind, name, description, created_at, updated_at)
+           VALUES
+             ('{entity_a}', 'local', 'concept', 'Alpha', 'First concept', {ts}, {ts}),
+             ('{entity_b}', 'local', 'concept', 'Beta', 'Second concept', {ts}, {ts}),
+             ('{other_ns_entity}', 'other', 'concept', 'Foreign', 'Other namespace concept', {ts}, {ts});
+           INSERT INTO "{schema}".notes
+             (id, namespace, kind, status, name, content, key, created_at, updated_at)
+           VALUES
+             ('{note_a}', 'local', 'observation', 'active', 'Alpha note', 'Observed on Alpha', 'alpha-note', {ts}, {ts});
+           INSERT INTO "{schema}".graph_edges
+             (namespace, id, source_id, target_id, relation, weight, created_at, updated_at)
+           VALUES
+             ('local', '{edge_ab}', '{entity_a}', '{entity_b}', 'extends', 0.9, {ts}, {ts}),
+             ('local', '{annotates_edge}', '{note_a}', '{entity_a}', 'annotates', 1.0, {ts}, {ts});"#
+    );
+    let transaction = writer
+        .write_transaction("test_seed")
+        .await
+        .expect("seed tx");
+    transaction.batch_execute(&sql).await.expect("seed rows");
+    transaction.commit().await.expect("commit seed");
+    seeded
+}
+
+/// Seed an in-memory SQLite runtime with the exact same rows as `seed_postgres`.
+async fn seed_sqlite(runtime: &KhiveRuntime, seeded: &Seeded) {
+    let local = runtime.authorize(Namespace::local()).expect("local token");
+    let other_ns = runtime
+        .authorize(Namespace::parse("other").expect("other namespace"))
+        .expect("other token");
+
+    let mut a = Entity::new("local", "concept", "Alpha");
+    a.id = seeded.entity_a;
+    a.description = Some("First concept".into());
+    a.created_at = seeded.created_at_micros;
+    a.updated_at = seeded.created_at_micros;
+
+    let mut b = Entity::new("local", "concept", "Beta");
+    b.id = seeded.entity_b;
+    b.description = Some("Second concept".into());
+    b.created_at = seeded.created_at_micros;
+    b.updated_at = seeded.created_at_micros;
+
+    let mut foreign = Entity::new("other", "concept", "Foreign");
+    foreign.id = seeded.other_ns_entity;
+    foreign.description = Some("Other namespace concept".into());
+    foreign.created_at = seeded.created_at_micros;
+    foreign.updated_at = seeded.created_at_micros;
+
+    let local_entities = runtime.entities(&local).expect("local entities");
+    local_entities.upsert_entity(a).await.expect("entity a");
+    local_entities.upsert_entity(b).await.expect("entity b");
+    runtime
+        .entities(&other_ns)
+        .expect("other entities")
+        .upsert_entity(foreign)
+        .await
+        .expect("foreign entity");
+
+    let mut note = Note::new("local", "observation", "Observed on Alpha").with_name("Alpha note");
+    note.id = seeded.note_a;
+    note.key = Some("alpha-note".into());
+    note.created_at = seeded.created_at_micros;
+    note.updated_at = seeded.created_at_micros;
+    runtime
+        .notes(&local)
+        .expect("local notes")
+        .upsert_note(note)
+        .await
+        .expect("note a");
+
+    let timestamp = Utc.timestamp_micros(seeded.created_at_micros).unwrap();
+    let graph = runtime.graph(&local).expect("local graph");
+    graph
+        .upsert_edge(Edge {
+            id: LinkId(seeded.edge_ab),
+            namespace: "local".into(),
+            source_id: seeded.entity_a,
+            target_id: seeded.entity_b,
+            relation: EdgeRelation::Extends,
+            weight: 0.9,
+            created_at: timestamp,
+            updated_at: timestamp,
+            deleted_at: None,
+            metadata: None,
+            target_backend: None,
+        })
+        .await
+        .expect("edge ab");
+    graph
+        .upsert_edge(Edge {
+            id: LinkId(seeded.annotates_edge),
+            namespace: "local".into(),
+            source_id: seeded.note_a,
+            target_id: seeded.entity_a,
+            relation: EdgeRelation::Annotates,
+            weight: 1.0,
+            created_at: timestamp,
+            updated_at: timestamp,
+            deleted_at: None,
+            metadata: None,
+            target_backend: None,
+        })
+        .await
+        .expect("annotates edge");
+}
+
+async fn schema_tables(url: &PostgresUrl, schema: &str) -> Vec<String> {
+    let mut store = PostgresStore::open(url, schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only for table list");
+    let query = format!(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = '{schema}' ORDER BY table_name"
+    );
+    let transaction = store.read_transaction().await.expect("tables read tx");
+    let rows = transaction
+        .query_typed(&query, &[])
+        .await
+        .expect("tables query");
+    let tables = rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    transaction.commit().await.expect("commit tables read");
+    tables
+}
+
+async fn ledger_rows(url: &PostgresUrl, schema: &str) -> Vec<(i64, String, String, String)> {
+    let mut store = PostgresStore::open(url, schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only for ledger");
+    let query = format!(
+        "SELECT version, name, checksum, applied_at::text \
+         FROM \"{schema}\".{LEDGER_TABLE} ORDER BY version"
+    );
+    let transaction = store.read_transaction().await.expect("ledger read tx");
+    let rows = transaction
+        .query_typed(&query, &[])
+        .await
+        .expect("ledger query");
+    let entries = rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    transaction.commit().await.expect("commit ledger read");
+    entries
+}
+
+#[tokio::test]
+async fn read_only_binding_serves_kg_reads_without_ddl_or_local_files() {
+    let Some(url) = live_url("read_only_binding_serves_kg_reads_without_ddl_or_local_files") else {
+        return;
+    };
+
+    run_in_schema(url, "ro_reads", true, |url, schema| async move {
+        let seeded = seed_postgres(&url, &schema).await;
+
+        let tables_before = schema_tables(&url, &schema).await;
+        let ledger_before = ledger_rows(&url, &schema).await;
+        assert!(!tables_before.is_empty());
+        assert_eq!(ledger_before.len(), MIGRATIONS.len());
+
+        let data = tempfile::tempdir().expect("data directory");
+        assert!(entries_under(data.path()).is_empty());
+
+        let base = runtime_under(data.path());
+        let own = base.backend();
+        let bound = base
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadOnly),
+            )
+            .await
+            .expect("bind read-only Postgres project");
+        assert!(bound.is_read_only());
+        let registry = registry_over(&bound);
+
+        let readers_before = own.pool().reader_acquisition_snapshot();
+        let writers_before = own.pool().writer_acquisition_snapshot();
+
+        // get by full id: entity
+        let entity = registry
+            .dispatch("get", json!({"id": seeded.entity_a}))
+            .await
+            .expect("get entity");
+        assert_eq!(entity["id"], json!(seeded.entity_a));
+        assert_eq!(entity["name"], "Alpha");
+        assert_eq!(entity["kind"], "concept");
+        assert_eq!(entity["namespace"], "local");
+        assert_eq!(entity["description"], "First concept");
+        assert!(entity.get("attachments").is_none(), "{entity}");
+
+        // get by full id: note
+        let note = registry
+            .dispatch("get", json!({"id": seeded.note_a}))
+            .await
+            .expect("get note");
+        assert_eq!(note["id"], json!(seeded.note_a));
+        assert_eq!(note["name"], "Alpha note");
+        assert_eq!(note["kind"], "observation");
+        assert_eq!(note["content"], "Observed on Alpha");
+        assert_eq!(note["namespace"], "local");
+
+        // get by full id: edge
+        let edge = registry
+            .dispatch("get", json!({"id": seeded.edge_ab}))
+            .await
+            .expect("get edge");
+        assert_eq!(edge["id"], json!(seeded.edge_ab));
+        assert_eq!(edge["source_id"], json!(seeded.entity_a));
+        assert_eq!(edge["target_id"], json!(seeded.entity_b));
+        assert_eq!(edge["relation"], "extends");
+
+        // get by 8-character id prefix
+        let prefix = &seeded.entity_a.to_string()[..8];
+        let by_prefix = registry
+            .dispatch("get", json!({"id": prefix}))
+            .await
+            .expect("get entity by 8-char prefix");
+        assert_eq!(by_prefix["id"], json!(seeded.entity_a));
+        assert_eq!(by_prefix["name"], "Alpha");
+        assert_eq!(by_prefix["kind"], "concept");
+
+        // neighbors of the first entity: second entity comes back with name, kind, id
+        let neighbors = registry
+            .dispatch("neighbors", json!({"id": seeded.entity_a}))
+            .await
+            .expect("neighbors of entity a");
+        let neighbor_list = neighbors
+            .as_array()
+            .expect("unbounded neighbors returns an array");
+        let beta = neighbor_list
+            .iter()
+            .find(|hit| hit["id"] == json!(seeded.entity_b))
+            .unwrap_or_else(|| panic!("expected Beta in neighbors: {neighbors}"));
+        assert_eq!(beta["name"], "Beta");
+        assert_eq!(beta["kind"], "concept");
+        assert_eq!(beta["edge_id"], json!(seeded.edge_ab));
+        assert_eq!(beta["relation"], "extends");
+
+        let note_neighbor = neighbor_list
+            .iter()
+            .find(|hit| hit["id"] == json!(seeded.note_a))
+            .unwrap_or_else(|| panic!("expected Alpha note in neighbors: {neighbors}"));
+        assert_eq!(note_neighbor["name"], "Alpha note");
+        assert_eq!(note_neighbor["kind"], "observation");
+        assert_eq!(note_neighbor["edge_id"], json!(seeded.annotates_edge));
+        assert_eq!(note_neighbor["relation"], "annotates");
+
+        // context in the served entity_ids form
+        let ctx = registry
+            .dispatch("context", json!({"entity_ids": [seeded.entity_a]}))
+            .await
+            .expect("context by entity_ids");
+        let anchors = ctx["anchors"].as_array().expect("context anchors");
+        assert_eq!(anchors.len(), 1, "{ctx}");
+        let anchor_entity = &anchors[0]["entity"];
+        assert_eq!(anchor_entity["id"], json!(seeded.entity_a));
+        assert_eq!(anchor_entity["name"], "Alpha");
+        assert_eq!(anchor_entity["kind"], "concept");
+        let ctx_neighbors = anchors[0]["neighbors"]
+            .as_array()
+            .expect("context anchor neighbors");
+        let ctx_beta = ctx_neighbors
+            .iter()
+            .find(|node| node["id"] == json!(seeded.entity_b))
+            .unwrap_or_else(|| panic!("expected Beta in context neighbors: {ctx}"));
+        assert_eq!(ctx_beta["name"], "Beta");
+        assert_eq!(ctx_beta["kind"], "concept");
+        let ctx_edges = ctx["edges"].as_array().expect("context edges");
+        assert!(
+            ctx_edges.iter().any(|e| {
+                e["source_id"] == json!(seeded.entity_a)
+                    && e["target_id"] == json!(seeded.entity_b)
+                    && e["relation"] == "extends"
+            }),
+            "expected Alpha -> Beta edge in context: {ctx}"
+        );
+
+        assert_eq!(
+            own.pool().reader_acquisition_snapshot(),
+            readers_before,
+            "bound reads must not touch the own SQLite reader pool"
+        );
+        assert_eq!(
+            own.pool().writer_acquisition_snapshot(),
+            writers_before,
+            "bound reads must not touch the own SQLite writer pool"
+        );
+
+        // Read-only binding ran no DDL.
+        let tables_after = schema_tables(&url, &schema).await;
+        let ledger_after = ledger_rows(&url, &schema).await;
+        assert_eq!(tables_after, tables_before);
+        assert_eq!(ledger_after, ledger_before);
+
+        // No file created under the runtime's data directory.
+        assert!(
+            entries_under(data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(data.path())
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids() {
+    let Some(url) = live_url("read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids")
+    else {
+        return;
+    };
+
+    run_in_schema(url, "ro_refusals", true, |url, schema| async move {
+        let seeded = seed_postgres(&url, &schema).await;
+        let data = tempfile::tempdir().expect("data directory");
+        let bound = runtime_under(data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadOnly),
+            )
+            .await
+            .expect("bind read-only Postgres project");
+        let registry = registry_over(&bound);
+
+        // Unknown id -> NotFound.
+        let unknown = registry
+            .dispatch("get", json!({"id": Uuid::new_v4()}))
+            .await;
+        assert!(
+            matches!(&unknown, Err(RuntimeError::NotFound(_))),
+            "expected NotFound for unknown id, got {unknown:?}"
+        );
+
+        // create -> BackendUnserved naming the verb and backend.
+        let refused_create = registry
+            .dispatch("create", json!({"kind": "concept", "name": "Gamma"}))
+            .await;
+        assert!(
+            matches!(
+                &refused_create,
+                Err(RuntimeError::BackendUnserved { backend, verb, .. })
+                if backend == "postgres" && verb == "create"
+            ),
+            "expected BackendUnserved for create, got {refused_create:?}"
+        );
+
+        // context shapes that need text search -> ShapeUnserved naming `query`.
+        for args in [
+            json!({"query": "Alpha"}),
+            json!({"query": "Alpha", "entity_ids": [seeded.entity_a]}),
+        ] {
+            let refused_context = registry.dispatch("context", args.clone()).await;
+            assert!(
+                matches!(
+                    &refused_context,
+                    Err(RuntimeError::ShapeUnserved {
+                        backend,
+                        verb,
+                        shape,
+                        ..
+                    }) if backend == "postgres" && verb == "context" && shape == "query"
+                ),
+                "expected ShapeUnserved(query) for {args}, got {refused_context:?}"
+            );
+        }
+
+        // get hydrate shape -> ShapeUnserved naming `hydrate`.
+        let refused_hydrate = registry
+            .dispatch("get", json!({"id": seeded.entity_a, "hydrate": ["source"]}))
+            .await;
+        assert!(
+            matches!(
+                &refused_hydrate,
+                Err(RuntimeError::ShapeUnserved {
+                    backend,
+                    verb,
+                    shape,
+                    ..
+                }) if backend == "postgres" && verb == "get" && shape == "hydrate"
+            ),
+            "expected ShapeUnserved(hydrate), got {refused_hydrate:?}"
+        );
+
+        assert!(
+            entries_under(data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(data.path())
+        );
+    })
+    .await;
+}
+
+fn summarize_outcome(result: &Result<Value, RuntimeError>) -> Result<&Value, String> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(RuntimeError::NotFound(_)) => Err("NotFound".into()),
+        Err(RuntimeError::PermissionDenied { .. }) => Err("PermissionDenied".into()),
+        Err(other) => Err(format!("{other:?}")),
+    }
+}
+
+#[tokio::test]
+async fn read_only_binding_matches_sqlite_on_cross_namespace_get() {
+    let Some(url) = live_url("read_only_binding_matches_sqlite_on_cross_namespace_get") else {
+        return;
+    };
+
+    run_in_schema(url, "ns_parity", true, |url, schema| async move {
+        let seeded = seed_postgres(&url, &schema).await;
+
+        let pg_data = tempfile::tempdir().expect("pg data directory");
+        let bound = runtime_under(pg_data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadOnly),
+            )
+            .await
+            .expect("bind read-only Postgres project");
+        let pg_registry = registry_over(&bound);
+        let pg_local_token = bound.authorize(Namespace::local()).expect("pg local token");
+        assert_eq!(pg_local_token.visible_namespaces(), &[Namespace::local()]);
+
+        let sqlite_data = tempfile::tempdir().expect("sqlite data directory");
+        let sqlite = runtime_under(sqlite_data.path());
+        seed_sqlite(&sqlite, &seeded).await;
+        let sqlite_registry = registry_over(&sqlite);
+        let sqlite_local_token = sqlite
+            .authorize(Namespace::local())
+            .expect("sqlite local token");
+        assert_eq!(
+            sqlite_local_token.visible_namespaces(),
+            &[Namespace::local()]
+        );
+
+        let args = json!({"id": seeded.other_ns_entity});
+        let pg_outcome = pg_registry
+            .dispatch_in_scope("get", args.clone(), &pg_local_token)
+            .await;
+        let sqlite_outcome = sqlite_registry
+            .dispatch_in_scope("get", args, &sqlite_local_token)
+            .await;
+
+        let pg_summary = summarize_outcome(&pg_outcome);
+        let sqlite_summary = summarize_outcome(&sqlite_outcome);
+        assert_eq!(
+            pg_summary, sqlite_summary,
+            "Postgres and SQLite disagreed on cross-namespace get:\npg={pg_outcome:?}\nsqlite={sqlite_outcome:?}"
+        );
+        eprintln!("cross-namespace get parity outcome: {pg_summary:?}");
+
+        assert!(
+            entries_under(pg_data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(pg_data.path())
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn read_write_binding_migrates_fresh_schema_and_serves_reads() {
+    let Some(url) = live_url("read_write_binding_migrates_fresh_schema_and_serves_reads") else {
+        return;
+    };
+
+    run_in_schema(url, "rw_migrate", false, |url, schema| async move {
+        // Confirm the fresh schema holds no migration before binding read-write.
+        match PostgresStore::open(&url, &schema, OpenMode::ReadOnly).await {
+            Err(StorageError::Conflict { operation, .. }) => {
+                assert_eq!(operation, "postgres_schema_version");
+            }
+            other => panic!("expected schema version refusal on fresh schema, got {other:?}"),
+        }
+
+        let data = tempfile::tempdir().expect("data directory");
+        let bound = runtime_under(data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadWrite),
+            )
+            .await
+            .expect("bind read-write Postgres project on fresh schema");
+        assert!(!bound.is_read_only());
+
+        // Core migrations were applied and recorded in the ledger.
+        let mut inspector = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open migrated schema read-only");
+        let applied = inspector.applied_migrations().await.expect("ledger");
+        let expected: Vec<(i64, String)> = MIGRATIONS
+            .iter()
+            .map(|migration| (migration.version, migration.checksum()))
+            .collect();
+        assert!(!applied.is_empty());
+        assert_eq!(applied, expected);
+        drop(inspector);
+
+        // Seed rows and verify get serves them through the read-write bound runtime.
+        let seeded = seed_postgres(&url, &schema).await;
+        let registry = registry_over(&bound);
+
+        let entity = registry
+            .dispatch("get", json!({"id": seeded.entity_a}))
+            .await
+            .expect("get entity on rw binding");
+        assert_eq!(entity["id"], json!(seeded.entity_a));
+        assert_eq!(entity["name"], "Alpha");
+        assert_eq!(entity["kind"], "concept");
+
+        let note = registry
+            .dispatch("get", json!({"id": seeded.note_a}))
+            .await
+            .expect("get note on rw binding");
+        assert_eq!(note["id"], json!(seeded.note_a));
+        assert_eq!(note["name"], "Alpha note");
+        assert_eq!(note["kind"], "observation");
+
+        let edge = registry
+            .dispatch("get", json!({"id": seeded.edge_ab}))
+            .await
+            .expect("get edge on rw binding");
+        assert_eq!(edge["id"], json!(seeded.edge_ab));
+        assert_eq!(edge["relation"], "extends");
+
+        let prefix = &seeded.entity_a.to_string()[..8];
+        let by_prefix = registry
+            .dispatch("get", json!({"id": prefix}))
+            .await
+            .expect("get by prefix on rw binding");
+        assert_eq!(by_prefix["id"], json!(seeded.entity_a));
+        assert_eq!(by_prefix["name"], "Alpha");
+
+        assert!(
+            entries_under(data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(data.path())
+        );
+    })
+    .await;
+}
