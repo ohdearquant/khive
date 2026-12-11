@@ -427,6 +427,7 @@ Amendments whose own status reads accepted, independently of the record's header
 Amendments whose own status reads Proposed. Each needs the sign-off described under [ADR lifecycle](#adr-lifecycle) before it binds. Where this list and an amendment's own status line disagree, the status line is authoritative.
 
 - [ADR-223 A2.9](ADR-223-forms-document-types.md#a29-rule-only-answer-placement) (2026-12-04): Proposed; the narrow rule-only answer-placement exception and its acceptance cases return with the real form that needs them. Accepted A2.4 subject scope does not authorize this exception.
+- [ADR-223 Amendment 14](ADR-223-forms-document-types.md#amendment-14-2026-12-11-a-premise-on-a-yesno-answer) (2026-12-11): Proposed; a premise leaf on a boolean field may give `value` as a JSON boolean and holds when the scoped answer is that boolean, a false leaf needing a false answer; a boolean on another field type or text on a boolean field refuses the load; exports holding one select `khive.forms/7`.
 
 Amendments to accepted records:
 
