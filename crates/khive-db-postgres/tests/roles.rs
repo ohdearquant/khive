@@ -162,7 +162,7 @@ async fn role_grants_enforce_read_only_isolation_and_default_privileges() {
             .map_err(|e| format!("open primary schema as owner: {e}"))?;
 
         // Before grants, the catalog report shows neither role has any privileges.
-        let before = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role)
+        let before = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report before grants: {e:?}"))?;
         if before.read_write.has_expected_read_write_grants()
@@ -177,13 +177,13 @@ async fn role_grants_enforce_read_only_isolation_and_default_privileges() {
         grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
             .await
             .map_err(|e| format!("first grant_schema_roles: {e}"))?;
-        let after_first = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role)
+        let after_first = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after first grant: {e}"))?;
         grant_schema_roles(&mut owner_store, &rw_role, &ro_role)
             .await
             .map_err(|e| format!("second grant_schema_roles (idempotency): {e}"))?;
-        let after_second = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role)
+        let after_second = report_schema_role_grants(&mut owner_store, &rw_role, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after second grant: {e}"))?;
 
@@ -295,7 +295,7 @@ async fn role_grants_enforce_read_only_isolation_and_default_privileges() {
         }
 
         // Verify catalog inspection works even from a read-only connection as the read-only role.
-        let ro_self_report = report_role_grants(&mut ro_store_direct, &ro_role)
+        let ro_self_report = report_role_grants(&mut ro_store_direct, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro report_role_grants: {e}"))?;
         if ro_self_report != after_first.read_only {
@@ -608,7 +608,7 @@ async fn role_grants_enforce_read_only_isolation_and_default_privileges() {
 
             // Catalog report confirms the new objects carry the expected grants automatically.
             let updated_report =
-                report_schema_role_grants(&mut owner_ddl, &rw_role, &ro_role)
+                report_schema_role_grants(&mut owner_ddl, &rw_role, &ro_role, &BTreeSet::new())
                     .await
                     .map_err(|e| format!("report after later DDL: {e}"))?;
             let expected_rw_table: BTreeSet<String> = ["SELECT", "INSERT", "UPDATE", "DELETE"]
@@ -859,7 +859,7 @@ async fn grant_schema_roles_refuses_invalid_or_duplicate_role_names_before_touch
                 ))
             }
         }
-        match report_role_grants(&mut store, "khive_missing_role_probe").await {
+        match report_role_grants(&mut store, "khive_missing_role_probe", &BTreeSet::new()).await {
             Err(StorageError::NotFound {
                 resource: "postgres_role",
                 ..
@@ -915,7 +915,7 @@ async fn read_only_verdict_fails_on_public_table_insert_grant() {
             .await
             .map_err(|e| format!("grant_schema_roles: {e}"))?;
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         if !baseline.has_expected_read_only_grants()
@@ -940,7 +940,7 @@ async fn read_only_verdict_fails_on_public_table_insert_grant() {
             .await
             .map_err(|e| format!("commit public grant: {e}"))?;
 
-        let report = report_role_grants(&mut owner_store, &ro_role)
+        let report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after public grant: {e}"))?;
         if report.has_expected_read_only_grants() {
@@ -961,7 +961,7 @@ async fn read_only_verdict_fails_on_public_table_insert_grant() {
         let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
             .await
             .map_err(|e| format!("open ro_store: {e}"))?;
-        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+        let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
         if ro_report != report {
@@ -1028,7 +1028,7 @@ async fn read_only_verdict_fails_on_inherited_parent_role_table_insert_grant() {
             .await
             .map_err(|e| format!("grant_schema_roles: {e}"))?;
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         if !baseline.has_expected_read_only_grants()
@@ -1053,7 +1053,7 @@ async fn read_only_verdict_fails_on_inherited_parent_role_table_insert_grant() {
             .await
             .map_err(|e| format!("commit parent grant: {e}"))?;
 
-        let report = report_role_grants(&mut owner_store, &ro_role)
+        let report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after parent grant: {e}"))?;
         if report.has_expected_read_only_grants() {
@@ -1073,7 +1073,7 @@ async fn read_only_verdict_fails_on_inherited_parent_role_table_insert_grant() {
         let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
             .await
             .map_err(|e| format!("open ro_store: {e}"))?;
-        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+        let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
         if ro_report != report {
@@ -1145,7 +1145,7 @@ async fn read_only_verdict_fails_on_direct_sequence_usage_and_update_grants() {
                 .map_err(|e| format!("commit create sequence: {e}"))?;
         }
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         if !baseline.has_expected_read_only_grants()
@@ -1170,7 +1170,7 @@ async fn read_only_verdict_fails_on_direct_sequence_usage_and_update_grants() {
                 .map_err(|e| format!("commit sequence usage: {e}"))?;
         }
 
-        let usage_report = report_role_grants(&mut owner_store, &ro_role)
+        let usage_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after sequence usage: {e}"))?;
         if usage_report.has_expected_read_only_grants() {
@@ -1192,7 +1192,7 @@ async fn read_only_verdict_fails_on_direct_sequence_usage_and_update_grants() {
         let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
             .await
             .map_err(|e| format!("open ro_store: {e}"))?;
-        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+        let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
         if ro_report != usage_report {
@@ -1219,7 +1219,7 @@ async fn read_only_verdict_fails_on_direct_sequence_usage_and_update_grants() {
                 .map_err(|e| format!("commit sequence update: {e}"))?;
         }
 
-        let update_report = report_role_grants(&mut owner_store, &ro_role)
+        let update_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after sequence update: {e}"))?;
         if update_report.has_expected_read_only_grants() {
@@ -1292,7 +1292,7 @@ async fn read_only_verdict_fails_on_public_and_inherited_default_privileges_and_
             .await
             .map_err(|e| format!("grant_schema_roles: {e}"))?;
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         schema_owner_for_cleanup = Some(baseline.schema_owner.clone());
@@ -1315,7 +1315,7 @@ async fn read_only_verdict_fails_on_public_and_inherited_default_privileges_and_
             .map_err(|e| format!("alter default seq public: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
-        let seq_def_report = report_role_grants(&mut owner_store, &ro_role)
+        let seq_def_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after default seq public: {e}"))?;
         if seq_def_report.has_expected_read_only_grants()
@@ -1353,7 +1353,7 @@ async fn read_only_verdict_fails_on_public_and_inherited_default_privileges_and_
             .map_err(|e| format!("alter default table grandparent: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
-        let table_def_report = report_role_grants(&mut owner_store, &ro_role)
+        let table_def_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after default table grandparent: {e}"))?;
         if table_def_report.has_expected_read_only_grants()
@@ -1388,7 +1388,7 @@ async fn read_only_verdict_fails_on_public_and_inherited_default_privileges_and_
                 .map_err(|e| format!("grant schema create public: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
-        let create_report = report_role_grants(&mut owner_store, &ro_role)
+        let create_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after schema create public: {e}"))?;
         if create_report.has_expected_read_only_grants() || !create_report.effective_schema_create {
@@ -1409,7 +1409,7 @@ async fn read_only_verdict_fails_on_public_and_inherited_default_privileges_and_
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
 
-        let restored = report_role_grants(&mut owner_store, &ro_role)
+        let restored = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("restored report: {e}"))?;
         if !restored.has_expected_read_only_grants() {
@@ -1487,7 +1487,7 @@ async fn read_only_verdict_fails_on_column_update_grant() {
             .await
             .map_err(|e| format!("grant_schema_roles: {e}"))?;
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         if !baseline.has_expected_read_only_grants()
@@ -1516,7 +1516,7 @@ async fn read_only_verdict_fails_on_column_update_grant() {
                 .map_err(|e| format!("commit column update: {e}"))?;
         }
 
-        let report = report_role_grants(&mut owner_store, &ro_role)
+        let report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after column update: {e}"))?;
         if report.has_expected_read_only_grants() {
@@ -1555,7 +1555,7 @@ async fn read_only_verdict_fails_on_column_update_grant() {
         let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
             .await
             .map_err(|e| format!("open ro_store: {e}"))?;
-        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+        let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
         if ro_report != report {
@@ -1580,7 +1580,7 @@ async fn read_only_verdict_fails_on_column_update_grant() {
                 .await
                 .map_err(|e| format!("commit revoke column update: {e}"))?;
         }
-        let restored = report_role_grants(&mut owner_store, &ro_role)
+        let restored = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("restored report: {e}"))?;
         if !restored.has_expected_read_only_grants() {
@@ -1641,7 +1641,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
             .await
             .map_err(|e| format!("grant_schema_roles: {e}"))?;
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         let owner = baseline.schema_owner.clone();
@@ -1667,7 +1667,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
                 .await
                 .map_err(|e| format!("commit parent insert: {e}"))?;
         }
-        let insert_report = report_role_grants(&mut owner_store, &ro_role)
+        let insert_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after parent insert: {e}"))?;
         if insert_report.has_expected_read_only_grants() {
@@ -1707,7 +1707,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
         let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
             .await
             .map_err(|e| format!("open ro_store: {e}"))?;
-        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+        let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
         if ro_report != insert_report {
@@ -1743,7 +1743,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
             .map_err(|e| format!("grant parent col update: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
-        let col_report = report_role_grants(&mut owner_store, &ro_role)
+        let col_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after parent col update: {e}"))?;
         if col_report.has_expected_read_only_grants()
@@ -1782,7 +1782,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
             .map_err(|e| format!("grant parent schema create: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
-        let create_report = report_role_grants(&mut owner_store, &ro_role)
+        let create_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after parent schema create: {e}"))?;
         if create_report.has_expected_read_only_grants()
@@ -1823,7 +1823,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
             .map_err(|e| format!("grant parent seq usage: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
-        let seq_report = report_role_grants(&mut owner_store, &ro_role)
+        let seq_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after parent seq usage: {e}"))?;
         if seq_report.has_expected_read_only_grants()
@@ -1863,7 +1863,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
             .map_err(|e| format!("grant parent default table insert: {e}"))?;
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
-        let def_report = report_role_grants(&mut owner_store, &ro_role)
+        let def_report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after parent default table insert: {e}"))?;
         if def_report.has_expected_read_only_grants()
@@ -1890,7 +1890,7 @@ async fn read_only_verdict_fails_on_noinherit_member_role_writes() {
             tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         }
 
-        let restored = report_role_grants(&mut owner_store, &ro_role)
+        let restored = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("restored report: {e}"))?;
         if !restored.has_expected_read_only_grants() || !restored.effective_write_roles.is_empty() {
@@ -1948,7 +1948,7 @@ async fn read_only_verdict_fails_on_table_trigger_grant() {
             .await
             .map_err(|e| format!("grant_schema_roles: {e}"))?;
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         if !baseline.has_expected_read_only_grants()
@@ -1976,7 +1976,7 @@ async fn read_only_verdict_fails_on_table_trigger_grant() {
                 .map_err(|e| format!("commit trigger grant: {e}"))?;
         }
 
-        let report = report_role_grants(&mut owner_store, &ro_role)
+        let report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after trigger grant: {e}"))?;
         if report.has_expected_read_only_grants() {
@@ -2013,7 +2013,7 @@ async fn read_only_verdict_fails_on_table_trigger_grant() {
         let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
             .await
             .map_err(|e| format!("open ro_store: {e}"))?;
-        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+        let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
         if ro_report != report {
@@ -2038,7 +2038,7 @@ async fn read_only_verdict_fails_on_table_trigger_grant() {
                 .await
                 .map_err(|e| format!("commit revoke trigger: {e}"))?;
         }
-        let restored = report_role_grants(&mut owner_store, &ro_role)
+        let restored = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("restored report: {e}"))?;
         if !restored.has_expected_read_only_grants() {
@@ -2099,7 +2099,7 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
             .await
             .map_err(|e| format!("grant_schema_roles: {e}"))?;
 
-        let baseline = report_role_grants(&mut owner_store, &ro_role)
+        let baseline = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("baseline report: {e}"))?;
         if !baseline.has_expected_read_only_grants()
@@ -2133,7 +2133,7 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
                 .map_err(|e| format!("commit definer routine: {e}"))?;
         }
 
-        let report = report_role_grants(&mut owner_store, &ro_role)
+        let report = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after definer routine: {e}"))?;
         if report.has_expected_read_only_grants() {
@@ -2171,7 +2171,7 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
         let mut ro_store = PostgresStore::open(&ro_url, &test_schema, OpenMode::ReadOnly)
             .await
             .map_err(|e| format!("open ro_store: {e}"))?;
-        let ro_report = report_role_grants(&mut ro_store, &ro_role)
+        let ro_report = report_role_grants(&mut ro_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("ro_store report_role_grants: {e}"))?;
         if ro_report != report {
@@ -2197,7 +2197,7 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
                 .await
                 .map_err(|e| format!("commit revoke definer execute: {e}"))?;
         }
-        let restored = report_role_grants(&mut owner_store, &ro_role)
+        let restored = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("restored report: {e}"))?;
         if !restored.has_expected_read_only_grants()
@@ -2208,11 +2208,14 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
             ));
         }
 
-        // A SECURITY DEFINER routine in another schema counts when its owner is not a superuser
-        // and can write the inspected schema: here the read-write role owns it. A definer
-        // routine there whose owner holds nothing on the inspected schema stays out of the
-        // report, and one owned by a superuser and executable by PUBLIC is listed as a platform
-        // routine without changing the verdict.
+        // A SECURITY DEFINER routine in another schema counts when its owner can write the
+        // inspected schema, whoever that owner is: here the read-write role owns `purge_remote`
+        // (EXECUTE granted to the read-only role) and `public_purge` (EXECUTE left to PUBLIC).
+        // A routine the caller names as trusted leaves the verdict and is listed as trusted. A
+        // definer routine there whose owner holds nothing on the inspected schema stays out of
+        // the report. The admin connection need not be a superuser: it takes membership in the
+        // two owner roles so `ALTER FUNCTION ... OWNER TO` passes, and they get CREATE on the
+        // outside schema, which a new owner needs.
         {
             let tx = admin
                 .write_transaction("test_create_external_definer_routines")
@@ -2220,6 +2223,9 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
                 .map_err(|e| format!("create external definer routines tx: {e}"))?;
             tx.batch_execute(&format!(
                 "CREATE SCHEMA \"{ext_schema}\";\n\
+                 GRANT \"{rw_role}\" TO CURRENT_USER;\n\
+                 GRANT \"{none_role}\" TO CURRENT_USER;\n\
+                 GRANT CREATE ON SCHEMA \"{ext_schema}\" TO \"{rw_role}\", \"{none_role}\";\n\
                  CREATE FUNCTION \"{ext_schema}\".purge_remote(keep integer) RETURNS void \
                  LANGUAGE sql SECURITY DEFINER \
                  AS $$ DELETE FROM \"{test_schema}\".entities WHERE keep < 0 $$;\n\
@@ -2227,9 +2233,10 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
                  REVOKE EXECUTE ON FUNCTION \"{ext_schema}\".purge_remote(integer) FROM PUBLIC;\n\
                  GRANT EXECUTE ON FUNCTION \"{ext_schema}\".purge_remote(integer) \
                  TO \"{ro_role}\";\n\
-                 CREATE FUNCTION \"{ext_schema}\".platform_purge(keep integer) RETURNS void \
+                 CREATE FUNCTION \"{ext_schema}\".public_purge(keep integer) RETURNS void \
                  LANGUAGE sql SECURITY DEFINER \
                  AS $$ DELETE FROM \"{test_schema}\".entities WHERE keep < 0 $$;\n\
+                 ALTER FUNCTION \"{ext_schema}\".public_purge(integer) OWNER TO \"{rw_role}\";\n\
                  CREATE FUNCTION \"{ext_schema}\".harmless(keep integer) RETURNS integer \
                  LANGUAGE sql SECURITY DEFINER AS $$ SELECT keep $$;\n\
                  ALTER FUNCTION \"{ext_schema}\".harmless(integer) OWNER TO \"{none_role}\";\n\
@@ -2244,28 +2251,38 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
                 .await
                 .map_err(|e| format!("commit external definer routines: {e}"))?;
         }
-        let external = report_role_grants(&mut owner_store, &ro_role)
+        let external = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("report after external definer routine: {e}"))?;
         let expected_external = format!("{ext_schema}.purge_remote(integer)");
-        let expected_platform = format!("{ext_schema}.platform_purge(integer)");
-        if !external.platform_definer_routines.contains(&expected_platform) {
-            return Err(format!(
-                "expected platform_definer_routines to name {expected_platform}, got {:?}",
-                external.platform_definer_routines
-            ));
-        }
+        let expected_public = format!("{ext_schema}.public_purge(integer)");
         if external.has_expected_read_only_grants() {
             return Err(format!(
-                "expected read-only verdict false with an external definer routine, got {external:?}"
+                "expected read-only verdict false with external definer routines, got {external:?}"
             ));
         }
         if external.effective_executable_definer_routines
-            != BTreeSet::from([expected_external.clone()])
+            != BTreeSet::from([expected_external.clone(), expected_public.clone()])
+            || !external.trusted_definer_routines.is_empty()
         {
             return Err(format!(
-                "expected effective_executable_definer_routines to name only {expected_external}, got {:?}",
-                external.effective_executable_definer_routines
+                "expected effective_executable_definer_routines to name {expected_external} and {expected_public} with nothing trusted, got {:?} and {:?}",
+                external.effective_executable_definer_routines, external.trusted_definer_routines
+            ));
+        }
+
+        // Trusting one routine moves it to the trusted list and leaves the other counted.
+        let trust_public = BTreeSet::from([expected_public.clone()]);
+        let trusted = report_role_grants(&mut owner_store, &ro_role, &trust_public)
+            .await
+            .map_err(|e| format!("report with trusted routines: {e}"))?;
+        if trusted.has_expected_read_only_grants()
+            || trusted.effective_executable_definer_routines
+                != BTreeSet::from([expected_external.clone()])
+            || trusted.trusted_definer_routines != trust_public
+        {
+            return Err(format!(
+                "expected only {expected_public} trusted and {expected_external} still counted, got {trusted:?}"
             ));
         }
         let ro_external = external.effective_write_roles.get(&ro_role).ok_or_else(|| {
@@ -2298,25 +2315,28 @@ async fn read_only_verdict_fails_on_executable_security_definer_routine() {
                 .await
                 .map_err(|e| format!("commit revoke external definer execute: {e}"))?;
         }
-        let external_restored = report_role_grants(&mut owner_store, &ro_role)
+        let external_restored = report_role_grants(&mut owner_store, &ro_role, &BTreeSet::new())
             .await
             .map_err(|e| format!("external restored report: {e}"))?;
-        if !external_restored.has_expected_read_only_grants()
-            || !external_restored
-                .effective_executable_definer_routines
-                .is_empty()
+        if external_restored.has_expected_read_only_grants()
+            || external_restored.effective_executable_definer_routines
+                != BTreeSet::from([expected_public.clone()])
         {
             return Err(format!(
-                "expected read-only verdict restored after external EXECUTE revoke, got {external_restored:?}"
+                "expected the untrusted PUBLIC routine to keep the verdict false, got {external_restored:?}"
             ));
         }
-        if !external_restored
-            .platform_definer_routines
-            .contains(&expected_platform)
+        let trusted_restored = report_role_grants(&mut owner_store, &ro_role, &trust_public)
+            .await
+            .map_err(|e| format!("trusted restored report: {e}"))?;
+        if !trusted_restored.has_expected_read_only_grants()
+            || !trusted_restored
+                .effective_executable_definer_routines
+                .is_empty()
+            || trusted_restored.trusted_definer_routines != trust_public
         {
             return Err(format!(
-                "expected the platform routine to stay listed beside a true verdict, got {:?}",
-                external_restored.platform_definer_routines
+                "expected a true verdict with {expected_public} listed as trusted, got {trusted_restored:?}"
             ));
         }
 
