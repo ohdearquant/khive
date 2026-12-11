@@ -14,7 +14,9 @@ use khive_types::{HandlerDef, IdResolutionMode, Pack, ParamDef, VerbCategory, Vi
 
 use khive_brain_core::BalancedRecallState;
 
-use crate::ann::{new_shared_for_role, SharedAnn, MEMORY_SCHEMA_PLAN_STMTS};
+use crate::ann::{
+    new_shared_for_role, SharedAnn, MEMORY_POSTGRES_MIGRATIONS, MEMORY_SCHEMA_PLAN_STMTS,
+};
 use crate::config::RecallConfig;
 use crate::query_cache::QueryEmbeddingCache;
 
@@ -101,7 +103,7 @@ impl Pack for MemoryPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "memory",
         statements: &MEMORY_SCHEMA_PLAN_STMTS,
-        postgres: &[],
+        postgres: &MEMORY_POSTGRES_MIGRATIONS,
     });
 }
 

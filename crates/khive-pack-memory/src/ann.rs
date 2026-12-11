@@ -69,7 +69,7 @@ use final_tail::fetch_final_tail_on;
 mod epoch;
 pub(crate) use epoch::{
     bump_durable_epoch, durable_epoch, ensure_epoch_schema, maybe_check_durable_epoch,
-    MEMORY_SCHEMA_PLAN_STMTS,
+    MEMORY_POSTGRES_MIGRATIONS, MEMORY_SCHEMA_PLAN_STMTS,
 };
 #[path = "ann/scoring.rs"]
 mod scoring;

@@ -14,6 +14,10 @@ description = "Memory verb pack — remember/recall semantics with decay-aware r
 [lib]
 bench = false
 
+[features]
+default = []
+postgres = ["khive-db-postgres/postgres"]
+
 [dependencies]
 khive-types = { version = "0.28.0", path = "../khive-types", features = ["serde"] }
 khive-runtime = { version = "0.28.0", path = "../khive-runtime" }
@@ -57,6 +61,7 @@ tempfile = { workspace = true }
 criterion = { workspace = true }
 serial_test = { workspace = true }
 rusqlite = { workspace = true }
+khive-db-postgres = { path = "../khive-db-postgres" }
 
 [[test]]
 name = "integration"

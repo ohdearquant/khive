@@ -2806,6 +2806,7 @@ dependencies = [
  "inventory",
  "khive-brain-core",
  "khive-db",
+ "khive-db-postgres",
  "khive-fusion",
  "khive-pack-brain",
  "khive-pack-gtd",
