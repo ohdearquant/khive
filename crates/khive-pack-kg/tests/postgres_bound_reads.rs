@@ -693,6 +693,38 @@ async fn read_write_binding_migrates_fresh_schema_and_serves_reads() {
             .expect("bind read-write Postgres project on fresh schema");
         assert!(!bound.is_read_only());
 
+        // The read-write binding holds the schema's writer claim. A second read-write bind of
+        // the same schema is refused and names this process (`hostname:pid`) as the holder; a
+        // read-only bind takes no claim and still opens.
+        let second = runtime_under(data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadWrite),
+            )
+            .await;
+        match second {
+            Err(RuntimeError::Storage(StorageError::Conflict {
+                operation, message, ..
+            })) => {
+                assert_eq!(operation, "take_writer_claim");
+                assert!(
+                    message.contains(&format!(":{}'", std::process::id())),
+                    "the refusal names this process as the holder: {message}"
+                );
+            }
+            Err(other) => panic!("expected the writer claim refusal, got {other:?}"),
+            Ok(_) => panic!("a second read-write bind of a claimed schema must be refused"),
+        }
+        let reader = runtime_under(data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadOnly),
+            )
+            .await
+            .expect("a read-only bind opens beside the writer");
+        assert!(reader.is_read_only());
+        drop(reader);
+
         // Core migrations were applied and recorded in the ledger.
         let mut inspector = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
             .await

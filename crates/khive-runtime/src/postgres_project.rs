@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use khive_db_postgres::{OpenMode, OpenOptions, PostgresStore, PostgresStores};
@@ -24,6 +25,11 @@ use crate::runtime::KhiveRuntime;
 
 /// The name refusals give a Postgres project's binding.
 const BACKEND: &str = "postgres";
+
+/// The lease of the writer claim a read-write binding holds. The binding renews it every third
+/// of the lease. A process that ends without releasing leaves its claim live for at most one
+/// lease, so a second read-write bind of the same schema inside that time is refused.
+const WRITER_CLAIM_LEASE: Duration = Duration::from_secs(60);
 
 /// The verbs each pack serves from a Postgres project. A pack not listed is not served there.
 const SERVED_VERBS: &[(&str, &[&str])] = &[("kg", &["get", "neighbors", "context"])];
@@ -77,10 +83,46 @@ fn served_verbs(packs: &[&str]) -> RuntimeResult<Vec<&'static str>> {
     Ok(verbs)
 }
 
+/// The text a read-write binding's writer claim shows to people, `hostname:pid`. It only names
+/// the holder in a refusal: the claim's identity is minted by the store, never taken from it.
+fn writer_claim_label() -> String {
+    format!("{}:{}", host_name(), std::process::id())
+}
+
+/// This machine's host name, or `unknown-host` when the system does not give one.
+#[cfg(unix)]
+fn host_name() -> String {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the pointer and length describe `buffer`, which outlives the call, and
+    // gethostname writes at most `buffer.len()` bytes into it.
+    let rc = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if rc != 0 {
+        return "unknown-host".to_owned();
+    }
+    let end = buffer
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(buffer.len());
+    let name = String::from_utf8_lossy(&buffer[..end]);
+    if name.is_empty() {
+        "unknown-host".to_owned()
+    } else {
+        name.into_owned()
+    }
+}
+
+/// This machine's host name, or `unknown-host` when the system does not give one.
+#[cfg(not(unix))]
+fn host_name() -> String {
+    "unknown-host".to_owned()
+}
+
 impl KhiveRuntime {
     /// Open `project` and return a runtime whose core stores are that schema, serving the
-    /// verbs of `packs` there. A read-write open applies the migrations the schema lacks; a
-    /// read-only open runs no DDL. The returned runtime's binding
+    /// verbs of `packs` there. A read-write open applies the migrations the schema lacks and
+    /// then takes the schema's writer claim, labelled `hostname:pid`; it is refused while
+    /// another holder's claim on the schema is live. A read-only open runs no DDL and takes no
+    /// claim. The returned runtime's binding
     /// ([`Self::core_store_binding`]) is the one a registry built over it gives each of
     /// `packs`. Register only `packs` on the returned runtime: every typed accessor of it
     /// reads the project.
@@ -97,9 +139,19 @@ impl KhiveRuntime {
             &project.options,
         )
         .await?;
-        let stores = PostgresCoreStores {
-            stores: PostgresStores::new(store),
-        };
+        let stores = PostgresStores::new(store);
+        if matches!(project.access, OpenMode::ReadWrite) {
+            // One writer per project schema: the read-write open takes the schema's writer claim
+            // before it serves anything, and renews it every third of its lease for as long as
+            // this binding is held. A live claim held by anyone else refuses the bind, naming
+            // that holder. A read-only open takes no claim.
+            stores
+                .take_writer_claim(&project.schema, &writer_claim_label(), WRITER_CLAIM_LEASE)
+                .await?;
+            // The renewal task stops by itself once every clone of `stores` is dropped.
+            drop(stores.spawn_writer_claim_renewal());
+        }
+        let stores = PostgresCoreStores { stores };
         let binding = CoreStoreBinding::new(BACKEND, Arc::new(stores), verbs);
         Ok(self.clone().with_core_stores(binding))
     }
@@ -233,5 +285,13 @@ mod tests {
     #[test]
     fn a_binding_names_at_least_one_pack() {
         assert!(served_verbs(&[]).is_err());
+    }
+
+    #[test]
+    fn the_writer_claim_label_is_host_then_pid() {
+        let label = writer_claim_label();
+        let (host, pid) = label.rsplit_once(':').expect("host:pid");
+        assert!(!host.is_empty(), "{label}");
+        assert_eq!(pid, std::process::id().to_string());
     }
 }
