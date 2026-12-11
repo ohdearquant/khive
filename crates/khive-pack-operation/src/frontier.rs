@@ -449,6 +449,9 @@ struct DocumentHeld {
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<String, Vec<Identity>>,
+    /// The sequence of the first binding record of each bound slot: a slot term that holds
+    /// because the slot is bound cites it (A37.4).
+    first_binding: BTreeMap<String, i64>,
     facts: HashMap<(String, Option<IdentityKey>), FactHeld>,
     acts: HashMap<String, Vec<ActHeld>>,
     observations: Vec<ObservationHeld>,
@@ -492,6 +495,7 @@ impl State {
         {
             match record {
                 Payload::Binding { slot, identity, .. } => {
+                    state.first_binding.entry(slot.clone()).or_insert(*sequence);
                     let bound = state.bindings.entry(slot.clone()).or_default();
                     if !bound
                         .iter()
@@ -832,6 +836,15 @@ impl Context<'_> {
                 };
                 Some(held.sequence)
             }
+            // Bound cites the record that first bound the slot; unbound holds by absence and
+            // cites none (A37.4).
+            Term::Slot(slot) => {
+                let first = self.state.first_binding.get(&slot.name).copied();
+                if first.is_some() != slot.bound {
+                    return false;
+                }
+                first
+            }
         };
         if let Some(records) = records {
             records.extend(record);
@@ -938,7 +951,7 @@ impl Context<'_> {
         let asked = requirement.per.as_deref();
         let mut judged = Judged::default();
         match term {
-            Term::Step(_) | Term::Observation(_) | Term::Condition { .. } => {
+            Term::Step(_) | Term::Observation(_) | Term::Condition { .. } | Term::Slot(_) => {
                 judged.failing = !self.holds(term, asked, unit);
             }
             Term::Check(check) => {
