@@ -212,6 +212,7 @@ async fn failed_real_scan_preserves_success_without_hiding_the_failure() {
         "backoff_rows",
         "held_external_id_unverifiable_rows",
         "held_delivery_unknown_rows",
+        "unrecorded_delivery_unknown_results",
         "oldest_undelivered_created_at",
         "oldest_backoff_created_at",
         "earliest_backoff_next_attempt_at",

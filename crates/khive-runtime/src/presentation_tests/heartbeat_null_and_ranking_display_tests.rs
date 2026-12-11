@@ -97,6 +97,7 @@ fn agent_preserves_unknown_outbox_scan_facts() {
                 "oldest_pending_created_at": null,
                 "held_external_id_unverifiable_rows": null,
                 "held_delivery_unknown_rows": null,
+                "unrecorded_delivery_unknown_results": null,
                 "scan_interval_secs": null,
                 "stalled": null,
                 "oldest_pending_age_secs": null,
@@ -124,6 +125,7 @@ fn agent_preserves_unknown_outbox_scan_facts() {
         "oldest_pending_created_at",
         "held_external_id_unverifiable_rows",
         "held_delivery_unknown_rows",
+        "unrecorded_delivery_unknown_results",
         "scan_interval_secs",
         "stalled",
         "oldest_pending_age_secs",
@@ -152,6 +154,7 @@ fn agent_keeps_a_recorded_empty_outbox_scan() {
                 "oldest_pending_created_at": null,
                 "held_external_id_unverifiable_rows": 0,
                 "held_delivery_unknown_rows": 0,
+                "unrecorded_delivery_unknown_results": 0,
                 "scan_interval_secs": 60,
                 "stalled": false,
                 "oldest_pending_age_secs": null,
@@ -175,6 +178,11 @@ fn agent_keeps_a_recorded_empty_outbox_scan() {
         "{out}"
     );
     assert_eq!(outbox["held_delivery_unknown_rows"], json!(0), "{out}");
+    assert_eq!(
+        outbox["unrecorded_delivery_unknown_results"],
+        json!(0),
+        "{out}"
+    );
     assert_eq!(outbox["scan_interval_secs"], json!(60), "{out}");
     assert_eq!(outbox["stalled"], json!(false), "{out}");
     assert!(outbox["last_scan_completed_at"].is_string(), "{out}");

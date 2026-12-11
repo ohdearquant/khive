@@ -764,6 +764,7 @@ const LIFECYCLE_NULL_PRESERVE: &[&str] = &[
     "oldest_pending_age_secs",
     "held_external_id_unverifiable_rows",
     "held_delivery_unknown_rows",
+    "unrecorded_delivery_unknown_results",
 ];
 
 /// Empty collection fields that define a stable response envelope and must

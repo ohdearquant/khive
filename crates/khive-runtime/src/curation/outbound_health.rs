@@ -21,6 +21,10 @@ pub struct OutboundHealthSummary {
 pub struct OutboundHoldCounts {
     pub external_id_unverifiable: u64,
     pub delivery_unknown: u64,
+    /// Unknown send results whose delivery-unknown hold could not be written, as the running
+    /// outbox loop remembers them. The store holds no trace of these, so the snapshot query
+    /// reports zero and the loop fills in its own count; a restart clears it.
+    pub unrecorded_delivery_unknown: u64,
 }
 
 /// Backlog and hold counts read from the same channel snapshot.
@@ -126,6 +130,7 @@ impl KhiveRuntime {
             holds: OutboundHoldCounts {
                 external_id_unverifiable: count(&row, "held_external_id_unverifiable_rows")?,
                 delivery_unknown: count(&row, "held_delivery_unknown_rows")?,
+                unrecorded_delivery_unknown: 0,
             },
         })
     }
