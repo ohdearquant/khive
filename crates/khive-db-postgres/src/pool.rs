@@ -15,7 +15,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::connect::Settings;
 use crate::store::{OpenMode, PostgresStore};
-use crate::writer_claim::WriterClaimCell;
 
 /// Default maximum number of connections held by one [`crate::PostgresStores`] pool.
 pub(crate) const DEFAULT_POOL_CAP: usize = 4;
@@ -46,7 +45,6 @@ struct PoolInner {
     schema: String,
     mode: OpenMode,
     identity: String,
-    writer_claim: WriterClaimCell,
     cap: usize,
     semaphore: Arc<Semaphore>,
     state: StdMutex<PoolState>,
@@ -175,8 +173,8 @@ pub(crate) fn pool_exhausted_error(cap: usize, wait: Duration) -> StorageError {
 
 impl PostgresPool {
     /// Build a pool seeded with one already-opened, migrated, and schema-verified `first`
-    /// connection sharing `writer_claim`. Caps below 1 are raised to 1.
-    pub(crate) fn new(first: PostgresStore, cap: usize, writer_claim: WriterClaimCell) -> Self {
+    /// connection. Caps below 1 are raised to 1. No connection carries a writer claim.
+    pub(crate) fn new(first: PostgresStore, cap: usize) -> Self {
         let cap = cap.max(1);
         let settings = first.settings().clone();
         let schema = first.schema().to_owned();
@@ -190,7 +188,6 @@ impl PostgresPool {
                 schema,
                 mode,
                 identity,
-                writer_claim,
                 cap,
                 semaphore: Arc::new(Semaphore::new(cap)),
                 state: StdMutex::new(PoolState { idle, open: 1 }),
@@ -305,7 +302,6 @@ impl PostgresPool {
             self.inner.schema.clone(),
             self.inner.mode,
             self.inner.identity.clone(),
-            self.inner.writer_claim.clone(),
         )
         .await?;
         {

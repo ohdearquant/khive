@@ -512,7 +512,10 @@ async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_re
     // 1. GuardedTransaction::commit dropped mid-await.
     let commit_id = Uuid::new_v4();
     {
-        let mut store = stores.store().await.expect("checkout for commit test");
+        let mut store = stores
+            .store_for_write("test_commit_cancel")
+            .await
+            .expect("checkout for commit test");
         let tx = store
             .begin_write_transaction("test_commit_cancel")
             .await
@@ -550,7 +553,10 @@ async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_re
     // 2. GuardedTransaction::rollback dropped mid-await.
     let rollback_id = Uuid::new_v4();
     {
-        let mut store = stores.store().await.expect("checkout for rollback test");
+        let mut store = stores
+            .store_for_write("test_rollback_cancel")
+            .await
+            .expect("checkout for rollback test");
         let tx = store
             .begin_write_transaction("test_rollback_cancel")
             .await
@@ -582,7 +588,10 @@ async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_re
 
     // 3. begin_write_transaction dropped during START TRANSACTION.
     {
-        let mut store = stores.store().await.expect("checkout for begin test");
+        let mut store = stores
+            .store_for_write("test_begin_cancel")
+            .await
+            .expect("checkout for begin test");
         poll_once_and_drop(store.begin_write_transaction("test_begin_cancel")).await;
     }
     assert_eq!(

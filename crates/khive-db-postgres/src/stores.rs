@@ -21,7 +21,7 @@ use crate::pool::{
     format_wait, PoolStatus, PooledStore, PostgresPool, DEFAULT_CHECKOUT_TIMEOUT, DEFAULT_POOL_CAP,
 };
 use crate::schema::quote_ident;
-use crate::store::{check_writable, OpenMode, PostgresStore};
+use crate::store::{check_writable, GuardedTransaction, OpenMode, PostgresStore};
 use crate::writer_claim::WriterClaimCell;
 
 /// The message of every refusal of an operation the Postgres backend does not serve yet.
@@ -30,18 +30,31 @@ pub(crate) const UNSERVED: &str = "the Postgres backend does not serve this oper
 /// The operation name reported when waiting for a handle's per-handle write gate times out.
 pub(crate) const WRITE_GATE_WAIT: &str = "postgres_write_gate";
 
-/// Checked-out connection paired with the handle's per-handle write gate for one per-call write.
+/// Checked-out connection paired with the handle's per-handle write gate and writer claim for one
+/// per-call write.
 ///
 /// Field declaration order guarantees `store` returns to the pool before `_write_gate` releases,
 /// so a queued writer wakes after the connection is already idle.
 pub(crate) struct PooledWriteStore {
     store: PooledStore,
     _write_gate: OwnedMutexGuard<()>,
+    writer_claim: WriterClaimCell,
 }
 
 impl PooledWriteStore {
     pub(crate) fn into_parts(self) -> (PooledStore, OwnedMutexGuard<()>) {
         (self.store, self._write_gate)
+    }
+
+    /// A `READ COMMITTED` write transaction on this connection that checks the writer claim of
+    /// the handle that checked it out. The connection itself carries no claim.
+    pub(crate) async fn begin_write_transaction(
+        &mut self,
+        operation: &'static str,
+    ) -> Result<GuardedTransaction<'_>, StorageError> {
+        self.store
+            .begin_write_transaction_claimed(Some(&self.writer_claim), operation)
+            .await
     }
 }
 
@@ -104,14 +117,13 @@ impl PostgresStores {
     /// Serve the storage traits over `store`, in the mode it was opened in, with a pool cap of
     /// `cap` connections opened lazily (minimum 1; values below 1 are raised to 1) and a
     /// 30-second checkout timeout.
-    pub fn with_pool_cap(mut store: PostgresStore, cap: usize) -> Self {
+    pub fn with_pool_cap(store: PostgresStore, cap: usize) -> Self {
         let writer_claim = WriterClaimCell::new();
-        store.attach_writer_claim(writer_claim.clone());
         let schema: Arc<str> = quote_ident(store.schema()).into();
         let schema_name: Arc<str> = store.schema().into();
         let mode = store.mode();
         let identity: Arc<str> = store.identity().into();
-        let pool = PostgresPool::new(store, cap, writer_claim.clone());
+        let pool = PostgresPool::new(store, cap);
         Self {
             pool,
             write_gate: Arc::new(AsyncMutex::new(())),
@@ -222,6 +234,7 @@ impl PostgresStores {
         Ok(PooledWriteStore {
             store,
             _write_gate: write_gate,
+            writer_claim: self.writer_claim.clone(),
         })
     }
 

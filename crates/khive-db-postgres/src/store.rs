@@ -176,11 +176,6 @@ pub struct PostgresStore {
     identity: String,
     /// Set when a write unit was dropped with its transaction still open.
     abandoned_transaction: AtomicBool,
-    /// Shared single-writer project claim state when managed through [`crate::PostgresStores`].
-    ///
-    /// `None` on a standalone [`PostgresStore`]; attached to a shared [`WriterClaimCell`] once
-    /// wrapped in [`crate::PostgresStores`] and on every connection opened by its pool.
-    writer_claim: Option<WriterClaimCell>,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -729,7 +724,6 @@ impl PostgresStore {
             mode,
             identity: format!("postgres://{}#{schema}", url.server_identity()),
             abandoned_transaction: AtomicBool::new(false),
-            writer_claim: None,
         };
         if mode == OpenMode::ReadWrite {
             for migration in MIGRATIONS {
@@ -742,14 +736,14 @@ impl PostgresStore {
 
     /// Open an additional or replacement connection for a [`crate::PostgresStores`] pool.
     ///
-    /// Uses the same connection settings, mode, schema, identity, and shared writer claim cell as
-    /// the first connection, and verifies the schema version without re-running migrations.
+    /// Uses the same connection settings, mode, schema and identity as the first connection, and
+    /// verifies the schema version without re-running migrations. The connection carries no
+    /// writer claim: a write takes the claim of the handle that checked the connection out.
     pub(crate) async fn open_pooled(
         settings: Settings,
         schema: String,
         mode: OpenMode,
         identity: String,
-        writer_claim: WriterClaimCell,
     ) -> Result<Self, StorageError> {
         let client = connect(&settings).await?;
         let mut store = Self {
@@ -759,7 +753,6 @@ impl PostgresStore {
             mode,
             identity,
             abandoned_transaction: AtomicBool::new(false),
-            writer_claim: Some(writer_claim),
         };
         store.verify_schema().await?;
         Ok(store)
@@ -790,10 +783,6 @@ impl PostgresStore {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.client.is_closed()
-    }
-
-    pub(crate) fn attach_writer_claim(&mut self, writer_claim: WriterClaimCell) {
-        self.writer_claim = Some(writer_claim);
     }
 
     /// Record that a transaction on this client may still be open or unresolved.
@@ -892,19 +881,31 @@ impl PostgresStore {
         })
     }
 
-    /// A `READ COMMITTED` write transaction (checking the handle's writer claim when managed by a
-    /// pool), guarded by this store's abandoned-transaction flag.
+    /// A `READ COMMITTED` write transaction on a standalone store, guarded by this store's
+    /// abandoned-transaction flag. A standalone store holds no writer claim, so none is checked;
+    /// a write through a [`crate::PostgresStores`] handle checks that handle's claim instead.
     pub(crate) async fn begin_write_transaction(
         &mut self,
         operation: &'static str,
     ) -> Result<GuardedTransaction<'_>, StorageError> {
+        self.begin_write_transaction_claimed(None, operation).await
+    }
+
+    /// A `READ COMMITTED` write transaction guarded by this store's abandoned-transaction flag,
+    /// checking `claim` when one is given. The claim belongs to the handle that asked for the
+    /// write, never to the connection, so a connection shared between handles checks only the
+    /// claim of the handle writing through it.
+    pub(crate) async fn begin_write_transaction_claimed(
+        &mut self,
+        claim: Option<&WriterClaimCell>,
+        operation: &'static str,
+    ) -> Result<GuardedTransaction<'_>, StorageError> {
         check_writable(self.mode, operation)?;
-        let active_claim = match &self.writer_claim {
+        let active_claim = match claim {
             Some(claim) => Some(claim.prepare_write_check(operation)?),
             None => None,
         };
         let schema = self.schema.clone();
-        let writer_claim = self.writer_claim.clone();
         self.mark_abandoned_transaction();
         let transaction = self
             .client
@@ -932,7 +933,7 @@ impl PostgresStore {
                 Ok(true) => {}
                 Ok(false) => {
                     let _ = guarded.rollback().await;
-                    if let Some(claim) = &writer_claim {
+                    if let Some(claim) = claim {
                         claim.mark_lost(&project, &holder);
                     }
                     return Err(writer_claim_lost_error(operation, &project));
@@ -947,15 +948,8 @@ impl PostgresStore {
     }
 
     /// A `READ COMMITTED` transaction that may write. A store opened read-only refuses it
-    /// before anything reaches the database.
-    ///
-    /// When this store is managed by [`crate::PostgresStores`], the handle must hold an active
-    /// writer claim; writes refuse before touching the database while the claim is untaken or
-    /// lost. With a held claim, the transaction verifies the claim as its first step after
-    /// `BEGIN`: locking an unexpired own row `FOR KEY SHARE`, or renewing an expired own row in
-    /// place in the same transaction. If the claim row is missing or held by another holder, the
-    /// transaction is rolled back, the claim is marked lost, and the call refuses. Once marked
-    /// lost, every later write refuses before touching the database.
+    /// before anything reaches the database. A standalone store holds no writer claim, so none
+    /// is checked.
     ///
     /// For tests only: the abandoned-transaction flag is cleared before the caller's statements
     /// run, so a cancelled caller leaves the connection's transaction unseen by the pool.
