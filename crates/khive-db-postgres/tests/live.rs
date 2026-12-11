@@ -2501,4 +2501,114 @@ mod graph_reads {
         drop(stores);
         drop_schema(&mut writer).await;
     }
+
+    /// Mirrors SQLite's `run_bounded_traversal` (`crates/khive-db/src/stores/graph/traversal.rs`):
+    /// work budget is charged per processed adjacency row and the walk stops once the
+    /// result limit is reached without charging unprocessed rows.
+    #[tokio::test]
+    async fn traverse_consumes_work_budget_per_processed_row() {
+        let Some(url) = live_url() else { return };
+        let schema = fresh_schema("graph_budget_limit");
+        let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write");
+
+        let root = Uuid::from_u128(600);
+        let children: Vec<Uuid> = (601_u128..605).map(Uuid::from_u128).collect();
+
+        let values: Vec<String> = children
+            .iter()
+            .map(|child| {
+                format!(
+                    "('ns', '{}', '{root}', '{child}', 'extends', 1.0, 1, 1, NULL)",
+                    Uuid::new_v4()
+                )
+            })
+            .collect();
+        exec_seed(
+            &mut writer,
+            &format!(
+                r#"INSERT INTO "{schema}".graph_edges
+                     (namespace, id, source_id, target_id, relation, weight,
+                      created_at, updated_at, deleted_at)
+                   VALUES {};"#,
+                values.join(", ")
+            ),
+        )
+        .await;
+
+        let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open read-only");
+        let stores = PostgresStores::new(reader);
+
+        // Four outgoing edges, limit 1, budget 3: stopping after 1 processed row stays within budget.
+        let usage_limited = khive_storage::usage::UsageContext::new();
+        let limited = khive_storage::usage::scope(usage_limited.clone(), async {
+            stores
+                .traverse(khive_storage::TraversalRequest {
+                    roots: vec![root],
+                    options: khive_storage::TraversalOptions {
+                        max_depth: 1,
+                        direction: khive_storage::Direction::Out,
+                        relations: None,
+                        min_weight: None,
+                        limit: Some(1),
+                    },
+                    include_roots: false,
+                    include_properties: false,
+                    execution_budget: khive_storage::TraversalExecutionBudget::new(
+                        3,
+                        std::time::Duration::from_secs(5),
+                    ),
+                })
+                .await
+        })
+        .await
+        .expect("limit 1 with budget 3 succeeds after processing one adjacency row");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].root_id, root);
+        assert_eq!(limited[0].nodes.len(), 1);
+        assert_eq!(limited[0].nodes[0].depth, 1);
+        assert!(children.contains(&limited[0].nodes[0].node_id));
+        assert_eq!(usage_limited.snapshot()["graph_hops"], 1);
+
+        // Same four outgoing edges with no limit below four and budget 3: the fourth row overruns.
+        let usage_unlimited = khive_storage::usage::UsageContext::new();
+        let overrun = khive_storage::usage::scope(usage_unlimited.clone(), async {
+            stores
+                .traverse(khive_storage::TraversalRequest {
+                    roots: vec![root],
+                    options: khive_storage::TraversalOptions {
+                        max_depth: 1,
+                        direction: khive_storage::Direction::Out,
+                        relations: None,
+                        min_weight: None,
+                        limit: None,
+                    },
+                    include_roots: false,
+                    include_properties: false,
+                    execution_budget: khive_storage::TraversalExecutionBudget::new(
+                        3,
+                        std::time::Duration::from_secs(5),
+                    ),
+                })
+                .await
+        })
+        .await
+        .expect_err("processing a fourth adjacency row must exceed a work budget of 3");
+        match overrun {
+            StorageError::InvalidInput { message, .. } => {
+                assert!(
+                    message.contains("work budget exceeded after 3 adjacency rows"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected work budget InvalidInput, got {other:?}"),
+        }
+        assert_eq!(usage_unlimited.snapshot()["graph_hops"], 4);
+
+        drop(stores);
+        drop_schema(&mut writer).await;
+    }
 }
