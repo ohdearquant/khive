@@ -93,18 +93,12 @@ use crate::store::{GuardedTransaction, Maintenance};
 use crate::stores::{PooledWriteStore, PostgresStores};
 use crate::writer_claim::begin_claimed_write_transaction;
 
-/// SQL statement heads that are transaction control, matching SQLite's `execute_batch` contract.
-const TRANSACTION_CONTROL_KEYWORDS: [&str; 7] = [
-    "BEGIN",
-    "START",
-    "COMMIT",
-    "END",
-    "ROLLBACK",
-    "SAVEPOINT",
-    "RELEASE",
-];
-
 const BATCH_SAVEPOINT: &str = "khive_execute_batch";
+
+const AMBIGUOUS_BACKSLASH_LITERAL_ERR: &str =
+    "ordinary single-quoted string literal contains a backslash, which is ambiguous when \
+     standard_conforming_strings is off; write the literal as an E'...' string or without the \
+     backslash";
 
 /// Sanitized Postgres SQL error wrapper that never includes parameter values, `DETAIL` payloads,
 /// or connection URLs in either [`fmt::Display`] or [`fmt::Debug`].
@@ -281,16 +275,13 @@ fn is_escape_string_quote(bytes: &[u8], quote_offset: usize) -> bool {
 
 /// If `sql[start..]` begins a Postgres dollar-quote delimiter (`$$` or `$tag$`), return the byte
 /// offset immediately after the closing `$`.
+///
+/// Called at token boundaries (identifiers containing `$` such as `a$b` are consumed as whole
+/// words before this check), matching Postgres's `dolq_start` / `dolq_cont` character classes.
 fn match_dollar_quote_tag(sql: &str, start: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
     if bytes.get(start) != Some(&b'$') {
         return None;
-    }
-    if start > 0 && !(start >= 3 && &bytes[start - 3..start] == b"\xEF\xBB\xBF") {
-        let prev = bytes[start - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'_' || prev >= 0x80 {
-            return None;
-        }
     }
     let mut pos = start + 1;
     if bytes.get(pos) == Some(&b'$') {
@@ -298,7 +289,8 @@ fn match_dollar_quote_tag(sql: &str, start: usize) -> Option<usize> {
     }
     let mut chars = sql[pos..].chars();
     let first = chars.next()?;
-    if !(first.is_alphabetic() || first == '_') {
+    if !(first.is_ascii_alphabetic() || first == '_' || (!first.is_ascii() && first != '\u{feff}'))
+    {
         return None;
     }
     pos += first.len_utf8();
@@ -306,7 +298,7 @@ fn match_dollar_quote_tag(sql: &str, start: usize) -> Option<usize> {
         if ch == '$' {
             return Some(pos + 1);
         }
-        if ch.is_alphanumeric() || ch == '_' {
+        if ch.is_ascii_alphanumeric() || ch == '_' || (!ch.is_ascii() && ch != '\u{feff}') {
             pos += ch.len_utf8();
         } else {
             return None;
@@ -323,26 +315,45 @@ enum SqlToken<'a> {
     Punct(u8),
 }
 
-/// Single lexical scanner over UTF-8 SQL text shared by statement-head inspection,
-/// `SqlWriter::execute` transaction-control classification, and `SqlWriter::execute_script`
-/// transaction-control rejection.
+/// Single lexical scanner over UTF-8 SQL text shared by `execute`, `execute_batch`,
+/// `execute_script`, and `query_consume`.
 ///
 /// Skips ASCII whitespace, UTF-8 BOMs, `--` line comments, nested `/* ... */` block comments,
 /// single-quoted strings (`'...'` and Postgres `E'...'`/`e'...'` escape strings), double-quoted
 /// identifiers (`"..."`), and Postgres dollar-quoted bodies (`$$...$$` and `$tag$...$tag$`).
+///
+/// When created with [`SqlScanner::for_simple_protocol`] (used by `execute_script`, which sends
+/// multi-statement SQL via `batch_execute`), ordinary (non-`E`) single-quoted strings containing
+/// `\` are refused because their closing quote depends on the session's
+/// `standard_conforming_strings` setting and a mis-scanned literal could hide a subsequent
+/// transaction-control statement. When created with [`SqlScanner::for_extended_protocol`] (used by
+/// single-statement extended-protocol paths `execute`, `execute_batch`, and `query_consume`),
+/// ordinary backslash literals such as `LIKE ... ESCAPE '\'` are allowed because Postgres itself
+/// rejects multiple commands in a single extended-protocol statement.
 #[derive(Clone, Copy)]
 struct SqlScanner<'a> {
     sql: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    reject_ordinary_backslash: bool,
 }
 
 impl<'a> SqlScanner<'a> {
-    fn new(sql: &'a str) -> Self {
+    fn for_simple_protocol(sql: &'a str) -> Self {
         Self {
             sql,
             bytes: sql.as_bytes(),
             pos: 0,
+            reject_ordinary_backslash: true,
+        }
+    }
+
+    fn for_extended_protocol(sql: &'a str) -> Self {
+        Self {
+            sql,
+            bytes: sql.as_bytes(),
+            pos: 0,
+            reject_ordinary_backslash: false,
         }
     }
 
@@ -416,12 +427,16 @@ impl<'a> SqlScanner<'a> {
 
     fn consume_word(&mut self) -> Option<&'a [u8]> {
         let start = self.pos;
+        let starts_with_digit = self.bytes.get(start).is_some_and(u8::is_ascii_digit);
         while self.pos < self.bytes.len() {
             if self.bytes[self.pos..].starts_with(b"\xEF\xBB\xBF") {
                 break;
             }
             let b = self.bytes[self.pos];
-            if b.is_ascii_alphanumeric() || b == b'_' || (self.pos > start && b == b'$') {
+            if b.is_ascii_alphanumeric()
+                || b == b'_'
+                || (!starts_with_digit && self.pos > start && b == b'$')
+            {
                 self.pos += 1;
             } else if b >= 0x80 {
                 let Some(ch) = self.sql[self.pos..].chars().next() else {
@@ -451,12 +466,18 @@ impl<'a> SqlScanner<'a> {
         self.pos += 1;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            if escape_string && b == b'\\' {
-                self.pos += 1;
-                if let Some(ch) = self.sql[self.pos..].chars().next() {
-                    self.pos += ch.len_utf8();
+            if b == b'\\' {
+                if escape_string {
+                    self.pos += 1;
+                    if let Some(ch) = self.sql[self.pos..].chars().next() {
+                        self.pos += ch.len_utf8();
+                    } else {
+                        return Err("unterminated single-quoted string literal");
+                    }
+                } else if self.reject_ordinary_backslash {
+                    return Err(AMBIGUOUS_BACKSLASH_LITERAL_ERR);
                 } else {
-                    return Err("unterminated single-quoted string literal");
+                    self.pos += 1;
                 }
             } else if b == b'\'' {
                 if self.bytes.get(self.pos + 1) == Some(&b'\'') {
@@ -545,87 +566,147 @@ impl<'a> SqlScanner<'a> {
     }
 }
 
-fn transaction_control_parts(sql: &str) -> Option<(&'static str, SqlScanner<'_>)> {
-    let mut scanner = SqlScanner::new(sql);
-    scanner.skip_empty_prefix().ok()?;
-    let word = scanner.next_word().ok()??;
-    TRANSACTION_CONTROL_KEYWORDS
-        .iter()
-        .copied()
-        .find(|keyword| word.eq_ignore_ascii_case(keyword.as_bytes()))
-        .map(|keyword| (keyword, scanner))
+/// Normalised kind of a top-level Postgres transaction-control statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxControlKind {
+    Begin,
+    Commit,
+    Rollback,
+    RollbackToSavepoint,
+    Savepoint,
+    Release,
+    PrepareTransaction,
+    CommitPrepared,
+    RollbackPrepared,
 }
 
-fn transaction_control_head(sql: &str) -> Option<&'static str> {
-    transaction_control_parts(sql).map(|(keyword, _)| keyword)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TxControlStatement {
+    kind: TxControlKind,
+    keyword: &'static str,
 }
 
-/// Match the head of a top-level statement in `execute_script` against all Postgres
-/// transaction-control statements (`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`
-/// including `ROLLBACK TO`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE TRANSACTION`,
-/// `COMMIT PREPARED`, `ROLLBACK PREPARED`).
-fn match_script_tx_control_head(
+/// Recognise a top-level transaction-control statement head from its first identifier token and
+/// the scanner positioned immediately after that token.
+///
+/// Advances `scanner` past secondary head keywords consumed by the match (`START TRANSACTION`,
+/// `ROLLBACK [WORK|TRANSACTION] TO`, `PREPARE TRANSACTION`, `COMMIT PREPARED`,
+/// `ROLLBACK PREPARED`). Shared by `execute`, `execute_batch`, `execute_script`, and
+/// `query_consume`.
+fn recognize_tx_control(
     first: &[u8],
-    scanner: &SqlScanner<'_>,
-) -> Result<Option<&'static str>, &'static str> {
-    let mut peek = *scanner;
+    scanner: &mut SqlScanner<'_>,
+) -> Result<Option<TxControlStatement>, &'static str> {
     if first.eq_ignore_ascii_case(b"BEGIN") {
-        return Ok(Some("BEGIN"));
+        return Ok(Some(TxControlStatement {
+            kind: TxControlKind::Begin,
+            keyword: "BEGIN",
+        }));
     }
     if first.eq_ignore_ascii_case(b"START") {
+        let mut peek = *scanner;
         return match peek.next_token()? {
             Some(SqlToken::Word(next)) if next.eq_ignore_ascii_case(b"TRANSACTION") => {
-                Ok(Some("START TRANSACTION"))
+                *scanner = peek;
+                Ok(Some(TxControlStatement {
+                    kind: TxControlKind::Begin,
+                    keyword: "START TRANSACTION",
+                }))
             }
-            _ => Ok(None),
+            _ => Err("expected TRANSACTION after START"),
         };
     }
     if first.eq_ignore_ascii_case(b"COMMIT") {
-        return match peek.next_token() {
-            Ok(Some(SqlToken::Word(next))) if next.eq_ignore_ascii_case(b"PREPARED") => {
-                Ok(Some("COMMIT PREPARED"))
+        let mut peek = *scanner;
+        return match peek.next_token()? {
+            Some(SqlToken::Word(next)) if next.eq_ignore_ascii_case(b"PREPARED") => {
+                *scanner = peek;
+                Ok(Some(TxControlStatement {
+                    kind: TxControlKind::CommitPrepared,
+                    keyword: "COMMIT PREPARED",
+                }))
             }
-            _ => Ok(Some("COMMIT")),
+            _ => Ok(Some(TxControlStatement {
+                kind: TxControlKind::Commit,
+                keyword: "COMMIT",
+            })),
         };
     }
     if first.eq_ignore_ascii_case(b"END") {
-        return Ok(Some("END"));
+        return Ok(Some(TxControlStatement {
+            kind: TxControlKind::Commit,
+            keyword: "END",
+        }));
     }
     if first.eq_ignore_ascii_case(b"ROLLBACK") {
-        return match peek.next_token() {
-            Ok(Some(SqlToken::Word(next))) if next.eq_ignore_ascii_case(b"PREPARED") => {
-                Ok(Some("ROLLBACK PREPARED"))
+        let mut peek = *scanner;
+        return match peek.next_token()? {
+            Some(SqlToken::Word(next)) if next.eq_ignore_ascii_case(b"PREPARED") => {
+                *scanner = peek;
+                Ok(Some(TxControlStatement {
+                    kind: TxControlKind::RollbackPrepared,
+                    keyword: "ROLLBACK PREPARED",
+                }))
             }
-            Ok(Some(SqlToken::Word(next))) if next.eq_ignore_ascii_case(b"TO") => {
-                Ok(Some("ROLLBACK TO"))
+            Some(SqlToken::Word(next)) if next.eq_ignore_ascii_case(b"TO") => {
+                *scanner = peek;
+                Ok(Some(TxControlStatement {
+                    kind: TxControlKind::RollbackToSavepoint,
+                    keyword: "ROLLBACK TO",
+                }))
             }
-            Ok(Some(SqlToken::Word(next)))
+            Some(SqlToken::Word(next))
                 if next.eq_ignore_ascii_case(b"WORK")
                     || next.eq_ignore_ascii_case(b"TRANSACTION") =>
             {
-                match peek.next_token() {
-                    Ok(Some(SqlToken::Word(after))) if after.eq_ignore_ascii_case(b"TO") => {
-                        Ok(Some("ROLLBACK TO"))
+                let mut after_peek = peek;
+                match after_peek.next_token()? {
+                    Some(SqlToken::Word(after)) if after.eq_ignore_ascii_case(b"TO") => {
+                        *scanner = after_peek;
+                        Ok(Some(TxControlStatement {
+                            kind: TxControlKind::RollbackToSavepoint,
+                            keyword: "ROLLBACK TO",
+                        }))
                     }
-                    _ => Ok(Some("ROLLBACK")),
+                    _ => Ok(Some(TxControlStatement {
+                        kind: TxControlKind::Rollback,
+                        keyword: "ROLLBACK",
+                    })),
                 }
             }
-            _ => Ok(Some("ROLLBACK")),
+            _ => Ok(Some(TxControlStatement {
+                kind: TxControlKind::Rollback,
+                keyword: "ROLLBACK",
+            })),
         };
     }
     if first.eq_ignore_ascii_case(b"ABORT") {
-        return Ok(Some("ABORT"));
+        return Ok(Some(TxControlStatement {
+            kind: TxControlKind::Rollback,
+            keyword: "ABORT",
+        }));
     }
     if first.eq_ignore_ascii_case(b"SAVEPOINT") {
-        return Ok(Some("SAVEPOINT"));
+        return Ok(Some(TxControlStatement {
+            kind: TxControlKind::Savepoint,
+            keyword: "SAVEPOINT",
+        }));
     }
     if first.eq_ignore_ascii_case(b"RELEASE") {
-        return Ok(Some("RELEASE"));
+        return Ok(Some(TxControlStatement {
+            kind: TxControlKind::Release,
+            keyword: "RELEASE",
+        }));
     }
     if first.eq_ignore_ascii_case(b"PREPARE") {
+        let mut peek = *scanner;
         return match peek.next_token()? {
             Some(SqlToken::Word(next)) if next.eq_ignore_ascii_case(b"TRANSACTION") => {
-                Ok(Some("PREPARE TRANSACTION"))
+                *scanner = peek;
+                Ok(Some(TxControlStatement {
+                    kind: TxControlKind::PrepareTransaction,
+                    keyword: "PREPARE TRANSACTION",
+                }))
             }
             _ => Ok(None),
         };
@@ -633,49 +714,58 @@ fn match_script_tx_control_head(
     Ok(None)
 }
 
-/// Refuse any script containing a transaction-control statement before sending anything to the
-/// server.
-///
-/// Scans every top-level statement in `script` after skipping whitespace, UTF-8 BOMs, line
-/// comments, nested block comments, single-quoted strings (including `E'...'` escape strings),
-/// double-quoted identifiers, and Postgres dollar-quoted bodies (`$$...$$`, `$tag$...$tag$`).
-///
-/// Refusal on undecidable syntax is deliberate: SQL-standard `BEGIN ATOMIC ... END` function or
-/// procedure bodies and unterminated comments or literals cannot be delimited safely without a
-/// full SQL parser, so they are refused rather than allowed through. Use dollar-quoted bodies
-/// (`$$...$$` or `$tag$...$tag$`) for `DO` blocks and procedural functions.
-fn reject_script_transaction_control(script: &str, operation: &'static str) -> StorageResult<()> {
-    let mut scanner = SqlScanner::new(script);
-    let scan_err = |reason: &'static str| {
-        invalid_tx_control(
-            operation,
-            format!("cannot scan script for transaction control: {reason}"),
-        )
-    };
+/// Finish scanning the current statement up to the next `;` or EOF, refusing unterminated comments
+/// or literals, `BEGIN ATOMIC` blocks, and (when scanning for the simple query protocol) ordinary
+/// single-quoted literals containing backslashes.
+fn scan_statement_body(
+    scanner: &mut SqlScanner<'_>,
+    mut prev_was_begin: bool,
+    mut prev_was_dot: bool,
+) -> Result<(), &'static str> {
     loop {
-        scanner.skip_empty_prefix().map_err(scan_err)?;
+        match scanner.next_token()? {
+            None | Some(SqlToken::Semicolon) => return Ok(()),
+            Some(SqlToken::Word(word)) => {
+                if prev_was_begin && word.eq_ignore_ascii_case(b"ATOMIC") {
+                    return Err(
+                        "BEGIN ATOMIC blocks are refused; use a dollar-quoted function body \
+                         instead",
+                    );
+                }
+                prev_was_begin = !prev_was_dot && word.eq_ignore_ascii_case(b"BEGIN");
+                prev_was_dot = false;
+            }
+            Some(SqlToken::Punct(b'.')) => {
+                prev_was_begin = false;
+                prev_was_dot = true;
+            }
+            Some(SqlToken::Literal | SqlToken::Punct(_)) => {
+                prev_was_begin = false;
+                prev_was_dot = false;
+            }
+        }
+    }
+}
+
+/// Scan every top-level statement from `scanner`'s current position and return the first
+/// recognised transaction-control statement, if any.
+fn find_tx_control_from(
+    scanner: &mut SqlScanner<'_>,
+) -> Result<Option<TxControlStatement>, &'static str> {
+    loop {
+        scanner.skip_empty_prefix()?;
         if scanner.is_eof() {
-            return Ok(());
+            return Ok(None);
         }
 
-        let first = scanner.next_token().map_err(scan_err)?;
         let mut prev_was_begin = false;
         let mut prev_was_dot = false;
-
-        match first {
-            None => return Ok(()),
+        match scanner.next_token()? {
+            None => return Ok(None),
             Some(SqlToken::Semicolon) => continue,
             Some(SqlToken::Word(word)) => {
-                if let Some(keyword) =
-                    match_script_tx_control_head(word, &scanner).map_err(scan_err)?
-                {
-                    return Err(invalid_tx_control(
-                        operation,
-                        format!(
-                            "execute_script does not allow transaction-control statement \
-                             ({keyword}); the writer owns the transaction boundary on Postgres"
-                        ),
-                    ));
+                if let Some(tx) = recognize_tx_control(word, scanner)? {
+                    return Ok(Some(tx));
                 }
                 prev_was_begin = word.eq_ignore_ascii_case(b"BEGIN");
             }
@@ -685,48 +775,73 @@ fn reject_script_transaction_control(script: &str, operation: &'static str) -> S
             Some(SqlToken::Literal | SqlToken::Punct(_)) => {}
         }
 
-        loop {
-            match scanner.next_token().map_err(scan_err)? {
-                None | Some(SqlToken::Semicolon) => break,
-                Some(SqlToken::Word(word)) => {
-                    if prev_was_begin && word.eq_ignore_ascii_case(b"ATOMIC") {
-                        return Err(invalid_tx_control(
-                            operation,
-                            "execute_script refuses BEGIN ATOMIC blocks; use a dollar-quoted \
-                             function body instead",
-                        ));
-                    }
-                    prev_was_begin = !prev_was_dot && word.eq_ignore_ascii_case(b"BEGIN");
-                    prev_was_dot = false;
-                }
-                Some(SqlToken::Punct(b'.')) => {
-                    prev_was_begin = false;
-                    prev_was_dot = true;
-                }
-                Some(SqlToken::Literal | SqlToken::Punct(_)) => {
-                    prev_was_begin = false;
-                    prev_was_dot = false;
-                }
-            }
-        }
+        scan_statement_body(scanner, prev_was_begin, prev_was_dot)?;
     }
+}
+
+/// Refuse any script containing a transaction-control statement before sending anything to the
+/// server.
+///
+/// Scans every top-level statement in `script` after skipping whitespace, UTF-8 BOMs, line
+/// comments, nested block comments, single-quoted strings (including `E'...'` escape strings),
+/// double-quoted identifiers, and Postgres dollar-quoted bodies (`$$...$$`, `$tag$...$tag$`).
+///
+/// Refusal on undecidable syntax is deliberate: ordinary (non-`E`) single-quoted string literals
+/// containing a backslash (whose escaping depends on `standard_conforming_strings`), SQL-standard
+/// `BEGIN ATOMIC ... END` function or procedure bodies, and unterminated comments or literals
+/// cannot be delimited safely without a full session-aware SQL parser, so they are refused rather
+/// than allowed through. Write backslash-bearing literals as `E'...'` strings or bind them as
+/// parameters, and use dollar-quoted bodies (`$$...$$` or `$tag$...$tag$`) for `DO` blocks and
+/// procedural functions.
+fn reject_script_transaction_control(script: &str, operation: &'static str) -> StorageResult<()> {
+    let mut scanner = SqlScanner::for_simple_protocol(script);
+    let found = find_tx_control_from(&mut scanner).map_err(|reason| {
+        invalid_tx_control(
+            operation,
+            format!("cannot scan script for transaction control: {reason}"),
+        )
+    })?;
+    if let Some(tx) = found {
+        return Err(invalid_tx_control(
+            operation,
+            format!(
+                "execute_script does not allow transaction-control statement \
+                 ({}); the writer owns the transaction boundary on Postgres",
+                tx.keyword
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Reject transaction-control statements in `statements` with the same [`StorageError::InvalidInput`]
 /// contract as SQLite's `execute_batch`.
+///
+/// Each statement is sent individually via `execute_typed` (extended query protocol), where
+/// Postgres also refuses a second command in the same string. Ordinary single-quoted literals
+/// containing backslashes (such as `LIKE ... ESCAPE '\'`) are therefore allowed, while head and
+/// trailing transaction-control refusal stay active.
 fn reject_transaction_control_statements(
     statements: &[SqlStatement],
     operation: &'static str,
 ) -> StorageResult<()> {
     for (index, statement) in statements.iter().enumerate() {
-        if let Some(keyword) = transaction_control_head(&statement.sql) {
+        let mut scanner = SqlScanner::for_extended_protocol(&statement.sql);
+        let found = find_tx_control_from(&mut scanner).map_err(|reason| {
+            invalid_tx_control(
+                operation,
+                format!("cannot scan statement at index {index} for transaction control: {reason}"),
+            )
+        })?;
+        if let Some(tx) = found {
             return Err(StorageError::InvalidInput {
                 capability: StorageCapability::Sql,
                 operation: operation.into(),
                 message: format!(
-                    "statement at index {index} is transaction control ({keyword}); \
+                    "statement at index {index} is transaction control ({}); \
                      execute_batch owns the BEGIN/COMMIT boundary for the whole \
-                     batch — remove transaction-control statements from the batch"
+                     batch — remove transaction-control statements from the batch",
+                    tx.keyword
                 ),
             });
         }
@@ -734,12 +849,31 @@ fn reject_transaction_control_statements(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WriterTxControl {
-    Begin,
-    Commit,
-    Rollback,
-    Savepoint,
+/// Reject transaction-control statements submitted to `query_consume`.
+///
+/// `query_consume` sends the statement via `query_typed_raw` (extended query protocol), where
+/// Postgres also refuses a second command in the same string. Ordinary single-quoted literals
+/// containing backslashes (such as `LIKE ... ESCAPE '\'`) are therefore allowed, while head and
+/// trailing transaction-control refusal stay active.
+fn reject_query_consume_tx_control(sql: &str, operation: &'static str) -> StorageResult<()> {
+    let mut scanner = SqlScanner::for_extended_protocol(sql);
+    let found = find_tx_control_from(&mut scanner).map_err(|reason| {
+        invalid_tx_control(
+            operation,
+            format!("cannot scan statement for transaction control: {reason}"),
+        )
+    })?;
+    if let Some(tx) = found {
+        return Err(StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            operation: operation.into(),
+            message: format!(
+                "row consumption does not execute transaction control ({})",
+                tx.keyword
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn invalid_tx_control(operation: &'static str, message: impl Into<String>) -> StorageError {
@@ -752,135 +886,141 @@ fn invalid_tx_control(operation: &'static str, message: impl Into<String>) -> St
 
 /// Classify a transaction-control statement submitted to [`SqlWriter::execute`].
 ///
-/// Top-level `BEGIN` / `START TRANSACTION`, `COMMIT` / `END`, and `ROLLBACK` are validated so no
-/// trailing executable statement can be smuggled after the keyword. `SAVEPOINT`, `RELEASE`, and
-/// `ROLLBACK [WORK|TRANSACTION] TO ...` are classified as [`WriterTxControl::Savepoint`] and run
-/// via the extended query protocol inside the active transaction.
+/// Uses the shared [`recognize_tx_control`] recogniser. Top-level `BEGIN` / `START TRANSACTION`,
+/// `COMMIT` / `END`, and `ROLLBACK` / `ABORT` are validated so no trailing executable statement
+/// can be smuggled after the keyword (their caller text is never sent to the server). `SAVEPOINT`,
+/// `RELEASE`, `ROLLBACK [WORK|TRANSACTION] TO`, and ordinary statements are sent via
+/// `execute_typed` (extended query protocol), where the Postgres server also refuses a second
+/// command in the same string. `PREPARE TRANSACTION`, `COMMIT PREPARED`, and `ROLLBACK PREPARED`
+/// are returned so the caller refuses them by name in every state. Ordinary single-quoted literals
+/// containing backslashes (such as `LIKE ... ESCAPE '\'`) are allowed on this extended-protocol
+/// path while head recognition and trailing transaction-control refusal remain in place.
 fn classify_writer_tx_control(
     sql: &str,
     operation: &'static str,
-) -> StorageResult<Option<WriterTxControl>> {
-    let Some((keyword, mut scanner)) = transaction_control_parts(sql) else {
+) -> StorageResult<Option<TxControlStatement>> {
+    let mut scanner = SqlScanner::for_extended_protocol(sql);
+    let scan_err = |reason: &'static str| invalid_tx_control(operation, reason);
+    scanner.skip_empty_prefix().map_err(scan_err)?;
+    if scanner.is_eof() {
+        return Ok(None);
+    }
+
+    let mut prev_was_begin = false;
+    let mut prev_was_dot = false;
+    let head = match scanner.next_token().map_err(scan_err)? {
+        None => return Ok(None),
+        Some(SqlToken::Semicolon) => None,
+        Some(SqlToken::Word(word)) => {
+            prev_was_begin = word.eq_ignore_ascii_case(b"BEGIN");
+            recognize_tx_control(word, &mut scanner).map_err(scan_err)?
+        }
+        Some(SqlToken::Punct(b'.')) => {
+            prev_was_dot = true;
+            None
+        }
+        Some(SqlToken::Literal | SqlToken::Punct(_)) => None,
+    };
+
+    let Some(tx) = head else {
+        scan_statement_body(&mut scanner, prev_was_begin, prev_was_dot).map_err(scan_err)?;
+        if let Some(trailing) = find_tx_control_from(&mut scanner).map_err(scan_err)? {
+            return Err(invalid_tx_control(
+                operation,
+                format!(
+                    "trailing transaction-control statement ({}) is not permitted in execute",
+                    trailing.keyword
+                ),
+            ));
+        }
         return Ok(None);
     };
-    let scan_err = |reason: &'static str| invalid_tx_control(operation, reason);
-    match keyword {
-        "BEGIN" => {
-            let mut saw_mode = false;
-            let mut saw_tx = false;
-            while let Some(token) = scanner.next_word().map_err(scan_err)? {
-                if !saw_mode
-                    && !saw_tx
-                    && (token.eq_ignore_ascii_case(b"DEFERRED")
-                        || token.eq_ignore_ascii_case(b"IMMEDIATE")
-                        || token.eq_ignore_ascii_case(b"EXCLUSIVE"))
-                {
-                    saw_mode = true;
-                } else if !saw_tx
-                    && (token.eq_ignore_ascii_case(b"TRANSACTION")
-                        || token.eq_ignore_ascii_case(b"WORK"))
-                {
-                    saw_tx = true;
-                } else {
+
+    match tx.kind {
+        TxControlKind::Begin => {
+            if tx.keyword == "START TRANSACTION" {
+                scanner.skip_empty_prefix().map_err(scan_err)?;
+                if !scanner.is_eof() {
                     return Err(invalid_tx_control(
                         operation,
-                        "unsupported trailing tokens in BEGIN statement",
+                        "only bare START TRANSACTION is supported through execute",
+                    ));
+                }
+            } else {
+                let mut saw_mode = false;
+                let mut saw_tx = false;
+                while let Some(token) = scanner.next_word().map_err(scan_err)? {
+                    if !saw_mode
+                        && !saw_tx
+                        && (token.eq_ignore_ascii_case(b"DEFERRED")
+                            || token.eq_ignore_ascii_case(b"IMMEDIATE")
+                            || token.eq_ignore_ascii_case(b"EXCLUSIVE"))
+                    {
+                        saw_mode = true;
+                    } else if !saw_tx
+                        && (token.eq_ignore_ascii_case(b"TRANSACTION")
+                            || token.eq_ignore_ascii_case(b"WORK"))
+                    {
+                        saw_tx = true;
+                    } else {
+                        return Err(invalid_tx_control(
+                            operation,
+                            "unsupported trailing tokens in BEGIN statement",
+                        ));
+                    }
+                }
+                scanner.skip_empty_prefix().map_err(scan_err)?;
+                if !scanner.is_eof() {
+                    return Err(invalid_tx_control(
+                        operation,
+                        "trailing SQL is not permitted after BEGIN",
                     ));
                 }
             }
-            scanner.skip_empty_prefix().map_err(scan_err)?;
-            if !scanner.is_eof() {
-                return Err(invalid_tx_control(
-                    operation,
-                    "trailing SQL is not permitted after BEGIN",
-                ));
-            }
-            Ok(Some(WriterTxControl::Begin))
+            Ok(Some(tx))
         }
-        "START" => {
-            let Some(token) = scanner.next_word().map_err(scan_err)? else {
-                return Err(invalid_tx_control(
-                    operation,
-                    "expected TRANSACTION after START",
-                ));
-            };
-            if !token.eq_ignore_ascii_case(b"TRANSACTION")
-                || scanner.next_word().map_err(scan_err)?.is_some()
-            {
-                return Err(invalid_tx_control(
-                    operation,
-                    "only bare START TRANSACTION is supported through execute",
-                ));
-            }
-            scanner.skip_empty_prefix().map_err(scan_err)?;
-            if !scanner.is_eof() {
-                return Err(invalid_tx_control(
-                    operation,
-                    "only bare START TRANSACTION is supported through execute",
-                ));
-            }
-            Ok(Some(WriterTxControl::Begin))
-        }
-        "COMMIT" | "END" => {
+        TxControlKind::Commit | TxControlKind::Rollback => {
             if let Some(token) = scanner.next_word().map_err(scan_err)? {
                 if !(token.eq_ignore_ascii_case(b"TRANSACTION")
                     || token.eq_ignore_ascii_case(b"WORK"))
                 {
                     return Err(invalid_tx_control(
                         operation,
-                        format!("unsupported trailing tokens in {keyword} statement"),
+                        format!("unsupported trailing tokens in {} statement", tx.keyword),
                     ));
                 }
             }
             if scanner.next_word().map_err(scan_err)?.is_some() {
                 return Err(invalid_tx_control(
                     operation,
-                    format!("trailing SQL is not permitted after {keyword}"),
+                    format!("trailing SQL is not permitted after {}", tx.keyword),
                 ));
             }
             scanner.skip_empty_prefix().map_err(scan_err)?;
             if !scanner.is_eof() {
                 return Err(invalid_tx_control(
                     operation,
-                    format!("trailing SQL is not permitted after {keyword}"),
+                    format!("trailing SQL is not permitted after {}", tx.keyword),
                 ));
             }
-            Ok(Some(WriterTxControl::Commit))
+            Ok(Some(tx))
         }
-        "ROLLBACK" => {
-            if let Some(token) = scanner.next_word().map_err(scan_err)? {
-                if token.eq_ignore_ascii_case(b"TO") {
-                    return Ok(Some(WriterTxControl::Savepoint));
-                }
-                if token.eq_ignore_ascii_case(b"TRANSACTION") || token.eq_ignore_ascii_case(b"WORK")
-                {
-                    if let Some(after) = scanner.next_word().map_err(scan_err)? {
-                        if after.eq_ignore_ascii_case(b"TO") {
-                            return Ok(Some(WriterTxControl::Savepoint));
-                        }
-                        return Err(invalid_tx_control(
-                            operation,
-                            "unsupported trailing tokens in ROLLBACK statement",
-                        ));
-                    }
-                } else {
-                    return Err(invalid_tx_control(
-                        operation,
-                        "unsupported trailing tokens in ROLLBACK statement",
-                    ));
-                }
-            }
-            scanner.skip_empty_prefix().map_err(scan_err)?;
-            if !scanner.is_eof() {
+        TxControlKind::Savepoint | TxControlKind::Release | TxControlKind::RollbackToSavepoint => {
+            scan_statement_body(&mut scanner, false, false).map_err(scan_err)?;
+            if let Some(trailing) = find_tx_control_from(&mut scanner).map_err(scan_err)? {
                 return Err(invalid_tx_control(
                     operation,
-                    "trailing SQL is not permitted after ROLLBACK",
+                    format!(
+                        "trailing transaction-control statement ({}) is not permitted after {}",
+                        trailing.keyword, tx.keyword
+                    ),
                 ));
             }
-            Ok(Some(WriterTxControl::Rollback))
+            Ok(Some(tx))
         }
-        "SAVEPOINT" | "RELEASE" => Ok(Some(WriterTxControl::Savepoint)),
-        _ => unreachable!("all keywords in TRANSACTION_CONTROL_KEYWORDS are handled"),
+        TxControlKind::PrepareTransaction
+        | TxControlKind::CommitPrepared
+        | TxControlKind::RollbackPrepared => Ok(Some(tx)),
     }
 }
 
@@ -1047,15 +1187,7 @@ impl SqlReader for PostgresSqlReader {
         statement: SqlStatement,
         consumer: Box<dyn SqlRowConsumer>,
     ) -> StorageResult<Box<dyn SqlRowConsumer>> {
-        if let Some(keyword) = transaction_control_head(&statement.sql) {
-            return Err(StorageError::InvalidInput {
-                capability: StorageCapability::Sql,
-                operation: "query_consume".into(),
-                message: format!(
-                    "row consumption does not execute transaction control ({keyword})"
-                ),
-            });
-        }
+        reject_query_consume_tx_control(&statement.sql, "query_consume")?;
         let rendered = render_pg_sql(&statement.sql, &self.schema_name, "query_consume")?;
         let tx = self.store.begin_read_transaction().await?;
         let result = run_query_consume_on_client(
@@ -1351,15 +1483,7 @@ impl SqlReader for PostgresSqlWriter {
         statement: SqlStatement,
         consumer: Box<dyn SqlRowConsumer>,
     ) -> StorageResult<Box<dyn SqlRowConsumer>> {
-        if let Some(keyword) = transaction_control_head(&statement.sql) {
-            return Err(StorageError::InvalidInput {
-                capability: StorageCapability::Sql,
-                operation: "writer.query_consume".into(),
-                message: format!(
-                    "row consumption does not execute transaction control ({keyword})"
-                ),
-            });
-        }
+        reject_query_consume_tx_control(&statement.sql, "writer.query_consume")?;
         let rendered = render_pg_sql(&statement.sql, &self.schema_name, "writer.query_consume")?;
         if self.in_explicit_tx {
             let held = self.held_mut("writer.query_consume")?;
@@ -1450,18 +1574,30 @@ impl SqlReader for PostgresSqlWriter {
 impl SqlWriter for PostgresSqlWriter {
     async fn execute(&mut self, statement: SqlStatement) -> StorageResult<u64> {
         if let Some(control) = classify_writer_tx_control(&statement.sql, "execute")? {
-            if self.atomic_unit_owned && control != WriterTxControl::Savepoint {
-                return Err(invalid_tx_control(
-                    "execute",
-                    "atomic_unit owns the transaction boundary; bare BEGIN/COMMIT/ROLLBACK is not permitted",
-                ));
-            }
-            match control {
-                WriterTxControl::Begin => {
+            match control.kind {
+                TxControlKind::PrepareTransaction
+                | TxControlKind::CommitPrepared
+                | TxControlKind::RollbackPrepared => {
+                    return Err(invalid_tx_control(
+                        "execute",
+                        format!(
+                            "{} is not permitted on a Postgres writer; a prepared transaction \
+                             outlives the connection and writer-claim check",
+                            control.keyword
+                        ),
+                    ));
+                }
+                TxControlKind::Begin => {
+                    if self.atomic_unit_owned {
+                        return Err(invalid_tx_control(
+                            "execute",
+                            "atomic_unit owns the transaction boundary; bare BEGIN/COMMIT/ROLLBACK is not permitted",
+                        ));
+                    }
                     if !statement.params.is_empty() {
                         return Err(invalid_tx_control(
                             "execute",
-                            "BEGIN does not accept parameters",
+                            format!("{} does not accept parameters", control.keyword),
                         ));
                     }
                     if self.in_explicit_tx {
@@ -1473,11 +1609,17 @@ impl SqlWriter for PostgresSqlWriter {
                     self.begin_explicit_tx("execute").await?;
                     return Ok(0);
                 }
-                WriterTxControl::Commit => {
+                TxControlKind::Commit => {
+                    if self.atomic_unit_owned {
+                        return Err(invalid_tx_control(
+                            "execute",
+                            "atomic_unit owns the transaction boundary; bare BEGIN/COMMIT/ROLLBACK is not permitted",
+                        ));
+                    }
                     if !statement.params.is_empty() {
                         return Err(invalid_tx_control(
                             "execute",
-                            "COMMIT does not accept parameters",
+                            format!("{} does not accept parameters", control.keyword),
                         ));
                     }
                     if !self.in_explicit_tx {
@@ -1489,11 +1631,17 @@ impl SqlWriter for PostgresSqlWriter {
                     self.commit_explicit_tx("execute").await?;
                     return Ok(0);
                 }
-                WriterTxControl::Rollback => {
+                TxControlKind::Rollback => {
+                    if self.atomic_unit_owned {
+                        return Err(invalid_tx_control(
+                            "execute",
+                            "atomic_unit owns the transaction boundary; bare BEGIN/COMMIT/ROLLBACK is not permitted",
+                        ));
+                    }
                     if !statement.params.is_empty() {
                         return Err(invalid_tx_control(
                             "execute",
-                            "ROLLBACK does not accept parameters",
+                            format!("{} does not accept parameters", control.keyword),
                         ));
                     }
                     if !self.in_explicit_tx {
@@ -1505,7 +1653,9 @@ impl SqlWriter for PostgresSqlWriter {
                     self.rollback_explicit_tx("execute").await?;
                     return Ok(0);
                 }
-                WriterTxControl::Savepoint => {
+                TxControlKind::Savepoint
+                | TxControlKind::Release
+                | TxControlKind::RollbackToSavepoint => {
                     if !self.in_explicit_tx {
                         return Err(StorageError::Transaction {
                             operation: "execute".into(),
@@ -1620,8 +1770,11 @@ impl SqlWriter for PostgresSqlWriter {
     /// (including `E'...'` escape strings), double-quoted identifiers, and dollar-quoted bodies
     /// (`$$...$$`, `$tag$...$tag$`), so `DO $$ BEGIN ... END $$;` blocks and dollar-quoted
     /// `CREATE FUNCTION ... AS $$ BEGIN ... END $$` bodies pass. Where the lexical scan cannot
-    /// decide safely, for example a SQL-standard `BEGIN ATOMIC ... END` function body or an
-    /// unterminated comment or literal, it deliberately refuses rather than guessing.
+    /// decide safely (including ordinary (non-`E`) single-quoted literals containing a backslash
+    /// (whose escaping depends on `standard_conforming_strings`), SQL-standard
+    /// `BEGIN ATOMIC ... END` function bodies, and unterminated comments or literals) it
+    /// deliberately refuses rather than guessing. Write backslash-bearing literals as `E'...'`
+    /// strings or without the backslash.
     async fn execute_script(&mut self, script: String) -> StorageResult<()> {
         reject_script_transaction_control(&script, "execute_script")?;
         let rendered = render_pg_sql(&script, &self.schema_name, "execute_script")?;
@@ -1747,12 +1900,21 @@ mod tests {
         for (sql, expected) in [
             ("BEGIN", "BEGIN"),
             ("  -- leading comment\nBEGIN IMMEDIATE", "BEGIN"),
-            ("/* outer /* nested */ */ ;;; start transaction", "START"),
+            (
+                "/* outer /* nested */ */ ;;; start transaction",
+                "START TRANSACTION",
+            ),
             ("\u{feff}commit", "COMMIT"),
             ("END TRANSACTION", "END"),
             ("rollback", "ROLLBACK"),
+            ("ROLLBACK TO SAVEPOINT sp1", "ROLLBACK TO"),
+            ("  -- c\nabort", "ABORT"),
             ("SAVEPOINT sp1", "SAVEPOINT"),
             ("RELEASE sp1", "RELEASE"),
+            ("PREPARE TRANSACTION 'gid_1'", "PREPARE TRANSACTION"),
+            ("COMMIT PREPARED 'gid_1'", "COMMIT PREPARED"),
+            ("ROLLBACK PREPARED 'gid_1'", "ROLLBACK PREPARED"),
+            ("SELECT E'x\\'; y'; COMMIT;", "COMMIT"),
         ] {
             let err = reject_transaction_control_statements(
                 &[
@@ -1777,11 +1939,12 @@ mod tests {
             }
         }
 
-        // Identifiers merely starting with a keyword must pass.
+        // Identifiers merely starting with a keyword and safe quoted literals must pass.
         reject_transaction_control_statements(
             &[
                 SqlStatement::new("SELECT begin_at, commit_sha FROM {schema}.items", vec![]),
                 SqlStatement::new("INSERT INTO {schema}.endpoints (id) VALUES (?1)", vec![]),
+                SqlStatement::new("SELECT 'it''s; COMMIT; fine'", vec![]),
             ],
             "execute_batch",
         )
@@ -1791,65 +1954,142 @@ mod tests {
     #[test]
     fn classify_writer_tx_control_accepts_valid_forms_and_rejects_smuggled_tails() {
         assert_eq!(
-            classify_writer_tx_control("BEGIN", "execute").unwrap(),
-            Some(WriterTxControl::Begin)
+            classify_writer_tx_control("BEGIN", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Begin)
         );
         assert_eq!(
-            classify_writer_tx_control("BEGIN IMMEDIATE;", "execute").unwrap(),
-            Some(WriterTxControl::Begin)
+            classify_writer_tx_control("BEGIN IMMEDIATE;", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Begin)
         );
         assert_eq!(
-            classify_writer_tx_control("BEGIN DEFERRED TRANSACTION", "execute").unwrap(),
-            Some(WriterTxControl::Begin)
+            classify_writer_tx_control("BEGIN DEFERRED TRANSACTION", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Begin)
         );
         assert_eq!(
-            classify_writer_tx_control("START TRANSACTION", "execute").unwrap(),
-            Some(WriterTxControl::Begin)
+            classify_writer_tx_control("START TRANSACTION", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Begin)
         );
         assert_eq!(
-            classify_writer_tx_control("COMMIT", "execute").unwrap(),
-            Some(WriterTxControl::Commit)
+            classify_writer_tx_control("  -- lead\n start /* c */ transaction;", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Begin)
         );
         assert_eq!(
-            classify_writer_tx_control("END TRANSACTION", "execute").unwrap(),
-            Some(WriterTxControl::Commit)
+            classify_writer_tx_control("COMMIT", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Commit)
         );
         assert_eq!(
-            classify_writer_tx_control("ROLLBACK", "execute").unwrap(),
-            Some(WriterTxControl::Rollback)
+            classify_writer_tx_control("END TRANSACTION", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Commit)
         );
         assert_eq!(
-            classify_writer_tx_control("ROLLBACK WORK", "execute").unwrap(),
-            Some(WriterTxControl::Rollback)
+            classify_writer_tx_control("/* c */ end", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Commit)
         );
         assert_eq!(
-            classify_writer_tx_control("ROLLBACK TO SAVEPOINT sp1", "execute").unwrap(),
-            Some(WriterTxControl::Savepoint)
+            classify_writer_tx_control("ROLLBACK", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Rollback)
         );
         assert_eq!(
-            classify_writer_tx_control("ROLLBACK TRANSACTION TO sp1", "execute").unwrap(),
-            Some(WriterTxControl::Savepoint)
+            classify_writer_tx_control("ROLLBACK WORK", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Rollback)
         );
         assert_eq!(
-            classify_writer_tx_control("SAVEPOINT sp1", "execute").unwrap(),
-            Some(WriterTxControl::Savepoint)
+            classify_writer_tx_control("ABORT", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Rollback)
         );
         assert_eq!(
-            classify_writer_tx_control("RELEASE SAVEPOINT sp1", "execute").unwrap(),
-            Some(WriterTxControl::Savepoint)
+            classify_writer_tx_control("  -- lead\n abort transaction;", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Rollback)
+        );
+        assert_eq!(
+            classify_writer_tx_control("ROLLBACK TO SAVEPOINT sp1", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::RollbackToSavepoint)
+        );
+        assert_eq!(
+            classify_writer_tx_control("ROLLBACK TRANSACTION TO sp1", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::RollbackToSavepoint)
+        );
+        assert_eq!(
+            classify_writer_tx_control("SAVEPOINT sp1", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Savepoint)
+        );
+        assert_eq!(
+            classify_writer_tx_control("RELEASE SAVEPOINT sp1", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::Release)
+        );
+        assert_eq!(
+            classify_writer_tx_control("PREPARE TRANSACTION 'gid_1'", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::PrepareTransaction)
+        );
+        assert_eq!(
+            classify_writer_tx_control("COMMIT PREPARED 'gid_1'", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::CommitPrepared)
+        );
+        assert_eq!(
+            classify_writer_tx_control("ROLLBACK PREPARED 'gid_1'", "execute")
+                .unwrap()
+                .map(|tx| tx.kind),
+            Some(TxControlKind::RollbackPrepared)
         );
         assert_eq!(
             classify_writer_tx_control("INSERT INTO {schema}.t VALUES (?1)", "execute").unwrap(),
+            None
+        );
+        assert_eq!(
+            classify_writer_tx_control("PREPARE plan_a (int) AS SELECT $1", "execute").unwrap(),
             None
         );
 
         for smuggled in [
             "BEGIN; DROP TABLE x",
             "COMMIT; DELETE FROM x",
+            "END; DELETE FROM x",
+            "END AND CHAIN",
             "ROLLBACK; DELETE FROM x",
+            "ABORT; DELETE FROM x",
+            "ABORT AND CHAIN",
             "START TRANSACTION; SELECT 1",
+            "START TRANSACTION READ ONLY",
             "BEGIN READ WRITE",
             "START",
+            "SAVEPOINT sp1; COMMIT",
+            "SELECT E'x\\'; y'; COMMIT;",
         ] {
             assert!(
                 matches!(
@@ -1858,6 +2098,137 @@ mod tests {
                 ),
                 "expected InvalidInput for {smuggled:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_single_quoted_backslash_is_refused_only_on_simple_protocol() {
+        let sneaky = "SELECT 'x\\'; blah'; COMMIT; UPDATE t SET v = 'bad'; -- '";
+        let like_escape = "SELECT 1 WHERE 'a_b' LIKE ?1 ESCAPE '\\'";
+
+        let assert_backslash_refusal = |err: StorageError, expected_op: &str| match err {
+            StorageError::InvalidInput {
+                capability,
+                operation,
+                message,
+            } => {
+                assert_eq!(capability, StorageCapability::Sql);
+                assert_eq!(operation, expected_op);
+                assert!(
+                    message.contains("backslash") && message.contains("E'...'"),
+                    "expected backslash + E'...' guidance, got: {message}"
+                );
+            }
+            other => panic!("expected InvalidInput({expected_op}), got {other:?}"),
+        };
+
+        // Simple-protocol execute_script refuses any ordinary single-quoted literal containing `\`.
+        assert_backslash_refusal(
+            reject_script_transaction_control(sneaky, "execute_script")
+                .expect_err("execute_script must refuse ordinary string with backslash"),
+            "execute_script",
+        );
+        assert_backslash_refusal(
+            reject_script_transaction_control(like_escape, "execute_script")
+                .expect_err("execute_script must refuse LIKE ESCAPE '\\'"),
+            "execute_script",
+        );
+
+        // Extended-protocol classifiers allow LIKE ... ESCAPE '\' because the server executes at
+        // most one command per extended-protocol Parse message.
+        assert_eq!(
+            classify_writer_tx_control(like_escape, "execute")
+                .expect("execute must allow LIKE ESCAPE '\\'"),
+            None
+        );
+        reject_transaction_control_statements(
+            &[SqlStatement::new(like_escape, vec![])],
+            "execute_batch",
+        )
+        .expect("execute_batch must allow LIKE ESCAPE '\\'");
+        reject_query_consume_tx_control(like_escape, "query_consume")
+            .expect("query_consume must allow LIKE ESCAPE '\\'");
+
+        // E'...' followed by a real COMMIT must be refused specifically for the COMMIT everywhere.
+        let escaped_then_commit = "SELECT E'x\\'; y'; COMMIT;";
+        for (res, op) in [
+            (
+                reject_script_transaction_control(escaped_then_commit, "execute_script"),
+                "execute_script",
+            ),
+            (
+                classify_writer_tx_control(escaped_then_commit, "execute").map(|_| ()),
+                "execute",
+            ),
+            (
+                reject_transaction_control_statements(
+                    &[SqlStatement::new(escaped_then_commit, vec![])],
+                    "execute_batch",
+                ),
+                "execute_batch",
+            ),
+            (
+                reject_query_consume_tx_control(escaped_then_commit, "query_consume"),
+                "query_consume",
+            ),
+        ] {
+            match res.expect_err(&format!("{op} must refuse COMMIT after E'...'")) {
+                StorageError::InvalidInput {
+                    capability,
+                    operation,
+                    message,
+                } => {
+                    assert_eq!(capability, StorageCapability::Sql);
+                    assert_eq!(operation, op);
+                    assert!(
+                        message.contains("COMMIT") && !message.contains("backslash"),
+                        "expected COMMIT refusal for {op}, got: {message}"
+                    );
+                }
+                other => panic!("expected InvalidInput({op}), got {other:?}"),
+            }
+        }
+
+        // Ordinary string with a doubled quote and no backslash still passes everywhere.
+        let doubled_quote = "SELECT 'it''s; COMMIT; fine';";
+        reject_script_transaction_control(doubled_quote, "execute_script")
+            .expect("doubled quote without backslash must pass execute_script");
+        assert_eq!(
+            classify_writer_tx_control(doubled_quote, "execute")
+                .expect("doubled quote without backslash must pass execute"),
+            None
+        );
+        reject_transaction_control_statements(
+            &[SqlStatement::new(doubled_quote, vec![])],
+            "execute_batch",
+        )
+        .expect("doubled quote without backslash must pass execute_batch");
+        reject_query_consume_tx_control(doubled_quote, "query_consume")
+            .expect("doubled quote without backslash must pass query_consume");
+
+        // Double-quoted identifiers and dollar-quoted literals are unaffected by
+        // standard_conforming_strings: backslashes inside them are literal, never escapes.
+        for safe in [
+            "SELECT \"col\\name\" FROM t;",
+            "SELECT $$x\\'; COMMIT;$$;",
+            "SELECT $tag$x\\'; ROLLBACK;$tag$;",
+        ] {
+            reject_script_transaction_control(safe, "execute_script")
+                .unwrap_or_else(|err| panic!("must allow {safe:?}, got {err:?}"));
+        }
+        // Conversely, a backslash before closing `"` or `$$` does NOT escape the delimiter.
+        for unescaped_close in ["SELECT \"x\\\"; COMMIT;", "SELECT $$x\\$$; COMMIT;"] {
+            let err = reject_script_transaction_control(unescaped_close, "execute_script")
+                .expect_err(&format!("must catch COMMIT in {unescaped_close:?}"));
+            match err {
+                StorageError::InvalidInput { message, .. } => {
+                    assert!(
+                        message.contains("COMMIT"),
+                        "expected COMMIT refusal for {unescaped_close:?}, got {message}"
+                    );
+                }
+                other => panic!("expected InvalidInput, got {other:?}"),
+            }
         }
     }
 
@@ -1891,9 +2262,10 @@ mod tests {
             ("COMMIT PREPARED 'gid_1';", "COMMIT PREPARED"),
             ("ROLLBACK PREPARED 'gid_1';", "ROLLBACK PREPARED"),
             ("SELECT E'trailing backslash \\\\'; COMMIT;", "COMMIT"),
-            ("SELECT 'std backslash \\'; COMMIT;", "COMMIT"),
+            ("SELECT 'std backslash \\'; COMMIT;", "backslash"),
             ("SELECT $tag$ body $tag$; COMMIT;", "COMMIT"),
             ("SELECT $1; COMMIT;", "COMMIT"),
+            ("SELECT $1$$body$$; COMMIT;", "COMMIT"),
             ("SELECT a$b FROM t; COMMIT;", "COMMIT"),
             (
                 "CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; END;",

@@ -3038,3 +3038,695 @@ async fn execute_script_allows_string_literals_identifiers_and_comments_containi
     drop(stores);
     drop_schema(&mut admin).await;
 }
+
+fn assert_backslash_refusal(err: StorageError, expected_operation: &str) {
+    match err {
+        StorageError::InvalidInput {
+            capability,
+            operation,
+            message,
+        } => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, expected_operation);
+            assert!(
+                message.contains("backslash") && message.contains("E'...'"),
+                "expected backslash and E'...' guidance for {expected_operation}, got: {message}"
+            );
+        }
+        other => panic!(
+            "expected InvalidInput({expected_operation}) for ambiguous backslash literal, got {other:?}"
+        ),
+    }
+}
+
+fn assert_execute_tx_refusal(err: StorageError, expected_keyword: &str) {
+    match err {
+        StorageError::InvalidInput {
+            capability,
+            operation,
+            message,
+        } => {
+            assert_eq!(capability, StorageCapability::Sql);
+            assert_eq!(operation, "execute");
+            assert!(
+                message.contains(expected_keyword),
+                "expected keyword {expected_keyword:?} in refusal message, got: {message}"
+            );
+        }
+        other => {
+            panic!("expected InvalidInput(execute) naming {expected_keyword:?}, got {other:?}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn execute_script_refuses_ordinary_backslash_string_under_nonstandard_conforming_strings() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_sc_scs");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "sql-sc-scs", "test-holder").await;
+    let sql = stores.sql_access();
+
+    let mut writer = sql.writer().await.expect("writer");
+    writer
+        .execute_script(
+            "CREATE TABLE {schema}.scs_probe (id TEXT PRIMARY KEY, val TEXT NOT NULL);
+             INSERT INTO {schema}.scs_probe (id, val) VALUES ('target', 'original');"
+                .to_owned(),
+        )
+        .await
+        .expect("seed scs_probe");
+
+    writer
+        .execute(SqlStatement::new("BEGIN", vec![]))
+        .await
+        .expect("begin explicit tx");
+    writer
+        .execute(SqlStatement::new(
+            "SET LOCAL standard_conforming_strings = off",
+            vec![],
+        ))
+        .await
+        .expect("turn off standard_conforming_strings for tx");
+    let mode_before = writer
+        .query_scalar(SqlStatement::new(
+            "SHOW standard_conforming_strings",
+            vec![],
+        ))
+        .await
+        .expect("show standard_conforming_strings")
+        .expect("mode value");
+    assert_sql_value_eq(&mode_before, &SqlValue::Text("off".to_owned()));
+
+    writer
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.scs_probe (id, val) VALUES (?1, ?2)",
+            vec![
+                SqlValue::Text("in-tx".to_owned()),
+                SqlValue::Text("pending".to_owned()),
+            ],
+        ))
+        .await
+        .expect("insert marker row inside explicit tx");
+
+    let sneaky_script = format!(
+        "SELECT 'x\\'; blah'; COMMIT; UPDATE \"{schema}\".scs_probe SET val = 'tampered' \
+         WHERE id = 'target'; -- '"
+    );
+
+    let script_err = writer
+        .execute_script(sneaky_script)
+        .await
+        .expect_err("execute_script must refuse ordinary string containing backslash");
+    assert_backslash_refusal(script_err, "execute_script");
+
+    // Separate reader confirms neither COMMIT nor UPDATE ran.
+    let mut other_reader = sql.reader().await.expect("other reader");
+    let external_target = other_reader
+        .query_scalar(SqlStatement::new(
+            "SELECT val FROM {schema}.scs_probe WHERE id = 'target'",
+            vec![],
+        ))
+        .await
+        .expect("read target on other reader")
+        .expect("target row");
+    assert_sql_value_eq(&external_target, &SqlValue::Text("original".to_owned()));
+    assert_eq!(
+        other_reader
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.scs_probe WHERE id = 'in-tx'",
+                vec![],
+            ))
+            .await
+            .expect("count in-tx on other reader"),
+        0
+    );
+    drop(other_reader);
+
+    // Inside the writer, the exact transaction we opened is still open: SET LOCAL is still active,
+    // the uncommitted marker row is still visible, and target is unchanged.
+    let mode_after = writer
+        .query_scalar(SqlStatement::new(
+            "SHOW standard_conforming_strings",
+            vec![],
+        ))
+        .await
+        .expect("show standard_conforming_strings after refusal")
+        .expect("mode value");
+    assert_sql_value_eq(&mode_after, &SqlValue::Text("off".to_owned()));
+    let internal_target = writer
+        .query_scalar(SqlStatement::new(
+            "SELECT val FROM {schema}.scs_probe WHERE id = 'target'",
+            vec![],
+        ))
+        .await
+        .expect("read target inside tx")
+        .expect("target row");
+    assert_sql_value_eq(&internal_target, &SqlValue::Text("original".to_owned()));
+    assert_eq!(
+        writer
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.scs_probe WHERE id = 'in-tx'",
+                vec![],
+            ))
+            .await
+            .expect("count in-tx inside tx"),
+        1
+    );
+
+    writer
+        .execute(SqlStatement::new("COMMIT", vec![]))
+        .await
+        .expect("commit original explicit tx");
+    drop(writer);
+
+    let mut reader = sql.reader().await.expect("reader after commit");
+    let final_target = reader
+        .query_scalar(SqlStatement::new(
+            "SELECT val FROM {schema}.scs_probe WHERE id = 'target'",
+            vec![],
+        ))
+        .await
+        .expect("read final target")
+        .expect("target row");
+    assert_sql_value_eq(&final_target, &SqlValue::Text("original".to_owned()));
+    assert_eq!(
+        reader
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.scs_probe WHERE id = 'in-tx'",
+                vec![],
+            ))
+            .await
+            .expect("count in-tx after commit"),
+        1
+    );
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn execute_recognizes_abort_end_start_transaction_and_refuses_prepared_forms() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_tx_syn");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "sql-tx-syn", "test-holder").await;
+    let sql = stores.sql_access();
+
+    {
+        let mut writer = sql.writer().await.expect("writer for ddl");
+        writer
+            .execute_script("CREATE TABLE {schema}.tx_syn_probe (id TEXT PRIMARY KEY);".to_owned())
+            .await
+            .expect("create tx_syn_probe");
+    }
+
+    // 1. START TRANSACTION opens and END commits; lower case and leading comments are recognised.
+    {
+        let mut writer = sql.writer().await.expect("writer");
+        writer
+            .execute(SqlStatement::new("START TRANSACTION", vec![]))
+            .await
+            .expect("START TRANSACTION opens explicit tx");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_syn_probe (id) VALUES (?1)",
+                vec![SqlValue::Text("from-start-end".to_owned())],
+            ))
+            .await
+            .expect("insert inside START TRANSACTION");
+
+        let mut other = sql.reader().await.expect("other reader");
+        assert_eq!(
+            other
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.tx_syn_probe WHERE id = 'from-start-end'",
+                    vec![],
+                ))
+                .await
+                .expect("count before END"),
+            0
+        );
+        drop(other);
+
+        writer
+            .execute(SqlStatement::new("END", vec![]))
+            .await
+            .expect("END commits explicit tx");
+
+        // Stray END outside a transaction fails cleanly.
+        assert!(matches!(
+            writer.execute(SqlStatement::new("END", vec![])).await,
+            Err(StorageError::Transaction { .. })
+        ));
+
+        // Lower case + leading comments for start transaction / end / begin / abort.
+        writer
+            .execute(SqlStatement::new(
+                "  -- open tx\n  start /* nested /* c */ */ transaction",
+                vec![],
+            ))
+            .await
+            .expect("lower-case start transaction with leading comment");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_syn_probe (id) VALUES (?1)",
+                vec![SqlValue::Text("from-lower-end".to_owned())],
+            ))
+            .await
+            .expect("insert in lower-case tx");
+        writer
+            .execute(SqlStatement::new("/* done */\n  end transaction;", vec![]))
+            .await
+            .expect("lower-case end with leading comment");
+
+        writer
+            .execute(SqlStatement::new("  -- open for abort\n  begin", vec![]))
+            .await
+            .expect("lower-case begin with leading comment");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_syn_probe (id) VALUES (?1)",
+                vec![SqlValue::Text("from-lower-abort".to_owned())],
+            ))
+            .await
+            .expect("insert before lower-case abort");
+        writer
+            .execute(SqlStatement::new("/* roll back */\n  abort work;", vec![]))
+            .await
+            .expect("lower-case abort with leading comment");
+
+        // 2. Prepared transaction forms are refused by name at top level and inside explicit tx.
+        for (stmt, keyword) in [
+            (
+                "PREPARE TRANSACTION 'khive_prep_top'",
+                "PREPARE TRANSACTION",
+            ),
+            (
+                "  -- lead\n prepare transaction 'khive_prep_top'",
+                "PREPARE TRANSACTION",
+            ),
+            ("COMMIT PREPARED 'khive_prep_top'", "COMMIT PREPARED"),
+            (
+                "/* c */ commit prepared 'khive_prep_top'",
+                "COMMIT PREPARED",
+            ),
+            ("ROLLBACK PREPARED 'khive_prep_top'", "ROLLBACK PREPARED"),
+            (
+                "-- lead\n rollback prepared 'khive_prep_top'",
+                "ROLLBACK PREPARED",
+            ),
+        ] {
+            let err = writer
+                .execute(SqlStatement::new(stmt, vec![]))
+                .await
+                .expect_err(&format!("top-level execute must refuse {stmt:?}"));
+            assert_execute_tx_refusal(err, keyword);
+        }
+
+        writer
+            .execute(SqlStatement::new("BEGIN", vec![]))
+            .await
+            .expect("begin tx for prepared refusal check");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_syn_probe (id) VALUES (?1)",
+                vec![SqlValue::Text("survived-prepared-refusal".to_owned())],
+            ))
+            .await
+            .expect("insert before prepared refusals");
+        for (stmt, keyword) in [
+            ("PREPARE TRANSACTION 'khive_prep_tx'", "PREPARE TRANSACTION"),
+            ("COMMIT PREPARED 'khive_prep_tx'", "COMMIT PREPARED"),
+            ("ROLLBACK PREPARED 'khive_prep_tx'", "ROLLBACK PREPARED"),
+        ] {
+            let err = writer
+                .execute(SqlStatement::new(stmt, vec![]))
+                .await
+                .expect_err(&format!("in-tx execute must refuse {stmt:?}"));
+            assert_execute_tx_refusal(err, keyword);
+        }
+        // Explicit transaction is still open and usable after the refusals.
+        let mut other = sql.reader().await.expect("other reader");
+        assert_eq!(
+            other
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.tx_syn_probe \
+                     WHERE id = 'survived-prepared-refusal'",
+                    vec![],
+                ))
+                .await
+                .expect("count before commit"),
+            0
+        );
+        drop(other);
+        writer
+            .execute(SqlStatement::new("COMMIT", vec![]))
+            .await
+            .expect("commit tx after prepared refusals");
+    }
+
+    // 3. Prepared transaction forms are also refused inside atomic_unit and roll back the unit.
+    for (idx, (stmt, keyword)) in [
+        ("PREPARE TRANSACTION 'khive_prep_au'", "PREPARE TRANSACTION"),
+        ("COMMIT PREPARED 'khive_prep_au'", "COMMIT PREPARED"),
+        ("ROLLBACK PREPARED 'khive_prep_au'", "ROLLBACK PREPARED"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row_id = format!("au-prep-{idx}");
+        let stmt_owned = stmt.to_owned();
+        let err = sql
+            .atomic_unit(Box::new(move |w| {
+                Box::pin(async move {
+                    w.execute(SqlStatement::new(
+                        "INSERT INTO {schema}.tx_syn_probe (id) VALUES (?1)",
+                        vec![SqlValue::Text(row_id)],
+                    ))
+                    .await?;
+                    w.execute(SqlStatement::new(stmt_owned, vec![])).await?;
+                    Ok(Box::new(()) as Box<dyn Any + Send>)
+                })
+            }))
+            .await
+            .expect_err(&format!("atomic_unit must refuse {stmt:?}"));
+        assert_execute_tx_refusal(err, keyword);
+    }
+
+    // 4. execute("ABORT") inside an explicit transaction rolls back what was written, clears the
+    // explicit state, and the next write is claim-checked (releasing the claim refuses it).
+    {
+        let mut writer = sql.writer().await.expect("writer for ABORT claim check");
+        writer
+            .execute(SqlStatement::new("BEGIN", vec![]))
+            .await
+            .expect("begin tx before ABORT");
+        writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_syn_probe (id) VALUES (?1)",
+                vec![SqlValue::Text("rolled-back-by-abort".to_owned())],
+            ))
+            .await
+            .expect("insert inside tx before ABORT");
+        assert_eq!(
+            writer
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.tx_syn_probe \
+                     WHERE id = 'rolled-back-by-abort'",
+                    vec![],
+                ))
+                .await
+                .expect("row visible inside tx before ABORT"),
+            1
+        );
+
+        writer
+            .execute(SqlStatement::new("ABORT", vec![]))
+            .await
+            .expect("ABORT rolls back explicit tx");
+
+        // The write was rolled back and the explicit transaction state was cleared.
+        assert_eq!(
+            writer
+                .count(SqlStatement::new(
+                    "SELECT count(*) FROM {schema}.tx_syn_probe \
+                     WHERE id = 'rolled-back-by-abort'",
+                    vec![],
+                ))
+                .await
+                .expect("row gone after ABORT"),
+            0
+        );
+        assert!(matches!(
+            writer.execute(SqlStatement::new("ABORT", vec![])).await,
+            Err(StorageError::Transaction { .. })
+        ));
+
+        // Release the writer claim while keeping the same writer: because ABORT cleared
+        // in_explicit_tx, the next write must open a claim-checked transaction and refuse.
+        stores
+            .release_writer_claim()
+            .await
+            .expect("release writer claim after ABORT");
+
+        let err = writer
+            .execute(SqlStatement::new(
+                "INSERT INTO {schema}.tx_syn_probe (id) VALUES (?1)",
+                vec![SqlValue::Text("after-abort-no-claim".to_owned())],
+            ))
+            .await
+            .expect_err("write after ABORT and released claim must be refused");
+        assert!(
+            matches!(err, StorageError::Conflict { .. }),
+            "expected Conflict on write after ABORT with released claim, got {err:?}"
+        );
+    }
+
+    // Verify final table state and that no prepared transactions exist.
+    let mut reader = sql.reader().await.expect("final reader");
+    let ids: Vec<String> = reader
+        .query_all(SqlStatement::new(
+            "SELECT id FROM {schema}.tx_syn_probe ORDER BY id",
+            vec![],
+        ))
+        .await
+        .expect("select final rows")
+        .iter()
+        .map(|row| row.text("id").unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "from-lower-end",
+            "from-start-end",
+            "survived-prepared-refusal",
+        ]
+    );
+    assert_eq!(
+        reader
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM pg_prepared_xacts WHERE gid LIKE 'khive_prep_%'",
+                vec![],
+            ))
+            .await
+            .expect("check pg_prepared_xacts"),
+        0
+    );
+
+    drop(reader);
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn like_escape_backslash_works_across_extended_protocol_paths() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("sql_like_esc");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "sql-like-esc", "test-holder").await;
+    let sql = stores.sql_access();
+
+    {
+        let mut writer = sql.writer().await.expect("writer for setup");
+        writer
+            .execute_script(
+                "CREATE TABLE {schema}.like_probe (id TEXT PRIMARY KEY, tag TEXT NOT NULL);
+                 INSERT INTO {schema}.like_probe (id, tag) VALUES ('a_b', 'init'), ('axb', 'init');"
+                    .to_owned(),
+            )
+            .await
+            .expect("seed like_probe");
+    }
+
+    let pattern = SqlValue::Text("a\\_b".to_owned());
+    let select_sql = "SELECT id FROM {schema}.like_probe WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id";
+
+    // Reader query paths (all extended protocol) match only 'a_b'.
+    {
+        let mut reader = sql.reader().await.expect("reader");
+        let all = reader
+            .query_all(SqlStatement::new(select_sql, vec![pattern.clone()]))
+            .await
+            .expect("query_all with ESCAPE '\\'");
+        let ids: Vec<String> = all
+            .iter()
+            .map(|r| r.text("id").unwrap().to_owned())
+            .collect();
+        assert_eq!(ids, vec!["a_b"]);
+
+        let row = reader
+            .query_row(SqlStatement::new(select_sql, vec![pattern.clone()]))
+            .await
+            .expect("query_row with ESCAPE '\\'")
+            .expect("matching row");
+        assert_eq!(row.text("id").unwrap(), "a_b");
+
+        let scalar = reader
+            .query_scalar(SqlStatement::new(select_sql, vec![pattern.clone()]))
+            .await
+            .expect("query_scalar with ESCAPE '\\'")
+            .expect("matching scalar");
+        assert_sql_value_eq(&scalar, &SqlValue::Text("a_b".to_owned()));
+
+        let page = reader
+            .query_page(
+                SqlStatement::new(select_sql, vec![pattern.clone()]),
+                PageRequest {
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .await
+            .expect("query_page with ESCAPE '\\'");
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].text("id").unwrap(), "a_b");
+
+        let consumed = reader
+            .query_consume(
+                SqlStatement::new(select_sql, vec![pattern.clone()]),
+                Box::new(CollectingConsumer::new()),
+            )
+            .await
+            .expect("query_consume with ESCAPE '\\'");
+        let collector = consumed
+            .into_any()
+            .downcast::<CollectingConsumer>()
+            .expect("CollectingConsumer");
+        assert_eq!(collector.rows.len(), 1);
+        assert_eq!(collector.rows[0].text("id").unwrap(), "a_b");
+
+        let count = reader
+            .count(SqlStatement::new(
+                "SELECT count(*) FROM {schema}.like_probe WHERE id LIKE ?1 ESCAPE '\\'",
+                vec![pattern.clone()],
+            ))
+            .await
+            .expect("count with ESCAPE '\\'");
+        assert_eq!(count, 1);
+
+        let plan = reader
+            .explain(SqlStatement::new(select_sql, vec![pattern.clone()]))
+            .await
+            .expect("explain with ESCAPE '\\'");
+        assert!(!plan.is_empty());
+    }
+
+    // Writer query, execute, and execute_batch paths (extended protocol) match only 'a_b'.
+    {
+        let mut writer = sql.writer().await.expect("writer");
+
+        let consumed = writer
+            .query_consume(
+                SqlStatement::new(select_sql, vec![pattern.clone()]),
+                Box::new(CollectingConsumer::new()),
+            )
+            .await
+            .expect("writer.query_consume with ESCAPE '\\'");
+        let collector = consumed
+            .into_any()
+            .downcast::<CollectingConsumer>()
+            .expect("CollectingConsumer");
+        assert_eq!(collector.rows.len(), 1);
+        assert_eq!(collector.rows[0].text("id").unwrap(), "a_b");
+
+        let affected = writer
+            .execute(SqlStatement::new(
+                "UPDATE {schema}.like_probe SET tag = 'exec' WHERE id LIKE ?1 ESCAPE '\\'",
+                vec![pattern.clone()],
+            ))
+            .await
+            .expect("execute with ESCAPE '\\'");
+        assert_eq!(affected, 1);
+
+        let after_exec: Vec<(String, String)> = writer
+            .query_all(SqlStatement::new(
+                "SELECT id, tag FROM {schema}.like_probe ORDER BY id",
+                vec![],
+            ))
+            .await
+            .expect("read after execute")
+            .iter()
+            .map(|r| {
+                (
+                    r.text("id").unwrap().to_owned(),
+                    r.text("tag").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            after_exec,
+            vec![
+                ("a_b".to_owned(), "exec".to_owned()),
+                ("axb".to_owned(), "init".to_owned()),
+            ]
+        );
+
+        let batch_affected = writer
+            .execute_batch(vec![SqlStatement::new(
+                "UPDATE {schema}.like_probe SET tag = 'batch' WHERE id LIKE ?1 ESCAPE '\\'",
+                vec![pattern],
+            )])
+            .await
+            .expect("execute_batch with ESCAPE '\\'");
+        assert_eq!(batch_affected, 1);
+
+        let after_batch: Vec<(String, String)> = writer
+            .query_all(SqlStatement::new(
+                "SELECT id, tag FROM {schema}.like_probe ORDER BY id",
+                vec![],
+            ))
+            .await
+            .expect("read after execute_batch")
+            .iter()
+            .map(|r| {
+                (
+                    r.text("id").unwrap().to_owned(),
+                    r.text("tag").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            after_batch,
+            vec![
+                ("a_b".to_owned(), "batch".to_owned()),
+                ("axb".to_owned(), "init".to_owned()),
+            ]
+        );
+
+        // Simple-protocol execute_script still refuses ordinary backslash literals pre-flight.
+        let script_err = writer
+            .execute_script("SELECT 1 WHERE 'a_b' LIKE 'a\\_b' ESCAPE '\\';".to_owned())
+            .await
+            .expect_err("execute_script must still refuse ordinary backslash literal");
+        assert_backslash_refusal(script_err, "execute_script");
+    }
+
+    drop(sql);
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
