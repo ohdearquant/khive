@@ -6,7 +6,8 @@ use khive_runtime::RuntimeError;
 use serde_json::Value;
 
 use super::super::document_format::{
-    self, COMPUTED_FORMAT, ROLE_ISSUER_CLASSES_FORMAT, SEMANTIC_FORMAT, VALUE_TYPES_FORMAT,
+    self, CHANNEL_FORMAT, COMPUTED_FORMAT, ROLE_ISSUER_CLASSES_FORMAT, SEMANTIC_FORMAT,
+    VALUE_TYPES_FORMAT,
 };
 use super::{params, FORMAT};
 use crate::store::invalid;
@@ -20,9 +21,10 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
         && format != VALUE_TYPES_FORMAT
         && format != ROLE_ISSUER_CLASSES_FORMAT
         && format != COMPUTED_FORMAT
+        && format != CHANNEL_FORMAT
     {
         return Err(invalid(format!(
-            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\", \"{SEMANTIC_FORMAT}\", \"{VALUE_TYPES_FORMAT}\", \"{ROLE_ISSUER_CLASSES_FORMAT}\" or \"{COMPUTED_FORMAT}\""
+            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\", \"{SEMANTIC_FORMAT}\", \"{VALUE_TYPES_FORMAT}\", \"{ROLE_ISSUER_CLASSES_FORMAT}\", \"{COMPUTED_FORMAT}\" or \"{CHANNEL_FORMAT}\""
         )));
     }
     let nodes = params::list(doc, "nodes")?;

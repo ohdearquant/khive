@@ -80,7 +80,7 @@ pub(super) fn term_specs(doc: &Args) -> Result<(Vec<TermSpec>, Vec<String>), Run
         .find(|key| *key != "carrying_relations" && !TERM_LISTS.iter().any(|(name, _)| name == key))
     {
         return Err(invalid(format!(
-            "terms has no list \"{key}\"; its lists are kinds, roles, relations, purposes, counting_qualifiers and carrying_relations"
+            "terms has no list \"{key}\"; its lists are kinds, roles, relations, purposes, counting_qualifiers, channels and carrying_relations"
         )));
     }
     let mut out = Vec::new();

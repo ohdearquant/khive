@@ -96,7 +96,7 @@ pub(crate) const MUSTS: [&str; 2] = ["match", "differ"];
 
 /// The term lists a document loads, by the name the document gives each list
 /// and the name a term node carries.
-pub(crate) const TERM_LISTS: [(&str, &str); 5] = [
+pub(crate) const TERM_LISTS: [(&str, &str); 6] = [
     ("kinds", "kind"),
     ("roles", "role"),
     ("relations", "relation"),
@@ -104,6 +104,8 @@ pub(crate) const TERM_LISTS: [(&str, &str); 5] = [
     // qualifier may change what a subject is.
     ("counting_qualifiers", "counting_qualifier"),
     ("purposes", "purpose"),
+    // Submission channels a rule premise may name (ADR-223 A13.2).
+    ("channels", "channel"),
 ];
 
 /// Item kinds that must point at exactly one field.

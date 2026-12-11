@@ -404,6 +404,8 @@ struct Given {
     choices: HashSet<(Slot, u64, Uuid)>,
     /// What fills each row of a slot for comparison.
     texts: HashMap<(Slot, u64), ComparedAnswer>,
+    /// The channel the call names, folded (ADR-223 A13.4).
+    channel: Option<String>,
 }
 
 impl Given {
@@ -677,9 +679,18 @@ fn premises_hold(graph: &Graph, rule: &Entity, given: &Given) -> bool {
             if groups.iter().flatten().any(|leaf| leaf.pending.is_some()) {
                 return false;
             }
+            // With no channel named, a rule with a channel leaf holds for nothing,
+            // whatever its other groups hold (ADR-223 A13.5).
+            if given.channel.is_none() && groups.iter().flatten().any(|leaf| leaf.channel.is_some())
+            {
+                return false;
+            }
             let form = graph.form_of(rule).map(|form| form.id);
             return groups.iter().any(|group| {
                 group.iter().all(|leaf| {
+                    if let Some(channel) = &leaf.channel {
+                        return given.channel.as_deref() == Some(normalize(channel).as_str());
+                    }
                     let Some(target) = leaf.target.as_deref().and_then(|s| Uuid::parse_str(s).ok())
                     else {
                         return false;
@@ -1074,6 +1085,24 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }
     let answers = answers(&args)?;
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
+    // The channel is the caller's statement, as every answer is (ADR-223 A13.4).
+    let channel = match args.get("channel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.trim().is_empty() => {
+            let terms = graph.terms("channel");
+            let term = terms.get(&normalize(name)).ok_or_else(|| {
+                invalid(format!(
+                    "channel \"{name}\" is not a loaded channel; load it under terms.channels"
+                ))
+            })?;
+            Some(term.name.clone())
+        }
+        Some(_) => {
+            return Err(invalid(
+                "channel must be null or a non-empty string naming a loaded channel",
+            ))
+        }
+    };
     let mut set: Vec<&Entity> = Vec::new();
     for spec in &specs {
         let form = graph.find_form(spec)?;
@@ -1301,7 +1330,8 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     // and the loop ends within one pass per answer.
     let mut in_play = vec![true; placed.len()];
     let given = loop {
-        let given = given_of(&placed, &in_play);
+        let mut given = given_of(&placed, &in_play);
+        given.channel = channel.as_deref().map(normalize);
         let gates = rule_gates(&graph, &in_set, &given);
         let next: Vec<bool> = placed
             .iter()
@@ -1435,16 +1465,54 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
         let conclusions = graph.out(rule.id, EdgeRelation::Enables);
         let pending = pending_premises(rule);
-        if !pending.is_empty() {
+        // The channels a rule's leaves name; with none named by the call, the
+        // rule is neither met nor failed (ADR-223 A13.5).
+        let rule_channels = premises::of(rule)?
+            .map(|groups| premises::channels(&groups))
+            .unwrap_or_default();
+        let waits_on_channel = channel.is_none() && !rule_channels.is_empty();
+        let mut waiting: Vec<String> = Vec::new();
+        for (wording, _) in pending {
+            if !waiting.contains(&wording) {
+                waiting.push(wording);
+            }
+        }
+        // A premise on a computed (subject, field) waits on a value no call
+        // gives, so the rule is listed rather than evaluated as false. No
+        // answer, decided wording or channel makes it evaluable, so it is
+        // tested before the other reasons (ADR-223 A13.5); any wording it also
+        // waits on stays in pending.
+        let computed_on = computed_premises(&graph, rule, form.id, &computing);
+        if !computed_on.is_empty() {
+            let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
+            let mut detail = json!({
+                "rule": text,
+                "form": cite(form),
+                "page": prop(rule, "source_page"),
+                "pending": waiting,
+                "reason": "computed_premise",
+                "computed": computed_on,
+                "message": format!(
+                    "{} states \"{text}\"; it waits on a computed line, and no call evaluates a computed line",
+                    form_name(form)
+                ),
+            });
+            if let Some(groups) = premises::of(rule)? {
+                detail["when"] = premises::view(&graph, &groups)?;
+                if !waiting.is_empty() {
+                    detail["pending_groups"] = json!(premises::pending_details(&groups));
+                }
+            }
+            if waits_on_channel {
+                detail["channels"] = json!(rule_channels);
+            }
+            unchecked.push(detail);
+            continue;
+        }
+        if !waiting.is_empty() {
             // Its bound premises are only part of the printed rule, so it is
             // not evaluated until every premise names a field, and what it
             // enables is not asked meanwhile.
-            let mut waiting: Vec<String> = Vec::new();
-            for (wording, _) in pending {
-                if !waiting.contains(&wording) {
-                    waiting.push(wording);
-                }
-            }
             let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
             let mut detail = json!({
                 "rule": text,
@@ -1461,23 +1529,24 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 detail["when"] = premises::view(&graph, &groups)?;
                 detail["pending_groups"] = json!(premises::pending_details(&groups));
             }
+            if waits_on_channel {
+                detail["reason"] = json!("channel_not_given");
+                detail["channels"] = json!(rule_channels);
+            }
             unchecked.push(detail);
             continue;
         }
-        // A premise on a computed (subject, field) waits on a value no call
-        // gives, so the rule is listed rather than evaluated as false.
-        let computed_on = computed_premises(&graph, rule, form.id, &computing);
-        if !computed_on.is_empty() {
+        if waits_on_channel {
             let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
             let mut detail = json!({
                 "rule": text,
                 "form": cite(form),
                 "page": prop(rule, "source_page"),
                 "pending": [],
-                "reason": "computed_premise",
-                "computed": computed_on,
+                "reason": "channel_not_given",
+                "channels": rule_channels,
                 "message": format!(
-                    "{} states \"{text}\"; it waits on a computed line, and no call evaluates a computed line",
+                    "{} states \"{text}\"; it names a submission channel, and this call names none",
                     form_name(form)
                 ),
             });
@@ -1487,8 +1556,10 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             unchecked.push(detail);
             continue;
         }
+        // A rule whose premises are channel leaves alone has no premise edge.
         let premises = graph.out(rule.id, EdgeRelation::DependsOn);
-        if premises.is_empty() || !premises_hold(&graph, rule, &given) {
+        if (premises.is_empty() && rule_channels.is_empty()) || !premises_hold(&graph, rule, &given)
+        {
             continue;
         }
         let unmet: Vec<&Entity> = conclusions
@@ -1812,14 +1883,20 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }
 
     let computed_lines = computed_lines(&graph, &set, &computing, &given, &gates, &subjects);
+    // A rule that waits only on the channel the call did not name leaves
+    // consistent as it is (ADR-223 A13.5); every other unchecked rule counts.
+    let only_channel = |entry: &Value| {
+        entry["reason"] == "channel_not_given"
+            && entry["pending"].as_array().is_some_and(Vec::is_empty)
+    };
 
-    Ok(json!({
+    let mut reply = json!({
         "forms": set.iter().map(|f| cite(f)).collect::<Vec<_>>(),
         "consistent": findings.is_empty()
             && unresolved.is_empty()
             && unplaced.is_empty()
             && answers_not_asked.is_empty()
-            && unchecked.is_empty()
+            && unchecked.iter().all(only_channel)
             && constraints_unchecked.is_empty(),
         "findings": findings,
         "unresolved_answers": unresolved,
@@ -1831,5 +1908,9 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         "lines_not_asked": not_asked,
         "requiring": requiring,
         "computed_lines": computed_lines,
-    }))
+    });
+    if let Some(channel) = channel {
+        reply["channel"] = json!(channel);
+    }
+    Ok(reply)
 }

@@ -5,12 +5,35 @@ use serde_json::Value;
 
 use super::write::FORMAT;
 use crate::store::invalid;
-use crate::vocab::{FIELD, FORM_ITEM, FORM_RULE};
+use crate::vocab::{FIELD, FORM_ITEM, FORM_RULE, FORM_TERM};
 
 pub(super) const SEMANTIC_FORMAT: &str = "khive.forms/2";
 pub(super) const VALUE_TYPES_FORMAT: &str = "khive.forms/3";
 pub(super) const ROLE_ISSUER_CLASSES_FORMAT: &str = "khive.forms/4";
 pub(super) const COMPUTED_FORMAT: &str = "khive.forms/5";
+pub(super) const CHANNEL_FORMAT: &str = "khive.forms/6";
+
+/// A channel term, or a rule whose premise groups hold a channel leaf (ADR-223 A13.8).
+/// Presence decides, so a malformed leaf cannot pass an earlier format.
+fn v6_requirement(node: &Value) -> bool {
+    let kind = node.get("type").and_then(Value::as_str).map(str::trim);
+    let Some(properties) = node.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    if kind == Some(FORM_TERM) && properties.get("list").is_some_and(|l| l == "channel") {
+        return true;
+    }
+    properties
+        .get("premise_groups")
+        .and_then(Value::as_array)
+        .is_some_and(|groups| {
+            groups
+                .iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(|leaf| leaf.get("channel").is_some())
+        })
+}
 
 /// A computing line, or a `computed_from` on any node (ADR-223 A12.6). Presence decides, so a
 /// malformed member cannot pass an earlier format.
@@ -82,7 +105,9 @@ fn v2_requirement(node: &Value) -> Option<&'static str> {
 }
 
 pub(super) fn export_format(nodes: &[Value]) -> &'static str {
-    if nodes.iter().any(v5_requirement) {
+    if nodes.iter().any(v6_requirement) {
+        CHANNEL_FORMAT
+    } else if nodes.iter().any(v5_requirement) {
         COMPUTED_FORMAT
     } else if nodes.iter().any(v4_requirement) {
         ROLE_ISSUER_CLASSES_FORMAT
@@ -96,12 +121,21 @@ pub(super) fn export_format(nodes: &[Value]) -> &'static str {
 }
 
 pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError> {
-    if format != COMPUTED_FORMAT && v5_requirement(node) {
+    if format != CHANNEL_FORMAT && v6_requirement(node) {
+        return Err(invalid(
+            "channel terms and channel premises require document format khive.forms/6",
+        ));
+    }
+    if format != COMPUTED_FORMAT && format != CHANNEL_FORMAT && v5_requirement(node) {
         return Err(invalid(
             "computed lines require document format khive.forms/5",
         ));
     }
-    if format != ROLE_ISSUER_CLASSES_FORMAT && format != COMPUTED_FORMAT && v4_requirement(node) {
+    if format != ROLE_ISSUER_CLASSES_FORMAT
+        && format != COMPUTED_FORMAT
+        && format != CHANNEL_FORMAT
+        && v4_requirement(node)
+    {
         return Err(invalid(
             "role issuer classes require document format khive.forms/4",
         ));
@@ -109,6 +143,7 @@ pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError>
     if format != VALUE_TYPES_FORMAT
         && format != ROLE_ISSUER_CLASSES_FORMAT
         && format != COMPUTED_FORMAT
+        && format != CHANNEL_FORMAT
         && v3_requirement(node)
     {
         return Err(invalid(
