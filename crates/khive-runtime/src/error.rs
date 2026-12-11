@@ -1001,9 +1001,9 @@ pub enum RuntimeError {
     #[error("{verb} with {shape} is not served on the {backend} backend, which has no {needs}")]
     ShapeUnserved {
         backend: String,
-        verb: String,
-        shape: String,
-        needs: String,
+        verb: &'static str,
+        shape: &'static str,
+        needs: &'static str,
     },
 
     // ── Remote Resolution and Content-Hash Verification ──────────────────────
