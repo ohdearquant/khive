@@ -140,3 +140,138 @@ No slice changes khive-db's stores, pool, SQL files, WAL handling or the SQLite 
 - A concurrent write path that relied on the single writer without being listed above admits a duplicate. The multi-writer test of slice 3 covers each listed invariant and any found later.
 - A round trip drops or truncates a field. The round-trip test compares every record and timestamp.
 - The cold two-hop `context` call misses its budget. It is measured in slice 1, and the plan changes on the measurement.
+
+## Amendment 1 (2026-12-11): shared projects, one writer, tenants and pack tables
+
+- **Status:** Proposed 2026-12-11
+
+The first production use is a host application that embeds khive behind its own MCP server, with several people on one shared project, most of them reading. This amendment records the decisions that use needs, under *Decisions*, and the design each one implies in the sections after it. The design is open until this amendment is accepted; a paragraph marked *proposed* is one whose shape is still an open choice beside the others.
+
+### Decisions
+
+1. **Packs are backend-agnostic, and each pack binds to its own backend.** The binding is the existing per-pack setting: `[packs.<pack>] backend` names a `[[backends]]` entry (ADR-028, `PackConfig::backend` in [`engine_config.rs`](../../crates/khive-runtime/src/engine_config.rs)). One runtime can hold `kg` on a Postgres project and other packs on SQLite.
+2. **A project can be shared.** A project is one database and one schema. Several khive runtimes on different machines can bind to the same project, and each binding is either read-only or read-write.
+3. **One writer per project, for now.** A project admits exactly one read-write khive runtime; every other binding to it is read-only. The concurrent-writer work of R6 stays underneath as the safety net. The list under *Before the one-writer rule lifts* is what must change before a second writer is admitted.
+4. **Namespaces are enforced from now on**, at the three layers stated below.
+5. **A tenant is one Postgres schema.** The `namespace` column stays, for divisions inside a tenant. Scale beyond what one schema per tenant carries (sharding) is out of scope.
+6. **The multi-tenant base moves into this repository**, in the shape proposed below, once this amendment is accepted.
+7. **Pack order after `kg`:** `forms`, `operation`, `charter`, `knowledge`, `memory`, `comm`, `gtd`, then the rest. This replaces the order of delivery item 6.
+
+### Read-only bindings
+
+A binding's access is `read_only` on its `[[backends]]` entry. A read-only binding is enforced twice: its database role has no write grant (R12), and khive refuses every write verb on that binding by name before any statement reaches the database. A write verb whose concept lives on a read-only main backend refuses by name in the same way; it is never redirected to another backend.
+
+A read-only open runs no DDL and creates nothing. It checks the core ledger and the pack ledger with reads alone. A missing ledger where migrations are declared refuses with the core path's wording: open it read-write once.
+
+Audit rows (proposed). A dispatch on a runtime with no writable main backend cannot write its audit row to the shared project. The row goes to the runtime's own writable backend when it has one. When it has none, the row is emitted as a structured log record with the same fields, and the runtime reports its audit as not durable. A read is never refused for lack of an audit sink.
+
+### The writer claim
+
+The read-write runtime of a project holds a claim row. The claim works through a transaction-mode pooler: it uses no session state and no advisory lock that outlives a transaction, and only the database clock.
+
+- Table `{schema}.khive_writer_claim (project TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, claimed_at TIMESTAMPTZ NOT NULL, heartbeat_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL)`. `holder` is a random id minted at process start.
+- A read-write open takes the claim in one statement: an insert that, on conflict, replaces the row only where `expires_at < now()` or `holder` is the caller's own, returning the holder. No row returned means another runtime holds the project. The open refuses with a named error that carries the holder, its host, and how long ago it claimed and last heartbeat.
+- The holder renews the claim every third of its lease (default lease 60 seconds) with an update keyed on its own `holder`. An update that changes no row means the claim was lost: from then on the runtime refuses every write by name and does not take the claim back on its own.
+- Every write transaction first reads the claim row `FOR SHARE`, keyed on the runtime's own `holder` and `expires_at > now()`. A takeover replaces the row, which waits for in-flight writes. A runtime whose lease lapsed while it was paused fails that read and writes nothing.
+- A clean close deletes its own row. A dead writer's claim expires after the lease.
+
+The two-writer acceptance test becomes: the second read-write open is refused, naming the first.
+
+### Namespace enforcement
+
+- **Store traits.** Every listing, search and count takes a namespace or a namespace-bound handle. Reads by id are namespace-blind at the store, because ids are unique across namespaces. The runtime's scoped handle, which is what a binding gives a pack, must answer a by-id read of a row outside the caller's visible set as not found. A trait method that reads across namespaces without an explicit list is a defect, and the trait suites gain a test per method.
+- **Raw SQL in packs.** A pack statement that does not go through the store traits is a namespace hole until it either moves onto the traits or carries an explicit namespace predicate under the statement rule below. The survey of the 24 packs found about 457 raw SQL sites that are not portable as written and 19 sites that call the SQLite backend directly; each is classed and moved pack by pack in the order above.
+- **Database.** A tenant is a schema with its own role grants. A namespace stays a column: namespaces are many and cheap, and moving a row between them is an update, while schemas are few and carry grants, backup and deletion. Row-level security is not used.
+
+### Storage import rule
+
+A pack crate reaches storage only through the store traits and the `SqlAccess` of its binding. It does not depend on `khive-db`, and it does not call the runtime's SQLite backend. A CI check reads each pack crate's dependencies and its calls to the runtime's backend accessor against an allowlist that names today's sites with their counts. A new site fails the check, and the allowlist only shrinks. At run time the same rule holds without the check: on a bound runtime, a verb that reaches the local backend refuses by name.
+
+### Pack tables (R10)
+
+`SchemaPlan` gains a `postgres` list of versioned migrations beside its SQLite statements: `(version, name, text)`, forward-only, every object named `{schema}.<name>`. The migration struct lives in `khive-storage`, so `khive-db-postgres` does not depend on `khive-runtime`.
+
+The runtime applies the list through the core-store binding, never through the SQLite backend. The binding's store renders `{schema}` as the quoted schema and takes the schema's transaction-scoped advisory lock. It sends each migration text whole, never split on `;`, so a dollar-quoted function body arrives intact. It records each migration in one ledger table, `{schema}.khive_pack_migrations`, with rows keyed `(pack, version)` and carrying the name and a checksum. The core ledger's rules apply per pack: a missing migration, changed text or an unknown version refuses by name.
+
+A read-only open checks that ledger with reads alone and never creates it. An absent ledger with declared migrations refuses with *open it read-write once*. SQLite column additions and table replacements have no Postgres form: on Postgres, a change to a pack table is its next migration. A pack bound to a Postgres store whose plan has SQLite statements and no `postgres` list refuses at boot, naming the pack.
+
+When a migration is asked to apply and the ledger already holds that `(pack, version)` with the same checksum, the store returns a typed already-applied result, which callers match instead of parsing text.
+
+**Statement text.** Pack SQL names its tables `{schema}.<table>` and writes `?N` placeholders. The store renders both for its dialect. SQLite drops the `{schema}.` qualifier and keeps `?N`; Postgres writes the quoted schema and `$N`. The renderer reads the SQL lexically. It leaves string literals, quoted identifiers, comments and dollar-quoted bodies alone. It refuses by name a bare `?`, a `?0`, and a `{schema}` that is not followed by `.`. `search_path` is never set (R9). A statement that still needs a separate form for each dialect after this rule is the pack's own Postgres form, chosen by `SqlAccess::dialect()`. That covers `json_extract`, `json_each`, `typeof`, `BLOB`, `RAISE` triggers, `IS` comparisons and `rowid` order.
+
+**Moving pack tables.** The canonical NDJSON format gains a record section per pack, declared beside the pack's schema plan: the record kinds, their tables and their column order. Export writes the pack sections after the core ones. Import into a pack's tables requires them empty. Exporting a non-empty pack table whose pack declares no section refuses by name, so a move never silently drops a pack's rows.
+
+### Connections
+
+In slice 1 a Postgres store in `khive-db-postgres` holds one client. A runtime therefore runs one transaction at a time on it, and every statement pays a network round trip. That is the first limit a host serving several readers of one project will meet.
+
+It is replaced, before the shared-project case ships, by a small pool per store. The cap is set per backend in `[postgres.<name>]` and defaults to 4. Each checkout runs exactly one transaction and returns the connection. No session state is kept, so the transaction-mode pooler stays valid, and the cap counts against the pooler's limit for that tenant. Read-only and read-write transactions share the pool, and the writer claim check rides the write transaction. The throughput of SQLite, Postgres direct and Postgres through the pooler is measured on one fixture before the pool lands: read latency, reads per second at 1, 8 and 32 concurrent requests, and entity creates per second.
+
+### The atomic unit on Postgres
+
+`SqlAccess::atomic_unit` asks that its operation complete on the first poll ([`sql.rs`](../../crates/khive-storage/src/sql.rs)), because the SQLite writer is one connection that nothing else may wait behind. An async Postgres driver cannot meet that. On Postgres the operation runs inside one database transaction on one pooled connection, and it may await only its own statements on the connection it is handed. It must not await an embedding, a network call other than that connection, a channel or a timer. The Postgres implementation runs the operation under a deadline and refuses by name if the deadline passes. The write-transaction review table of ADR-091 applies to Postgres callers as it does to SQLite ones.
+
+### Search and vectors on a Postgres binding
+
+The local ANN index (`khive-vamana`) is an on-disk artifact per store. On a shared project each machine's copy would be a stale private copy, so it is off on a Postgres binding. Today these sites build or read it: `khive-pack-knowledge` [`knowledge/vamana.rs`](../../crates/khive-pack-knowledge/src/knowledge/vamana.rs) and `knowledge/vamana/state.rs`, and `khive-pack-memory` [`ann.rs`](../../crates/khive-pack-memory/src/ann.rs), `ann/delta.rs` and `ann/state.rs`. On a Postgres binding these do not run. `memory`'s rotation watchers, its `ann_write_log` and its epoch table are off as well. All vector recall goes through `VectorStore::search` on pgvector, in the tenant's own schema. With one schema per tenant the vector index is per tenant by construction. Inside a tenant, the namespace is a filter on the vector table, not a separate index.
+
+Recall consistency (proposed). A write that `memory` will be asked to recall returns a receipt holding the commit's WAL position, `pg_current_wal_insert_lsn()` read after commit. A recall carrying a receipt is satisfied at once on the primary. On a replica it waits for `pg_last_wal_replay_lsn()` to reach the receipt, bounded by a deadline, and refuses by name at the deadline.
+
+`knowledge` (proposed). The pack's own plan owns `knowledge_atoms`, its domains and its sections on Postgres, through its `postgres` migration list. The FTS5 trigram lexical arm ([`search/lexical.rs`](../../crates/khive-pack-knowledge/src/knowledge/search/lexical.rs)) is replaced by the core Postgres text store, not by a second text mechanism.
+
+`kg` proposals. The conditional event inserts that test `changes() = 1` ([`events_insert_if_changed.sql`](../../crates/khive-pack-kg/sql/events_insert_if_changed.sql), [`event_observations_insert_if_changed.sql`](../../crates/khive-pack-kg/sql/event_observations_insert_if_changed.sql)) keep their SQL in the pack under the statement rule. The `changes()` test is replaced by a check, in Rust, of the rows the preceding statement affected. No new store trait is added for one pack.
+
+### Before the one-writer rule lifts
+
+Each of these is correct today only because a project has one writer:
+
+- Dense sequences taken as `MAX(...) + 1` in three places. Operation records: [`next-record-sequence.sql`](../../crates/khive-pack-operation/sql/next-record-sequence.sql) line 1, checked by the trigger at [`003-operation-records.sql`](../../crates/khive-pack-operation/sql/003-operation-records.sql) line 34. Charter evidence: [`evidence-next.sql`](../../crates/khive-pack-charter/sql/evidence-next.sql) line 1, trigger at [`005-charter-evidence.sql`](../../crates/khive-pack-charter/sql/005-charter-evidence.sql) line 41. Exec runs: [`receipts.rs`](../../crates/khive-pack-exec/src/receipts.rs) line 55. Each needs a row lock on its parent and a unique constraint on the sequence.
+- `brain` profile snapshots and implicit mass ([`persist.rs`](../../crates/khive-pack-brain/src/persist.rs) lines 418 to 578, [`fold_gate.rs`](../../crates/khive-pack-brain/src/fold_gate.rs) lines 368 to 436) read, fold and write back with no conflict check.
+- A namespace move counts, moves and recounts in one transaction. Under `READ COMMITTED` a second writer can land a row in the source between the last count and the commit. The move primitive takes a lock on the moved tables itself.
+- A host's tenancy layer holds in-process locks: the deletion barrier, the eviction lease and the maintenance hold. Each becomes a database lock or a claim row.
+- Runtime caches that assume they are the only writer, to be inventoried before the rule lifts.
+
+### The multi-tenant base (proposed)
+
+A tenant is `(project, schema, access)`: the database URL by reference, the schema name, and read-only or read-write. The namespace set stays the caller's visibility inside the tenant. The pieces a host should not have to rebuild move into this repository:
+
+- tenant id validation, which is the schema name rule (lowercase SQL identifier, at most 63 bytes, no `pg_` prefix);
+- a provider contract mapping a tenant to its store, with a refusal mapped to a retryable error;
+- a runtime pool keyed by tenant, with a cap, least-recently-used eviction that never evicts a runtime in use, and a bound on concurrent opens;
+- a connection cap per tenant;
+- open and release;
+- a deletion barrier;
+- migration of every tenant at boot;
+- a host's own tables, added through a pack plan;
+- the storage entry count.
+
+A host builds a binding in code as well as from configuration (proposed signature):
+
+```rust
+pub struct PostgresProject {
+    pub url: PostgresUrl,        // parsed; the password never prints
+    pub schema: SchemaName,      // validated identifier
+    pub access: ProjectAccess,   // ReadOnly | ReadWrite
+    pub max_connections: u16,    // pool cap for this store
+}
+
+impl KhiveRuntime {
+    pub async fn bind_postgres_project(
+        &self,
+        packs: &[&str],
+        project: PostgresProject,
+    ) -> RuntimeResult<KhiveRuntime>;
+}
+```
+
+Tenant hard delete drops one schema. It requires the exact schema name, refuses unless the schema carries the khive ledger, and refuses when any object outside the schema depends on one inside it. Only then does it drop the schema with `CASCADE`, so nothing outside it is removed.
+
+### Cross-project reads
+
+A pack reads and writes only its own binding's project. Reading a second project is a second, named binding, read-only unless it is that project's writer. No statement joins across projects, and a verb that would need such a join refuses by name.
+
+### Delivery changes
+
+- Slice 1 adds the writer claim, read-only bindings, the pack migration list with its ledger and the statement rule, and the binding opened from configuration and from code.
+- Slice 6 follows the pack order above.
+- Each pack's move begins with its footprint at source: raw SQL sites, direct backend calls and single-writer sites.
