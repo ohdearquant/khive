@@ -13,14 +13,21 @@ pub struct Migration {
 }
 
 /// Every migration, in the order they apply.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "core-kg",
-    sql: include_str!("../sql/001-core-kg.pgsql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "core-kg",
+        sql: include_str!("../sql/001-core-kg.pgsql"),
+    },
+    Migration {
+        version: 4,
+        name: "vectors",
+        sql: include_str!("../sql/004-vectors.pgsql"),
+    },
+];
 
 /// The version a schema holds once every migration of this build has applied.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const _: () = assert!(MIGRATIONS[MIGRATIONS.len() - 1].version == SCHEMA_VERSION);
 
