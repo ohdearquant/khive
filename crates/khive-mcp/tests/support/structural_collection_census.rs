@@ -72,7 +72,10 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     #[cfg(feature = "pack-moodboard")]
     ("moodboard.search", &["hits"]),
     ("operation.check", &["findings"]),
-    ("operation.conform", &["counts", "departures"]),
+    (
+        "operation.conform",
+        &["counts", "departures", "not_measured"],
+    ),
     ("operation.contract", &["parts"]),
     ("operation.export_records", &["operations"]),
     (

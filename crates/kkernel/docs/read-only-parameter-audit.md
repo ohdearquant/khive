@@ -118,7 +118,7 @@ One more read handler followed:
   `type_namespace` name a published version and `proposal` names a candidate in its place. It writes
   nothing.
 
-One parameter was then added to a read handler:
+Parameters were then added to read handlers:
 
 - `operation.frontier` (`forms`): on an operation opened without a type,
   `pack_untyped.rs::frontier_untyped` adds the named forms to the roots it assesses. It reads the
@@ -129,6 +129,10 @@ One parameter was then added to a read handler:
 - `forms.check` (`channel`): names the channel the forms are submitted through. The check resolves
   it against the channel term lists it already reads and evaluates channel premises with it. It
   writes nothing.
+- `operation.conform` (`operations`): `pack_conform.rs::conform_population` reads each named
+  operation as the one-operation read does, through the SQL reader, against the version named by
+  `type` and `version` or by `proposal`, and returns departure counts only. `operation` is no
+  longer required: a call gives it or `operations`. It writes nothing.
 
 `blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
 from verified bytes after hydration. These parameters do not write an object.
