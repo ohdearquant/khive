@@ -25,6 +25,7 @@ rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
@@ -43,6 +44,7 @@ postgres = [
     "dep:webpki-roots",
     "dep:sha2",
     "dep:async-trait",
+    "dep:chrono",
     "dep:serde_json",
     "dep:uuid",
 ]
