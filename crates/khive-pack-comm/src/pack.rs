@@ -12,7 +12,7 @@ use khive_types::{HandlerDef, NotePropertyPolicySpec, Pack, PropertyPolicy};
 
 use crate::handlers;
 use crate::inbox_signal::InboxSignal;
-use crate::vocab::{COMM_HANDLERS, COMM_SCHEMA_PLAN_STMTS};
+use crate::vocab::{COMM_HANDLERS, COMM_POSTGRES_MIGRATIONS, COMM_SCHEMA_PLAN_STMTS};
 
 /// Communication pack providing twenty public `comm.*` verbs.
 ///
@@ -97,7 +97,7 @@ impl Pack for CommPack {
         Some(khive_runtime::PackSchemaPlan {
             pack: "comm",
             statements: &COMM_SCHEMA_PLAN_STMTS,
-            postgres: &[],
+            postgres: &COMM_POSTGRES_MIGRATIONS,
         });
 }
 

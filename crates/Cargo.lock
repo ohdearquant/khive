@@ -2593,6 +2593,7 @@ dependencies = [
  "criterion",
  "inventory",
  "khive-db",
+ "khive-db-postgres",
  "khive-pack-kg",
  "khive-runtime",
  "khive-storage",
