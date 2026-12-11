@@ -191,6 +191,47 @@ fn empty_or_whitespace_text_is_refused() {
 }
 
 #[test]
+fn a_schema_token_not_followed_by_a_dot_is_refused_with_its_offset() {
+    for (sql, offset) in [
+        ("GRANT USAGE ON SCHEMA {schema} TO app;", 22),
+        (
+            "CREATE TABLE {schema}.a (id BIGINT); SELECT '{schema}';",
+            45,
+        ),
+        (
+            "CREATE TABLE {schema}.a (id BIGINT); COMMENT ON TABLE {schema}.a IS '{schema}';",
+            69,
+        ),
+        ("CREATE TABLE {schema}", 13),
+    ] {
+        let migrations = [PackPostgresMigration {
+            version: 1,
+            name: "bare",
+            text: sql,
+        }];
+        assert_eq!(
+            khive_storage::validate_pack_postgres_migrations(&migrations),
+            Err(PackPostgresMigrationError::BareSchemaToken {
+                version: 1,
+                name: "bare".to_owned(),
+                offset,
+            }),
+            "{sql}"
+        );
+    }
+    let qualified = [PackPostgresMigration {
+        version: 1,
+        name: "qualified",
+        text:
+            "CREATE TABLE {schema}.a (id BIGINT); COMMENT ON TABLE {schema}.a IS 'in {schema}.a';",
+    }];
+    assert_eq!(
+        khive_storage::validate_pack_postgres_migrations(&qualified),
+        Ok(())
+    );
+}
+
+#[test]
 fn search_path_in_migration_text_is_refused_case_insensitively() {
     for sql in [
         "SET search_path TO public; CREATE TABLE {schema}.a (id BIGINT);",
