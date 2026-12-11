@@ -553,3 +553,383 @@ async fn ranking_comparison_corpus_against_sqlite() {
         .unwrap();
     drop_schema(&mut cleanup).await;
 }
+
+const CJK_NAMESPACE: &str = "cjk_ranking_corpus";
+
+fn cjk_doc_uuid(index: u128) -> Uuid {
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0100 | index)
+}
+
+const CJK_CORPUS: &[CorpusEntry] = &[
+    CorpusEntry {
+        label: "C01",
+        id: 1,
+        kind: SubstrateKind::Entity,
+        record_kind: "definition",
+        title: "中国北京城市规划",
+        body: "中国北京城市规划方案涵盖轨道交通与基础设施长期布局，强调高密度片区的空间治理。",
+    },
+    CorpusEntry {
+        label: "C02",
+        id: 2,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "区域基础设施方案",
+        body: "针对华北地区中国北京城市建设中的交通拥堵问题，提交了分阶段改造方案与数据评估。",
+    },
+    CorpusEntry {
+        label: "C03",
+        id: 3,
+        kind: SubstrateKind::Note,
+        record_kind: "decision",
+        title: "北京Rust开发规范",
+        body: "北京Rust开发团队约定所有数据库查询必须在单一事务内完成并兼容连接池模式。",
+    },
+    CorpusEntry {
+        label: "C04",
+        id: 4,
+        kind: SubstrateKind::Note,
+        record_kind: "procedure",
+        title: "全文检索索引维护",
+        body: "中文全文检索需要对连续汉字串建立二元语法索引，确保两字词在长句中稳定命中。",
+    },
+    CorpusEntry {
+        label: "C05",
+        id: 5,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "跨城市交通对比",
+        body: "对比上海与南京的轨道交通方案，并分析北京早高峰客流分布与换乘效率。",
+    },
+    CorpusEntry {
+        label: "C06",
+        id: 6,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "Postgres事务隔离记录",
+        body: "在高并发写入场景下测试Postgres事务隔离级别与连接池超时表现，整理调优方案。",
+    },
+    CorpusEntry {
+        label: "C07",
+        id: 7,
+        kind: SubstrateKind::Entity,
+        record_kind: "definition",
+        title: "東京タワー全文検索",
+        body: "東京タワー周辺の案内データを対象に日本語の全文検索エンジンを構築する設計書。",
+    },
+    CorpusEntry {
+        label: "C08",
+        id: 8,
+        kind: SubstrateKind::Note,
+        record_kind: "procedure",
+        title: "東京とPostgresの連携",
+        body: "東京とPostgresの連携環境でトランザクションモードプーラーを経由した検索性能を計測した。",
+    },
+    CorpusEntry {
+        label: "C09",
+        id: 9,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "Postgres運用記録",
+        body: "東京のサーバーでPostgresを運用し、夜間バッチによる全文検索インデックス更新を確認した。",
+    },
+    CorpusEntry {
+        label: "C10",
+        id: 10,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "KVキャッシュ量子化",
+        body: "長文推論におけるKVキャッシュの量子化手法と検索遅延への影響を比較したメモ。",
+    },
+    CorpusEntry {
+        label: "C11",
+        id: 11,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "電波塔の保守記録",
+        body: "東京タワーの通信設備点検と電源冗長化に関する定期報告書をまとめた。",
+    },
+    CorpusEntry {
+        label: "C12",
+        id: 12,
+        kind: SubstrateKind::Note,
+        record_kind: "decision",
+        title: "日本語形態素とNグラム",
+        body: "拡張機能に依存せずNグラム索引で日本語全文検索を実現する方針を決定した。",
+    },
+    CorpusEntry {
+        label: "C13",
+        id: 13,
+        kind: SubstrateKind::Entity,
+        record_kind: "definition",
+        title: "한국어 검색 엔진",
+        body: "한국어 검색 엔진은 조사 결합 형태에서도 핵심 명사를 정확히 찾을 수 있어야 합니다.",
+    },
+    CorpusEntry {
+        label: "C14",
+        id: 14,
+        kind: SubstrateKind::Note,
+        record_kind: "procedure",
+        title: "데이터베이스 색인 설계",
+        body: "데이터베이스에서전문검색엔진을운영할때GIN인덱스성능과메모리사용량을점검합니다.",
+    },
+    CorpusEntry {
+        label: "C15",
+        id: 15,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "한국어SQLite테스트",
+        body: "한국어 전문 검색 엔진 비교를 위해 SQLite와 Postgres의 데이터베이스의 응답 순위를 기록했다.",
+    },
+    CorpusEntry {
+        label: "C16",
+        id: 16,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "트랜잭션 풀러 점검",
+        body: "연결 풀러를 경유하는 데이터베이스에서 장시간 읽기 트랜잭션의 지연 원인을 분석했다.",
+    },
+    CorpusEntry {
+        label: "C17",
+        id: 17,
+        kind: SubstrateKind::Note,
+        record_kind: "observation",
+        title: "서울 도시 계획 노트",
+        body: "서울특별시 대중교통 노선 개편과 실시간 검색 서비스 연동 방안을 정리했다.",
+    },
+    CorpusEntry {
+        label: "C18",
+        id: 18,
+        kind: SubstrateKind::Note,
+        record_kind: "decision",
+        title: "다국어 검색 정책",
+        body: "중국어 일본어 한국어 및 영문 혼합 문서에서 일관된 검색 경험을 제공하는 원칙을 세웠다.",
+    },
+];
+
+const CJK_QUERIES: &[BenchmarkQuery] = &[
+    BenchmarkQuery {
+        label: "CQ01",
+        query: "北京",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ02",
+        query: "城市规划",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ03",
+        query: "北京 方案",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ04",
+        query: "北京 城市",
+        mode: TextQueryMode::Phrase,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ05",
+        query: "検索",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ06",
+        query: "タワー",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ07",
+        query: "全文検索",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ08",
+        query: "데이터베이스",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ09",
+        query: "한국어 검색 엔진",
+        mode: TextQueryMode::Phrase,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ10",
+        query: "東京 Postgres",
+        mode: TextQueryMode::Plain,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ11",
+        query: "東京とPostgres",
+        mode: TextQueryMode::Phrase,
+        record_kind: None,
+    },
+    BenchmarkQuery {
+        label: "CQ12",
+        query: "北京 タワー 검색",
+        mode: TextQueryMode::AnyTerm,
+        record_kind: None,
+    },
+];
+
+fn cjk_corpus_documents() -> Vec<TextDocument> {
+    let base_ts = 1_700_000_000_000_000i64;
+    CJK_CORPUS
+        .iter()
+        .map(|entry| TextDocument {
+            subject_id: cjk_doc_uuid(entry.id),
+            kind: entry.kind,
+            record_kind: Some(entry.record_kind.to_owned()),
+            namespace: CJK_NAMESPACE.to_owned(),
+            title: Some(entry.title.to_owned()),
+            body: entry.body.to_owned(),
+            tags: Vec::new(),
+            metadata: None,
+            updated_at: Utc.timestamp_micros(base_ts + entry.id as i64).unwrap(),
+        })
+        .collect()
+}
+
+fn cjk_label_for(id: Uuid) -> &'static str {
+    CJK_CORPUS
+        .iter()
+        .find(|entry| cjk_doc_uuid(entry.id) == id)
+        .map(|entry| entry.label)
+        .expect("returned id must belong to the fixed CJK corpus")
+}
+
+#[tokio::test]
+async fn cjk_ranking_comparison_corpus_against_sqlite() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("text_cjk_rank");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open postgres");
+    let pg = PostgresStores::new(writer);
+
+    let sqlite_backend = StorageBackend::memory().expect("open in-memory sqlite");
+    let sqlite_trigram = TextSearchFactory::open(&sqlite_backend, "cjk_trigram", "trigram")
+        .expect("open sqlite trigram text search");
+    let sqlite_unicode61 = TextSearchFactory::open(&sqlite_backend, "cjk_unicode61", "unicode61")
+        .expect("open sqlite unicode61 text search");
+
+    let docs = cjk_corpus_documents();
+    let pg_summary = pg
+        .upsert_documents(docs.clone())
+        .await
+        .expect("pg cjk seed");
+    assert_eq!(pg_summary.affected, CJK_CORPUS.len() as u64);
+    assert_eq!(pg_summary.failed, 0);
+
+    let tri_summary = sqlite_trigram
+        .upsert_documents(docs.clone())
+        .await
+        .expect("sqlite trigram cjk seed");
+    assert_eq!(tri_summary.affected, CJK_CORPUS.len() as u64);
+
+    let uni_summary = sqlite_unicode61
+        .upsert_documents(docs)
+        .await
+        .expect("sqlite unicode61 cjk seed");
+    assert_eq!(uni_summary.affected, CJK_CORPUS.len() as u64);
+
+    let mut total_trigram_overlap = 0usize;
+    let mut total_unicode61_overlap = 0usize;
+    let mut top1_trigram_matches = 0usize;
+
+    for q in CJK_QUERIES {
+        let filter = TextFilter {
+            namespaces: vec![CJK_NAMESPACE.to_owned()],
+            ..TextFilter::default()
+        };
+        let req = TextSearchRequest {
+            query: q.query.to_owned(),
+            mode: q.mode.clone(),
+            filter: Some(filter),
+            top_k: 5,
+            snippet_chars: 0,
+        };
+
+        let pg_hits = pg.search(req.clone()).await.expect("pg cjk search");
+        let tri_hits = sqlite_trigram
+            .search(req.clone())
+            .await
+            .expect("sqlite trigram cjk search");
+        let uni_hits = sqlite_unicode61
+            .search(req)
+            .await
+            .expect("sqlite unicode61 cjk search");
+
+        assert!(pg_hits.len() <= 5);
+        for (i, hit) in pg_hits.iter().enumerate() {
+            assert_eq!(hit.rank, i as u32 + 1);
+            assert!(hit.score.to_f64() > 0.0 && hit.score.to_f64() <= 1.0);
+            if i > 0 {
+                assert!(pg_hits[i - 1].score >= hit.score);
+            }
+        }
+
+        let pg_labels: Vec<&str> = pg_hits
+            .iter()
+            .map(|h| cjk_label_for(h.subject_id))
+            .collect();
+        let tri_labels: Vec<&str> = tri_hits
+            .iter()
+            .map(|h| cjk_label_for(h.subject_id))
+            .collect();
+        let uni_labels: Vec<&str> = uni_hits
+            .iter()
+            .map(|h| cjk_label_for(h.subject_id))
+            .collect();
+
+        assert!(
+            !pg_labels.is_empty(),
+            "CJK query {} ({:?}) should return at least one Postgres hit",
+            q.label,
+            q.query
+        );
+
+        let ov_tri = overlap_count(&pg_labels, &tri_labels);
+        let ov_uni = overlap_count(&pg_labels, &uni_labels);
+        total_trigram_overlap += ov_tri;
+        total_unicode61_overlap += ov_uni;
+        if pg_labels.first() == tri_labels.first() && !pg_labels.is_empty() {
+            top1_trigram_matches += 1;
+        }
+
+        eprintln!(
+            "CJK_RANK_ROW|{}|{:?}|{}|pg={}|tri={}|ov_tri={}/5|uni={}|ov_uni={}/5",
+            q.label,
+            q.mode,
+            q.query,
+            pg_labels.join(","),
+            tri_labels.join(","),
+            ov_tri,
+            uni_labels.join(","),
+            ov_uni
+        );
+    }
+    eprintln!(
+        "CJK_RANK_SUMMARY|queries={}|total_ov_tri={}|top1_tri={}|total_ov_uni={}",
+        CJK_QUERIES.len(),
+        total_trigram_overlap,
+        top1_trigram_matches,
+        total_unicode61_overlap
+    );
+
+    drop(pg);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    drop_schema(&mut cleanup).await;
+}

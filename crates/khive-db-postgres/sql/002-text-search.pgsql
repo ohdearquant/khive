@@ -1,31 +1,37 @@
 -- Full-text search and trigram fuzzy name matching (ADR-228, R3).
 --
 -- Every object lives in {schema}; the migration runner substitutes the quoted
--- schema name and never changes search_path. Full-text search indexes title
--- (weight A) and body (weight B) on text_documents, matching the lexical
--- columns of the SQLite FTS5 table while storing metadata columns for exact
--- filtering and roundtrip reads. Trigram GIN indexes serve fuzzy matching on
--- entity names, entity aliases, note names, and indexed document text.
+-- schema name and never changes search_path. Full-text search maintains two
+-- GIN-indexed tsvector columns on text_documents (title weight A, body weight B):
+--   - search_tsv: English text search configuration (Snowball stemming and
+--     English stop words) over CJK/Latin boundary-separated text so English
+--     queries match both English and mixed CJK+Latin documents.
+--   - search_ngram_tsv: language-neutral positional unigram+bigram CJK and
+--     lowercased simple-token tsvector serving unspaced CJK substrings, mixed
+--     CJK+Latin text, and non-English scripts across Plain, Phrase, and AnyTerm
+--     modes without English stop-word deletion or Snowball distortion.
+-- Trigram GIN indexes serve fuzzy matching on entity names, entity aliases,
+-- note names, and indexed document text.
 
 CREATE TABLE IF NOT EXISTS {schema}.text_documents (
-    namespace   TEXT COLLATE "C" NOT NULL,
-    subject_id  TEXT COLLATE "C" NOT NULL,
-    kind        TEXT COLLATE "C" NOT NULL,
-    record_kind TEXT COLLATE "C",
-    title       TEXT NOT NULL DEFAULT '',
-    body        TEXT NOT NULL DEFAULT '',
-    tags        TEXT NOT NULL DEFAULT '[]',
-    metadata    TEXT,
-    updated_at  BIGINT NOT NULL,
-    search_tsv  tsvector GENERATED ALWAYS AS (
-        setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
-        setweight(to_tsvector('english', coalesce(body, '')), 'B')
-    ) STORED,
+    namespace        TEXT COLLATE "C" NOT NULL,
+    subject_id       TEXT COLLATE "C" NOT NULL,
+    kind             TEXT COLLATE "C" NOT NULL,
+    record_kind      TEXT COLLATE "C",
+    title            TEXT NOT NULL DEFAULT '',
+    body             TEXT NOT NULL DEFAULT '',
+    tags             TEXT NOT NULL DEFAULT '[]',
+    metadata         TEXT,
+    updated_at       BIGINT NOT NULL,
+    search_tsv       tsvector NOT NULL DEFAULT ''::tsvector,
+    search_ngram_tsv tsvector NOT NULL DEFAULT ''::tsvector,
     PRIMARY KEY (namespace, subject_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_text_documents_search_tsv
     ON {schema}.text_documents USING GIN (search_tsv);
+CREATE INDEX IF NOT EXISTS idx_text_documents_search_ngram_tsv
+    ON {schema}.text_documents USING GIN (search_ngram_tsv);
 CREATE INDEX IF NOT EXISTS idx_text_documents_subject_id
     ON {schema}.text_documents (subject_id);
 CREATE INDEX IF NOT EXISTS idx_text_documents_ns_kind

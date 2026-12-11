@@ -53,6 +53,7 @@ async fn migration_creates_text_documents_and_trigram_indexes_for_fuzzy_name_mat
 
     let expected_indexes = [
         "idx_text_documents_search_tsv",
+        "idx_text_documents_search_ngram_tsv",
         "idx_entities_name_trgm",
         "idx_entities_name_lower_trgm",
         "idx_entity_aliases_alias_trgm",
@@ -827,6 +828,740 @@ async fn read_only_store_serves_text_reads_and_refuses_text_writes() {
     }
 
     drop(ro_stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn pg_trgm_multibyte_cjk_behavior_under_server_collation() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("text_trgm_cjk");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+
+    let trgm_schema: String = {
+        let tx = store.read_transaction().await.unwrap();
+        let rows = tx
+            .query_typed(
+                "SELECT n.nspname FROM pg_catalog.pg_extension e \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+                 WHERE e.extname = 'pg_trgm'",
+                &[],
+            )
+            .await
+            .expect("lookup pg_trgm schema");
+        let name: String = rows[0].get(0);
+        tx.commit().await.unwrap();
+        name
+    };
+
+    // Probe pg_trgm trigram extraction and similarity on multibyte CJK runs
+    // under this database's collation. A 2-character interior substring (北京
+    // inside 中国北京城市) shares zero pg_trgm trigrams and scores 0.0
+    // similarity, whereas a 3-character interior substring (北京城) shares one
+    // trigram with similarity below the default 0.3 / 0.6 operator thresholds.
+    {
+        let tx = store.read_transaction().await.unwrap();
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT \
+                        cardinality({trgm_schema}.show_trgm('中国北京城市')), \
+                        cardinality({trgm_schema}.show_trgm('北京')), \
+                        ({trgm_schema}.show_trgm('中国北京城市') && {trgm_schema}.show_trgm('北京')), \
+                        {trgm_schema}.similarity('中国北京城市', '北京')::double precision, \
+                        {trgm_schema}.word_similarity('北京', '中国北京城市')::double precision, \
+                        ({trgm_schema}.show_trgm('北京城') && {trgm_schema}.show_trgm('北京')), \
+                        ({trgm_schema}.show_trgm('中国北京城市') && {trgm_schema}.show_trgm('北京城')), \
+                        {trgm_schema}.similarity('中国北京城市', '北京城')::double precision, \
+                        {trgm_schema}.word_similarity('北京城', '中国北京城市')::double precision"
+                ),
+                &[],
+            )
+            .await
+            .expect("probe pg_trgm multibyte behavior");
+        let row = &rows[0];
+        let run_trgm_count: i32 = row.get(0);
+        let two_char_trgm_count: i32 = row.get(1);
+        let interior_2char_overlap: bool = row.get(2);
+        let interior_2char_sim: f64 = row.get(3);
+        let interior_2char_wsim: f64 = row.get(4);
+        let prefix_2char_overlap: bool = row.get(5);
+        let interior_3char_overlap: bool = row.get(6);
+        let interior_3char_sim: f64 = row.get(7);
+        let interior_3char_wsim: f64 = row.get(8);
+        tx.commit().await.unwrap();
+
+        assert_eq!(run_trgm_count, 7);
+        assert_eq!(two_char_trgm_count, 3);
+        assert!(
+            !interior_2char_overlap,
+            "pg_trgm emits zero overlapping trigrams for a 2-char CJK interior substring"
+        );
+        assert_eq!(interior_2char_sim, 0.0);
+        assert_eq!(interior_2char_wsim, 0.0);
+        assert!(
+            prefix_2char_overlap,
+            "pg_trgm only overlaps 2-char CJK queries at word-start boundaries via space padding"
+        );
+        assert!(interior_3char_overlap);
+        assert!(interior_3char_sim > 0.0 && interior_3char_sim < 0.3);
+        assert!(interior_3char_wsim > 0.0 && interior_3char_wsim < 0.6);
+    }
+
+    // Contrast: PostgresStores::search over search_ngram_tsv matches 1-, 2-,
+    // and 3-character substrings inside the same unspaced CJK run.
+    let stores = PostgresStores::new(store);
+    let doc_id = Uuid::new_v4();
+    stores
+        .upsert_document(make_doc(
+            doc_id,
+            "ns",
+            Some("规划记录"),
+            "中国北京城市规划方案",
+        ))
+        .await
+        .unwrap();
+    for query in ["北", "北京", "北京城", "城市规划"] {
+        let hits = stores
+            .search(TextSearchRequest {
+                query: query.to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 5,
+                snippet_chars: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "expected hit for CJK substring {query:?}");
+        assert_eq!(hits[0].subject_id, doc_id);
+    }
+
+    drop(stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn cjk_unspaced_substrings_match_in_chinese_japanese_and_korean() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("text_cjk_sub");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    let stores = PostgresStores::new(writer);
+
+    let zh_title = Uuid::new_v4();
+    let zh_body = Uuid::new_v4();
+    let zh_nonadj = Uuid::new_v4();
+    let ja_doc = Uuid::new_v4();
+    let ja_iter = Uuid::new_v4();
+    let ko_agglut = Uuid::new_v4();
+
+    let docs = vec![
+        make_doc(
+            zh_title,
+            "ns",
+            Some("中国北京城市规划"),
+            "长期基础设施建设与轨道交通方案说明",
+        ),
+        make_doc(
+            zh_body,
+            "ns",
+            Some("城市交通记录"),
+            "前置背景说明文字非常长用来测试摘要窗口是否正确定位中国北京城市规划方案的核心内容以及后续执行细节",
+        ),
+        make_doc(
+            zh_nonadj,
+            "ns",
+            Some("地理笔记"),
+            "北方的城市与南京的气候差异很大",
+        ),
+        make_doc(
+            ja_doc,
+            "ns",
+            Some("検索基盤設計"),
+            "東京タワーで全文検索エンジンとプーラーを構築する手順書",
+        ),
+        make_doc(
+            ja_iter,
+            "ns",
+            Some("日常観察"),
+            "日々の記録と様々な運用課題を整理したメモ",
+        ),
+        make_doc(
+            ko_agglut,
+            "ns",
+            Some("저장소 설계"),
+            "데이터베이스에서전문검색엔진을운영하는방법을정리했습니다",
+        ),
+    ];
+    let summary = stores.upsert_documents(docs).await.unwrap();
+    assert_eq!((summary.affected, summary.failed), (6, 0));
+
+    // 2-character interior substring matches both title and body docs, ranks
+    // title hit first, and rejects non-adjacent 北...京.
+    let bj_hits = stores
+        .search(TextSearchRequest {
+            query: "北京".to_owned(),
+            mode: TextQueryMode::Plain,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 18,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bj_hits.len(), 2);
+    assert_eq!(bj_hits[0].subject_id, zh_title, "title match ranks first");
+    assert_eq!(bj_hits[1].subject_id, zh_body);
+    assert!(bj_hits.iter().all(|h| h.subject_id != zh_nonadj));
+    let body_snippet = bj_hits[1]
+        .snippet
+        .as_deref()
+        .expect("CJK body snippet must be populated");
+    assert!(
+        body_snippet.contains("北京"),
+        "snippet must center on the CJK match: {body_snippet}"
+    );
+    assert!(body_snippet.starts_with("..."), "{body_snippet}");
+
+    // NFC compatibility ideograph 2-char substring (U+F963 -> 北).
+    let nfc_bj = stores
+        .search(TextSearchRequest {
+            query: "\u{F963}\u{4EAC}".to_owned(),
+            mode: TextQueryMode::Plain,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(nfc_bj.len(), 2);
+    assert!(nfc_bj.iter().all(|h| h.snippet.is_none()));
+
+    // Japanese unspaced Kanji + Katakana with prolonged sound mark ー + 々.
+    for (query, expected) in [
+        ("検索", ja_doc),
+        ("全文検索", ja_doc),
+        ("タワー", ja_doc),
+        ("プーラー", ja_doc),
+        ("日々", ja_iter),
+        ("様々", ja_iter),
+    ] {
+        let hits = stores
+            .search(TextSearchRequest {
+                query: query.to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 10,
+                snippet_chars: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 hit for Japanese query {query:?}");
+        assert_eq!(hits[0].subject_id, expected);
+    }
+
+    // Korean agglutinative nouns inside an unspaced particle-suffixed run.
+    for query in ["데이터베이스", "검색", "엔진", "운영"] {
+        let hits = stores
+            .search(TextSearchRequest {
+                query: query.to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 10,
+                snippet_chars: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 hit for Korean query {query:?}");
+        assert_eq!(hits[0].subject_id, ko_agglut);
+    }
+
+    // term_stats serves CJK substrings accurately.
+    let ts = stores
+        .term_stats(TextTermStatsRequest {
+            terms: vec![
+                "北京".to_owned(),
+                "検索".to_owned(),
+                "데이터베이스".to_owned(),
+            ],
+            filter: Some(ns_filter("ns")),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ts[0].document_frequency, 2);
+    assert_eq!(ts[0].document_count, 6);
+    assert!(ts[0].inverse_document_frequency > 0.0);
+    assert_eq!(ts[1].document_frequency, 1);
+    assert_eq!(ts[2].document_frequency, 1);
+
+    // Gather modes (Unranked and RankWithinCap) also work on CJK queries.
+    let unranked = stores
+        .search_with_options(
+            TextSearchRequest {
+                query: "北京".to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 5,
+                snippet_chars: 16,
+            },
+            TextSearchOptions {
+                gather_mode: TextGatherMode::Unranked,
+                gather_limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unranked.len(), 2);
+    assert!(unranked.iter().all(|h| h.snippet.is_none()));
+
+    let capped = stores
+        .search_with_options(
+            TextSearchRequest {
+                query: "北京".to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 2,
+                snippet_chars: 16,
+            },
+            TextSearchOptions {
+                gather_mode: TextGatherMode::RankWithinCap,
+                gather_limit: Some(4),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped.len(), 2);
+    assert_eq!(capped[0].subject_id, zh_title);
+
+    drop(stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn cjk_and_mixed_latin_search_across_plain_phrase_and_any_term_modes() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("text_cjk_modes");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    let stores = PostgresStores::new(writer);
+
+    let ja_pg_adj = Uuid::new_v4();
+    let ja_pg_split = Uuid::new_v4();
+    let zh_rust = Uuid::new_v4();
+    let ko_phrase = Uuid::new_v4();
+    let ko_gap = Uuid::new_v4();
+    let kv_mixed = Uuid::new_v4();
+    let boundary_doc = Uuid::new_v4();
+
+    let docs = vec![
+        make_doc(
+            ja_pg_adj,
+            "ns",
+            Some("東京Postgres連携"),
+            "東京とPostgresの連携ガイドとプーラー設定",
+        ),
+        make_doc(
+            ja_pg_split,
+            "ns",
+            Some("Postgres運用メモ"),
+            "東京のサーバーでPostgresを安定稼働させる手順",
+        ),
+        make_doc(
+            zh_rust,
+            "ns",
+            Some("北京Rust开发笔记"),
+            "使用Rust构建北京城市数据索引服务",
+        ),
+        make_doc(
+            ko_phrase,
+            "ns",
+            Some("한국어 검색 엔진"),
+            "한국어 검색 엔진에서 SQLite와 Postgres를 비교합니다",
+        ),
+        make_doc(
+            ko_gap,
+            "ns",
+            Some("한국어 엔진 비교"),
+            "한국어 전문 검색 엔진 설계와 색인 최적화",
+        ),
+        make_doc(
+            kv_mixed,
+            "ns",
+            Some("KVキャッシュ量子化"),
+            "長文推論におけるKVキャッシュの圧縮と900GB/s接続の計測",
+        ),
+        make_doc(boundary_doc, "ns", Some("東京"), "連携だけを書いた本文"),
+    ];
+    let summary = stores.upsert_documents(docs).await.unwrap();
+    assert_eq!((summary.affected, summary.failed), (7, 0));
+
+    // Pure Latin queries find unspaced mixed CJK+Latin documents via search_tsv.
+    for (latin_query, must_contain) in [
+        ("Postgres", ja_pg_adj),
+        ("Rust", zh_rust),
+        ("KV", kv_mixed),
+        ("SQLite", ko_phrase),
+    ] {
+        let hits = stores
+            .search(TextSearchRequest {
+                query: latin_query.to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 10,
+                snippet_chars: 0,
+            })
+            .await
+            .unwrap();
+        let ids: std::collections::HashSet<Uuid> = hits.iter().map(|h| h.subject_id).collect();
+        assert!(
+            ids.contains(&must_contain),
+            "pure Latin query {latin_query:?} must match mixed CJK+Latin doc"
+        );
+    }
+
+    // Mixed CJK+Latin Plain mode matches both docs containing 東京 and Postgres
+    // regardless of order or intervening words.
+    let mixed_plain = stores
+        .search(TextSearchRequest {
+            query: "東京 Postgres".to_owned(),
+            mode: TextQueryMode::Plain,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    let mixed_plain_ids: std::collections::HashSet<Uuid> =
+        mixed_plain.iter().map(|h| h.subject_id).collect();
+    assert_eq!(
+        mixed_plain_ids,
+        std::collections::HashSet::from([ja_pg_adj, ja_pg_split])
+    );
+
+    // Mixed CJK+Latin Phrase mode matches adjacent 東京とPostgres (and title
+    // 東京Postgres), rejecting 東京のサーバーでPostgres.
+    let mixed_phrase = stores
+        .search(TextSearchRequest {
+            query: "東京とPostgres".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(mixed_phrase.len(), 1);
+    assert_eq!(mixed_phrase[0].subject_id, ja_pg_adj);
+
+    let title_phrase = stores
+        .search(TextSearchRequest {
+            query: "東京 Postgres".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(title_phrase.len(), 1);
+    assert_eq!(title_phrase[0].subject_id, ja_pg_adj);
+
+    // Mixed Latin+CJK Phrase mode: KVキャッシュ matches kv_mixed, while
+    // non-adjacent "KV 量子化" matches Plain but NOT Phrase.
+    let kv_phrase = stores
+        .search(TextSearchRequest {
+            query: "KVキャッシュ".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(kv_phrase.len(), 1);
+    assert_eq!(kv_phrase[0].subject_id, kv_mixed);
+
+    let kv_plain_nonadj = stores
+        .search(TextSearchRequest {
+            query: "KV 量子化".to_owned(),
+            mode: TextQueryMode::Plain,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(kv_plain_nonadj.len(), 1);
+    assert_eq!(kv_plain_nonadj[0].subject_id, kv_mixed);
+
+    let kv_phrase_nonadj = stores
+        .search(TextSearchRequest {
+            query: "KV 量子化".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        kv_phrase_nonadj.is_empty(),
+        "Phrase mode must reject non-adjacent mixed terms"
+    );
+
+    // Korean Phrase mode distinguishes 한국어 검색 엔진 from 한국어 전문 검색 엔진.
+    let ko_phrase_hits = stores
+        .search(TextSearchRequest {
+            query: "한국어 검색 엔진".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ko_phrase_hits.len(), 1);
+    assert_eq!(ko_phrase_hits[0].subject_id, ko_phrase);
+
+    let ko_plain_hits = stores
+        .search(TextSearchRequest {
+            query: "한국어 검색 엔진".to_owned(),
+            mode: TextQueryMode::Plain,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    let ko_plain_ids: std::collections::HashSet<Uuid> =
+        ko_plain_hits.iter().map(|h| h.subject_id).collect();
+    assert_eq!(
+        ko_plain_ids,
+        std::collections::HashSet::from([ko_phrase, ko_gap])
+    );
+
+    // Phrase query must not bridge across the title -> body boundary.
+    let cross_boundary = stores
+        .search(TextSearchRequest {
+            query: "東京 連携".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        cross_boundary.is_empty(),
+        "Phrase mode must not match title end + body start"
+    );
+    let cross_plain = stores
+        .search(TextSearchRequest {
+            query: "東京 連携".to_owned(),
+            mode: TextQueryMode::Plain,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    let cross_plain_ids: std::collections::HashSet<Uuid> =
+        cross_plain.iter().map(|h| h.subject_id).collect();
+    assert_eq!(
+        cross_plain_ids,
+        std::collections::HashSet::from([ja_pg_adj, boundary_doc])
+    );
+
+    // AnyTerm OR-joins across Chinese, Japanese, Korean, and Latin terms.
+    let any_hits = stores
+        .search(TextSearchRequest {
+            query: "北京Rust 한국어 キャッシュ".to_owned(),
+            mode: TextQueryMode::AnyTerm,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    let any_ids: std::collections::HashSet<Uuid> = any_hits.iter().map(|h| h.subject_id).collect();
+    assert_eq!(
+        any_ids,
+        std::collections::HashSet::from([zh_rust, ko_phrase, ko_gap, kv_mixed])
+    );
+
+    drop(stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn non_english_alphabetic_scripts_search_without_english_stopword_loss() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("text_i18n");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    let stores = PostgresStores::new(writer);
+
+    let fr_an = Uuid::new_v4();
+    let fr_jour = Uuid::new_v4();
+    let es_no = Uuid::new_v4();
+    let es_si = Uuid::new_v4();
+    let de_doc = Uuid::new_v4();
+    let ru_doc = Uuid::new_v4();
+    let el_doc = Uuid::new_v4();
+    let ar_doc = Uuid::new_v4();
+    let he_doc = Uuid::new_v4();
+    let hi_doc = Uuid::new_v4();
+
+    let docs = vec![
+        make_doc(
+            fr_an,
+            "ns",
+            Some("Bases de données"),
+            "Un an de recherche sur les bases de données et l'or",
+        ),
+        make_doc(
+            fr_jour,
+            "ns",
+            Some("Journal technique"),
+            "Un jour de recherche sur les bases de données",
+        ),
+        make_doc(
+            es_no,
+            "ns",
+            Some("Búsqueda textual"),
+            "Error de búsqueda no encontrada en el índice principal",
+        ),
+        make_doc(
+            es_si,
+            "ns",
+            Some("Búsqueda textual"),
+            "Confirmación de búsqueda si encontrada en el índice principal",
+        ),
+        make_doc(
+            de_doc,
+            "ns",
+            Some("Überprüfung der Straße"),
+            "Vollständige Überprüfung der Datenbank in der großen Straße",
+        ),
+        make_doc(
+            ru_doc,
+            "ns",
+            Some("Поисковый движок"),
+            "Полнотекстовый поиск данных в базе Postgres",
+        ),
+        make_doc(
+            el_doc,
+            "ns",
+            Some("Αναζήτηση κειμένου"),
+            "Γρήγορη αναζήτηση κειμένου με ευρετήριο",
+        ),
+        make_doc(
+            ar_doc,
+            "ns",
+            Some("البحث النصي"),
+            "محرك البحث النصي في قاعدة البيانات",
+        ),
+        make_doc(
+            he_doc,
+            "ns",
+            Some("חיפוש טקסט"),
+            "מנוע חיפוש טקסט מלא למסד נתונים",
+        ),
+        make_doc(
+            hi_doc,
+            "ns",
+            Some("हिन्दी खोज"),
+            "तेज़ हिन्दी खोज इंजन का परीक्षण",
+        ),
+    ];
+    let summary = stores.upsert_documents(docs).await.unwrap();
+    assert_eq!((summary.affected, summary.failed), (10, 0));
+
+    // French/Spanish phrases containing English stop words ("an", "no") keep
+    // those words intact instead of collapsing into false positives.
+    let fr_hits = stores
+        .search(TextSearchRequest {
+            query: "un an de recherche sur les bases de données".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fr_hits.len(), 1);
+    assert_eq!(fr_hits[0].subject_id, fr_an);
+
+    let es_hits = stores
+        .search(TextSearchRequest {
+            query: "búsqueda no encontrada".to_owned(),
+            mode: TextQueryMode::Phrase,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(es_hits.len(), 1);
+    assert_eq!(es_hits[0].subject_id, es_no);
+
+    // German, Russian, Greek, Arabic, Hebrew, and Devanagari queries match.
+    for (query, mode, expected) in [
+        ("Überprüfung Straße", TextQueryMode::Plain, de_doc),
+        ("поиск данных", TextQueryMode::Phrase, ru_doc),
+        ("αναζήτηση κειμένου", TextQueryMode::Phrase, el_doc),
+        ("البحث النصي", TextQueryMode::Phrase, ar_doc),
+        ("חיפוש טקסט", TextQueryMode::Phrase, he_doc),
+        ("हिन्दी खोज", TextQueryMode::Phrase, hi_doc),
+    ] {
+        let hits = stores
+            .search(TextSearchRequest {
+                query: query.to_owned(),
+                mode,
+                filter: Some(ns_filter("ns")),
+                top_k: 10,
+                snippet_chars: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 hit for {query:?}");
+        assert_eq!(hits[0].subject_id, expected);
+    }
+
+    // AnyTerm across Cyrillic, Arabic, and German.
+    let multi_any = stores
+        .search(TextSearchRequest {
+            query: "поиск البيانات Straße".to_owned(),
+            mode: TextQueryMode::AnyTerm,
+            filter: Some(ns_filter("ns")),
+            top_k: 10,
+            snippet_chars: 0,
+        })
+        .await
+        .unwrap();
+    let multi_ids: std::collections::HashSet<Uuid> =
+        multi_any.iter().map(|h| h.subject_id).collect();
+    assert_eq!(
+        multi_ids,
+        std::collections::HashSet::from([ru_doc, ar_doc, de_doc])
+    );
+
+    drop(stores);
     let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
         .await
         .unwrap();
