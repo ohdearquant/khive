@@ -17,6 +17,9 @@ bench = false
 
 [dependencies]
 khive-storage = { version = "0.28.0", path = "../khive-storage", optional = true }
+khive-score = { version = "0.28.0", path = "../khive-score", optional = true }
+chrono = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 postgres-types = { workspace = true, optional = true }
@@ -35,6 +38,9 @@ tokio = { workspace = true }
 default = []
 postgres = [
     "dep:khive-storage",
+    "dep:khive-score",
+    "dep:chrono",
+    "dep:blake3",
     "dep:tokio",
     "dep:tokio-postgres",
     "dep:postgres-types",
