@@ -2946,7 +2946,11 @@ async fn run_drop_schema_checked_concurrent_view_race(commit: bool) {
 
         if let Err(err) = observe_result {
             let _ = tx_a.rollback().await;
-            let _ = tokio::time::timeout(Duration::from_secs(5), &mut drop_handle).await;
+            // An early-failure path may already have awaited the handle to completion;
+            // polling a completed JoinHandle again panics and hides `err`.
+            if !drop_handle.is_finished() {
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut drop_handle).await;
+            }
             drop_handle.abort();
             return Err(err);
         }
