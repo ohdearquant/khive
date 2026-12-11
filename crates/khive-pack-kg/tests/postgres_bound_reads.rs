@@ -17,10 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeZone, Utc};
 use khive_db_postgres::{OpenMode, PostgresStore, LEDGER_TABLE, MIGRATIONS};
-use khive_pack_kg::KgPack;
+use khive_pack_kg as _;
 use khive_runtime::{
-    KhiveRuntime, Namespace, PostgresProject, RuntimeConfig, RuntimeError, VerbRegistry,
-    VerbRegistryBuilder,
+    KhiveRuntime, Namespace, PackRegistry, PostgresProject, RuntimeConfig, RuntimeError,
+    VerbRegistry, VerbRegistryBuilder,
 };
 use khive_storage::types::{Edge, LinkId};
 use khive_storage::{EdgeRelation, Entity, Note, PostgresUrl, StorageError};
@@ -142,17 +142,16 @@ fn runtime_under(data: &Path) -> KhiveRuntime {
     .expect("runtime")
 }
 
-/// Build a registry over `runtime`, binding `kg` to its core-store binding when present.
+/// Build a registry over `runtime`. Registration gives `kg` the runtime's core-store binding when
+/// it has one.
 fn registry_over(runtime: &KhiveRuntime) -> VerbRegistry {
     let mut builder = VerbRegistryBuilder::new();
     builder
         .with_default_namespace(Namespace::local().as_str())
         .with_visible_namespaces(Vec::new())
         .with_read_only_audit_store();
-    if let Some(binding) = runtime.core_store_binding() {
-        builder.with_pack_core_stores("kg", Some(binding.clone()));
-    }
-    builder.register(KgPack::new(runtime.clone()));
+    PackRegistry::register_packs(&["kg".to_owned()], runtime.clone(), &mut builder)
+        .expect("register kg");
     let registry = builder.build().expect("registry");
     runtime.install_edge_rules(registry.all_edge_rules());
     registry.call_register_entity_type_validators(runtime);
