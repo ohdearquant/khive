@@ -44,6 +44,10 @@ impl CoreStores for SecondBackend {
     fn sql(&self) -> Arc<dyn SqlAccess> {
         self.0.sql()
     }
+
+    fn read_only(&self) -> bool {
+        self.0.is_read_only()
+    }
 }
 
 #[tokio::test]

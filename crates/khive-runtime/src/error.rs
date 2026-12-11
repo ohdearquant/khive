@@ -982,6 +982,18 @@ pub enum RuntimeError {
     #[error("{verb} is not served on the {backend} backend")]
     BackendUnserved { backend: String, verb: String },
 
+    /// A served verb reached the runtime's own SQLite backend while a core store was bound
+    /// (ADR-228, R1). The handler ran, so a read's reply is withheld; the served list names a
+    /// verb whose paths are not all served by the bound backend.
+    #[error(
+        "{verb} reached the SQLite backend {touches} time(s) while the {backend} backend was bound"
+    )]
+    BackendTouched {
+        backend: String,
+        verb: String,
+        touches: u64,
+    },
+
     // ── Remote Resolution and Content-Hash Verification ──────────────────────
     /// A `kg://` ref names a remote not declared in `schema.yaml`.
     #[error("unknown remote: {name:?}")]
@@ -1382,6 +1394,7 @@ impl RuntimeError {
             Self::AmbiguousPrefix { .. } => "AmbiguousPrefix",
             Self::CrossBackendMergeUnsupported { .. } => "CrossBackendMergeUnsupported",
             Self::BackendUnserved { .. } => "BackendUnserved",
+            Self::BackendTouched { .. } => "BackendTouched",
             Self::UnknownRemote { .. } => "UnknownRemote",
             Self::RemoteCacheMissing { .. } => "RemoteCacheMissing",
             Self::AmbiguousId { .. } => "AmbiguousId",

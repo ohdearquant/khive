@@ -107,7 +107,8 @@ impl RuntimeError {
             | Self::AttachmentCutoverRequired { .. } => C::Configuration,
             Self::CanonicalUnsupportedOperation { .. }
             | Self::CrossBackendMergeUnsupported { .. }
-            | Self::BackendUnserved { .. } => C::Unsupported,
+            | Self::BackendUnserved { .. }
+            | Self::BackendTouched { .. } => C::Unsupported,
             Self::PermissionDenied { .. }
             | Self::SecretDetected(_)
             | Self::CrossNamespaceWrite { .. }

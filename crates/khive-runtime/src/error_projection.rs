@@ -470,6 +470,7 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
         | RuntimeError::AmbiguousPrefix { .. }
         | RuntimeError::CrossBackendMergeUnsupported { .. }
         | RuntimeError::BackendUnserved { .. }
+        | RuntimeError::BackendTouched { .. }
         | RuntimeError::UnknownRemote { .. }
         | RuntimeError::RemoteCacheMissing { .. }
         | RuntimeError::AmbiguousId { .. }
