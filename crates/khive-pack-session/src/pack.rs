@@ -33,6 +33,7 @@ impl Pack for SessionPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "session",
         statements: &crate::vocab::SESSION_SCHEMA_PLAN_STMTS,
+        postgres: &[],
     });
     const SCHEMA_COLUMN_ADDITIONS: &'static [PackColumnAddition] =
         &crate::vocab::SESSION_SCHEMA_COLUMN_ADDITIONS;

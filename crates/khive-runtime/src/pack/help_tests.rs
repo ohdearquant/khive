@@ -452,6 +452,7 @@ impl PackRuntime for SchemaPack {
         SchemaPlan {
             pack: self.pack_name,
             statements: self.statements,
+            postgres: &[],
         }
     }
     fn schema_column_additions(&self) -> &'static [PackColumnAddition] {

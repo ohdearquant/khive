@@ -34,6 +34,7 @@ impl Pack for CodePack {
         Some(khive_runtime::PackSchemaPlan {
             pack: "code",
             statements: &[],
+            postgres: &[],
         });
 }
 

@@ -279,6 +279,7 @@ impl PackRuntime for Probe<'_> {
         khive_runtime::SchemaPlan {
             pack: "probe",
             statements: &["probe ddl"],
+            postgres: &[],
         }
     }
     fn register_entity_type_validator_with_types(

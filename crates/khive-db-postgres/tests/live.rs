@@ -1,0 +1,5106 @@
+//! The store against a live Postgres. These tests read the database URL from
+//! `KHIVE_TEST_POSTGRES_URL`; without it they return at once, unless
+//! `KHIVE_TEST_POSTGRES_REQUIRED=1` is set, which makes a missing URL fail every test so a
+//! skipped run cannot pass. Each test works in a schema of its own and drops it at the end. The
+//! role needs to create a schema and nothing more.
+
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
+use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
+use khive_storage::{EntityAliasOrigin, EntityFilter, EntityStore, StorageError};
+use uuid::Uuid;
+
+#[tokio::test]
+async fn a_migration_applies_once_and_the_ledger_records_it() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("once");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("first open");
+    let again = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("second open");
+    drop(again);
+    let held = store.applied_migrations().await.expect("ledger");
+    let expected: Vec<(i64, String)> = MIGRATIONS
+        .iter()
+        .map(|migration| (migration.version, migration.checksum()))
+        .collect();
+    assert_eq!(held, expected);
+    let tables = count(
+        &mut store,
+        &format!(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = '{schema}' \
+             AND table_name IN ('entities', 'entities_seq', 'entity_keys', 'entity_aliases', \
+             'graph_edges', 'graph_edges_seq', 'notes', 'notes_seq', 'events', \
+             'event_observations', '{LEDGER_TABLE}')"
+        ),
+    )
+    .await;
+    assert_eq!(tables, 11);
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn two_runners_on_a_fresh_schema_both_open_and_apply_each_migration_once() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("race");
+    let (first, second) = tokio::join!(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite),
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+    );
+    let mut first = first.expect("first runner");
+    second.expect("second runner");
+    let rows = count(
+        &mut first,
+        &format!("SELECT count(*) FROM \"{schema}\".{LEDGER_TABLE}"),
+    )
+    .await;
+    assert_eq!(rows, MIGRATIONS.len() as i64);
+    drop_schema(&mut first).await;
+}
+
+#[tokio::test]
+async fn a_read_only_store_reads_in_read_only_transactions_and_refuses_writes() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("reader");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("migrate");
+    let mut reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("read-only open");
+    assert_eq!(
+        count(
+            &mut reader,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        0
+    );
+    {
+        let transaction = reader.read_transaction().await.expect("read");
+        let rows = transaction
+            .query_typed("SHOW transaction_read_only", &[])
+            .await
+            .expect("show");
+        let value: String = rows[0].get(0);
+        assert_eq!(value, "on");
+        transaction.commit().await.expect("commit");
+    }
+    match reader.write_transaction("entity_upsert").await {
+        Err(StorageError::Unsupported { operation, .. }) => assert_eq!(operation, "entity_upsert"),
+        other => panic!("expected a read-only refusal, got {:?}", other.map(|_| ())),
+    }
+    drop(reader);
+    drop_schema(&mut writer).await;
+}
+
+#[tokio::test]
+async fn a_read_only_open_of_a_schema_with_no_ledger_is_refused_and_creates_nothing() {
+    let Some(url) = live_url() else { return };
+    let absent = fresh_schema("absent");
+    match PostgresStore::open(&url, &absent, OpenMode::ReadOnly).await {
+        Err(StorageError::Conflict { operation, .. }) => {
+            assert_eq!(operation, "postgres_schema_version")
+        }
+        other => panic!("expected a schema version refusal, got {other:?}"),
+    }
+    let witness = fresh_schema("witness");
+    let mut store = PostgresStore::open(&url, &witness, OpenMode::ReadWrite)
+        .await
+        .expect("witness store");
+    let schemas = count(
+        &mut store,
+        &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{absent}'"),
+    )
+    .await;
+    assert_eq!(schemas, 0, "the read-only open created no schema");
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn a_ledger_row_with_other_text_is_refused_in_both_modes() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("tamper");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("migrate");
+    {
+        let transaction = store.write_transaction("test_tamper").await.expect("write");
+        transaction
+            .batch_execute(&format!(
+                "UPDATE \"{schema}\".{LEDGER_TABLE} SET checksum = repeat('0', 64)"
+            ))
+            .await
+            .expect("tamper");
+        transaction.commit().await.expect("commit");
+    }
+    for mode in [OpenMode::ReadOnly, OpenMode::ReadWrite] {
+        match PostgresStore::open(&url, &schema, mode).await {
+            Err(StorageError::Conflict { message, .. }) => {
+                assert!(message.contains("other text"), "{message}")
+            }
+            other => panic!("expected a refusal in {mode:?}, got {other:?}"),
+        }
+    }
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn the_schema_keeps_the_entity_and_note_rules_sqlite_keeps() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("rules");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("migrate");
+    let s = format!("\"{schema}\"");
+    {
+        let transaction = store.write_transaction("test_rows").await.expect("write");
+        transaction
+            .batch_execute(&format!(
+                "INSERT INTO {s}.entities (id, namespace, kind, name, created_at, updated_at) \
+                 VALUES ('e1', 'local', 'concept', 'Alpha', 1, 1);
+                 INSERT INTO {s}.entity_keys (namespace, kind, key, entity_id, created_at) \
+                 VALUES ('local', 'concept', 'k1', 'e1', 1);
+                 UPDATE {s}.entities SET deleted_at = 5, version = 2 WHERE id = 'e1';
+                 INSERT INTO {s}.notes (id, namespace, kind, created_at, updated_at) \
+                 VALUES ('n1', 'local', 'observation', 1, 1);
+                 UPDATE {s}.notes SET content = 'changed' WHERE id = 'n1';"
+            ))
+            .await
+            .expect("rows");
+        transaction.commit().await.expect("commit");
+    }
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT count(*) FROM {s}.entities_seq")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&mut store, &format!("SELECT count(*) FROM {s}.notes_seq")).await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT released_at FROM {s}.entity_keys WHERE key = 'k1'")
+        )
+        .await,
+        5,
+        "a soft delete releases the entity's keys"
+    );
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT version FROM {s}.notes WHERE id = 'n1'")
+        )
+        .await,
+        2,
+        "an update advances the note version"
+    );
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT count(*) FROM {s}.entities WHERE lower(name) = 'alpha'")
+        )
+        .await,
+        1
+    );
+    for refused in [
+        format!("UPDATE {s}.entities SET name = 'Beta' WHERE id = 'e1'"),
+        format!(
+            "INSERT INTO {s}.entities (id, namespace, kind, name, created_at, updated_at, version) \
+             VALUES ('e2', 'local', 'concept', 'Gamma', 1, 1, 2)"
+        ),
+    ] {
+        let transaction = store.write_transaction("test_guard").await.expect("write");
+        let outcome = transaction.batch_execute(&refused).await;
+        assert!(outcome.is_err(), "the version guard refuses: {refused}");
+        drop(transaction);
+    }
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serve() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("stores");
+    let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let live = Uuid::new_v4();
+    let gone = Uuid::new_v4();
+    let seed = format!(
+        r#"INSERT INTO "{schema}".entities
+             (id, namespace, kind, entity_type, name, description, properties, tags,
+              created_at, updated_at)
+           VALUES ('{live}', 'ns', 'concept', 'term', 'Rate', 'a rate', '{{"unit":"pct"}}',
+                   '["a","b"]', 10, 20),
+                  ('{gone}', 'ns', 'concept', NULL, 'Gone', NULL, NULL, '[]', 1, 2);
+           UPDATE "{schema}".entities SET deleted_at = 30, version = 2 WHERE id = '{gone}';
+           INSERT INTO "{schema}".entity_aliases (namespace, entity_id, alias, origin, created_at)
+           VALUES ('ns', '{live}', 'rate', 'caller', 11), ('ns', '{live}', 'Pace', 'rename', 12);"#
+    );
+    let transaction = writer.write_transaction("test_seed").await.expect("seed");
+    transaction.batch_execute(&seed).await.expect("seed rows");
+    transaction.commit().await.expect("commit the seed");
+
+    let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    let stores = PostgresStores::new(reader);
+    let entity = stores
+        .get_entity(live)
+        .await
+        .expect("read")
+        .expect("the live entity");
+    assert_eq!(entity.id, live);
+    assert_eq!(
+        (
+            entity.namespace.as_str(),
+            entity.kind.as_str(),
+            entity.name.as_str()
+        ),
+        ("ns", "concept", "Rate")
+    );
+    assert_eq!(entity.entity_type.as_deref(), Some("term"));
+    assert_eq!(entity.description.as_deref(), Some("a rate"));
+    assert_eq!(entity.properties, Some(serde_json::json!({"unit": "pct"})));
+    assert_eq!(entity.tags, vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(
+        (entity.created_at, entity.updated_at, entity.version),
+        (10, 20, 1)
+    );
+    let aliases: Vec<(&str, EntityAliasOrigin)> = entity
+        .aliases
+        .iter()
+        .map(|alias| (alias.alias.as_str(), alias.origin))
+        .collect();
+    assert_eq!(
+        aliases,
+        vec![
+            ("Pace", EntityAliasOrigin::Rename),
+            ("rate", EntityAliasOrigin::Caller)
+        ]
+    );
+
+    assert!(
+        stores.get_entity(gone).await.expect("read").is_none(),
+        "a deleted entity is not live"
+    );
+    let kept = stores
+        .get_entity_including_deleted(gone)
+        .await
+        .expect("read")
+        .expect("the deleted entity");
+    assert_eq!((kept.deleted_at, kept.version), (Some(30), 2));
+    assert!(kept.aliases.is_empty());
+    assert!(stores
+        .get_entity_including_deleted(Uuid::new_v4())
+        .await
+        .expect("read")
+        .is_none());
+
+    match stores.count_entities("ns", EntityFilter::default()).await {
+        Err(StorageError::Unsupported { operation, .. }) => {
+            assert_eq!(operation, "count_entities")
+        }
+        other => panic!("expected a named refusal, got {other:?}"),
+    }
+    drop(stores);
+    drop_schema(&mut writer).await;
+}
+
+#[tokio::test]
+async fn entity_writes_upsert_replace_and_delete_on_postgres() {
+    use khive_storage::{BatchWriteErrorClass, DeleteMode, Entity};
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("entity_writes");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "entity-writes", "holder").await;
+
+    // 1. Fresh upsert preserves id, timestamps, properties, tags, and starts at version 1.
+    let id = Uuid::new_v4();
+    let entity = Entity::minimal(id, "ns", "concept", "Alpha", 100, 200)
+        .with_entity_type(Some("term"))
+        .with_description("first")
+        .with_properties(serde_json::json!({"rank": 1}))
+        .with_tags(vec!["t1".to_owned(), "t2".to_owned()]);
+    stores.upsert_entity(entity.clone()).await.expect("upsert");
+
+    let fetched = stores
+        .get_entity(id)
+        .await
+        .expect("get")
+        .expect("inserted entity");
+    assert_eq!(fetched.id, id);
+    assert_eq!(fetched.name, "Alpha");
+    assert_eq!(fetched.entity_type.as_deref(), Some("term"));
+    assert_eq!(fetched.description.as_deref(), Some("first"));
+    assert_eq!(fetched.properties, Some(serde_json::json!({"rank": 1})));
+    assert_eq!(fetched.tags, vec!["t1".to_owned(), "t2".to_owned()]);
+    assert_eq!(
+        (fetched.created_at, fetched.updated_at, fetched.version),
+        (100, 200, 1)
+    );
+
+    // 2. Conflict upsert updates fields and advances version to 2 even with stale incoming version.
+    let mut updated = entity.clone();
+    updated.name = "Alpha v2".to_owned();
+    updated.updated_at = 250;
+    stores.upsert_entity(updated).await.expect("upsert update");
+    let fetched = stores.get_entity(id).await.expect("get").expect("updated");
+    assert_eq!(fetched.name, "Alpha v2");
+    assert_eq!(
+        (fetched.created_at, fetched.updated_at, fetched.version),
+        (100, 250, 2)
+    );
+
+    // 3. insert_entity_if_absent returns false on collision without mutating, true on fresh row.
+    assert!(!stores
+        .insert_entity_if_absent(entity.clone())
+        .await
+        .expect("conditional collision"));
+    let still = stores
+        .get_entity(id)
+        .await
+        .expect("get")
+        .expect("unchanged");
+    assert_eq!((still.name.as_str(), still.version), ("Alpha v2", 2));
+
+    let fresh_id = Uuid::new_v4();
+    let fresh = Entity::minimal(fresh_id, "ns", "concept", "Fresh", 300, 300);
+    assert!(stores
+        .insert_entity_if_absent(fresh.clone())
+        .await
+        .expect("conditional insert"));
+    assert_eq!(
+        stores
+            .get_entity(fresh_id)
+            .await
+            .expect("get")
+            .expect("fresh")
+            .version,
+        1
+    );
+
+    // 4. replace_entity_if_unchanged succeeds on matching snapshot and refuses stale/non-advancing.
+    let mut cas = still.clone();
+    cas.name = "CAS winner".to_owned();
+    cas.updated_at = 250; // Equal updated_at must fail.
+    assert!(!stores
+        .replace_entity_if_unchanged(cas.clone(), still.updated_at, still.deleted_at)
+        .await
+        .expect("non-advancing CAS"));
+    cas.updated_at = 260;
+    assert!(stores
+        .replace_entity_if_unchanged(cas.clone(), still.updated_at, still.deleted_at)
+        .await
+        .expect("matching CAS"));
+    let after_cas = stores
+        .get_entity(id)
+        .await
+        .expect("get")
+        .expect("after cas");
+    assert_eq!(
+        (
+            after_cas.name.as_str(),
+            after_cas.updated_at,
+            after_cas.version
+        ),
+        ("CAS winner", 260, 3)
+    );
+    // Replaying the same CAS with stale snapshot returns false.
+    assert!(!stores
+        .replace_entity_if_unchanged(cas, still.updated_at, still.deleted_at)
+        .await
+        .expect("stale CAS"));
+
+    // 5. upsert_entities records per-item failure via savepoint without rolling back valid rows.
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("raw open");
+    {
+        let tx = raw.write_transaction("seed_key").await.expect("tx");
+        tx.batch_execute(&format!(
+            "INSERT INTO \"{schema}\".entity_keys (namespace, kind, key, entity_id, created_at) \
+             VALUES ('ns', 'concept', 'k-guard', '{fresh_id}', 301)"
+        ))
+        .await
+        .expect("insert key");
+        tx.commit().await.expect("commit key");
+    }
+    let batch_good_id = Uuid::new_v4();
+    let batch_good = Entity::minimal(batch_good_id, "ns", "concept", "Good", 400, 400);
+    let mut batch_bad = fresh.clone();
+    batch_bad.kind = "document".to_owned(); // Violates entity_keys_kind_guard trigger.
+    let summary = stores
+        .upsert_entities(vec![batch_good, batch_bad])
+        .await
+        .expect("batch upsert");
+    assert_eq!(
+        (summary.attempted, summary.affected, summary.failed),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        summary.errors.first().map(|err| err.class),
+        Some(BatchWriteErrorClass::Constraint)
+    );
+    assert!(stores
+        .get_entity(batch_good_id)
+        .await
+        .expect("get good")
+        .is_some());
+
+    // 6. Soft delete sets deleted_at, bumps version once, and is idempotent on repeat.
+    assert!(stores
+        .delete_entity(id, DeleteMode::Soft)
+        .await
+        .expect("soft delete"));
+    assert!(stores.get_entity(id).await.expect("get").is_none());
+    let deleted = stores
+        .get_entity_including_deleted(id)
+        .await
+        .expect("get incl deleted")
+        .expect("tombstone");
+    assert!(deleted.deleted_at.is_some());
+    assert_eq!(deleted.version, 4);
+    assert!(!stores
+        .delete_entity(id, DeleteMode::Soft)
+        .await
+        .expect("repeat soft delete"));
+    assert_eq!(
+        stores
+            .get_entity_including_deleted(id)
+            .await
+            .expect("get")
+            .expect("tombstone")
+            .version,
+        4
+    );
+
+    // 7. Hard delete removes the row (even when tombstoned) and returns false on repeat.
+    assert!(stores
+        .delete_entity(id, DeleteMode::Hard)
+        .await
+        .expect("hard delete"));
+    assert!(stores
+        .get_entity_including_deleted(id)
+        .await
+        .expect("get")
+        .is_none());
+    assert!(!stores
+        .delete_entity(id, DeleteMode::Hard)
+        .await
+        .expect("repeat hard delete"));
+
+    // 8. Read-only store refuses writes by name.
+    let ro = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open ro"),
+    );
+    match ro.upsert_entity(entity).await {
+        Err(StorageError::Unsupported { operation, .. }) => assert_eq!(operation, "upsert_entity"),
+        other => panic!("expected read-only refusal, got {other:?}"),
+    }
+
+    drop(ro);
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn note_writes_upsert_patch_key_and_delete_on_postgres() {
+    use khive_storage::note::NoteKeyAssignOutcome;
+    use khive_storage::{BatchWriteErrorClass, DeleteMode, Note, NoteStore};
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("note_writes");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "note-writes", "holder").await;
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("raw open");
+    let s = format!("\"{schema}\"");
+
+    // 1. Fresh upsert preserves id, timestamps, key, due_source, strict_due_key, version 1.
+    let id = Uuid::new_v4();
+    let mut note = Note::new("ns", "observation", "body v1").with_name("First");
+    note.id = id;
+    note.created_at = 1000;
+    note.updated_at = 2000;
+    note.salience = Some(0.75);
+    note.decay_factor = Some(0.1);
+    note.expires_at = Some(9000);
+    note.key = Some("immutable-k".to_owned());
+    note.properties = Some(serde_json::json!({
+        "next_attempt_at": "2026-12-11T10:00:00Z",
+        "score": 42
+    }));
+    stores.upsert_note(note.clone()).await.expect("upsert note");
+
+    {
+        let tx = raw.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT namespace, kind, status, name, content, created_at, updated_at, \
+                            key, version, due_source, length(strict_due_key) \
+                     FROM {s}.notes WHERE id = '{id}'"
+                ),
+                &[],
+            )
+            .await
+            .expect("select note");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, String>(0), "ns");
+        assert_eq!(rows[0].get::<_, String>(1), "observation");
+        assert_eq!(rows[0].get::<_, String>(2), "active");
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(3).as_deref(),
+            Some("First")
+        );
+        assert_eq!(rows[0].get::<_, String>(4), "body v1");
+        assert_eq!(rows[0].get::<_, i64>(5), 1000);
+        assert_eq!(rows[0].get::<_, i64>(6), 2000);
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(7).as_deref(),
+            Some("immutable-k")
+        );
+        assert_eq!(rows[0].get::<_, i64>(8), 1);
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(9).as_deref(),
+            Some("2026-12-11T10:00:00Z")
+        );
+        assert_eq!(rows[0].get::<_, Option<i32>>(10), Some(12));
+        tx.commit().await.expect("commit");
+    }
+
+    // 2. Conflict upsert preserves created_at and key, updates content, advances version to 2.
+    let mut updated = note.clone();
+    updated.content = "body v2".to_owned();
+    updated.created_at = 9999; // Must be ignored on conflict update.
+    updated.updated_at = 2500;
+    updated.key = Some("attempted-key-change".to_owned()); // Must be ignored.
+    stores.upsert_note(updated).await.expect("upsert update");
+    {
+        let tx = raw.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT content, created_at, updated_at, key, version \
+                     FROM {s}.notes WHERE id = '{id}'"
+                ),
+                &[],
+            )
+            .await
+            .expect("select updated");
+        assert_eq!(rows[0].get::<_, String>(0), "body v2");
+        assert_eq!(rows[0].get::<_, i64>(1), 1000);
+        assert_eq!(rows[0].get::<_, i64>(2), 2500);
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(3).as_deref(),
+            Some("immutable-k")
+        );
+        assert_eq!(rows[0].get::<_, i64>(4), 2);
+        tx.commit().await.expect("commit");
+    }
+
+    // 3. insert_note_if_absent returns false on collision and true on fresh note.
+    assert!(!stores
+        .insert_note_if_absent(note.clone())
+        .await
+        .expect("collision"));
+    let second_id = Uuid::new_v4();
+    let mut second = Note::new("ns", "observation", "second");
+    second.id = second_id;
+    second.created_at = 3000;
+    second.updated_at = 3000;
+    assert!(stores
+        .insert_note_if_absent(second.clone())
+        .await
+        .expect("fresh insert"));
+
+    // 4. replace_note_if_unchanged enforces snapshot & advancing updated_at.
+    let mut cas = second.clone();
+    cas.content = "cas v2".to_owned();
+    cas.updated_at = 3000; // Non-advancing must fail.
+    assert!(!stores
+        .replace_note_if_unchanged(cas.clone(), 3000, None)
+        .await
+        .expect("non-advancing cas"));
+    cas.updated_at = 3100;
+    assert!(stores
+        .replace_note_if_unchanged(cas.clone(), 3000, None)
+        .await
+        .expect("matching cas"));
+    assert!(!stores
+        .replace_note_if_unchanged(cas, 3000, None)
+        .await
+        .expect("stale cas"));
+    assert_eq!(
+        count(
+            &mut raw,
+            &format!("SELECT version FROM {s}.notes WHERE id = '{second_id}'")
+        )
+        .await,
+        2
+    );
+
+    // 5. assign_note_key_if_unset covers Assigned, AlreadyKeyed, KeyTaken, NotFound.
+    assert_eq!(
+        stores
+            .assign_note_key_if_unset(second_id, "immutable-k", "ns")
+            .await
+            .expect("key taken"),
+        NoteKeyAssignOutcome::KeyTaken
+    );
+    assert_eq!(
+        stores
+            .assign_note_key_if_unset(second_id, "second-k", "ns")
+            .await
+            .expect("assigned"),
+        NoteKeyAssignOutcome::Assigned
+    );
+    assert_eq!(
+        stores
+            .assign_note_key_if_unset(second_id, "other-k", "ns")
+            .await
+            .expect("already keyed"),
+        NoteKeyAssignOutcome::AlreadyKeyed {
+            existing: "second-k".to_owned()
+        }
+    );
+    assert_eq!(
+        stores
+            .assign_note_key_if_unset(Uuid::new_v4(), "missing-k", "ns")
+            .await
+            .expect("not found"),
+        NoteKeyAssignOutcome::NotFound
+    );
+
+    // 6. update_note_properties & set_note_property.
+    assert!(stores
+        .set_note_property(second_id, "a.b", serde_json::json!(null), 3200)
+        .await
+        .expect("set null prop on NULL properties"));
+    assert!(stores
+        .set_note_property(
+            second_id,
+            "next_attempt_at",
+            serde_json::json!("2026-12-12T00:00:00Z"),
+            3300
+        )
+        .await
+        .expect("set due prop"));
+    {
+        let tx = raw.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT properties, due_source, updated_at FROM {s}.notes WHERE id = '{second_id}'"
+                ),
+                &[],
+            )
+            .await
+            .expect("select props");
+        let props: serde_json::Value =
+            serde_json::from_str(&rows[0].get::<_, String>(0)).expect("json");
+        assert_eq!(
+            props,
+            serde_json::json!({"a.b": null, "next_attempt_at": "2026-12-12T00:00:00Z"})
+        );
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(1).as_deref(),
+            Some("2026-12-12T00:00:00Z")
+        );
+        assert_eq!(rows[0].get::<_, i64>(2), 3300);
+        tx.commit().await.expect("commit");
+    }
+    match stores
+        .set_note_property(second_id, "bad\0key", serde_json::json!(1), 3400)
+        .await
+    {
+        Err(StorageError::InvalidInput { operation, .. }) => {
+            assert_eq!(operation, "set_note_property")
+        }
+        other => panic!("expected InvalidInput for NUL key, got {other:?}"),
+    }
+    // Non-object properties must return false from set_note_property.
+    assert!(stores
+        .update_note_properties(second_id, Some(serde_json::json!([1, 2])), 3500)
+        .await
+        .expect("set array properties"));
+    assert!(!stores
+        .set_note_property(second_id, "x", serde_json::json!(true), 3600)
+        .await
+        .expect("non-object returns false"));
+
+    // 7. upsert_notes partial-failure batch via savepoint.
+    let batch_good = Note::new("ns", "observation", "batch ok");
+    let batch_good_id = batch_good.id;
+    let mut batch_dup_key = Note::new("ns", "observation", "dup key");
+    batch_dup_key.key = Some("immutable-k".to_owned());
+    let summary = stores
+        .upsert_notes(vec![batch_good, batch_dup_key])
+        .await
+        .expect("batch upsert notes");
+    assert_eq!(
+        (summary.attempted, summary.affected, summary.failed),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        summary.errors.first().map(|err| err.class),
+        Some(BatchWriteErrorClass::Constraint)
+    );
+    assert_eq!(
+        count(
+            &mut raw,
+            &format!("SELECT count(*) FROM {s}.notes WHERE id = '{batch_good_id}'")
+        )
+        .await,
+        1
+    );
+
+    // 8. try_insert_note dedups on external_id and errors on PK collision.
+    let mut ext1 = Note::new("ns", "message", "hello");
+    ext1.properties = Some(serde_json::json!({
+        "external_id": "ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    let ext1_id = ext1.id;
+    assert!(stores.try_insert_note(ext1).await.expect("first ext"));
+    let mut ext2 = Note::new("ns", "message", "hello again");
+    ext2.properties = Some(serde_json::json!({
+        "external_id": "ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    assert!(!stores.try_insert_note(ext2).await.expect("dedup ext"));
+    // Duplicate PK without matching external_id must error, not return Ok(false).
+    let mut pk_collision = Note::new("ns", "observation", "pk clash");
+    pk_collision.id = ext1_id;
+    assert!(stores.try_insert_note(pk_collision).await.is_err());
+
+    // 9. Soft delete and hard delete.
+    assert!(stores
+        .delete_note(id, DeleteMode::Soft)
+        .await
+        .expect("soft delete note"));
+    assert!(!stores
+        .delete_note(id, DeleteMode::Soft)
+        .await
+        .expect("repeat soft delete note"));
+    assert!(!stores
+        .update_note_properties(id, Some(serde_json::json!({"a": 1})), 4000)
+        .await
+        .expect("update deleted note properties returns false"));
+    {
+        let tx = raw.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!("SELECT status, deleted_at, version FROM {s}.notes WHERE id = '{id}'"),
+                &[],
+            )
+            .await
+            .expect("select deleted");
+        assert_eq!(rows[0].get::<_, String>(0), "deleted");
+        assert!(rows[0].get::<_, Option<i64>>(1).is_some());
+        assert_eq!(rows[0].get::<_, i64>(2), 3);
+        tx.commit().await.expect("commit");
+    }
+    assert!(stores
+        .delete_note(id, DeleteMode::Hard)
+        .await
+        .expect("hard delete note"));
+    assert!(!stores
+        .delete_note(id, DeleteMode::Hard)
+        .await
+        .expect("repeat hard delete note"));
+    assert_eq!(
+        count(
+            &mut raw,
+            &format!("SELECT count(*) FROM {s}.notes WHERE id = '{id}'")
+        )
+        .await,
+        0
+    );
+
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn graph_edge_writes_upsert_replace_delete_and_purge_on_postgres() {
+    use chrono::{TimeZone, Utc};
+    use khive_storage::{DeleteMode, Edge, EdgeRelation, GraphStore, LinkId};
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("graph_writes");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "graph-writes", "holder").await;
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("raw open");
+    let s = format!("\"{schema}\"");
+
+    let n1 = Uuid::from_u128(10);
+    let n2 = Uuid::from_u128(20);
+    let n3 = Uuid::from_u128(30);
+    let t1 = Utc.timestamp_micros(1_000_000).unwrap();
+    let t2 = Utc.timestamp_micros(2_000_000).unwrap();
+    let t3 = Utc.timestamp_micros(3_000_000).unwrap();
+
+    // 1. Fresh upsert preserves id, timestamps, weight, metadata, target_backend.
+    let e1_id = LinkId::from(Uuid::new_v4());
+    let e1 = Edge {
+        id: e1_id,
+        namespace: "ns".to_owned(),
+        source_id: n1,
+        target_id: n2,
+        relation: EdgeRelation::Supports,
+        weight: 0.8,
+        created_at: t1,
+        updated_at: t1,
+        deleted_at: None,
+        metadata: Some(serde_json::json!({"note": "initial"})),
+        target_backend: Some("local".to_owned()),
+    };
+    stores.upsert_edge(e1.clone()).await.expect("upsert edge");
+
+    // 2. Natural-key conflict updates weight/metadata while preserving original id and created_at.
+    let mut e1_nk = e1.clone();
+    e1_nk.id = LinkId::from(Uuid::new_v4());
+    e1_nk.weight = 0.9;
+    e1_nk.created_at = t2;
+    e1_nk.updated_at = t2;
+    e1_nk.metadata = Some(serde_json::json!({"note": "nk-update"}));
+    stores
+        .upsert_edge(e1_nk)
+        .await
+        .expect("upsert edge natural key");
+    {
+        let tx = raw.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT id, weight, created_at, updated_at, metadata \
+                     FROM {s}.graph_edges WHERE namespace = 'ns' AND source_id = '{n1}'"
+                ),
+                &[],
+            )
+            .await
+            .expect("select edge");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, String>(0), Uuid::from(e1_id).to_string());
+        assert_eq!(rows[0].get::<_, f64>(1), 0.9);
+        assert_eq!(rows[0].get::<_, i64>(2), 1_000_000);
+        assert_eq!(rows[0].get::<_, i64>(3), 2_000_000);
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(4).as_deref(),
+            Some(r#"{"note":"nk-update"}"#)
+        );
+        tx.commit().await.expect("commit");
+    }
+
+    // 3. Symmetric relation canonicalizes endpoints (n2 > n1 becomes n1 -> n2).
+    let sym_id = LinkId::from(Uuid::new_v4());
+    let sym = Edge {
+        id: sym_id,
+        namespace: "ns".to_owned(),
+        source_id: n2,
+        target_id: n1,
+        relation: EdgeRelation::CompetesWith,
+        weight: 0.5,
+        created_at: t1,
+        updated_at: t1,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    assert!(stores
+        .insert_edge_if_absent(sym.clone())
+        .await
+        .expect("insert symmetric"));
+    // Reversed natural key collides and returns false.
+    let mut sym_rev = sym.clone();
+    sym_rev.id = LinkId::from(Uuid::new_v4());
+    sym_rev.source_id = n1;
+    sym_rev.target_id = n2;
+    assert!(!stores
+        .insert_edge_if_absent(sym_rev)
+        .await
+        .expect("symmetric collision"));
+    {
+        let tx = raw.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT source_id, target_id FROM {s}.graph_edges WHERE id = '{}'",
+                    Uuid::from(sym_id)
+                ),
+                &[],
+            )
+            .await
+            .expect("select sym");
+        assert_eq!(rows[0].get::<_, String>(0), n1.to_string());
+        assert_eq!(rows[0].get::<_, String>(1), n2.to_string());
+        tx.commit().await.expect("commit");
+    }
+
+    // 4. replace_edge_if_unchanged enforces snapshot and strictly advancing updated_at.
+    let mut cas = sym.clone();
+    cas.weight = 0.7;
+    cas.updated_at = t1; // Non-advancing must fail.
+    assert!(!stores
+        .replace_edge_if_unchanged(cas.clone(), t1, None)
+        .await
+        .expect("non-advancing cas"));
+    cas.updated_at = t2;
+    assert!(stores
+        .replace_edge_if_unchanged(cas.clone(), t1, None)
+        .await
+        .expect("matching cas"));
+    assert!(!stores
+        .replace_edge_if_unchanged(cas, t1, None)
+        .await
+        .expect("stale cas"));
+
+    // 5. Soft delete prevents silent resurrection on upsert_edge and rolls back upsert_edges batch.
+    assert!(stores
+        .delete_edge(e1_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete edge"));
+    assert!(!stores
+        .delete_edge(e1_id, DeleteMode::Soft)
+        .await
+        .expect("repeat soft delete edge"));
+    match stores.upsert_edge(e1.clone()).await {
+        Err(StorageError::Conflict {
+            operation, message, ..
+        }) => {
+            assert_eq!(operation, "upsert_edge");
+            assert!(message.contains("resurrection"), "{message}");
+        }
+        other => panic!("expected resurrection conflict, got {other:?}"),
+    }
+
+    let atomic_probe_id = LinkId::from(Uuid::new_v4());
+    let atomic_probe = Edge {
+        id: atomic_probe_id,
+        namespace: "ns".to_owned(),
+        source_id: n2,
+        target_id: n3,
+        relation: EdgeRelation::DerivedFrom,
+        weight: 1.0,
+        created_at: t2,
+        updated_at: t2,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    // Batch with valid edge + tombstoned edge must roll back the valid edge too.
+    assert!(stores
+        .upsert_edges(vec![atomic_probe.clone(), e1.clone()])
+        .await
+        .is_err());
+    assert_eq!(
+        count(
+            &mut raw,
+            &format!(
+                "SELECT count(*) FROM {s}.graph_edges WHERE id = '{}'",
+                Uuid::from(atomic_probe_id)
+            )
+        )
+        .await,
+        0
+    );
+
+    // Valid batch commits all edges.
+    let self_loop = Edge {
+        id: LinkId::from(Uuid::new_v4()),
+        namespace: "other_ns".to_owned(),
+        source_id: n1,
+        target_id: n1,
+        relation: EdgeRelation::Supersedes,
+        weight: 0.4,
+        created_at: t3,
+        updated_at: t3,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    let summary = stores
+        .upsert_edges(vec![atomic_probe, self_loop])
+        .await
+        .expect("batch upsert edges");
+    assert_eq!(
+        (summary.attempted, summary.affected, summary.failed),
+        (2, 2, 0)
+    );
+
+    // 6. purge_incident_edges deletes live, soft-deleted, self-loop, and cross-namespace edges
+    // touching n1 (e1, sym, self_loop = 3), leaving atomic_probe (n2 -> n3) intact.
+    let purged = stores.purge_incident_edges(n1).await.expect("purge");
+    assert_eq!(purged, 3);
+    assert_eq!(
+        count(&mut raw, &format!("SELECT count(*) FROM {s}.graph_edges")).await,
+        1
+    );
+
+    // 7. Hard delete removes the remaining edge and returns false on repeat.
+    assert!(stores
+        .delete_edge(atomic_probe_id, DeleteMode::Hard)
+        .await
+        .expect("hard delete"));
+    assert!(!stores
+        .delete_edge(atomic_probe_id, DeleteMode::Hard)
+        .await
+        .expect("repeat hard delete"));
+
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn event_appends_preserve_fields_and_observations_on_postgres() {
+    use khive_storage::{Event, EventOutcome, EventStore, SubstrateKind};
+    use khive_types::{EventKind, RefResolution};
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("event_writes");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open read-write");
+    let stores = PostgresStores::new(writer);
+    take_test_claim(&stores, "event-writes", "holder").await;
+    let mut raw = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("raw open");
+    let s = format!("\"{schema}\"");
+
+    // 1. append_event preserves every field and writes derived event_observations.
+    let event_id = Uuid::new_v4();
+    let src = Uuid::new_v4();
+    let tgt = Uuid::new_v4();
+    let edge_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let agg_id = Uuid::new_v4();
+    let mut link_event = Event::new(
+        "ns",
+        "link",
+        EventKind::LinkCreated,
+        SubstrateKind::Entity,
+        "actor-1",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_payload(serde_json::json!({
+        "source_id": src.to_string(),
+        "target_id": tgt.to_string(),
+        "source_kind": "entity",
+        "target_kind": "note"
+    }))
+    .with_payload_schema_version(2)
+    .with_profile_state_version(7)
+    .with_duration_us(420)
+    .with_target(edge_id)
+    .with_session_id(session_id)
+    .with_aggregate("graph", agg_id);
+    link_event.id = event_id;
+    link_event.created_at = 55_000;
+    link_event.op_index = Some(3);
+    link_event.ref_resolution = Some(RefResolution::Resolved);
+
+    stores
+        .append_event(link_event.clone())
+        .await
+        .expect("append event");
+
+    {
+        let tx = raw.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT namespace, verb, substrate, actor, kind, outcome, \
+                            payload_schema_version, profile_state_version, duration_us, \
+                            target_id, session_id, aggregate_kind, aggregate_id, created_at, \
+                            op_index, ref_resolution \
+                     FROM {s}.events WHERE id = '{event_id}'"
+                ),
+                &[],
+            )
+            .await
+            .expect("select event");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, String>(0), "ns");
+        assert_eq!(rows[0].get::<_, String>(1), "link");
+        assert_eq!(rows[0].get::<_, String>(2), "entity");
+        assert_eq!(rows[0].get::<_, String>(3), "actor-1");
+        assert_eq!(rows[0].get::<_, String>(4), "link_created");
+        assert_eq!(rows[0].get::<_, String>(5), "success");
+        assert_eq!(rows[0].get::<_, i64>(6), 2);
+        assert_eq!(rows[0].get::<_, Option<i64>>(7), Some(7));
+        assert_eq!(rows[0].get::<_, i64>(8), 420);
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(9).as_deref(),
+            Some(edge_id.to_string().as_str())
+        );
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(10).as_deref(),
+            Some(session_id.to_string().as_str())
+        );
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(11).as_deref(),
+            Some("graph")
+        );
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(12).as_deref(),
+            Some(agg_id.to_string().as_str())
+        );
+        assert_eq!(rows[0].get::<_, i64>(13), 55_000);
+        assert_eq!(rows[0].get::<_, Option<i64>>(14), Some(3));
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(15).as_deref(),
+            Some("resolved")
+        );
+
+        let obs = tx
+            .query_typed(
+                &format!(
+                    "SELECT entity_id, referent_kind, role, position \
+                     FROM {s}.event_observations WHERE event_id = '{event_id}' \
+                     ORDER BY role, position"
+                ),
+                &[],
+            )
+            .await
+            .expect("select observations");
+        assert_eq!(obs.len(), 3);
+        assert_eq!(
+            (
+                obs[0].get::<_, String>(0),
+                obs[0].get::<_, String>(1),
+                obs[0].get::<_, String>(2),
+                obs[0].get::<_, i64>(3)
+            ),
+            (src.to_string(), "entity".to_owned(), "target".to_owned(), 0)
+        );
+        assert_eq!(
+            (
+                obs[1].get::<_, String>(0),
+                obs[1].get::<_, String>(1),
+                obs[1].get::<_, String>(2),
+                obs[1].get::<_, i64>(3)
+            ),
+            (tgt.to_string(), "note".to_owned(), "target".to_owned(), 1)
+        );
+        assert_eq!(
+            (
+                obs[2].get::<_, String>(0),
+                obs[2].get::<_, String>(1),
+                obs[2].get::<_, String>(2),
+                obs[2].get::<_, i64>(3)
+            ),
+            (
+                edge_id.to_string(),
+                "edge".to_owned(),
+                "target".to_owned(),
+                2
+            )
+        );
+        tx.commit().await.expect("commit");
+    }
+
+    // 2. Mismatched op_index / ref_resolution is refused before writing.
+    let mut bad = Event::new(
+        "ns",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "actor-1",
+    );
+    bad.op_index = Some(0);
+    bad.ref_resolution = None;
+    match stores.append_event(bad).await {
+        Err(StorageError::InvalidInput { operation, .. }) => assert_eq!(operation, "append_event"),
+        other => panic!("expected InvalidInput for half attribution, got {other:?}"),
+    }
+
+    // 3. append_events is atomic: duplicate id rolls back earlier rows in the same batch.
+    let fresh_batch_event = Event::new(
+        "ns",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "actor-1",
+    )
+    .with_target(src);
+    let fresh_batch_id = fresh_batch_event.id;
+    assert!(stores
+        .append_events(vec![fresh_batch_event.clone(), link_event])
+        .await
+        .is_err());
+    assert_eq!(
+        count(
+            &mut raw,
+            &format!("SELECT count(*) FROM {s}.events WHERE id = '{fresh_batch_id}'")
+        )
+        .await,
+        0
+    );
+
+    // 4. Valid batch commits every event and observation.
+    let second_batch_event = Event::new(
+        "ns",
+        "search",
+        EventKind::SearchExecuted,
+        SubstrateKind::Note,
+        "actor-2",
+    )
+    .with_payload(serde_json::json!({
+        "result_kind": "note",
+        "candidates": [tgt.to_string()],
+        "selected": [tgt.to_string()]
+    }));
+    let second_batch_id = second_batch_event.id;
+    let summary = stores
+        .append_events(vec![fresh_batch_event, second_batch_event])
+        .await
+        .expect("append events batch");
+    assert_eq!(
+        (summary.attempted, summary.affected, summary.failed),
+        (2, 2, 0)
+    );
+    assert_eq!(
+        count(&mut raw, &format!("SELECT count(*) FROM {s}.events")).await,
+        3
+    );
+    assert_eq!(
+        count(
+            &mut raw,
+            &format!(
+                "SELECT count(*) FROM {s}.event_observations WHERE event_id = '{second_batch_id}'"
+            )
+        )
+        .await,
+        2
+    );
+
+    drop(stores);
+    drop_schema(&mut raw).await;
+}
+
+#[tokio::test]
+async fn ndjson_export_and_import_round_trip_byte_identically_and_refuse_non_empty_schema() {
+    use chrono::{TimeZone, Utc};
+    use khive_db_postgres::{export_ndjson, import_ndjson, TransferSummary};
+    use khive_storage::{
+        DeleteMode, Edge, EdgeRelation, Entity, Event, EventOutcome, EventStore, GraphStore,
+        LinkId, Note, NoteStore, SubstrateKind,
+    };
+    use khive_types::{EventKind, RefResolution};
+
+    let Some(url) = live_url() else { return };
+    let schema_a = fresh_schema("xfer_src");
+    let schema_b = fresh_schema("xfer_dst");
+    let schema_empty = fresh_schema("xfer_empty");
+
+    let mut store_a = PostgresStore::open(&url, &schema_a, OpenMode::ReadWrite)
+        .await
+        .expect("open source");
+    let mut store_b = PostgresStore::open(&url, &schema_b, OpenMode::ReadWrite)
+        .await
+        .expect("open dest");
+    let mut store_empty = PostgresStore::open(&url, &schema_empty, OpenMode::ReadWrite)
+        .await
+        .expect("open empty");
+
+    // Empty schema exports empty string and imports cleanly.
+    let empty_export = export_ndjson(&mut store_empty).await.expect("empty export");
+    assert!(empty_export.is_empty());
+    let empty_summary = import_ndjson(&mut store_empty, &empty_export)
+        .await
+        .expect("empty import");
+    assert_eq!(empty_summary, TransferSummary::default());
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema_a, OpenMode::ReadWrite)
+            .await
+            .expect("stores a"),
+    );
+    take_test_claim(&stores_a, "xfer-src", "holder").await;
+
+    // Populate a small graph covering every table, version > 1, tombstones, keys, aliases,
+    // strict_due_key, and event observations.
+    let e_live_id = Uuid::new_v4();
+    let e_live = Entity::minimal(e_live_id, "ns", "concept", "Alpha", 100, 150)
+        .with_entity_type(Some("term"))
+        .with_description("live entity")
+        .with_properties(serde_json::json!({"nested": {"x": 1}, "flag": true}))
+        .with_tags(vec!["tag-a".to_owned(), "tag-b".to_owned()]);
+    stores_a
+        .upsert_entity(e_live.clone())
+        .await
+        .expect("insert live entity");
+    let mut e_live_v2 = e_live.clone();
+    e_live_v2.name = "Alpha v2".to_owned();
+    e_live_v2.updated_at = 200;
+    stores_a
+        .upsert_entity(e_live_v2.clone())
+        .await
+        .expect("update live entity v2");
+    let mut e_live_v3 = e_live_v2;
+    e_live_v3.name = "Alpha v3".to_owned();
+    e_live_v3.updated_at = 250;
+    stores_a
+        .upsert_entity(e_live_v3)
+        .await
+        .expect("update live entity v3");
+
+    let e_dead_id = Uuid::new_v4();
+    let e_dead = Entity::minimal(e_dead_id, "ns", "concept", "Gone", 10, 20);
+    stores_a
+        .upsert_entity(e_dead)
+        .await
+        .expect("insert dead entity");
+
+    // Seed entity_keys, entity_aliases, and content_ref on schema_a.
+    {
+        let tx = store_a
+            .write_transaction("seed_keys_aliases")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "UPDATE \"{schema_a}\".entities SET content_ref = 'sha256:abc', version = 4 \
+             WHERE id = '{e_live_id}';
+             INSERT INTO \"{schema_a}\".entity_keys (namespace, kind, key, entity_id, created_at) \
+             VALUES ('ns', 'concept', 'k-live', '{e_live_id}', 101), \
+                    ('ns', 'concept', 'k-dead', '{e_dead_id}', 11);
+             INSERT INTO \"{schema_a}\".entity_aliases (namespace, entity_id, alias, origin, created_at) \
+             VALUES ('ns', '{e_live_id}', 'alpha', 'caller', 102), \
+                    ('ns', '{e_live_id}', 'Alpha', 'rename', 201);"
+        ))
+        .await
+        .expect("seed");
+        tx.commit().await.expect("commit");
+    }
+    // Soft-delete e_dead so its key gains a non-null released_at and version advances to 2.
+    assert!(stores_a
+        .delete_entity(e_dead_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete e_dead"));
+
+    // Notes: one live (version 2 with key and strict_due_key) and one soft-deleted (version 2).
+    let n_live_id = Uuid::new_v4();
+    let mut n_live = Note::new("ns", "observation", "live note").with_name("Obs");
+    n_live.id = n_live_id;
+    n_live.created_at = 500;
+    n_live.updated_at = 510;
+    n_live.salience = Some(0.875);
+    n_live.decay_factor = Some(0.25);
+    n_live.expires_at = Some(9999);
+    n_live.key = Some("nk-1".to_owned());
+    n_live.properties = Some(serde_json::json!({
+        "next_attempt_at": "2026-12-11T12:30:00Z",
+        "kind": "demo"
+    }));
+    stores_a
+        .upsert_note(n_live.clone())
+        .await
+        .expect("insert live note");
+    assert!(stores_a
+        .set_note_property(n_live_id, "reviewed", serde_json::json!(true), 520)
+        .await
+        .expect("patch note"));
+
+    let n_dead_id = Uuid::new_v4();
+    let mut n_dead = Note::new("ns", "observation", "deleted note");
+    n_dead.id = n_dead_id;
+    n_dead.created_at = 600;
+    n_dead.updated_at = 600;
+    stores_a
+        .upsert_note(n_dead)
+        .await
+        .expect("insert dead note");
+    assert!(stores_a
+        .delete_note(n_dead_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete note"));
+
+    // Edges: one live and one soft-deleted.
+    let t1 = Utc.timestamp_micros(700).unwrap();
+    let t2 = Utc.timestamp_micros(750).unwrap();
+    let edge_live_id = LinkId::from(Uuid::new_v4());
+    let edge_live = Edge {
+        id: edge_live_id,
+        namespace: "ns".to_owned(),
+        source_id: e_live_id,
+        target_id: n_live_id,
+        relation: EdgeRelation::Supports,
+        weight: 0.625,
+        created_at: t1,
+        updated_at: t2,
+        deleted_at: None,
+        metadata: Some(serde_json::json!({"source": "graph"})),
+        target_backend: Some("primary".to_owned()),
+    };
+    let edge_dead_id = LinkId::from(Uuid::new_v4());
+    let edge_dead = Edge {
+        id: edge_dead_id,
+        namespace: "ns".to_owned(),
+        source_id: e_dead_id,
+        target_id: n_dead_id,
+        relation: EdgeRelation::DerivedFrom,
+        weight: 0.5,
+        created_at: t1,
+        updated_at: t1,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    stores_a
+        .upsert_edges(vec![edge_live, edge_dead])
+        .await
+        .expect("upsert edges");
+    assert!(stores_a
+        .delete_edge(edge_dead_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete edge"));
+
+    // Events with observations and operation attribution.
+    let mut ev1 = Event::new(
+        "ns",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(e_live_id)
+    .with_payload(serde_json::json!({"name": "Alpha"}));
+    ev1.created_at = 800;
+    ev1.op_index = Some(0);
+    ev1.ref_resolution = Some(RefResolution::Literal);
+
+    let mut ev2 = Event::new(
+        "ns",
+        "link",
+        EventKind::LinkCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(Uuid::from(edge_live_id))
+    .with_profile_state_version(3)
+    .with_session_id(Uuid::new_v4())
+    .with_aggregate("kg", e_live_id)
+    .with_payload(serde_json::json!({
+        "source_id": e_live_id.to_string(),
+        "target_id": n_live_id.to_string(),
+        "source_kind": "entity",
+        "target_kind": "note"
+    }));
+    ev2.created_at = 810;
+    stores_a
+        .append_events(vec![ev1, ev2])
+        .await
+        .expect("append events");
+
+    // Export from a read-only handle on schema_a.
+    let mut ro_a = PostgresStore::open(&url, &schema_a, OpenMode::ReadOnly)
+        .await
+        .expect("open ro source");
+    let export_a = export_ndjson(&mut ro_a).await.expect("export a");
+    drop(ro_a);
+
+    // Every line is valid JSON carrying a kind tag.
+    let lines: Vec<&str> = export_a.lines().collect();
+    assert_eq!(lines.len(), 12); // 2 entities + 2 keys + 2 aliases + 2 edges + 2 notes + 2 events
+    for line in &lines {
+        let value: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
+        assert!(
+            matches!(
+                value["kind"].as_str(),
+                Some("entity" | "key" | "alias" | "edge" | "note" | "event")
+            ),
+            "unexpected kind in {line}"
+        );
+    }
+
+    // Import into empty schema_b and verify counts.
+    let summary = import_ndjson(&mut store_b, &export_a)
+        .await
+        .expect("import b");
+    assert_eq!(
+        summary,
+        TransferSummary {
+            entities: 2,
+            keys: 2,
+            aliases: 2,
+            edges: 2,
+            notes: 2,
+            events: 2,
+            event_observations: 4,
+        }
+    );
+
+    // Export schema_b and require byte-for-byte identity with export_a.
+    let export_b = export_ndjson(&mut store_b).await.expect("export b");
+    assert_eq!(
+        export_a, export_b,
+        "round-trip NDJSON must be byte-identical"
+    );
+
+    // Verify read-back on schema_b via served entity reads and plain SQL.
+    let stores_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema_b, OpenMode::ReadOnly)
+            .await
+            .expect("ro b"),
+    );
+    let restored_live = stores_b
+        .get_entity(e_live_id)
+        .await
+        .expect("get live")
+        .expect("restored live");
+    assert_eq!(restored_live.version, 4);
+    assert_eq!(restored_live.content_ref.as_deref(), Some("sha256:abc"));
+    assert_eq!(restored_live.aliases.len(), 2);
+    let restored_dead = stores_b
+        .get_entity_including_deleted(e_dead_id)
+        .await
+        .expect("get dead")
+        .expect("restored dead");
+    assert_eq!(restored_dead.version, 2);
+    assert!(restored_dead.deleted_at.is_some());
+
+    // Plain SQL read-back for released key, note version + strict_due_key, and observations.
+    assert_eq!(
+        count(
+            &mut store_b,
+            &format!(
+                "SELECT count(*) FROM \"{schema_b}\".entity_keys \
+                 WHERE entity_id = '{e_dead_id}' AND released_at IS NOT NULL"
+            )
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut store_b,
+            &format!("SELECT version FROM \"{schema_b}\".notes WHERE id = '{n_live_id}'")
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            &mut store_b,
+            &format!(
+                "SELECT length(strict_due_key)::bigint FROM \"{schema_b}\".notes \
+                 WHERE id = '{n_live_id}'"
+            )
+        )
+        .await,
+        12
+    );
+    assert_eq!(
+        count(
+            &mut store_b,
+            &format!("SELECT count(*) FROM \"{schema_b}\".event_observations")
+        )
+        .await,
+        4
+    );
+
+    // Refuses import into a non-empty schema.
+    match import_ndjson(&mut store_b, &export_a).await {
+        Err(StorageError::Conflict { operation, .. }) => assert_eq!(operation, "import_ndjson"),
+        other => panic!("expected non-empty schema refusal, got {other:?}"),
+    }
+
+    // Refuses import on a read-only store.
+    match stores_b.import_ndjson(&export_a).await {
+        Err(StorageError::Unsupported { operation, .. }) => assert_eq!(operation, "import_ndjson"),
+        other => panic!("expected read-only import refusal, got {other:?}"),
+    }
+
+    drop(stores_b);
+    drop(stores_a);
+    drop_schema(&mut store_empty).await;
+    drop_schema(&mut store_b).await;
+    drop_schema(&mut store_a).await;
+}
+
+#[tokio::test]
+async fn try_insert_note_deduplicates_concurrently_and_scopes_by_channel_and_liveness() {
+    use std::sync::Arc;
+
+    use khive_storage::{DeleteMode, Note, NoteStore};
+    use tokio::sync::Barrier;
+    use tokio_postgres::error::SqlState;
+
+    const CONCURRENT_CALLERS: usize = 16;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("try_note_dedup");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open schema");
+    let s = format!("\"{schema}\"");
+
+    // 1. 16 concurrent callers with distinct ids and one identical key tuple:
+    // exactly one returns Ok(true), fifteen return Ok(false), and one row exists.
+    let mut handles = Vec::with_capacity(CONCURRENT_CALLERS);
+    for idx in 0..CONCURRENT_CALLERS {
+        let stores = PostgresStores::new(
+            PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                .await
+                .expect("open concurrent writer"),
+        );
+        take_test_claim(
+            &stores,
+            &format!("try-note-race-{idx}"),
+            &format!("holder-{idx}"),
+        )
+        .await;
+        handles.push(stores);
+    }
+    let barrier = Arc::new(Barrier::new(CONCURRENT_CALLERS));
+    let mut tasks = Vec::with_capacity(CONCURRENT_CALLERS);
+    for (idx, stores) in handles.into_iter().enumerate() {
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            let mut note = Note::new("ns", "message", format!("caller-{idx}"));
+            note.properties = Some(serde_json::json!({
+                "external_id": "race-ext-1",
+                "channel_kind": "email",
+                "channel_slug": "inbox"
+            }));
+            let id = note.id;
+            barrier.wait().await;
+            let result = stores.try_insert_note(note).await;
+            (id, result)
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut dedups = 0usize;
+    let mut errors = Vec::new();
+    for task in tasks {
+        let (id, result) = task.await.expect("join try_insert_note task");
+        match result {
+            Ok(true) => winners.push(id),
+            Ok(false) => dedups += 1,
+            Err(error) => errors.push(format!("{id}: {error}")),
+        }
+    }
+    assert!(errors.is_empty(), "unexpected race errors: {errors:?}");
+    assert_eq!(winners.len(), 1, "exactly one caller must win");
+    assert_eq!(
+        dedups,
+        CONCURRENT_CALLERS - 1,
+        "every other caller must receive Ok(false)"
+    );
+    assert_eq!(
+        count(&mut admin, &format!("SELECT count(*) FROM {s}.notes")).await,
+        1
+    );
+    let winner_id = winners[0];
+
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "try-note-seq", "holder").await;
+
+    // 2. Same external_id under a different channel_slug (including case difference) inserts.
+    let mut other_slug = Note::new("ns", "message", "other slug");
+    other_slug.properties = Some(serde_json::json!({
+        "external_id": "race-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "archive"
+    }));
+    assert!(stores
+        .try_insert_note(other_slug)
+        .await
+        .expect("different channel_slug inserts"));
+
+    let mut upper_slug = Note::new("ns", "message", "case slug");
+    upper_slug.properties = Some(serde_json::json!({
+        "external_id": "race-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "Inbox"
+    }));
+    assert!(stores
+        .try_insert_note(upper_slug)
+        .await
+        .expect("case-distinct channel_slug inserts"));
+
+    // 3. An empty external_id never deduplicates.
+    let mut empty_one = Note::new("ns", "message", "empty 1");
+    empty_one.properties = Some(serde_json::json!({
+        "external_id": "",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    let mut empty_two = Note::new("ns", "message", "empty 2");
+    empty_two.properties = Some(serde_json::json!({
+        "external_id": "",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    assert!(stores
+        .try_insert_note(empty_one)
+        .await
+        .expect("first empty external_id"));
+    assert!(stores
+        .try_insert_note(empty_two)
+        .await
+        .expect("second empty external_id must not dedup"));
+
+    // 4. A soft-deleted holder does not block a new insert for the same key tuple.
+    assert!(stores
+        .delete_note(winner_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete winner"));
+    let mut replacement = Note::new("ns", "message", "replacement");
+    replacement.properties = Some(serde_json::json!({
+        "external_id": "race-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    let replacement_id = replacement.id;
+    assert!(stores
+        .try_insert_note(replacement)
+        .await
+        .expect("insert after soft-deleted holder"));
+
+    // 5. A duplicate note id stays an error (on notes_pkey) and never returns Ok(false),
+    // whether or not the colliding note carries an external_id.
+    for props in [
+        None,
+        Some(serde_json::json!({
+            "external_id": "race-ext-1",
+            "channel_kind": "email",
+            "channel_slug": "other-channel"
+        })),
+        Some(serde_json::json!({
+            "external_id": "race-ext-1",
+            "channel_kind": "email",
+            "channel_slug": "inbox"
+        })),
+    ] {
+        let mut dup_pk = Note::new("ns", "message", "pk collision");
+        dup_pk.id = replacement_id;
+        dup_pk.properties = props;
+        match stores.try_insert_note(dup_pk).await {
+            Err(StorageError::Driver { source, .. }) => {
+                let pg = source
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .expect("tokio_postgres error");
+                let db = pg.as_db_error().expect("database error");
+                assert_eq!(*db.code(), SqlState::UNIQUE_VIOLATION);
+                assert_eq!(db.constraint(), Some("notes_pkey"));
+            }
+            other => panic!("expected primary-key unique violation, got {other:?}"),
+        }
+    }
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn ndjson_import_preserves_high_entity_versions_in_one_insert_without_leaking_setting() {
+    use khive_db_postgres::import_ndjson;
+    use khive_storage::Entity;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("import_ver");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open schema");
+    let mut other_store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open independent connection");
+    let s = format!("\"{schema}\"");
+
+    // 1. A record at version 0 is refused by the importer and by the trigger itself.
+    let zero_id = Uuid::new_v4();
+    let zero_ndjson = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": zero_id.to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": null,
+            "name": "Zero",
+            "description": null,
+            "properties": null,
+            "tags": [],
+            "created_at": 10,
+            "updated_at": 10,
+            "version": 0,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": null
+        })
+    );
+    match import_ndjson(&mut store, &zero_ndjson).await {
+        Err(StorageError::InvalidInput { operation, .. }) => {
+            assert_eq!(operation, "import_ndjson")
+        }
+        other => panic!("expected InvalidInput for version 0, got {other:?}"),
+    }
+    {
+        let tx = store
+            .write_transaction("test_trigger_v0")
+            .await
+            .expect("tx");
+        tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
+            .await
+            .expect("set local");
+        let outcome = tx
+            .batch_execute(&format!(
+                "INSERT INTO {s}.entities \
+                   (id, namespace, kind, name, created_at, updated_at, version) \
+                 VALUES ('{zero_id}', 'ns', 'concept', 'Zero', 10, 10, 0)"
+            ))
+            .await;
+        assert!(
+            outcome.is_err(),
+            "entities_version_guard must refuse version 0 even during import"
+        );
+        drop(tx);
+    }
+    assert_eq!(
+        count(&mut store, &format!("SELECT count(*) FROM {s}.entities")).await,
+        0
+    );
+
+    // 2. A record at version 5000 arrives intact in one INSERT (ctid = (0,1)).
+    let high_id = Uuid::new_v4();
+    let high_ndjson = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": high_id.to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": "term",
+            "name": "HighVersion",
+            "description": "imported directly",
+            "properties": {"v": 5000},
+            "tags": ["imported"],
+            "created_at": 100,
+            "updated_at": 5000,
+            "version": 5000,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": null
+        })
+    );
+    let summary = import_ndjson(&mut store, &high_ndjson)
+        .await
+        .expect("import version 5000");
+    assert_eq!(summary.entities, 1);
+
+    {
+        let tx = store.read_transaction().await.expect("read");
+        let rows = tx
+            .query_typed(
+                &format!("SELECT version, ctid::text FROM {s}.entities WHERE id = '{high_id}'"),
+                &[],
+            )
+            .await
+            .expect("select imported row");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, i64>(0), 5000);
+        assert_eq!(
+            rows[0].get::<_, String>(1),
+            "(0,1)",
+            "row must land in one INSERT without stepping UPDATEs"
+        );
+        tx.commit().await.expect("commit");
+    }
+
+    // 3. The transaction-local setting never leaks: an ordinary insert at version 2 is still
+    // refused in a later transaction on the same connection and on a separate connection.
+    for (label, conn) in [
+        ("same connection after import", &mut store),
+        ("separate connection", &mut other_store),
+    ] {
+        let probe_id = Uuid::new_v4();
+        let tx = conn.write_transaction("test_v2_refused").await.expect("tx");
+        let outcome = tx
+            .batch_execute(&format!(
+                "INSERT INTO {s}.entities \
+                   (id, namespace, kind, name, created_at, updated_at, version) \
+                 VALUES ('{probe_id}', 'ns', 'concept', 'Leaked', 1, 1, 2)"
+            ))
+            .await;
+        assert!(
+            outcome.is_err(),
+            "ordinary insert at version 2 must be refused on {label}"
+        );
+        drop(tx);
+    }
+
+    // 4. Subsequent normal writes still advance version by exactly 1 (5000 -> 5001).
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+    );
+    take_test_claim(&stores, "import-versions", "holder").await;
+    let loaded = stores
+        .get_entity(high_id)
+        .await
+        .expect("get")
+        .expect("imported entity");
+    assert_eq!(loaded.version, 5000);
+    let mut updated = Entity::minimal(high_id, "ns", "concept", "HighVersion+1", 100, 5001);
+    updated.version = 5000;
+    stores.upsert_entity(updated).await.expect("upsert 5001");
+    assert_eq!(
+        stores
+            .get_entity(high_id)
+            .await
+            .expect("get")
+            .expect("updated entity")
+            .version,
+        5001
+    );
+
+    drop(stores);
+    drop(other_store);
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
+    use khive_db_postgres::{import_ndjson, NOTE_EXTERNAL_ID_INDEX};
+    use khive_storage::{Note, NoteStore};
+    use tokio_postgres::types::Type;
+
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("upg_001");
+    let witness_schema = fresh_schema("upg_witness");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    // 1. Bootstrap target_schema manually at migration 001 only.
+    let m001 = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 1)
+        .expect("migration 001");
+    let m001_checksum = m001.checksum();
+    let s = format!("\"{target_schema}\"");
+    {
+        let tx = witness
+            .write_transaction("bootstrap_001")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "CREATE SCHEMA {s}; \
+             CREATE TABLE {s}.{LEDGER_TABLE} ( \
+                 version BIGINT PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 checksum TEXT NOT NULL, \
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT now() \
+             );"
+        ))
+        .await
+        .expect("create 001 schema and ledger");
+        tx.batch_execute(&m001.render(&target_schema))
+            .await
+            .expect("apply 001 sql");
+        tx.query_typed(
+            &format!(
+                "INSERT INTO {s}.{LEDGER_TABLE} (version, name, checksum) VALUES ($1, $2, $3)"
+            ),
+            &[
+                (&m001.version, Type::INT8),
+                (&m001.name, Type::TEXT),
+                (&m001_checksum, Type::TEXT),
+            ],
+        )
+        .await
+        .expect("record 001");
+        tx.commit().await.expect("commit 001");
+    }
+
+    // Confirm neither the 005 index nor the updated version-guard body exists yet.
+    let index_regclass = format!("{s}.{NOTE_EXTERNAL_ID_INDEX}");
+    let fn_sig = format!("{s}.entities_version_guard()");
+    {
+        let tx = witness.read_transaction().await.expect("read pre");
+        let idx_rows = tx
+            .query_typed(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&index_regclass, Type::TEXT)],
+            )
+            .await
+            .expect("check pre index");
+        assert!(
+            !idx_rows[0].get::<_, bool>(0),
+            "001-only schema must not have {NOTE_EXTERNAL_ID_INDEX} yet"
+        );
+        let fn_rows = tx
+            .query_typed(
+                "SELECT pg_get_functiondef($1::regprocedure)",
+                &[(&fn_sig, Type::TEXT)],
+            )
+            .await
+            .expect("check pre fn");
+        let pre_def: String = fn_rows[0].get(0);
+        assert!(
+            !pre_def.contains("khive.import_versions"),
+            "001-only function body must not yet check khive.import_versions: {pre_def}"
+        );
+        tx.commit().await.expect("commit pre");
+    }
+
+    // Read-only open refuses the 001-only schema until migrated.
+    match PostgresStore::open(&url, &target_schema, OpenMode::ReadOnly).await {
+        Err(StorageError::Conflict { message, .. }) => {
+            assert!(message.contains("is not applied"), "{message}");
+        }
+        other => panic!("expected missing-migration conflict on read-only open, got {other:?}"),
+    }
+
+    // 2. Reopen read-write: migration 005 applies cleanly on top of 001.
+    let mut upgraded = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("reopen to upgrade");
+    let held = upgraded.applied_migrations().await.expect("applied");
+    let expected: Vec<(i64, String)> = MIGRATIONS
+        .iter()
+        .map(|migration| (migration.version, migration.checksum()))
+        .collect();
+    assert_eq!(held, expected);
+
+    // Verify the index and the updated entities_version_guard() body are both present.
+    {
+        let tx = upgraded.read_transaction().await.expect("read post");
+        let idx_rows = tx
+            .query_typed(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&index_regclass, Type::TEXT)],
+            )
+            .await
+            .expect("check post index");
+        assert!(
+            idx_rows[0].get::<_, bool>(0),
+            "upgraded schema must contain {NOTE_EXTERNAL_ID_INDEX}"
+        );
+        let fn_rows = tx
+            .query_typed(
+                "SELECT pg_get_functiondef($1::regprocedure)",
+                &[(&fn_sig, Type::TEXT)],
+            )
+            .await
+            .expect("check post fn");
+        let post_def: String = fn_rows[0].get(0);
+        assert!(
+            post_def.contains("khive.import_versions"),
+            "upgraded function body must check khive.import_versions: {post_def}"
+        );
+        tx.commit().await.expect("commit post");
+    }
+
+    // Smoke-test both 005 capabilities on the upgraded schema.
+    let high_id = Uuid::new_v4();
+    let ndjson = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": high_id.to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": null,
+            "name": "Upgraded",
+            "description": null,
+            "properties": null,
+            "tags": [],
+            "created_at": 1,
+            "updated_at": 5000,
+            "version": 5000,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": null
+        })
+    );
+    import_ndjson(&mut upgraded, &ndjson)
+        .await
+        .expect("import high version on upgraded schema");
+
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+            .await
+            .expect("open upgraded stores"),
+    );
+    take_test_claim(&stores, "upgraded-schema", "holder").await;
+    let mut n1 = Note::new("ns", "message", "first");
+    n1.properties = Some(serde_json::json!({
+        "external_id": "upg-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    let mut n2 = Note::new("ns", "message", "second");
+    n2.properties = Some(serde_json::json!({
+        "external_id": "upg-ext-1",
+        "channel_kind": "email",
+        "channel_slug": "inbox"
+    }));
+    assert!(stores.try_insert_note(n1).await.expect("first note"));
+    assert!(!stores.try_insert_note(n2).await.expect("dedup note"));
+
+    drop(stores);
+    drop_schema(&mut upgraded).await;
+    drop_schema(&mut witness).await;
+}
+
+fn url_for_role(
+    base: &khive_storage::PostgresUrl,
+    role: &str,
+    password: &str,
+) -> khive_storage::PostgresUrl {
+    let login_user = match base.user().and_then(|user| user.split_once('.')) {
+        Some((_, tenant)) => format!("{role}.{tenant}"),
+        None => role.to_owned(),
+    };
+    let host = if base.host().contains(':') {
+        format!("[{}]", base.host())
+    } else {
+        base.host().to_owned()
+    };
+    let mut text = format!("postgres://{login_user}:{password}@{host}:{}", base.port());
+    if let Some(db) = base.database() {
+        text.push('/');
+        text.push_str(db);
+    }
+    if !base.params().is_empty() {
+        text.push('?');
+        for (index, (name, value)) in base.params().iter().enumerate() {
+            if index > 0 {
+                text.push('&');
+            }
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+        }
+    }
+    khive_storage::PostgresUrl::parse(&text).expect("valid role Postgres URL")
+}
+
+#[tokio::test]
+async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
+    use khive_db_postgres::import_ndjson;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("vguard_role");
+    let owner_dst_schema = fresh_schema("vguard_owner_dst");
+    let writer_role = fresh_schema("vguard_writer");
+    let writer_password = "khive_vguard_writer_pw";
+
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open schema");
+    let mut owner_dst = PostgresStore::open(&url, &owner_dst_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open owner destination schema");
+
+    {
+        let tx = admin
+            .write_transaction("create_vguard_writer_role")
+            .await
+            .expect("create role tx");
+        tx.batch_execute(&format!(
+            "CREATE ROLE \"{writer_role}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
+             PASSWORD '{writer_password}';"
+        ))
+        .await
+        .expect("create writer role");
+        tx.commit().await.expect("commit role creation");
+    }
+
+    let check: Result<(), String> = async {
+        {
+            let tx = admin
+                .write_transaction("grant_vguard_writer_role")
+                .await
+                .map_err(|error| format!("grant tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "GRANT USAGE ON SCHEMA \"{schema}\" TO \"{writer_role}\"; \
+                 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA \"{schema}\" TO \"{writer_role}\"; \
+                 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA \"{schema}\" TO \"{writer_role}\";"
+            ))
+            .await
+            .map_err(|error| format!("grant writer privileges: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit writer grants: {error}"))?;
+        }
+
+        let writer_url = url_for_role(&url, &writer_role, writer_password);
+        let mut writer = PostgresStore::open(&writer_url, &schema, OpenMode::ReadWrite)
+            .await
+            .map_err(|error| format!("open store as writer role: {error}"))?;
+
+        // (a) Non-owner role with khive.import_versions = 'on' inserting version 7 is refused
+        // with the version-1 message.
+        let v7_id = Uuid::new_v4();
+        {
+            let tx = writer
+                .write_transaction("writer_insert_v7")
+                .await
+                .map_err(|error| format!("writer v7 tx: {error}"))?;
+            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
+                .await
+                .map_err(|error| format!("set local import_versions: {error}"))?;
+            let outcome = tx
+                .batch_execute(&format!(
+                    "INSERT INTO \"{schema}\".entities \
+                       (id, namespace, kind, name, created_at, updated_at, version) \
+                     VALUES ('{v7_id}', 'ns', 'concept', 'BypassAttempt', 10, 10, 7)"
+                ))
+                .await;
+            match outcome {
+                Err(error) => {
+                    let message = error
+                        .as_db_error()
+                        .map(|db| db.message().to_owned())
+                        .unwrap_or_else(|| error.to_string());
+                    if message != "entity insert version must be 1" {
+                        return Err(format!(
+                            "expected version-1 refusal message, got {message:?}"
+                        ));
+                    }
+                }
+                Ok(()) => {
+                    return Err(
+                        "non-owner insert with version 7 and import_versions=on must be refused"
+                            .to_owned(),
+                    );
+                }
+            }
+            drop(tx);
+        }
+        if count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{v7_id}'"),
+        )
+        .await
+            != 0
+        {
+            return Err("refused version 7 entity must not exist".to_owned());
+        }
+
+        // (b) Same non-owner role with khive.import_versions = 'on' inserting version 1 succeeds.
+        let v1_id = Uuid::new_v4();
+        {
+            let tx = writer
+                .write_transaction("writer_insert_v1")
+                .await
+                .map_err(|error| format!("writer v1 tx: {error}"))?;
+            tx.batch_execute("SET LOCAL khive.import_versions = 'on'")
+                .await
+                .map_err(|error| format!("set local import_versions for v1: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{schema}\".entities \
+                   (id, namespace, kind, name, created_at, updated_at, version) \
+                 VALUES ('{v1_id}', 'ns', 'concept', 'AllowedV1', 20, 20, 1)"
+            ))
+            .await
+            .map_err(|error| format!("writer insert version 1 failed: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit writer v1: {error}"))?;
+        }
+        if count(
+            &mut admin,
+            &format!("SELECT version FROM \"{schema}\".entities WHERE id = '{v1_id}'"),
+        )
+        .await
+            != 1
+        {
+            return Err(
+                "version 1 entity inserted by writer role must be stored at version 1".to_owned(),
+            );
+        }
+        drop(writer);
+
+        // (c) The table owner importing through import_ndjson still preserves high versions.
+        let owner_v7_id = Uuid::new_v4();
+        let ndjson = format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "entity",
+                "id": owner_v7_id.to_string(),
+                "namespace": "ns",
+                "entity_kind": "concept",
+                "entity_type": null,
+                "name": "OwnerImportedV7",
+                "description": null,
+                "properties": null,
+                "tags": [],
+                "created_at": 30,
+                "updated_at": 37,
+                "version": 7,
+                "deleted_at": null,
+                "merged_into": null,
+                "merge_event_id": null,
+                "content_ref": null
+            })
+        );
+        let summary = import_ndjson(&mut owner_dst, &ndjson)
+            .await
+            .map_err(|error| format!("owner import_ndjson failed: {error}"))?;
+        if summary.entities != 1 {
+            return Err(format!(
+                "expected 1 imported entity, got {}",
+                summary.entities
+            ));
+        }
+        if count(
+            &mut owner_dst,
+            &format!(
+                "SELECT version FROM \"{owner_dst_schema}\".entities WHERE id = '{owner_v7_id}'"
+            ),
+        )
+        .await
+            != 7
+        {
+            return Err("owner import_ndjson must preserve version 7".to_owned());
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Always clean up schemas (removing all ACL grants on the role) and drop the role, even on
+    // test failure.
+    drop_schema(&mut owner_dst).await;
+    drop_schema(&mut admin).await;
+    {
+        let tx = admin
+            .write_transaction("drop_vguard_writer_role")
+            .await
+            .expect("drop role tx");
+        tx.batch_execute(&format!("DROP ROLE IF EXISTS \"{writer_role}\""))
+            .await
+            .expect("drop writer role");
+        tx.commit().await.expect("commit drop writer role");
+    }
+
+    check.expect("entities_version_guard owner-role assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_migrated_schema_and_refuses_bad_confirmation_or_read_only() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("drop_ok");
+    let witness_schema = fresh_schema("drop_witness");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    {
+        let tx = store.write_transaction("seed_drop_ok").await.expect("tx");
+        tx.batch_execute(&format!(
+            "INSERT INTO \"{schema}\".entities \
+               (id, namespace, kind, name, created_at, updated_at) \
+             VALUES ('e-keep', 'ns', 'concept', 'Keep', 1, 1)"
+        ))
+        .await
+        .expect("seed entity");
+        tx.commit().await.expect("commit seed");
+    }
+
+    // 1. Read-only store is refused before any change.
+    let mut ro = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+        .await
+        .expect("open read-only");
+    match ro.drop_schema_checked(&schema).await {
+        Err(StorageError::Unsupported { operation, .. }) => {
+            assert_eq!(operation, "drop_schema_checked");
+        }
+        other => panic!("expected read-only refusal, got {other:?}"),
+    }
+    drop(ro);
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        1
+    );
+
+    // 2. Wrong confirmation is refused and leaves the schema intact.
+    for wrong in ["", "wrong_schema", &format!("{schema}_extra")] {
+        match store.drop_schema_checked(wrong).await {
+            Err(StorageError::InvalidInput { operation, .. }) => {
+                assert_eq!(operation, "drop_schema_checked");
+            }
+            other => panic!("expected InvalidInput for confirmation {wrong:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut store,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        1
+    );
+
+    // 3. Exact confirmation drops the migrated schema and removes the namespace.
+    store
+        .drop_schema_checked(&schema)
+        .await
+        .expect("drop migrated schema");
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'")
+        )
+        .await,
+        0,
+        "dropped namespace must no longer exist"
+    );
+
+    // 4. Calling drop_schema_checked again on the now-absent schema refuses (no ledger).
+    match store.drop_schema_checked(&schema).await {
+        Err(StorageError::Conflict { operation, .. }) => {
+            assert_eq!(operation, "drop_schema_checked");
+        }
+        other => panic!("expected missing-ledger refusal after drop, got {other:?}"),
+    }
+
+    witness
+        .drop_schema_checked(&witness_schema)
+        .await
+        .expect("drop witness schema");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_refuses_schema_without_ledger() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("drop_noledger");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = store
+                .write_transaction("strip_ledger")
+                .await
+                .map_err(|error| format!("strip ledger tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "DROP TABLE \"{schema}\".{LEDGER_TABLE}; \
+                 CREATE TABLE \"{schema}\".unrelated (id BIGINT PRIMARY KEY); \
+                 INSERT INTO \"{schema}\".unrelated VALUES (99);"
+            ))
+            .await
+            .map_err(|error| format!("strip ledger sql: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit strip ledger: {error}"))?;
+        }
+
+        match store.drop_schema_checked(&schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                if !message.contains(LEDGER_TABLE) {
+                    return Err(format!("expected ledger name in message, got {message:?}"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "expected Conflict refusal for schema without ledger, got {other:?}"
+                ));
+            }
+        }
+
+        if count(
+            &mut store,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'"),
+        )
+        .await
+            != 1
+        {
+            return Err("schema without ledger must remain intact".to_owned());
+        }
+        if count(
+            &mut store,
+            &format!("SELECT count(*) FROM \"{schema}\".unrelated"),
+        )
+        .await
+            != 1
+        {
+            return Err("non-khive table must remain intact after refusal".to_owned());
+        }
+        Ok(())
+    }
+    .await;
+
+    drop_schema(&mut store).await;
+    check.expect("missing-ledger refusal assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_refuses_external_dependents_and_keeps_both_schemas_intact() {
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("drop_dep_tgt");
+    let other_schema = fresh_schema("drop_dep_ext");
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_dep_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{target_schema}\".entities \
+                   (id, namespace, kind, name, created_at, updated_at) \
+                 VALUES ('e-parent', 'ns', 'concept', 'Parent', 1, 1)"
+            ))
+            .await
+            .map_err(|error| format!("seed target entity: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target seed: {error}"))?;
+        }
+
+        // 1. Foreign key from a table in the second schema referencing target.entities(id).
+        {
+            let tx = other
+                .write_transaction("create_ext_fk")
+                .await
+                .map_err(|error| format!("create fk tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TABLE \"{other_schema}\".ext_child ( \
+                     entity_id TEXT COLLATE \"C\" REFERENCES \"{target_schema}\".entities(id) \
+                 ); \
+                 INSERT INTO \"{other_schema}\".ext_child VALUES ('e-parent');"
+            ))
+            .await
+            .map_err(|error| format!("create external fk: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external fk: {error}"))?;
+        }
+        match target.drop_schema_checked(&target_schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                if !message.contains("external dependents") {
+                    return Err(format!(
+                        "expected external dependents message, got {message:?}"
+                    ));
+                }
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Conflict refusal for external FK, got {other_res:?}"
+                ));
+            }
+        }
+        for (label, query, expected) in [
+            (
+                "target schema intact after FK refusal",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                ),
+                1,
+            ),
+            (
+                "other schema intact after FK refusal",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+                ),
+                1,
+            ),
+            (
+                "target entity row intact",
+                format!("SELECT count(*) FROM \"{target_schema}\".entities"),
+                1,
+            ),
+            (
+                "other child row intact",
+                format!("SELECT count(*) FROM \"{other_schema}\".ext_child"),
+                1,
+            ),
+        ] {
+            if count(&mut other, &query).await != expected {
+                return Err(format!("{label}: query {query} did not return {expected}"));
+            }
+        }
+        {
+            let tx = other
+                .write_transaction("drop_ext_fk")
+                .await
+                .map_err(|error| format!("drop fk tx: {error}"))?;
+            tx.batch_execute(&format!("DROP TABLE \"{other_schema}\".ext_child"))
+                .await
+                .map_err(|error| format!("drop ext_child: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit drop fk: {error}"))?;
+        }
+
+        // 2. View in the second schema selecting from target.entities.
+        {
+            let tx = other
+                .write_transaction("create_ext_view")
+                .await
+                .map_err(|error| format!("create view tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE VIEW \"{other_schema}\".ext_view AS \
+                 SELECT id, name FROM \"{target_schema}\".entities"
+            ))
+            .await
+            .map_err(|error| format!("create external view: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external view: {error}"))?;
+        }
+        match target.drop_schema_checked(&target_schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) if operation == "drop_schema_checked" && message.contains("external dependents") => {
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Conflict refusal for external view, got {other_res:?}"
+                ));
+            }
+        }
+        {
+            let tx = other
+                .write_transaction("drop_ext_view")
+                .await
+                .map_err(|error| format!("drop view tx: {error}"))?;
+            tx.batch_execute(&format!("DROP VIEW \"{other_schema}\".ext_view"))
+                .await
+                .map_err(|error| format!("drop ext_view: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit drop view: {error}"))?;
+        }
+
+        // 3. SQL-standard function in the second schema referencing target.entities.
+        {
+            let tx = other
+                .write_transaction("create_ext_fn")
+                .await
+                .map_err(|error| format!("create fn tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE FUNCTION \"{other_schema}\".ext_count() RETURNS BIGINT \
+                 LANGUAGE sql BEGIN ATOMIC \
+                     SELECT count(*) FROM \"{target_schema}\".entities; \
+                 END"
+            ))
+            .await
+            .map_err(|error| format!("create external function: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external function: {error}"))?;
+        }
+        match target.drop_schema_checked(&target_schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) if operation == "drop_schema_checked" && message.contains("external dependents") => {
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Conflict refusal for external function, got {other_res:?}"
+                ));
+            }
+        }
+        {
+            let tx = other
+                .write_transaction("drop_ext_fn")
+                .await
+                .map_err(|error| format!("drop fn tx: {error}"))?;
+            tx.batch_execute(&format!("DROP FUNCTION \"{other_schema}\".ext_count()"))
+                .await
+                .map_err(|error| format!("drop ext_count: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit drop fn: {error}"))?;
+        }
+
+        // 4. With all external dependents removed, drop_schema_checked succeeds and leaves the
+        // second schema intact.
+        target
+            .drop_schema_checked(&target_schema)
+            .await
+            .map_err(|error| format!("drop target after clearing dependents: {error}"))?;
+        if count(
+            &mut other,
+            &format!(
+                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+            ),
+        )
+        .await
+            != 0
+        {
+            return Err("target schema must be gone after drop".to_owned());
+        }
+        if count(
+            &mut other,
+            &format!(
+                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+            ),
+        )
+        .await
+            != 1
+        {
+            return Err("other schema must remain intact after dropping target".to_owned());
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Clean up other_schema first (dropping any lingering external dependents), then target_schema.
+    drop_schema(&mut other).await;
+    drop_schema(&mut target).await;
+    check.expect("external-dependent refusal assertions passed");
+}
+
+async fn is_drop_waiting_on_table_lock(
+    observer: &mut PostgresStore,
+    target_schema: &str,
+    table_name: &str,
+) -> Result<bool, String> {
+    let tx = observer
+        .read_transaction()
+        .await
+        .map_err(|error| format!("lock observer read tx: {error}"))?;
+    let rows = tx
+        .query_typed(
+            "SELECT count(*) \
+             FROM pg_catalog.pg_locks l \
+             JOIN pg_catalog.pg_class c ON c.oid = l.relation \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid \
+             WHERE l.locktype = 'relation' \
+               AND NOT l.granted \
+               AND l.mode = 'AccessExclusiveLock' \
+               AND n.nspname = $1 \
+               AND c.relname = $2 \
+               AND a.wait_event_type = 'Lock' \
+               AND a.wait_event = 'relation' \
+               AND a.query LIKE 'LOCK TABLE %'",
+            &[
+                (&target_schema, tokio_postgres::types::Type::TEXT),
+                (&table_name, tokio_postgres::types::Type::TEXT),
+            ],
+        )
+        .await
+        .map_err(|error| format!("query pg_locks/pg_stat_activity: {error}"))?;
+    let waiting: i64 = rows[0]
+        .try_get(0)
+        .map_err(|error| format!("read waiting count: {error}"))?;
+    tx.commit()
+        .await
+        .map_err(|error| format!("commit lock observer tx: {error}"))?;
+    Ok(waiting >= 1)
+}
+
+async fn run_drop_schema_checked_concurrent_view_race(commit: bool) {
+    use std::time::{Duration, Instant};
+
+    let Some(url) = live_url() else { return };
+    let label = if commit {
+        "drop_race_commit"
+    } else {
+        "drop_race_rollback"
+    };
+    let target_schema = fresh_schema(&format!("{label}_tgt"));
+    let other_schema = fresh_schema(&format!("{label}_ext"));
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+    let mut observer = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open observer");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_race_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{target_schema}\".entities \
+                   (id, namespace, kind, name, created_at, updated_at) \
+                 VALUES ('e-race', 'ns', 'concept', 'Race', 1, 1)"
+            ))
+            .await
+            .map_err(|error| format!("seed target entity: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target seed: {error}"))?;
+        }
+
+        // Session A: open a transaction and create an external view over target.entities
+        // without committing, holding AccessShareLock on target.entities.
+        let tx_a = other
+            .write_transaction("race_create_view")
+            .await
+            .map_err(|error| format!("session A begin: {error}"))?;
+        tx_a.batch_execute(&format!(
+            "CREATE VIEW \"{other_schema}\".race_view AS \
+             SELECT id, name FROM \"{target_schema}\".entities"
+        ))
+        .await
+        .map_err(|error| format!("session A create view: {error}"))?;
+
+        // Session B: start drop_schema_checked concurrently; it must block on the table lock.
+        let target_schema_for_b = target_schema.clone();
+        let mut drop_handle =
+            tokio::spawn(async move { target.drop_schema_checked(&target_schema_for_b).await });
+
+        let observe_result: Result<(), String> = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if drop_handle.is_finished() {
+                    let early = (&mut drop_handle)
+                        .await
+                        .map_err(|error| format!("session B join error: {error}"))?;
+                    return Err(format!(
+                        "drop_schema_checked finished before waiting on table lock: {early:?}"
+                    ));
+                }
+                if is_drop_waiting_on_table_lock(&mut observer, &target_schema, "entities").await? {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(
+                        "timed out waiting for drop_schema_checked to block on entities lock"
+                            .to_owned(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Confirm Session B does not complete after a short bounded wait and remains
+            // blocked on the relation lock in pg_locks / pg_stat_activity.
+            if let Ok(early) =
+                tokio::time::timeout(Duration::from_millis(150), &mut drop_handle).await
+            {
+                let early = early.map_err(|error| format!("session B join error: {error}"))?;
+                return Err(format!(
+                    "drop_schema_checked completed while session A held the view transaction: \
+                     {early:?}"
+                ));
+            }
+            if !is_drop_waiting_on_table_lock(&mut observer, &target_schema, "entities").await? {
+                return Err(
+                    "drop_schema_checked was no longer waiting on the entities AccessExclusiveLock"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = observe_result {
+            let _ = tx_a.rollback().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut drop_handle).await;
+            drop_handle.abort();
+            return Err(err);
+        }
+
+        if commit {
+            tx_a.commit()
+                .await
+                .map_err(|error| format!("session A commit: {error}"))?;
+        } else {
+            tx_a.rollback()
+                .await
+                .map_err(|error| format!("session A rollback: {error}"))?;
+        }
+
+        let drop_outcome = match tokio::time::timeout(Duration::from_secs(10), &mut drop_handle)
+            .await
+        {
+            Ok(joined) => joined.map_err(|error| format!("session B join error: {error}"))?,
+            Err(_) => {
+                drop_handle.abort();
+                return Err(
+                    "timed out waiting for drop_schema_checked after session A finished".to_owned(),
+                );
+            }
+        };
+
+        if commit {
+            match drop_outcome {
+                Err(StorageError::Conflict {
+                    operation, message, ..
+                }) => {
+                    if operation != "drop_schema_checked" {
+                        return Err(format!("unexpected refusal operation {operation:?}"));
+                    }
+                    if !message.contains("external dependents") {
+                        return Err(format!(
+                            "expected external dependents refusal message, got {message:?}"
+                        ));
+                    }
+                }
+                other_res => {
+                    return Err(format!(
+                        "expected Conflict refusal after session A committed view, got {other_res:?}"
+                    ));
+                }
+            }
+            for (desc, query, expected) in [
+                (
+                    "target schema still exists",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                    ),
+                    1,
+                ),
+                (
+                    "other schema still exists",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+                    ),
+                    1,
+                ),
+                (
+                    "external view still exists in pg_views",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_views \
+                         WHERE schemaname = '{other_schema}' AND viewname = 'race_view'"
+                    ),
+                    1,
+                ),
+                (
+                    "external view still reads the target row",
+                    format!("SELECT count(*) FROM \"{other_schema}\".race_view"),
+                    1,
+                ),
+            ] {
+                if count(&mut observer, &query).await != expected {
+                    return Err(format!("{desc}: query {query} did not return {expected}"));
+                }
+            }
+        } else {
+            drop_outcome.map_err(|error| {
+                format!(
+                    "expected drop_schema_checked to succeed after session A rolled back, \
+                     got {error:?}"
+                )
+            })?;
+            for (desc, query, expected) in [
+                (
+                    "target schema was dropped",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                    ),
+                    0,
+                ),
+                (
+                    "other schema remains intact",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{other_schema}'"
+                    ),
+                    1,
+                ),
+                (
+                    "rolled-back view does not exist",
+                    format!(
+                        "SELECT count(*) FROM pg_catalog.pg_views \
+                         WHERE schemaname = '{other_schema}' AND viewname = 'race_view'"
+                    ),
+                    0,
+                ),
+            ] {
+                if count(&mut observer, &query).await != expected {
+                    return Err(format!("{desc}: query {query} did not return {expected}"));
+                }
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    // Drop session A's client so any uncommitted transaction closes before cleanup drops schemas.
+    drop(other);
+
+    // Clean up other_schema first (dropping any lingering external view), then target_schema.
+    let cleanup_tx = observer
+        .write_transaction("race_test_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{other_schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{target_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("concurrent view drop_schema_checked race assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_checked_waits_for_concurrent_view_and_refuses_when_it_commits() {
+    run_drop_schema_checked_concurrent_view_race(true).await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_waits_for_concurrent_view_and_drops_when_it_rolls_back() {
+    run_drop_schema_checked_concurrent_view_race(false).await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_schema_with_views_functions_types_sequences_and_triggers() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("drop_rich");
+    let witness_schema = fresh_schema("drop_rich_witness");
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = store
+                .write_transaction("seed_drop_rich")
+                .await
+                .map_err(|error| format!("seed tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TYPE \"{schema}\".item_state AS ENUM ('draft', 'final'); \
+                 CREATE SEQUENCE \"{schema}\".standalone_seq; \
+                 CREATE FUNCTION \"{schema}\".double_val(x INTEGER) RETURNS INTEGER \
+                 LANGUAGE sql AS 'SELECT x * 2'; \
+                 CREATE VIEW \"{schema}\".live_entities AS \
+                     SELECT id, name FROM \"{schema}\".entities WHERE deleted_at IS NULL; \
+                 CREATE FUNCTION \"{schema}\".touch_entity_noop() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$; \
+                 CREATE TRIGGER trg_touch_entity_noop \
+                     BEFORE INSERT ON \"{schema}\".entities \
+                     FOR EACH ROW EXECUTE FUNCTION \"{schema}\".touch_entity_noop(); \
+                 CREATE TABLE \"{schema}\".part_parent (id INT PRIMARY KEY) \
+                     PARTITION BY RANGE (id); \
+                 CREATE TABLE \"{schema}\".part_child \
+                     PARTITION OF \"{schema}\".part_parent FOR VALUES FROM (0) TO (10); \
+                 INSERT INTO \"{schema}\".entities \
+                     (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('e-rich', 'ns', 'concept', 'Rich', 1, 1);"
+            ))
+            .await
+            .map_err(|error| format!("create extra objects: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit extra objects: {error}"))?;
+        }
+
+        store
+            .drop_schema_checked(&schema)
+            .await
+            .map_err(|error| format!("drop_schema_checked failed: {error}"))?;
+
+        if count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'"),
+        )
+        .await
+            != 0
+        {
+            return Err("dropped schema must no longer exist".to_owned());
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_tx = witness
+        .write_transaction("drop_rich_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{witness_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("rich schema drop assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_restrict_refuses_external_dependent_on_function_and_rolls_back() {
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("drop_restrict_fn_tgt");
+    let other_schema = fresh_schema("drop_restrict_fn_ext");
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_fn_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{target_schema}\".entities \
+                     (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('e-fn', 'ns', 'concept', 'FnTarget', 1, 1); \
+                 CREATE FUNCTION \"{target_schema}\".scale_val(x INTEGER) RETURNS INTEGER \
+                     LANGUAGE sql AS 'SELECT x * 2';"
+            ))
+            .await
+            .map_err(|error| format!("seed target function: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target function: {error}"))?;
+        }
+        {
+            let tx = other
+                .write_transaction("create_ext_fn_view")
+                .await
+                .map_err(|error| format!("create view tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE VIEW \"{other_schema}\".ext_fn_view AS \
+                     SELECT \"{target_schema}\".scale_val(21) AS val;"
+            ))
+            .await
+            .map_err(|error| format!("create external view over function: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external view: {error}"))?;
+        }
+
+        match target
+            .drop_schema_checked_skipping_dependents_check_for_tests(&target_schema)
+            .await
+        {
+            Err(StorageError::Driver {
+                operation, source, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                let pg_err = source
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .and_then(|err| err.as_db_error())
+                    .ok_or_else(|| format!("expected Postgres DbError, got {source}"))?;
+                let detail = pg_err.detail().unwrap_or("");
+                if *pg_err.code() != tokio_postgres::error::SqlState::DEPENDENT_OBJECTS_STILL_EXIST
+                    || !pg_err.message().contains("other objects depend on")
+                    || !detail.contains("ext_fn_view")
+                    || !detail.contains("depends on function")
+                    || !detail.contains("scale_val")
+                {
+                    return Err(format!(
+                        "unexpected Postgres error: code={} message={:?} detail={:?}",
+                        pg_err.code().code(),
+                        pg_err.message(),
+                        pg_err.detail()
+                    ));
+                }
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Driver refusal from RESTRICT drop on function, got {other_res:?}"
+                ));
+            }
+        }
+
+        for (label, query, expected) in [
+            (
+                "target schema still exists",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                ),
+                1,
+            ),
+            (
+                "target entities table and row still exist",
+                format!("SELECT count(*) FROM \"{target_schema}\".entities"),
+                1,
+            ),
+            (
+                "target ledger still exists",
+                format!("SELECT count(*) FROM \"{target_schema}\".{LEDGER_TABLE}"),
+                MIGRATIONS.len() as i64,
+            ),
+            (
+                "target function still exists",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = '{target_schema}' AND p.proname = 'scale_val'"
+                ),
+                1,
+            ),
+            (
+                "outside view still exists",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_views \
+                     WHERE schemaname = '{other_schema}' AND viewname = 'ext_fn_view'"
+                ),
+                1,
+            ),
+            (
+                "outside view still evaluates",
+                format!("SELECT val::bigint FROM \"{other_schema}\".ext_fn_view"),
+                42,
+            ),
+        ] {
+            if count(&mut other, &query).await != expected {
+                return Err(format!("{label}: query {query} did not return {expected}"));
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_tx = other
+        .write_transaction("drop_restrict_fn_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{other_schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{target_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("restrict drop function dependent assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_restrict_refuses_external_dependent_on_type_and_rolls_back() {
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("drop_restrict_type_tgt");
+    let other_schema = fresh_schema("drop_restrict_type_ext");
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_type_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{target_schema}\".entities \
+                     (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('e-type', 'ns', 'concept', 'TypeTarget', 1, 1); \
+                 CREATE TYPE \"{target_schema}\".item_state AS ENUM ('draft', 'final');"
+            ))
+            .await
+            .map_err(|error| format!("seed target type: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target type: {error}"))?;
+        }
+        {
+            let tx = other
+                .write_transaction("create_ext_type_table")
+                .await
+                .map_err(|error| format!("create table tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TABLE \"{other_schema}\".ext_typed ( \
+                     state \"{target_schema}\".item_state NOT NULL \
+                 ); \
+                 INSERT INTO \"{other_schema}\".ext_typed VALUES ('draft');"
+            ))
+            .await
+            .map_err(|error| format!("create external table using type: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external table: {error}"))?;
+        }
+
+        match target
+            .drop_schema_checked_skipping_dependents_check_for_tests(&target_schema)
+            .await
+        {
+            Err(StorageError::Driver {
+                operation, source, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                let pg_err = source
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .and_then(|err| err.as_db_error())
+                    .ok_or_else(|| format!("expected Postgres DbError, got {source}"))?;
+                let detail = pg_err.detail().unwrap_or("");
+                if *pg_err.code() != tokio_postgres::error::SqlState::DEPENDENT_OBJECTS_STILL_EXIST
+                    || !pg_err.message().contains("other objects depend on")
+                    || !detail.contains("ext_typed")
+                    || !detail.contains("depends on type")
+                    || !detail.contains("item_state")
+                {
+                    return Err(format!(
+                        "unexpected Postgres error: code={} message={:?} detail={:?}",
+                        pg_err.code().code(),
+                        pg_err.message(),
+                        pg_err.detail()
+                    ));
+                }
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Driver refusal from RESTRICT drop on type, got {other_res:?}"
+                ));
+            }
+        }
+
+        for (label, query, expected) in [
+            (
+                "target schema still exists",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                ),
+                1,
+            ),
+            (
+                "target entities table and row still exist",
+                format!("SELECT count(*) FROM \"{target_schema}\".entities"),
+                1,
+            ),
+            (
+                "target enum type still exists",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_type t \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+                     WHERE n.nspname = '{target_schema}' AND t.typname = 'item_state'"
+                ),
+                1,
+            ),
+            (
+                "outside table and row still exist",
+                format!("SELECT count(*) FROM \"{other_schema}\".ext_typed"),
+                1,
+            ),
+        ] {
+            if count(&mut other, &query).await != expected {
+                return Err(format!("{label}: query {query} did not return {expected}"));
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_tx = other
+        .write_transaction("drop_restrict_type_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{other_schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{target_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("restrict drop type dependent assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_restrict_refuses_external_dependent_on_sequence_and_rolls_back() {
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("drop_restrict_seq_tgt");
+    let other_schema = fresh_schema("drop_restrict_seq_ext");
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_seq_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "INSERT INTO \"{target_schema}\".entities \
+                     (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('e-seq', 'ns', 'concept', 'SeqTarget', 1, 1); \
+                 CREATE SEQUENCE \"{target_schema}\".standalone_seq;"
+            ))
+            .await
+            .map_err(|error| format!("seed target sequence: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target sequence: {error}"))?;
+        }
+        {
+            let tx = other
+                .write_transaction("create_ext_seq_table")
+                .await
+                .map_err(|error| format!("create table tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TABLE \"{other_schema}\".ext_seq_holder ( \
+                     id BIGINT NOT NULL DEFAULT nextval('\"{target_schema}\".standalone_seq') \
+                 ); \
+                 INSERT INTO \"{other_schema}\".ext_seq_holder DEFAULT VALUES;"
+            ))
+            .await
+            .map_err(|error| format!("create external table using sequence: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external table: {error}"))?;
+        }
+
+        match target
+            .drop_schema_checked_skipping_dependents_check_for_tests(&target_schema)
+            .await
+        {
+            Err(StorageError::Driver {
+                operation, source, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                let pg_err = source
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .and_then(|err| err.as_db_error())
+                    .ok_or_else(|| format!("expected Postgres DbError, got {source}"))?;
+                let detail = pg_err.detail().unwrap_or("");
+                if *pg_err.code() != tokio_postgres::error::SqlState::DEPENDENT_OBJECTS_STILL_EXIST
+                    || !pg_err.message().contains("other objects depend on")
+                    || !detail.contains("ext_seq_holder")
+                    || !detail.contains("depends on sequence")
+                    || !detail.contains("standalone_seq")
+                {
+                    return Err(format!(
+                        "unexpected Postgres error: code={} message={:?} detail={:?}",
+                        pg_err.code().code(),
+                        pg_err.message(),
+                        pg_err.detail()
+                    ));
+                }
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Driver refusal from RESTRICT drop on sequence, got {other_res:?}"
+                ));
+            }
+        }
+
+        for (label, query, expected) in [
+            (
+                "target schema still exists",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{target_schema}'"
+                ),
+                1,
+            ),
+            (
+                "target entities table and row still exist",
+                format!("SELECT count(*) FROM \"{target_schema}\".entities"),
+                1,
+            ),
+            (
+                "target standalone sequence still exists",
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = '{target_schema}' \
+                       AND c.relname = 'standalone_seq' \
+                       AND c.relkind = 'S'"
+                ),
+                1,
+            ),
+            (
+                "outside table and row still exist",
+                format!("SELECT count(*) FROM \"{other_schema}\".ext_seq_holder"),
+                1,
+            ),
+        ] {
+            if count(&mut other, &query).await != expected {
+                return Err(format!("{label}: query {query} did not return {expected}"));
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_tx = other
+        .write_transaction("drop_restrict_seq_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{other_schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{target_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("restrict drop sequence dependent assertions passed");
+}
+
+async fn run_drop_schema_checked_cross_kind_case(
+    label: &str,
+    build_setup_sql: impl FnOnce(&str) -> String,
+) {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema(label);
+    let witness_schema = fresh_schema(&format!("{label}_witness"));
+
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = store
+                .write_transaction("seed_cross_kind_drop")
+                .await
+                .map_err(|error| format!("seed tx: {error}"))?;
+            tx.batch_execute(&build_setup_sql(&schema))
+                .await
+                .map_err(|error| format!("create schema objects: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit schema objects: {error}"))?;
+        }
+
+        store
+            .drop_schema_checked(&schema)
+            .await
+            .map_err(|error| format!("drop_schema_checked failed: {error}"))?;
+
+        if count(
+            &mut witness,
+            &format!("SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = '{schema}'"),
+        )
+        .await
+            != 0
+        {
+            return Err("dropped schema must no longer exist".to_owned());
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_tx = witness
+        .write_transaction("cross_kind_drop_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{witness_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.unwrap_or_else(|err| panic!("{label} assertions failed: {err}"));
+}
+
+async fn query_text(store: &mut PostgresStore, query: &str) -> Result<String, String> {
+    let tx = store
+        .read_transaction()
+        .await
+        .map_err(|error| format!("read tx: {error}"))?;
+    let rows = tx
+        .query_typed(query, &[])
+        .await
+        .map_err(|error| format!("query {query}: {error}"))?;
+    let value: String = rows
+        .first()
+        .ok_or_else(|| format!("query {query} returned no rows"))?
+        .try_get(0)
+        .map_err(|error| format!("read text column from {query}: {error}"))?;
+    tx.commit()
+        .await
+        .map_err(|error| format!("commit read tx: {error}"))?;
+    Ok(value)
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_function_using_table_row_type() {
+    run_drop_schema_checked_cross_kind_case("drop_fn_rowtype", |schema| {
+        format!(
+            "CREATE TABLE \"{schema}\".items ( \
+                 id INT PRIMARY KEY, \
+                 label TEXT NOT NULL \
+             ); \
+             INSERT INTO \"{schema}\".items VALUES (1, 'widget'); \
+             CREATE FUNCTION \"{schema}\".describe_item(r \"{schema}\".items) RETURNS TEXT \
+                 LANGUAGE sql IMMUTABLE AS 'SELECT r.id::text || '':'' || r.label'; \
+             CREATE FUNCTION \"{schema}\".first_item() RETURNS \"{schema}\".items \
+                 LANGUAGE sql AS 'SELECT * FROM \"{schema}\".items ORDER BY id LIMIT 1';"
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_views_and_materialized_views_in_either_dependency_order() {
+    run_drop_schema_checked_cross_kind_case("drop_view_mv_both", |schema| {
+        format!(
+            "INSERT INTO \"{schema}\".entities \
+                 (id, namespace, kind, name, created_at, updated_at) \
+                 VALUES ('e-vmv', 'ns', 'concept', 'ViewMatview', 1, 1); \
+             CREATE VIEW \"{schema}\".v_base AS \
+                 SELECT id, name FROM \"{schema}\".entities; \
+             CREATE MATERIALIZED VIEW \"{schema}\".mv_over_v AS \
+                 SELECT id, name FROM \"{schema}\".v_base; \
+             CREATE MATERIALIZED VIEW \"{schema}\".mv_base AS \
+                 SELECT id, name FROM \"{schema}\".entities; \
+             CREATE VIEW \"{schema}\".v_over_mv AS \
+                 SELECT id, name FROM \"{schema}\".mv_base;"
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_table_column_with_domain_over_enum() {
+    run_drop_schema_checked_cross_kind_case("drop_dom_enum", |schema| {
+        format!(
+            "CREATE TYPE \"{schema}\".a_status AS ENUM ('open', 'closed'); \
+             CREATE DOMAIN \"{schema}\".z_status_domain AS \"{schema}\".a_status NOT NULL; \
+             CREATE TABLE \"{schema}\".tickets ( \
+                 id INT PRIMARY KEY, \
+                 status \"{schema}\".z_status_domain \
+             ); \
+             INSERT INTO \"{schema}\".tickets VALUES (1, 'open');"
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_view_and_table_default_calling_schema_functions() {
+    run_drop_schema_checked_cross_kind_case("drop_fn_view_def", |schema| {
+        format!(
+            "INSERT INTO \"{schema}\".entities \
+                 (id, namespace, kind, name, created_at, updated_at) \
+                 VALUES ('e-fnv', 'ns', 'concept', 'FuncView', 1, 1); \
+             CREATE FUNCTION \"{schema}\".format_label(val TEXT) RETURNS TEXT \
+                 LANGUAGE sql IMMUTABLE AS 'SELECT upper(val)'; \
+             CREATE VIEW \"{schema}\".formatted_entities AS \
+                 SELECT id, \"{schema}\".format_label(name) AS upper_name \
+                 FROM \"{schema}\".entities; \
+             CREATE FUNCTION \"{schema}\".default_tag() RETURNS TEXT \
+                 LANGUAGE sql AS 'SELECT ''default''::text'; \
+             CREATE TABLE \"{schema}\".tagged_items ( \
+                 id INT PRIMARY KEY, \
+                 tag TEXT NOT NULL DEFAULT \"{schema}\".default_tag() \
+             ); \
+             INSERT INTO \"{schema}\".tagged_items (id) VALUES (1);"
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_three_deep_cross_kind_dependency_chain() {
+    run_drop_schema_checked_cross_kind_case("drop_chain_3", |schema| {
+        format!(
+            "CREATE TABLE \"{schema}\".records ( \
+                 id INT PRIMARY KEY, \
+                 body TEXT NOT NULL \
+             ); \
+             INSERT INTO \"{schema}\".records VALUES (1, 'hello'); \
+             CREATE FUNCTION \"{schema}\".record_summary(r \"{schema}\".records) RETURNS TEXT \
+                 LANGUAGE sql IMMUTABLE AS 'SELECT r.id::text || '':'' || r.body'; \
+             CREATE VIEW \"{schema}\".record_summaries AS \
+                 SELECT \"{schema}\".record_summary(r) AS summary \
+                 FROM \"{schema}\".records r; \
+             CREATE MATERIALIZED VIEW \"{schema}\".record_summaries_mv AS \
+                 SELECT summary FROM \"{schema}\".record_summaries;"
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_schema_checked_drops_tables_with_mutual_foreign_keys() {
+    run_drop_schema_checked_cross_kind_case("drop_mutual_fk", |schema| {
+        format!(
+            "CREATE TYPE \"{schema}\".pair_kind AS ENUM ('left', 'right'); \
+             CREATE TABLE \"{schema}\".alpha ( \
+                 id INT PRIMARY KEY, \
+                 kind \"{schema}\".pair_kind NOT NULL, \
+                 beta_id INT \
+             ); \
+             CREATE TABLE \"{schema}\".beta ( \
+                 id INT PRIMARY KEY, \
+                 alpha_id INT REFERENCES \"{schema}\".alpha(id) \
+             ); \
+             ALTER TABLE \"{schema}\".alpha \
+                 ADD CONSTRAINT alpha_beta_fk FOREIGN KEY (beta_id) \
+                 REFERENCES \"{schema}\".beta(id); \
+             CREATE VIEW \"{schema}\".alpha_view AS \
+                 SELECT id, kind FROM \"{schema}\".alpha;"
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_schema_restrict_refuses_external_view_over_table_and_rolls_back() {
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("drop_ext_v_tgt");
+    let other_schema = fresh_schema("drop_ext_v_ext");
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_ext_view_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TABLE \"{target_schema}\".records ( \
+                     id INT PRIMARY KEY, \
+                     body TEXT NOT NULL \
+                 ); \
+                 INSERT INTO \"{target_schema}\".records VALUES (1, 'alpha'); \
+                 CREATE FUNCTION \"{target_schema}\".record_label(r \"{target_schema}\".records) \
+                     RETURNS TEXT LANGUAGE sql IMMUTABLE AS 'SELECT r.body || ''!'''; \
+                 CREATE VIEW \"{target_schema}\".local_view AS \
+                     SELECT \"{target_schema}\".record_label(r) AS label \
+                     FROM \"{target_schema}\".records r;"
+            ))
+            .await
+            .map_err(|error| format!("seed target objects: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target objects: {error}"))?;
+        }
+        {
+            let tx = other
+                .write_transaction("create_ext_table_view")
+                .await
+                .map_err(|error| format!("create view tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE VIEW \"{other_schema}\".ext_records_view AS \
+                     SELECT id, body FROM \"{target_schema}\".records;"
+            ))
+            .await
+            .map_err(|error| format!("create external view over table: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external view: {error}"))?;
+        }
+
+        match target
+            .drop_schema_checked_skipping_dependents_check_for_tests(&target_schema)
+            .await
+        {
+            Err(StorageError::Driver {
+                operation, source, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                let pg_err = source
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .and_then(|err| err.as_db_error())
+                    .ok_or_else(|| format!("expected Postgres DbError, got {source}"))?;
+                let detail = pg_err.detail().unwrap_or("");
+                if *pg_err.code() != tokio_postgres::error::SqlState::DEPENDENT_OBJECTS_STILL_EXIST
+                    || !pg_err.message().contains("records")
+                    || !pg_err.message().contains("other objects depend on")
+                    || !detail.contains("ext_records_view")
+                    || !detail.contains("records")
+                {
+                    return Err(format!(
+                        "unexpected Postgres error: code={} message={:?} detail={:?}",
+                        pg_err.code().code(),
+                        pg_err.message(),
+                        pg_err.detail()
+                    ));
+                }
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Driver refusal from RESTRICT drop on table with external view, \
+                     got {other_res:?}"
+                ));
+            }
+        }
+
+        if query_text(
+            &mut target,
+            &format!("SELECT body FROM \"{target_schema}\".records WHERE id = 1"),
+        )
+        .await?
+            != "alpha"
+        {
+            return Err("target records table row must remain selectable".to_owned());
+        }
+        if query_text(
+            &mut target,
+            &format!(
+                "SELECT \"{target_schema}\".record_label(r) \
+                 FROM \"{target_schema}\".records r WHERE r.id = 1"
+            ),
+        )
+        .await?
+            != "alpha!"
+        {
+            return Err("target record_label function must remain callable".to_owned());
+        }
+        if query_text(
+            &mut target,
+            &format!("SELECT label FROM \"{target_schema}\".local_view"),
+        )
+        .await?
+            != "alpha!"
+        {
+            return Err("target local_view must be restored after rollback".to_owned());
+        }
+        if count(
+            &mut other,
+            &format!("SELECT count(*) FROM \"{target_schema}\".{LEDGER_TABLE}"),
+        )
+        .await
+            != MIGRATIONS.len() as i64
+        {
+            return Err("target migration ledger must be restored after rollback".to_owned());
+        }
+        if count(
+            &mut other,
+            &format!("SELECT count(*) FROM \"{other_schema}\".ext_records_view"),
+        )
+        .await
+            != 1
+        {
+            return Err("external view must still evaluate".to_owned());
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_tx = other
+        .write_transaction("drop_ext_view_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{other_schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{target_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("restrict drop external view over table assertions passed");
+}
+
+#[tokio::test]
+async fn drop_schema_restrict_refuses_external_function_over_row_type_and_rolls_back() {
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("drop_ext_rt_tgt");
+    let other_schema = fresh_schema("drop_ext_rt_ext");
+
+    let mut target = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open target");
+    let mut other = PostgresStore::open(&url, &other_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open other");
+
+    let check: Result<(), String> = async {
+        {
+            let tx = target
+                .write_transaction("seed_ext_rowtype_target")
+                .await
+                .map_err(|error| format!("seed target tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE TABLE \"{target_schema}\".records ( \
+                     id INT PRIMARY KEY, \
+                     body TEXT NOT NULL \
+                 ); \
+                 INSERT INTO \"{target_schema}\".records VALUES (7, 'beta'); \
+                 CREATE FUNCTION \"{target_schema}\".record_label(r \"{target_schema}\".records) \
+                     RETURNS TEXT LANGUAGE sql IMMUTABLE AS 'SELECT r.body || ''!''';"
+            ))
+            .await
+            .map_err(|error| format!("seed target objects: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit target objects: {error}"))?;
+        }
+        {
+            let tx = other
+                .write_transaction("create_ext_rowtype_fn")
+                .await
+                .map_err(|error| format!("create fn tx: {error}"))?;
+            tx.batch_execute(&format!(
+                "CREATE FUNCTION \"{other_schema}\".ext_inspect(r \"{target_schema}\".records) \
+                     RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT r.id';"
+            ))
+            .await
+            .map_err(|error| format!("create external function over row type: {error}"))?;
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit external function: {error}"))?;
+        }
+
+        match target.drop_schema_checked(&target_schema).await {
+            Err(StorageError::Conflict {
+                operation, message, ..
+            }) if operation == "drop_schema_checked" && message.contains("external dependents") => {
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Conflict refusal from drop_schema_checked for external row-type \
+                     function, got {other_res:?}"
+                ));
+            }
+        }
+
+        match target
+            .drop_schema_checked_skipping_dependents_check_for_tests(&target_schema)
+            .await
+        {
+            Err(StorageError::Driver {
+                operation, source, ..
+            }) => {
+                if operation != "drop_schema_checked" {
+                    return Err(format!("unexpected operation {operation:?}"));
+                }
+                let pg_err = source
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .and_then(|err| err.as_db_error())
+                    .ok_or_else(|| format!("expected Postgres DbError, got {source}"))?;
+                let detail = pg_err.detail().unwrap_or("");
+                if *pg_err.code() != tokio_postgres::error::SqlState::DEPENDENT_OBJECTS_STILL_EXIST
+                    || !pg_err.message().contains("records")
+                    || !pg_err.message().contains("other objects depend on")
+                    || !detail.contains("ext_inspect")
+                    || !detail.contains("records")
+                {
+                    return Err(format!(
+                        "unexpected Postgres error: code={} message={:?} detail={:?}",
+                        pg_err.code().code(),
+                        pg_err.message(),
+                        pg_err.detail()
+                    ));
+                }
+            }
+            other_res => {
+                return Err(format!(
+                    "expected Driver refusal from RESTRICT drop on table with external row-type \
+                     function, got {other_res:?}"
+                ));
+            }
+        }
+
+        if query_text(
+            &mut target,
+            &format!("SELECT body FROM \"{target_schema}\".records WHERE id = 7"),
+        )
+        .await?
+            != "beta"
+        {
+            return Err("target records table row must remain selectable".to_owned());
+        }
+        if query_text(
+            &mut target,
+            &format!(
+                "SELECT \"{target_schema}\".record_label(r) \
+                 FROM \"{target_schema}\".records r WHERE r.id = 7"
+            ),
+        )
+        .await?
+            != "beta!"
+        {
+            return Err("target record_label function must remain callable".to_owned());
+        }
+        if count(
+            &mut other,
+            &format!("SELECT count(*) FROM \"{target_schema}\".{LEDGER_TABLE}"),
+        )
+        .await
+            != MIGRATIONS.len() as i64
+        {
+            return Err("target migration ledger must be restored after rollback".to_owned());
+        }
+        if count(
+            &mut other,
+            &format!(
+                "SELECT \"{other_schema}\".ext_inspect(r)::bigint \
+                 FROM \"{target_schema}\".records r WHERE r.id = 7"
+            ),
+        )
+        .await
+            != 7
+        {
+            return Err("external function over target row type must still evaluate".to_owned());
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_tx = other
+        .write_transaction("drop_ext_rowtype_cleanup")
+        .await
+        .expect("cleanup tx");
+    cleanup_tx
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{other_schema}\" CASCADE; \
+             DROP SCHEMA IF EXISTS \"{target_schema}\" CASCADE;"
+        ))
+        .await
+        .expect("drop test schemas");
+    cleanup_tx.commit().await.expect("commit cleanup");
+
+    check.expect("restrict drop external function over row type assertions passed");
+}
+
+#[tokio::test]
+async fn every_text_column_in_the_core_schema_uses_c_collation() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("collation");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("migrate");
+    let rows = {
+        let transaction = store.read_transaction().await.expect("read");
+        let rows = transaction
+            .query_typed(
+                "SELECT table_name::text, column_name::text, data_type::text, collation_name::text \
+                 FROM information_schema.columns \
+                 WHERE table_schema = $1 \
+                   AND data_type IN ('text', 'character varying', 'character') \
+                 ORDER BY table_name, ordinal_position",
+                &[(&schema, tokio_postgres::types::Type::TEXT)],
+            )
+            .await
+            .expect("query information_schema.columns");
+        let columns: Vec<(String, String, String, Option<String>)> = rows
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect();
+        transaction.commit().await.expect("commit");
+        columns
+    };
+    drop_schema(&mut store).await;
+    assert!(
+        !rows.is_empty(),
+        "expected at least one text column in schema {schema}"
+    );
+    let non_c: Vec<String> = rows
+        .iter()
+        .filter(|(_, _, _, collation)| collation.as_deref() != Some("C"))
+        .map(|(table, column, data_type, collation)| {
+            format!(
+                "{table}.{column} ({data_type}): collation={}",
+                collation.as_deref().unwrap_or("<default/null>")
+            )
+        })
+        .collect();
+    assert!(
+        non_c.is_empty(),
+        "text columns without C collation:\n{}",
+        non_c.join("\n")
+    );
+}
+
+async fn dump_sqlite_core_tables(backend: &khive_db::StorageBackend) -> Vec<Vec<String>> {
+    use khive_storage::SqlStatement;
+
+    let sql = backend.sql();
+    let mut reader = sql.reader().await.expect("sqlite reader");
+    let queries = [
+        "SELECT id, namespace, kind, entity_type, name, description, properties, tags, \
+                created_at, updated_at, version, deleted_at, merged_into, merge_event_id, \
+                (SELECT a.content_ref FROM attachments a \
+                 WHERE a.record_uuid = entities.id AND a.substrate = 'entity' AND a.role = 'content') AS content_ref \
+         FROM entities ORDER BY id ASC",
+        "SELECT namespace, kind, key, entity_id, created_at, released_at \
+         FROM entity_keys ORDER BY namespace ASC, entity_id ASC, kind ASC, key ASC",
+        "SELECT namespace, entity_id, alias, origin, created_at \
+         FROM entity_aliases ORDER BY namespace ASC, entity_id ASC, alias ASC",
+        "SELECT namespace, id, source_id, target_id, relation, weight, \
+                created_at, updated_at, deleted_at, metadata, target_backend \
+         FROM graph_edges ORDER BY namespace ASC, id ASC",
+        "SELECT id, namespace, kind, status, name, content, salience, decay_factor, \
+                expires_at, properties, created_at, updated_at, deleted_at, key, \
+                version, hex(strict_due_key) AS strict_due_key, due_source \
+         FROM notes ORDER BY id ASC",
+        "SELECT id, namespace, verb, substrate, actor, kind, outcome, payload, \
+                payload_schema_version, profile_state_version, duration_us, target_id, \
+                session_id, aggregate_kind, aggregate_id, created_at, op_index, ref_resolution \
+         FROM events ORDER BY created_at ASC, id ASC",
+        "SELECT event_id, entity_id, referent_kind, role, position \
+         FROM event_observations ORDER BY event_id ASC, role ASC, position ASC",
+    ];
+    let mut tables = Vec::with_capacity(queries.len());
+    for query in queries {
+        let rows = reader
+            .query_all(SqlStatement::new(query, Vec::new()))
+            .await
+            .expect("dump sqlite table");
+        tables.push(
+            rows.into_iter()
+                .map(|row| serde_json::to_string(&row).expect("serialize sql row"))
+                .collect(),
+        );
+    }
+    tables
+}
+
+async fn dump_postgres_core_tables(store: &mut PostgresStore) -> Vec<Vec<String>> {
+    let s = format!("\"{}\"", store.schema());
+    let tx = store.read_transaction().await.expect("read tx");
+    let mut out = Vec::with_capacity(7);
+
+    // 1. Entities
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT id, namespace, kind, entity_type, name, description, properties, tags, \
+                        created_at, updated_at, version, deleted_at, merged_into, \
+                        merge_event_id, content_ref \
+                 FROM {s}.entities ORDER BY id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump entities");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let props = r
+                    .get::<_, Option<String>>(6)
+                    .map(|text| serde_json::from_str::<serde_json::Value>(&text).expect("json"));
+                let tags = serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(7))
+                    .expect("tags json");
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, Option<String>>(3),
+                    r.get::<_, String>(4),
+                    r.get::<_, Option<String>>(5),
+                    props,
+                    tags,
+                    r.get::<_, i64>(8),
+                    r.get::<_, i64>(9),
+                    r.get::<_, i64>(10),
+                    r.get::<_, Option<i64>>(11),
+                    r.get::<_, Option<String>>(12),
+                    r.get::<_, Option<String>>(13),
+                    r.get::<_, Option<String>>(14),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 2. Entity keys
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT namespace, kind, key, entity_id, created_at, released_at \
+                 FROM {s}.entity_keys \
+                 ORDER BY namespace ASC, entity_id ASC, kind ASC, key ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump keys");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, i64>(4),
+                    r.get::<_, Option<i64>>(5),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 3. Entity aliases
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT namespace, entity_id, alias, origin, created_at \
+                 FROM {s}.entity_aliases \
+                 ORDER BY namespace ASC, entity_id ASC, alias ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump aliases");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, i64>(4),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 4. Graph edges
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT namespace, id, source_id, target_id, relation, weight, \
+                        created_at, updated_at, deleted_at, metadata, target_backend \
+                 FROM {s}.graph_edges ORDER BY namespace ASC, id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump edges");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let metadata = r
+                    .get::<_, Option<String>>(9)
+                    .map(|text| serde_json::from_str::<serde_json::Value>(&text).expect("json"));
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, String>(4),
+                    r.get::<_, f64>(5),
+                    r.get::<_, i64>(6),
+                    r.get::<_, i64>(7),
+                    r.get::<_, Option<i64>>(8),
+                    metadata,
+                    r.get::<_, Option<String>>(10),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 5. Notes
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT id, namespace, kind, status, name, content, salience, decay_factor, \
+                        expires_at, properties, created_at, updated_at, deleted_at, key, \
+                        version, strict_due_key, due_source \
+                 FROM {s}.notes ORDER BY id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump notes");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let props = r
+                    .get::<_, Option<String>>(9)
+                    .map(|text| serde_json::from_str::<serde_json::Value>(&text).expect("json"));
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, Option<String>>(4),
+                    r.get::<_, String>(5),
+                    r.get::<_, Option<f64>>(6),
+                    r.get::<_, Option<f64>>(7),
+                    r.get::<_, Option<i64>>(8),
+                    props,
+                    r.get::<_, i64>(10),
+                    r.get::<_, i64>(11),
+                    r.get::<_, Option<i64>>(12),
+                    r.get::<_, Option<String>>(13),
+                    r.get::<_, i64>(14),
+                    r.get::<_, Option<Vec<u8>>>(15),
+                    r.get::<_, Option<String>>(16),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 6. Events
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT id, namespace, verb, substrate, actor, kind, outcome, payload, \
+                        payload_schema_version, profile_state_version, duration_us, target_id, \
+                        session_id, aggregate_kind, aggregate_id, created_at, op_index, \
+                        ref_resolution \
+                 FROM {s}.events ORDER BY created_at ASC, id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump events");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let payload = serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(7))
+                    .expect("payload json");
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, String>(4),
+                    r.get::<_, String>(5),
+                    r.get::<_, String>(6),
+                    payload,
+                    r.get::<_, i64>(8),
+                    r.get::<_, Option<i64>>(9),
+                    r.get::<_, i64>(10),
+                    r.get::<_, Option<String>>(11),
+                    r.get::<_, Option<String>>(12),
+                    r.get::<_, Option<String>>(13),
+                    r.get::<_, Option<String>>(14),
+                    r.get::<_, i64>(15),
+                    r.get::<_, Option<i64>>(16),
+                    r.get::<_, Option<String>>(17),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 7. Event observations
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT event_id, entity_id, referent_kind, role, position \
+                 FROM {s}.event_observations \
+                 ORDER BY event_id ASC, role ASC, position ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump event_observations");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, i64>(4),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    tx.commit().await.expect("commit dump");
+    out
+}
+
+#[tokio::test]
+async fn sqlite_to_postgres_to_sqlite_round_trip_preserves_rows_and_parity() {
+    use chrono::{TimeZone, Utc};
+    use khive_db::StorageBackend;
+    use khive_storage::{
+        parity_report, Attachment, AttachmentSubstrate, ContentRef, DeleteMode, Edge, EdgeRelation,
+        Entity, Event, EventOutcome, LinkId, Note, NoteStore, SubstrateKind, TransferStore,
+        TransferTable,
+    };
+    use khive_types::{EventKind, RefResolution};
+
+    let Some(url) = live_url() else { return };
+    let pg_schema = fresh_schema("sq_pg_sq");
+
+    let sqlite_a = StorageBackend::memory().expect("open sqlite_a");
+    sqlite_a.prepare_core_schema().expect("migrate sqlite_a");
+    let sqlite_b = StorageBackend::memory().expect("open sqlite_b");
+    sqlite_b.prepare_core_schema().expect("migrate sqlite_b");
+
+    let entities = sqlite_a
+        .entities_for_namespace("ns_alpha")
+        .expect("entities");
+    let graph = sqlite_a.graph_for_namespace("ns_alpha").expect("graph");
+    let notes = sqlite_a.notes_for_namespace("ns_alpha").expect("notes");
+    let events = sqlite_a.events_for_namespace("ns_alpha").expect("events");
+
+    // 1. Entity updated three times (version 4), non-ASCII + embedded newline + canonical content_ref.
+    let e_v4_id = Uuid::new_v4();
+    let content_ref = ContentRef::from_hex("cd".repeat(32)).expect("content_ref");
+    let e_v4 = Entity::minimal(e_v4_id, "ns_alpha", "concept", "Alpha — 日本語", 100, 110)
+        .with_entity_type(Some("term"))
+        .with_description("first line\nsecond line with café")
+        .with_properties(serde_json::json!({
+            "nested": {"x": 1, "label": "αβγ"},
+            "flag": true
+        }))
+        .with_tags(vec!["tag-1".to_owned(), "tag-2".to_owned()]);
+    entities
+        .upsert_entity_with_attachments(
+            e_v4.clone(),
+            vec![Attachment {
+                record_uuid: e_v4_id,
+                substrate: AttachmentSubstrate::Entity,
+                role: "content".to_owned(),
+                content_ref,
+                media_type: None,
+                size_bytes: None,
+                created_at: 100,
+            }],
+        )
+        .await
+        .expect("insert v1");
+    for (step, ts) in [(2, 120), (3, 130), (4, 140)] {
+        let mut updated = e_v4.clone();
+        updated.name = format!("Alpha v{step} — 日本語");
+        updated.updated_at = ts;
+        entities
+            .upsert_entity(updated)
+            .await
+            .expect("update entity");
+    }
+
+    // 2. Soft-deleted entity in ns_alpha.
+    let e_dead_id = Uuid::new_v4();
+    entities
+        .upsert_entity(Entity::minimal(
+            e_dead_id, "ns_alpha", "concept", "Gone", 200, 210,
+        ))
+        .await
+        .expect("insert dead");
+
+    // 3. Target + merged entity in ns_beta.
+    let e_target_id = Uuid::new_v4();
+    entities
+        .upsert_entity(Entity::minimal(
+            e_target_id,
+            "ns_beta",
+            "concept",
+            "Target",
+            300,
+            310,
+        ))
+        .await
+        .expect("insert target");
+    let e_merged_id = Uuid::new_v4();
+    let merge_event_id = Uuid::new_v4();
+    let mut e_merged = Entity::minimal(e_merged_id, "ns_beta", "concept", "Merged", 320, 330);
+    e_merged.merged_into = Some(e_target_id);
+    e_merged.merge_event_id = Some(merge_event_id);
+    entities
+        .upsert_entity(e_merged)
+        .await
+        .expect("insert merged");
+    assert!(entities
+        .delete_entity(e_merged_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete merged"));
+
+    // Keys and aliases across both namespaces.
+    {
+        let mut writer = sqlite_a.sql().writer().await.expect("sqlite writer");
+        writer
+            .execute_script(format!(
+                "INSERT INTO entity_keys (namespace, kind, key, entity_id, created_at) \
+                 VALUES ('ns_alpha', 'concept', 'k-live', '{e_v4_id}', 101), \
+                        ('ns_alpha', 'concept', 'k-dead', '{e_dead_id}', 201), \
+                        ('ns_beta', 'concept', 'k-target', '{e_target_id}', 301); \
+                 INSERT INTO entity_aliases (namespace, entity_id, alias, origin, created_at) \
+                 VALUES ('ns_alpha', '{e_v4_id}', 'alpha', 'caller', 102), \
+                        ('ns_alpha', '{e_v4_id}', 'Alpha — 日本語', 'rename', 121), \
+                        ('ns_beta', '{e_target_id}', 'Merged', 'merge', 340);"
+            ))
+            .await
+            .expect("seed sqlite keys and aliases");
+    }
+    assert!(entities
+        .delete_entity(e_dead_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete e_dead"));
+
+    // Notes with nested JSON properties, external_id, non-ASCII, embedded newline, and tombstone.
+    let n_alpha_id = Uuid::new_v4();
+    let mut n_alpha = Note::new("ns_alpha", "message", "Hello café\nSecond line — テスト")
+        .with_name("Note Alpha");
+    n_alpha.id = n_alpha_id;
+    n_alpha.created_at = 500;
+    n_alpha.updated_at = 510;
+    n_alpha.salience = Some(0.875);
+    n_alpha.decay_factor = Some(0.25);
+    n_alpha.expires_at = Some(9999);
+    n_alpha.key = Some("nk-alpha".to_owned());
+    n_alpha.properties = Some(serde_json::json!({
+        "external_id": "ext-sq-pg-001",
+        "channel_kind": "email",
+        "channel_slug": "inbox",
+        "next_attempt_at": "2026-12-11T12:30:00Z",
+        "meta": {"author": "José", "tags": ["a", "b"], "depth": 2}
+    }));
+    notes.upsert_note(n_alpha).await.expect("upsert n_alpha");
+    assert!(notes
+        .set_note_property(n_alpha_id, "reviewed", serde_json::json!(true), 520)
+        .await
+        .expect("patch n_alpha"));
+
+    let n_beta_id = Uuid::new_v4();
+    let mut n_beta = Note::new("ns_beta", "observation", "Beta note");
+    n_beta.id = n_beta_id;
+    n_beta.created_at = 600;
+    n_beta.updated_at = 600;
+    notes.upsert_note(n_beta).await.expect("upsert n_beta");
+    assert!(notes
+        .delete_note(n_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete n_beta"));
+
+    // Edges with weights, metadata, target_backend, and tombstone.
+    let t1 = Utc.timestamp_micros(700).unwrap();
+    let t2 = Utc.timestamp_micros(750).unwrap();
+    let edge_alpha_id = LinkId::from(Uuid::new_v4());
+    let edge_alpha = Edge {
+        id: edge_alpha_id,
+        namespace: "ns_alpha".to_owned(),
+        source_id: e_v4_id,
+        target_id: n_alpha_id,
+        relation: EdgeRelation::Supports,
+        weight: 0.625,
+        created_at: t1,
+        updated_at: t2,
+        deleted_at: None,
+        metadata: Some(serde_json::json!({
+            "reason": "linked\nwith detail",
+            "nested": {"confidence": 0.9}
+        })),
+        target_backend: Some("primary".to_owned()),
+    };
+    let edge_beta_id = LinkId::from(Uuid::new_v4());
+    let edge_beta = Edge {
+        id: edge_beta_id,
+        namespace: "ns_beta".to_owned(),
+        source_id: e_merged_id,
+        target_id: e_target_id,
+        relation: EdgeRelation::DerivedFrom,
+        weight: 0.5,
+        created_at: t1,
+        updated_at: t1,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    graph
+        .upsert_edges(vec![edge_alpha, edge_beta])
+        .await
+        .expect("upsert edges");
+    assert!(graph
+        .delete_edge(edge_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete edge_beta"));
+
+    // Events with observations and attribution.
+    let mut ev1 = Event::new(
+        "ns_alpha",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(e_v4_id)
+    .with_payload(serde_json::json!({"name": "Alpha — 日本語\nv1"}));
+    ev1.created_at = 800;
+    ev1.op_index = Some(0);
+    ev1.ref_resolution = Some(RefResolution::Literal);
+
+    let mut ev2 = Event::new(
+        "ns_beta",
+        "link",
+        EventKind::LinkCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(Uuid::from(edge_beta_id))
+    .with_profile_state_version(3)
+    .with_session_id(Uuid::new_v4())
+    .with_aggregate("kg", e_target_id)
+    .with_payload(serde_json::json!({
+        "source_id": e_merged_id.to_string(),
+        "target_id": e_target_id.to_string(),
+        "source_kind": "entity",
+        "target_kind": "entity"
+    }));
+    ev2.created_at = 810;
+    events
+        .append_events(vec![ev1, ev2])
+        .await
+        .expect("append events");
+
+    // SQLite A -> NDJSON -> Postgres -> NDJSON -> SQLite B.
+    let ndjson_1 = TransferStore::export_ndjson(&sqlite_a)
+        .await
+        .expect("export sqlite_a");
+    let report_sqlite_a = parity_report(&sqlite_a).await.expect("parity sqlite_a");
+
+    let pg_stores = PostgresStores::new(
+        PostgresStore::open(&url, &pg_schema, OpenMode::ReadWrite)
+            .await
+            .expect("open pg"),
+    );
+    take_test_claim(&pg_stores, "xfer-sqlite-pg", "holder").await;
+    TransferStore::import_ndjson(&pg_stores, &ndjson_1)
+        .await
+        .expect("import pg");
+    let report_pg = parity_report(&pg_stores).await.expect("parity pg");
+    assert_eq!(
+        report_sqlite_a, report_pg,
+        "parity report must match across SQLite and Postgres"
+    );
+
+    let ndjson_2 = TransferStore::export_ndjson(&pg_stores)
+        .await
+        .expect("export pg");
+    assert_eq!(
+        ndjson_1, ndjson_2,
+        "NDJSON exported from Postgres must be byte-identical to SQLite export"
+    );
+
+    TransferStore::import_ndjson(&sqlite_b, &ndjson_2)
+        .await
+        .expect("import sqlite_b");
+    let report_sqlite_b = parity_report(&sqlite_b).await.expect("parity sqlite_b");
+    assert_eq!(report_sqlite_a, report_sqlite_b);
+
+    assert_eq!(
+        dump_sqlite_core_tables(&sqlite_a).await,
+        dump_sqlite_core_tables(&sqlite_b).await,
+        "first and last SQLite stores must match row for row in all six tables"
+    );
+
+    // Mutate one field in one row on Postgres and verify parity report differs
+    // in exactly that namespace and table.
+    assert!(pg_stores
+        .set_note_property(n_alpha_id, "drift", serde_json::json!("changed"), 950)
+        .await
+        .expect("mutate pg note"));
+    let report_pg_mutated = parity_report(&pg_stores).await.expect("parity pg mutated");
+    assert_eq!(
+        report_sqlite_a.differences(&report_pg_mutated),
+        vec![("ns_alpha".to_owned(), TransferTable::Notes)]
+    );
+
+    drop(pg_stores);
+    let mut admin = PostgresStore::open(&url, &pg_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn postgres_to_sqlite_to_postgres_round_trip_preserves_rows_and_parity() {
+    use chrono::{TimeZone, Utc};
+    use khive_db::StorageBackend;
+    use khive_storage::{
+        parity_report, DeleteMode, Edge, EdgeRelation, Entity, Event, EventOutcome, EventStore,
+        GraphStore, LinkId, Note, NoteStore, SubstrateKind, TransferStore, TransferTable,
+    };
+    use khive_types::{EventKind, RefResolution};
+
+    let Some(url) = live_url() else { return };
+    let schema_a = fresh_schema("pg_sq_pg_a");
+    let schema_b = fresh_schema("pg_sq_pg_b");
+
+    let mut raw_a = PostgresStore::open(&url, &schema_a, OpenMode::ReadWrite)
+        .await
+        .expect("open raw_a");
+    let mut raw_b = PostgresStore::open(&url, &schema_b, OpenMode::ReadWrite)
+        .await
+        .expect("open raw_b");
+
+    let pg_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema_a, OpenMode::ReadWrite)
+            .await
+            .expect("open pg_a"),
+    );
+    let pg_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema_b, OpenMode::ReadWrite)
+            .await
+            .expect("open pg_b"),
+    );
+    take_test_claim(&pg_a, "xfer-pg-a", "holder").await;
+    take_test_claim(&pg_b, "xfer-pg-b", "holder").await;
+
+    // 1. Entity updated three times (version 4) with non-ASCII, newline, and canonical content_ref.
+    let e_v4_id = Uuid::new_v4();
+    let content_ref_hex = "ef".repeat(32);
+    let e_v4 = Entity::minimal(e_v4_id, "ns_alpha", "concept", "Alpha — 日本語", 100, 110)
+        .with_entity_type(Some("term"))
+        .with_description("first line\nsecond line with café")
+        .with_properties(serde_json::json!({
+            "nested": {"x": 1, "label": "αβγ"},
+            "flag": true
+        }))
+        .with_tags(vec!["tag-1".to_owned(), "tag-2".to_owned()]);
+    pg_a.upsert_entity(e_v4.clone()).await.expect("insert v1");
+    let mut e_v2 = e_v4.clone();
+    e_v2.name = "Alpha v2 — 日本語".to_owned();
+    e_v2.updated_at = 120;
+    pg_a.upsert_entity(e_v2).await.expect("update v2");
+    let mut e_v3 = e_v4.clone();
+    e_v3.name = "Alpha v3 — 日本語".to_owned();
+    e_v3.updated_at = 130;
+    pg_a.upsert_entity(e_v3).await.expect("update v3");
+
+    // 2. Soft-deleted entity in ns_alpha.
+    let e_dead_id = Uuid::new_v4();
+    pg_a.upsert_entity(Entity::minimal(
+        e_dead_id, "ns_alpha", "concept", "Gone", 200, 210,
+    ))
+    .await
+    .expect("insert dead");
+
+    // 3. Target + merged entity in ns_beta.
+    let e_target_id = Uuid::new_v4();
+    pg_a.upsert_entity(Entity::minimal(
+        e_target_id,
+        "ns_beta",
+        "concept",
+        "Target",
+        300,
+        310,
+    ))
+    .await
+    .expect("insert target");
+    let e_merged_id = Uuid::new_v4();
+    let merge_event_id = Uuid::new_v4();
+    let mut e_merged = Entity::minimal(e_merged_id, "ns_beta", "concept", "Merged", 320, 330);
+    e_merged.merged_into = Some(e_target_id);
+    e_merged.merge_event_id = Some(merge_event_id);
+    pg_a.upsert_entity(e_merged).await.expect("insert merged");
+    assert!(pg_a
+        .delete_entity(e_merged_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete merged"));
+
+    // Advance e_v4 to version 4 with canonical content_ref and seed keys & aliases.
+    {
+        let tx = raw_a
+            .write_transaction("seed_pg_fixture")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "UPDATE \"{schema_a}\".entities \
+             SET content_ref = '{content_ref_hex}', updated_at = 140, version = 4 \
+             WHERE id = '{e_v4_id}'; \
+             INSERT INTO \"{schema_a}\".entity_keys (namespace, kind, key, entity_id, created_at) \
+             VALUES ('ns_alpha', 'concept', 'k-live', '{e_v4_id}', 101), \
+                    ('ns_alpha', 'concept', 'k-dead', '{e_dead_id}', 201), \
+                    ('ns_beta', 'concept', 'k-target', '{e_target_id}', 301); \
+             INSERT INTO \"{schema_a}\".entity_aliases (namespace, entity_id, alias, origin, created_at) \
+             VALUES ('ns_alpha', '{e_v4_id}', 'alpha', 'caller', 102), \
+                    ('ns_alpha', '{e_v4_id}', 'Alpha — 日本語', 'rename', 121), \
+                    ('ns_beta', '{e_target_id}', 'Merged', 'merge', 340);"
+        ))
+        .await
+        .expect("seed pg keys and aliases");
+        tx.commit().await.expect("commit seed");
+    }
+    assert!(pg_a
+        .delete_entity(e_dead_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete e_dead"));
+
+    // Notes with nested JSON properties, external_id, non-ASCII, embedded newline, and tombstone.
+    let n_alpha_id = Uuid::new_v4();
+    let mut n_alpha = Note::new("ns_alpha", "message", "Hello café\nSecond line — テスト")
+        .with_name("Note Alpha");
+    n_alpha.id = n_alpha_id;
+    n_alpha.created_at = 500;
+    n_alpha.updated_at = 510;
+    n_alpha.salience = Some(0.875);
+    n_alpha.decay_factor = Some(0.25);
+    n_alpha.expires_at = Some(9999);
+    n_alpha.key = Some("nk-alpha".to_owned());
+    n_alpha.properties = Some(serde_json::json!({
+        "external_id": "ext-pg-sq-001",
+        "channel_kind": "email",
+        "channel_slug": "inbox",
+        "next_attempt_at": "2026-12-11T12:30:00Z",
+        "meta": {"author": "José", "tags": ["a", "b"], "depth": 2}
+    }));
+    pg_a.upsert_note(n_alpha).await.expect("upsert n_alpha");
+    assert!(pg_a
+        .set_note_property(n_alpha_id, "reviewed", serde_json::json!(true), 520)
+        .await
+        .expect("patch n_alpha"));
+
+    let n_beta_id = Uuid::new_v4();
+    let mut n_beta = Note::new("ns_beta", "observation", "Beta note");
+    n_beta.id = n_beta_id;
+    n_beta.created_at = 600;
+    n_beta.updated_at = 600;
+    pg_a.upsert_note(n_beta).await.expect("upsert n_beta");
+    assert!(pg_a
+        .delete_note(n_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete n_beta"));
+
+    // Edges with weights, metadata, target_backend, and tombstone.
+    let t1 = Utc.timestamp_micros(700).unwrap();
+    let t2 = Utc.timestamp_micros(750).unwrap();
+    let edge_alpha_id = LinkId::from(Uuid::new_v4());
+    let edge_alpha = Edge {
+        id: edge_alpha_id,
+        namespace: "ns_alpha".to_owned(),
+        source_id: e_v4_id,
+        target_id: n_alpha_id,
+        relation: EdgeRelation::Supports,
+        weight: 0.625,
+        created_at: t1,
+        updated_at: t2,
+        deleted_at: None,
+        metadata: Some(serde_json::json!({
+            "reason": "linked\nwith detail",
+            "nested": {"confidence": 0.9}
+        })),
+        target_backend: Some("primary".to_owned()),
+    };
+    let edge_beta_id = LinkId::from(Uuid::new_v4());
+    let edge_beta = Edge {
+        id: edge_beta_id,
+        namespace: "ns_beta".to_owned(),
+        source_id: e_merged_id,
+        target_id: e_target_id,
+        relation: EdgeRelation::DerivedFrom,
+        weight: 0.5,
+        created_at: t1,
+        updated_at: t1,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    pg_a.upsert_edges(vec![edge_alpha, edge_beta])
+        .await
+        .expect("upsert edges");
+    assert!(pg_a
+        .delete_edge(edge_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete edge_beta"));
+
+    // Events with observations and attribution.
+    let mut ev1 = Event::new(
+        "ns_alpha",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(e_v4_id)
+    .with_payload(serde_json::json!({"name": "Alpha — 日本語\nv1"}));
+    ev1.created_at = 800;
+    ev1.op_index = Some(0);
+    ev1.ref_resolution = Some(RefResolution::Literal);
+
+    let mut ev2 = Event::new(
+        "ns_beta",
+        "link",
+        EventKind::LinkCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(Uuid::from(edge_beta_id))
+    .with_profile_state_version(3)
+    .with_session_id(Uuid::new_v4())
+    .with_aggregate("kg", e_target_id)
+    .with_payload(serde_json::json!({
+        "source_id": e_merged_id.to_string(),
+        "target_id": e_target_id.to_string(),
+        "source_kind": "entity",
+        "target_kind": "entity"
+    }));
+    ev2.created_at = 810;
+    pg_a.append_events(vec![ev1, ev2])
+        .await
+        .expect("append events");
+
+    // Postgres A -> NDJSON -> SQLite -> NDJSON -> Postgres B.
+    let ndjson_1 = TransferStore::export_ndjson(&pg_a)
+        .await
+        .expect("export pg_a");
+    let report_pg_a = parity_report(&pg_a).await.expect("parity pg_a");
+
+    let sqlite_mid = StorageBackend::memory().expect("open sqlite_mid");
+    sqlite_mid
+        .prepare_core_schema()
+        .expect("migrate sqlite_mid");
+    TransferStore::import_ndjson(&sqlite_mid, &ndjson_1)
+        .await
+        .expect("import sqlite_mid");
+    let report_sqlite = parity_report(&sqlite_mid).await.expect("parity sqlite_mid");
+    assert_eq!(
+        report_pg_a, report_sqlite,
+        "parity report must match across Postgres and SQLite"
+    );
+
+    let ndjson_2 = TransferStore::export_ndjson(&sqlite_mid)
+        .await
+        .expect("export sqlite_mid");
+    assert_eq!(
+        ndjson_1, ndjson_2,
+        "NDJSON exported from SQLite must be byte-identical to Postgres export"
+    );
+
+    TransferStore::import_ndjson(&pg_b, &ndjson_2)
+        .await
+        .expect("import pg_b");
+    let report_pg_b = parity_report(&pg_b).await.expect("parity pg_b");
+    assert_eq!(report_pg_a, report_pg_b);
+
+    assert_eq!(
+        dump_postgres_core_tables(&mut raw_a).await,
+        dump_postgres_core_tables(&mut raw_b).await,
+        "first and last Postgres schemas must match row for row in all six tables"
+    );
+
+    // Mutate one field in one row on SQLite and verify parity report differs
+    // in exactly that namespace and table.
+    let mid_entities = sqlite_mid
+        .entities_for_namespace("ns_beta")
+        .expect("entities");
+    let mut mutated_target = mid_entities
+        .get_entity(e_target_id)
+        .await
+        .expect("get target")
+        .expect("present");
+    mutated_target.description = Some("changed one field".to_owned());
+    mutated_target.updated_at = 999;
+    mid_entities
+        .upsert_entity(mutated_target)
+        .await
+        .expect("update target");
+    let report_sqlite_mutated = parity_report(&sqlite_mid)
+        .await
+        .expect("parity sqlite mutated");
+    assert_eq!(
+        report_pg_a.differences(&report_sqlite_mutated),
+        vec![("ns_beta".to_owned(), TransferTable::Entities)]
+    );
+
+    drop(pg_b);
+    drop(pg_a);
+    drop_schema(&mut raw_b).await;
+    drop_schema(&mut raw_a).await;
+}

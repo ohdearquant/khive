@@ -25,8 +25,13 @@ blake3 = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 
+[features]
+default = []
+postgres = []
+
 [dev-dependencies]
 # Path-only: the tests install kg and forms beside operation; cargo strips them at publish.
+khive-db-postgres = { path = "../khive-db-postgres", features = ["postgres"] }
 khive-pack-forms = { path = "../khive-pack-forms" }
 khive-pack-kg = { path = "../khive-pack-kg" }
 tokio = { workspace = true, features = ["full"] }

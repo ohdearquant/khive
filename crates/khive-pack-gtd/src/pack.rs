@@ -13,7 +13,10 @@ use khive_runtime::{
 use khive_types::{EdgeEndpointRule, HandlerDef, Pack};
 
 use crate::hook::TaskHook;
-use crate::vocab::{GTD_EDGE_RULES, GTD_HANDLERS, GTD_NOTE_KIND_SPECS, GTD_SCHEMA_PLAN_STMTS};
+use crate::vocab::{
+    GTD_EDGE_RULES, GTD_HANDLERS, GTD_NOTE_KIND_SPECS, GTD_POSTGRES_MIGRATIONS,
+    GTD_SCHEMA_PLAN_STMTS,
+};
 
 /// GTD pack — task lifecycle, timestamp census, and explicit repair.
 pub struct GtdPack {
@@ -31,6 +34,7 @@ impl Pack for GtdPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "gtd",
         statements: &GTD_SCHEMA_PLAN_STMTS,
+        postgres: &GTD_POSTGRES_MIGRATIONS,
     });
 }
 

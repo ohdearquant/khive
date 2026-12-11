@@ -67,6 +67,8 @@ The SQL dialect is a property of the access seam: `SqlAccess::dialect()` and `Ba
 
 The pack `SchemaPlan` gains a `postgres` migration list beside its SQLite one, and the same pack plan drives both backends. `ServiceSchemaPlan` is left as it is. Postgres migrations are forward-only and idempotent, recorded in a ledger table in the configured schema, and serialized across concurrent runners by a transaction-scoped advisory lock taken inside the migration transaction, so no lock outlives it.
 
+A pack migration runs as the role the store connects with, and that role is what keeps it inside the store schema: it is never a superuser and owns no object outside the store schema, so Postgres refuses a `DROP` or `ALTER` of another schema's objects. After each pending migration the runner reads the system catalogs and refuses, rolling the call back, when the migration created or changed an object outside the store schema or one with no schema. A dropped object leaves no catalog row, so that read cannot see a drop; the role is the control for drops. The read runs only when a migration is pending, so an open with every migration recorded runs no catalog query. A runner that refuses to migrate as a superuser or as the owner of another schema is follow-up work.
+
 ### Connections (R5)
 
 Each statement is prepared unnamed inside the transaction that runs it. The backend keeps no session state, takes no lock that outlives a transaction, uses no `LISTEN`, and loads no index at open: a cold instance opens, serves one request through a transaction-mode pooler and closes.

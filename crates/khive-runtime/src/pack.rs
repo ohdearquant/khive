@@ -188,6 +188,7 @@ pub fn identifier_resolution_help_for(used: &[IdResolutionMode]) -> Value {
 }
 
 mod traits;
+pub use khive_storage::{PackPostgresMigration, PackPostgresMigrationError};
 pub use traits::{
     DispatchHook, KindHook, NoteUpdateEffect, PackByIdResolver, PackRuntime, SchemaPlan,
 };
@@ -335,3 +336,7 @@ mod audit_success_rows_cut_tests;
 #[cfg(test)]
 #[path = "pack/create_hook_token_tests.rs"]
 mod create_hook_token_tests;
+
+#[cfg(test)]
+#[path = "pack/schema_plan_tests.rs"]
+mod schema_plan_tests;

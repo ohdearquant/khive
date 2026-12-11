@@ -69,6 +69,112 @@ pub enum SqlDialect {
     Postgres,
 }
 
+pub use khive_types::PackPostgresMigration;
+
+/// Why a pack's Postgres migration list failed validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackPostgresMigrationError {
+    /// Versions must start at 1 and advance by 1 with no gaps or duplicates.
+    #[error(
+        "pack Postgres migration at index {index} has version {found}; expected {expected} (versions must be contiguous starting at 1)"
+    )]
+    NonContiguousVersion {
+        index: usize,
+        expected: u32,
+        found: u32,
+    },
+    /// A migration name was empty or whitespace-only.
+    #[error("pack Postgres migration version {version} has an empty name")]
+    EmptyName { version: u32 },
+    /// Two migrations in the same pack declared the same name.
+    #[error("duplicate pack Postgres migration name {name:?} at version {version}")]
+    DuplicateName { version: u32, name: String },
+    /// A migration's SQL text was empty or whitespace-only.
+    #[error("pack Postgres migration {version} ({name}) has empty SQL text")]
+    EmptyText { version: u32, name: String },
+    /// A migration's SQL text referenced `search_path`, which Postgres stores never alter.
+    #[error("pack Postgres migration {version} ({name}) must not reference search_path")]
+    ContainsSearchPath { version: u32, name: String },
+    /// A `{schema}` in the SQL text was not followed by `.`: the token has no escape, and
+    /// migration text names every object `{schema}.<name>`.
+    #[error(
+        "pack Postgres migration {version} ({name}) has a {{schema}} token not followed by `.` at byte {offset}"
+    )]
+    BareSchemaToken {
+        version: u32,
+        name: String,
+        offset: usize,
+    },
+}
+
+/// Validate a pack's forward-only Postgres migration list.
+///
+/// Checks that versions are contiguous starting at `1`, names are non-empty
+/// and unique within the list, SQL text is non-empty, SQL text contains
+/// no `search_path` (case-insensitive), and every `{schema}` in the text is
+/// followed by `.`, including inside string literals and function bodies,
+/// because the migrator replaces every occurrence.
+pub fn validate_pack_postgres_migrations(
+    migrations: &[PackPostgresMigration],
+) -> Result<(), PackPostgresMigrationError> {
+    let mut seen_names = std::collections::HashSet::with_capacity(migrations.len());
+    for (index, migration) in migrations.iter().enumerate() {
+        let expected = u32::try_from(index + 1).map_err(|_| {
+            PackPostgresMigrationError::NonContiguousVersion {
+                index,
+                expected: u32::MAX,
+                found: migration.version,
+            }
+        })?;
+        if migration.version != expected {
+            return Err(PackPostgresMigrationError::NonContiguousVersion {
+                index,
+                expected,
+                found: migration.version,
+            });
+        }
+        if migration.name.trim().is_empty() {
+            return Err(PackPostgresMigrationError::EmptyName {
+                version: migration.version,
+            });
+        }
+        if !seen_names.insert(migration.name) {
+            return Err(PackPostgresMigrationError::DuplicateName {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if migration.text.trim().is_empty() {
+            return Err(PackPostgresMigrationError::EmptyText {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if migration.text.to_ascii_lowercase().contains("search_path") {
+            return Err(PackPostgresMigrationError::ContainsSearchPath {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if let Some(offset) = bare_schema_token_offset(migration.text) {
+            return Err(PackPostgresMigrationError::BareSchemaToken {
+                version: migration.version,
+                name: migration.name.to_owned(),
+                offset,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Byte offset of the first `{schema}` in `text` that is not followed by `.`, if any.
+fn bare_schema_token_offset(text: &str) -> Option<usize> {
+    const TOKEN: &str = "{schema}";
+    text.match_indices(TOKEN)
+        .find(|(offset, _)| !text[offset + TOKEN.len()..].starts_with('.'))
+        .map(|(offset, _)| offset)
+}
+
 /// A completed storage-layer copy (ADR-100, 2026-10-24 amendment).
 ///
 /// Only a successful return establishes completeness; an interrupted process
