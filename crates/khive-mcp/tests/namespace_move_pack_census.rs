@@ -77,6 +77,7 @@ async fn every_full_build_pack_table_has_a_move_disposition_or_an_exclusion() {
         "operation_proposals",
         "operation_record_actors",
         "operation_records",
+        "operation_scoreboards",
         "operation_slot_decisions",
         "operation_source_orders",
         "operations",
@@ -307,6 +308,29 @@ async fn an_approval_without_other_operation_rows_refuses_the_move() {
     assert_eq!(
         rows, 1,
         "the immutable approval remains in its source namespace"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_scoreboard_without_other_operation_rows_refuses_the_move() {
+    let (runtime, server) = full_server();
+    // The scoreboards table has no foreign keys. Insert a schema-valid row in isolation so no
+    // earlier pinned operation table can mask this table's own move guard.
+    runtime.backend().pool().writer().unwrap().autocommit(|conn| {
+        conn.execute(
+            "INSERT INTO operation_scoreboards (scoreboard_id, namespace, definition_id, version, definition_digest, label, population_digest, counts, counts_digest, observed_at_us, recorded_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params!["scoreboard-1", "local", "permit", 1, "definition-digest", "waiting_on", "population-digest", "{}", "counts-digest", 1_i64, "actor:reviewer"],
+        ).map_err(khive_db::error::SqliteError::from)?;
+        Ok(())
+    }).unwrap();
+    assert_pinned(&runtime, &server, "operation", "operation_scoreboards", 1).await;
+    let rows: i64 = runtime.backend().pool().writer().unwrap().autocommit(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM operation_scoreboards WHERE namespace = ?1 AND definition_id = ?2", ["local", "permit"], |row| row.get(0)).map_err(Into::into)
+    }).unwrap();
+    assert_eq!(
+        rows, 1,
+        "the immutable scoreboard remains in its source namespace"
     );
 }
 

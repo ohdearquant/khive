@@ -1,5 +1,5 @@
 //! `operation.open`, `operation.record`, `operation.import_records`, `operation.propose`,
-//! `operation.approve`, `operation.contract` and `operation.conform` as declared verbs (ADR-007, declared verbs): called with a namespace named, each writes that
+//! `operation.approve`, `operation.contract`, `operation.conform` and `operation.replay` as declared verbs (ADR-007, declared verbs): called with a namespace named, each writes that
 //! namespace alone and reads the caller's default read set beside it. Run against an in-memory store with the joint filing of the
 //! acceptance cases.
 
@@ -120,7 +120,10 @@ impl Gate for Seen {
             Policy::TypesOwner
                 if request.namespace.as_str() == TYPES
                     && request.actor.binding_id() != Some(OFFICE_OWNER)
-                    && request.verb.as_str() == "operation.propose" =>
+                    && matches!(
+                        request.verb.as_str(),
+                        "operation.propose" | "operation.replay"
+                    ) =>
             {
                 Ok(GateDecision::deny(TYPES_DENIAL))
             }
@@ -371,6 +374,10 @@ impl Store {
             (
                 "approvals",
                 "SELECT namespace, COUNT(*) AS count FROM operation_approvals GROUP BY namespace",
+            ),
+            (
+                "scoreboards",
+                "SELECT namespace, COUNT(*) AS count FROM operation_scoreboards GROUP BY namespace",
             ),
         ] {
             let rows = reader
@@ -1600,4 +1607,198 @@ async fn a_conform_against_a_type_in_two_namespaces_of_the_read_set_is_ambiguous
         .await;
     assert_eq!(read["type"]["namespace"], OTHER_TYPES, "{read}");
     assert_eq!(read["pinned"], false, "{read}");
+}
+
+// Replay reads operations of the default read set against a version of a type published in the
+// namespace it writes, and writes one scoreboard row there (ADR-222 A38.4). Arm (vi) has no subject
+// here, as replay appends to no operation, and neither has arm (x), as replay looks the type up in
+// the namespace it writes alone. Arm (iv) is covered by the scoped test modules above.
+
+const WAITING: &str = "waiting";
+
+fn waiting() -> Value {
+    json!({"operation_types": [{"id": WAITING, "version": 1, "slots": [{"name": "clerk"}],
+        "status_words": ["clerk", "none"],
+        "checks": [{"name": "waiting_on", "results": ["clerk", "none"]}],
+        "steps": [{"name": "sign", "by": "clerk", "outcome": true}]}]})
+}
+
+/// A store publishing the type in the type namespace and in local, with one operation of it opened
+/// naming the office and one result of its check recorded there. Gives the operation's id.
+async fn replay_store() -> (Store, String) {
+    let store = Store::new();
+    let local = Caller {
+        actor: "type-author",
+        named: None,
+        visible: &[],
+    };
+    for definer in [author(TYPES), local] {
+        store
+            .call(&definer, "operation.define", json!({"document": waiting()}))
+            .await;
+    }
+    let opened = store
+        .call(
+            &office(),
+            "operation.open",
+            json!({"type": WAITING, "type_namespace": TYPES, "observed_at": "2030-01-01T00:00:00Z",
+                "bindings": {"clerk": {"kind": "person", "key": PREPARER}}}),
+        )
+        .await;
+    let operation = opened["operation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("operation id in {opened}"))
+        .to_owned();
+    store
+        .call(
+            &office(),
+            "operation.record",
+            json!({"operation": operation, "items": [{"kind": "observation", "key": "m1",
+                "word": "clerk", "producer": "desk", "check": "waiting_on",
+                "observed_at": "2030-01-02T00:00:00Z"}]}),
+        )
+        .await;
+    store.seen.take();
+    (store, operation)
+}
+
+fn replaying(operation: &str) -> Value {
+    json!({"type": WAITING, "version": 1, "operations": [operation], "label": "waiting_on"})
+}
+
+// Arm (i) for replay: a caller naming the type namespace whose default read set does not hold the
+// office finds no operation of the office, names nothing of it, and writes nothing.
+#[tokio::test]
+async fn a_named_replay_reads_no_operation_outside_the_default_read_set() {
+    let (store, operation) = replay_store().await;
+    let before = store.rows().await;
+    let refused = store
+        .refused(
+            &proposer_outside(),
+            "operation.replay",
+            replaying(&operation),
+        )
+        .await;
+    assert!(refused.contains("not found"), "{refused}");
+    assert!(!refused.contains(OFFICE), "{refused}");
+    assert_eq!(store.rows().await, before);
+}
+
+// Arms (iii) and (vii) for replay: the scoreboard row lands in the type namespace alone, the Gate is
+// told the call is declared, and what replay dispatches stays in the type namespace.
+#[tokio::test]
+async fn a_named_replay_writes_the_type_namespace_alone() {
+    let (store, operation) = replay_store().await;
+    let before = store.rows().await;
+    let replayed = store
+        .call(&proposer(), "operation.replay", replaying(&operation))
+        .await;
+    let row = &replayed["scoreboard"];
+    assert_eq!(row["namespace"], TYPES, "{replayed}");
+    assert_eq!(row["counts"]["measured"], 1, "{replayed}");
+    assert_eq!(row["counts"]["label"]["moments"], 1, "{replayed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("scoreboards".to_owned(), TYPES.to_owned())]
+    );
+    let seen = store.seen.take();
+    assert_eq!(
+        seen[0],
+        ("operation.replay".to_owned(), TYPES.to_owned(), true),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, namespace, _)| namespace == TYPES),
+        "{seen:?}"
+    );
+}
+
+// Arm (v) for replay: with no namespace named, by a caller whose default read set holds the office
+// and the types, it reads the type of local and writes local, as an undeclared verb does, and the
+// Gate is told the call is not declared.
+#[tokio::test]
+async fn an_unnamed_replay_writes_local_as_before() {
+    let (store, operation) = replay_store().await;
+    let before = store.rows().await;
+    let replayed = store
+        .call(&office_reader(), "operation.replay", replaying(&operation))
+        .await;
+    assert_eq!(replayed["scoreboard"]["namespace"], "local", "{replayed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("scoreboards".to_owned(), "local".to_owned())]
+    );
+    let seen = store.seen.take();
+    assert_eq!(seen[0].0, "operation.replay", "{seen:?}");
+    assert!(!seen[0].2, "{seen:?}");
+}
+
+async fn assert_replay_refused(store: &Store, caller: &Caller, operation: &str, reason: &str) {
+    let before = store.rows().await;
+    let error = store
+        .dispatch_result(caller, "operation.replay", replaying(operation))
+        .await
+        .expect_err("the gate must refuse before the handler runs");
+    match error {
+        RuntimeError::PermissionDenied {
+            verb: denied,
+            reason: actual,
+            ..
+        } => {
+            assert_eq!(denied, "operation.replay");
+            assert_eq!(actual, reason);
+        }
+        other => panic!("expected the exact policy refusal, got {other:?}"),
+    }
+    assert_eq!(
+        store.rows().await,
+        before,
+        "a policy refusal writes no rows"
+    );
+    assert_eq!(
+        store.seen.take(),
+        vec![("operation.replay".to_owned(), TYPES.to_owned(), true)],
+        "no nested handler read may run after a denied request"
+    );
+}
+
+// Arm (viii) for replay: a Gate refusing declared requests refuses the named call, with nothing
+// written. Control: the same call with no namespace named passes that Gate.
+#[tokio::test]
+async fn declared_gate_refuses_replay_but_allows_the_same_unnamed_call() {
+    let (store, operation) = replay_store().await;
+    set_policy(&store, Policy::RefuseDeclared);
+    assert_replay_refused(&store, &proposer(), &operation, DECLARED_DENIAL).await;
+    let before = store.rows().await;
+    let replayed = store
+        .call(&office_reader(), "operation.replay", replaying(&operation))
+        .await;
+    assert_eq!(replayed["scoreboard"]["namespace"], "local", "{replayed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("scoreboards".to_owned(), "local".to_owned())]
+    );
+}
+
+// Arm (ix) for replay: a Gate refusing this actor's writes to the type namespace refuses the named
+// call, with nothing written there. Control: the actor the Gate admits replays there.
+#[tokio::test]
+async fn a_gate_refusing_the_type_namespace_refuses_replay_but_allows_the_authorized_actor() {
+    let (store, operation) = replay_store().await;
+    set_policy(&store, Policy::TypesOwner);
+    assert_replay_refused(&store, &proposer(), &operation, TYPES_DENIAL).await;
+    let admitted = Caller {
+        actor: OFFICE_OWNER,
+        named: Some(TYPES),
+        visible: &[OFFICE],
+    };
+    let before = store.rows().await;
+    let replayed = store
+        .call(&admitted, "operation.replay", replaying(&operation))
+        .await;
+    assert_eq!(replayed["scoreboard"]["namespace"], TYPES, "{replayed}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("scoreboards".to_owned(), TYPES.to_owned())]
+    );
 }

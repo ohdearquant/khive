@@ -557,6 +557,10 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
             pack: "operation",
             reason: "operation proposals are immutable",
         },
+        "operation_scoreboards" => PinnedPack {
+            pack: "operation",
+            reason: "operation scoreboards are immutable",
+        },
         // Charter policy-domain state is pinned together with its run history.
         "charter_definitions" => PinnedPack {
             pack: "charter",

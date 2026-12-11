@@ -1,4 +1,4 @@
-//! ADR-007 arm (iv): the host-named scope bounds the four remaining Operation reads.
+//! ADR-007 arm (iv): the host-named scope bounds the four remaining Operation reads and replay.
 
 use super::*;
 
@@ -265,6 +265,42 @@ async fn host_scope_bounds_conform_and_gate_can_refuse_it() {
         params,
         OFFICE,
         &[OFFICE, SECOND_OFFICE],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn host_scope_bounds_replay_and_gate_can_refuse_it() {
+    let (store, operation) = replay_store().await;
+    let mut params = replaying(&operation);
+    params["namespace"] = json!(TYPES);
+    store.scoped_requests();
+    let before = store.rows().await;
+    let refused = store
+        .host_dispatch(
+            "operation.replay",
+            params.clone(),
+            TYPES,
+            &[TYPES, OTHER_TYPES],
+        )
+        .await
+        .expect_err("hidden office has no operation");
+    assert!(refused.contains("not found"), "{refused}");
+    assert!(!refused.contains(OFFICE), "{refused}");
+    assert_outer_scope(&store, "operation.replay", TYPES, &[TYPES, OTHER_TYPES]);
+    assert_eq!(store.rows().await, before);
+    // Mutation control: drop host scope; the configured OFFICE becomes visible.
+    let visible = store
+        .unscoped_dispatch("operation.replay", params.clone())
+        .await
+        .expect("configured office is visible");
+    assert_eq!(visible["scoreboard"]["namespace"], TYPES, "{visible}");
+    denied_before_dispatch(
+        &store,
+        "operation.replay",
+        params,
+        TYPES,
+        &[TYPES, OTHER_TYPES],
     )
     .await;
 }

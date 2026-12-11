@@ -275,12 +275,25 @@ pub(crate) fn measure_pinned(
     measure_with_placement(definition, step_types, records, true)
 }
 
-fn measure_with_placement(
+/// An operation's records as a read of `definition` takes them: acts given by act type placed
+/// on its steps, and acts recorded on steps it does not ask left on none. `pinned` keeps the steps
+/// the acts were recorded on, as a read of the version the operation pins does (A15.8, A26.2).
+/// `operation.replay` reads the frontier of each moment from these records (A38.2).
+pub(crate) fn project_for_read(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    pinned: bool,
+) -> Result<Vec<Applied>, String> {
+    projected(definition, step_types, records, pinned).map(|(projected, _)| projected)
+}
+
+fn projected(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
     records: &[Applied],
     preserve_placement: bool,
-) -> Result<Value, String> {
+) -> Result<(Vec<Applied>, variants::Selection), String> {
     // Variant selectors may read common-step completion, but never their own variant's
     // completion. Seed only common placement so old stored steps cannot select a candidate.
     let variant_steps: BTreeSet<&str> = definition
@@ -325,6 +338,16 @@ fn measure_with_placement(
         preserve_placement,
         preserve_placement,
     );
+    Ok((projected, selected))
+}
+
+fn measure_with_placement(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    preserve_placement: bool,
+) -> Result<Value, String> {
+    let (projected, selected) = projected(definition, step_types, records, preserve_placement)?;
     let mut excluded = inference::Excluded::new();
     let mut departures = Vec::new();
     for (position, record) in projected.iter().enumerate() {

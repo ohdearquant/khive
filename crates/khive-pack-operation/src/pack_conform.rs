@@ -11,22 +11,22 @@ use super::conformance::{measure_applied, measure_pinned_applied, CONFORM_RECORD
 use super::proposing::in_change_order;
 use super::typing::conform_names;
 use super::{
-    BTreeMap, HashMap, NamespaceToken, OperationPack, OperationType, Params, Refusal, RuntimeError,
-    StepType, Target, Value, VerbRegistry,
+    Applied, BTreeMap, HashMap, NamespaceToken, OperationPack, OperationType, Params, Refusal,
+    RuntimeError, StepType, Target, Value, VerbRegistry,
 };
 
 /// The most operations one call reads (A38.5).
 pub(super) const POPULATION_LIMIT: usize = 10_000;
 
 /// The version a conform call reads, as the reply names it.
-struct Version {
-    read: Value,
-    definition: OperationType,
-    step_types: HashMap<String, StepType>,
+pub(super) struct Version {
+    pub(super) read: Value,
+    pub(super) definition: OperationType,
+    pub(super) step_types: HashMap<String, StepType>,
 }
 
 /// One operation read against a version: its departures, or why it was not measured.
-enum Reading {
+pub(super) enum Reading {
     Departures(Vec<Value>),
     NotMeasured {
         reason: &'static str,
@@ -116,16 +116,14 @@ impl OperationPack {
                 .await?
             {
                 Reading::Departures(departures) => tally.add(&departures),
-                Reading::NotMeasured { reason, .. } => {
-                    *tally.not_measured.entry(reason).or_default() += 1;
-                }
+                skipped @ Reading::NotMeasured { .. } => tally.skip(skipped),
             }
         }
         Ok(tally.reply(version.read, targets.len()))
     }
 
     /// The version named by `type` and `version`, or by `proposal`; none when neither is given.
-    async fn named_version(
+    pub(super) async fn named_version(
         &self,
         params: &Params,
         registry: &VerbRegistry,
@@ -180,45 +178,75 @@ impl OperationPack {
         version: &Version,
         pinned: bool,
     ) -> Result<Reading, RuntimeError> {
+        match self.version_records(target, version, pinned).await? {
+            Some(applied) => departures(params, version, &applied, pinned),
+            None => Ok(record_limit()),
+        }
+    }
+
+    /// One operation's records as a read of `version` takes them, in the order conform reads
+    /// them; none past [`CONFORM_RECORD_LIMIT`].
+    pub(super) async fn version_records(
+        &self,
+        target: &Target,
+        version: &Version,
+        pinned: bool,
+    ) -> Result<Option<Vec<Applied>>, RuntimeError> {
         let operation_id = target.operation_id();
         let Some(applied) = self.bounded_measure_records(operation_id, i64::MAX).await? else {
-            return Ok(Reading::NotMeasured {
-                reason: "record_limit",
-                message: format!(
-                    "conformance record limit exceeded: at most {CONFORM_RECORD_LIMIT} applying records"
-                ),
-            });
+            return Ok(None);
         };
         let records = self.trace_records(operation_id).await?;
         let applied = in_change_order(&records, applied);
         // An operation typed by a typing record reads its earlier records in the names of the
         // version (A15.9, A27.2).
-        let applied =
-            conform_names(target, &version.definition, applied, pinned).map_err(|message| {
+        conform_names(target, &version.definition, applied, pinned)
+            .map(Some)
+            .map_err(|message| {
                 RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-            })?;
-        // The version the operation pins reads its acts on the steps they were recorded on. Any
-        // other version places them by act type and slot (A3.6, A23.6).
-        if let Err(message) = crate::frontier::check_work(&version.definition, &applied, pinned) {
-            return Ok(Reading::NotMeasured {
-                reason: "work_limit",
-                message,
-            });
-        }
-        let mut measure = if pinned {
-            measure_pinned_applied(params, &version.definition, &version.step_types, &applied)?
-        } else {
-            measure_applied(params, &version.definition, &version.step_types, &applied)?
-        };
-        Ok(Reading::Departures(match measure["departures"].take() {
-            Value::Array(departures) => departures,
-            _ => Vec::new(),
-        }))
+            })
     }
 }
 
+/// An operation past the record limit, which a population read counts as not measured.
+pub(super) fn record_limit() -> Reading {
+    Reading::NotMeasured {
+        reason: "record_limit",
+        message: format!(
+            "conformance record limit exceeded: at most {CONFORM_RECORD_LIMIT} applying records"
+        ),
+    }
+}
+
+/// The departures of records `version_records` read, or the work limit that kept them from being
+/// measured.
+pub(super) fn departures(
+    params: &Params,
+    version: &Version,
+    applied: &[Applied],
+    pinned: bool,
+) -> Result<Reading, RuntimeError> {
+    // The version the operation pins reads its acts on the steps they were recorded on. Any
+    // other version places them by act type and slot (A3.6, A23.6).
+    if let Err(message) = crate::frontier::check_work(&version.definition, applied, pinned) {
+        return Ok(Reading::NotMeasured {
+            reason: "work_limit",
+            message,
+        });
+    }
+    let mut measure = if pinned {
+        measure_pinned_applied(params, &version.definition, &version.step_types, applied)?
+    } else {
+        measure_applied(params, &version.definition, &version.step_types, applied)?
+    };
+    Ok(Reading::Departures(match measure["departures"].take() {
+        Value::Array(departures) => departures,
+        _ => Vec::new(),
+    }))
+}
+
 /// Whether the version read is the one the operation pins, however it was named.
-fn pins(own: Option<&Value>, read: &Value) -> bool {
+pub(super) fn pins(own: Option<&Value>, read: &Value) -> bool {
     own.is_some_and(|own| {
         ["namespace", "id", "version", "digest"]
             .iter()
@@ -227,7 +255,7 @@ fn pins(own: Option<&Value>, read: &Value) -> bool {
 }
 
 /// The `operations` list: 1 to [`POPULATION_LIMIT`] ids, none repeated.
-fn population(params: &Params) -> Result<Vec<String>, RuntimeError> {
+pub(super) fn population(params: &Params) -> Result<Vec<String>, RuntimeError> {
     let Some(Value::Array(items)) = params.opt_value("operations") else {
         return Err(params.invalid("operations must be an array of operation ids"));
     };
@@ -260,14 +288,14 @@ fn population(params: &Params) -> Result<Vec<String>, RuntimeError> {
 /// Departure counts over a population (A38.5): a kind counts the operations with at least one
 /// departure of that kind, and a kind at a step the operations with that kind at that step.
 #[derive(Default)]
-struct Tally {
+pub(super) struct Tally {
     kinds: BTreeMap<String, usize>,
     steps: BTreeMap<String, BTreeMap<String, usize>>,
     not_measured: BTreeMap<&'static str, usize>,
 }
 
 impl Tally {
-    fn add(&mut self, departures: &[Value]) {
+    pub(super) fn add(&mut self, departures: &[Value]) {
         let mut kinds = BTreeSet::new();
         let mut steps = BTreeSet::new();
         for departure in departures {
@@ -292,7 +320,14 @@ impl Tally {
         }
     }
 
-    fn reply(self, read: Value, operations: usize) -> Value {
+    /// One operation not measured, counted under its reason.
+    pub(super) fn skip(&mut self, reading: Reading) {
+        if let Reading::NotMeasured { reason, .. } = reading {
+            *self.not_measured.entry(reason).or_default() += 1;
+        }
+    }
+
+    pub(super) fn reply(self, read: Value, operations: usize) -> Value {
         let not_measured: usize = self.not_measured.values().sum();
         let mut kinds: Vec<(String, usize)> = self.kinds.into_iter().collect();
         kinds.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));

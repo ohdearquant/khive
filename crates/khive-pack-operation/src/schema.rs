@@ -35,6 +35,8 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
     // A namespace's approver list (ADR-222 A25.1), a table of its own because
     // `operation_namespace_lists` checks its list name against the goal and word lists.
     include_str!("../sql/010-operation-approver-lists.sql"),
+    // The scoreboard rows operation.replay writes (ADR-222 A38.4), one per call.
+    include_str!("../sql/011-operation-scoreboards.sql"),
 ];
 
 /// Nullable columns added to an existing store's tables before the statements run. An operation
