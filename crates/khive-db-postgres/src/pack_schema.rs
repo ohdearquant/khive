@@ -10,6 +10,7 @@ use khive_storage::{
     validate_pack_postgres_migrations, PackPostgresMigration, StorageCapability, StorageError,
 };
 use tokio_postgres::types::Type;
+use tokio_postgres::Transaction;
 
 use crate::schema::{checksum_sql, qualified_table, render_schema_sql};
 use crate::store::{
@@ -74,6 +75,100 @@ pub(crate) fn check_pack_versions(
     check_ledger_versions(PACK_SCHEMA_VERSION_CHECK, &prefix, &expected, held)
 }
 
+/// Catalog rows the current transaction wrote whose namespace is not the schema in `$1`.
+///
+/// A row's `xmin` equals the transaction id when the transaction inserted or updated it, so
+/// this lists every relation, function, type, constraint, trigger, policy, rule, operator,
+/// extension and schema the transaction created or changed (a grant updates the row too). Toast
+/// storage Postgres creates for the store's own tables lives in `pg_toast` and is not listed.
+const OBJECTS_OUTSIDE_SCHEMA_SQL: &str = "
+SELECT touched.kind, touched.namespace, touched.name FROM (
+    SELECT 'relation' AS kind, n.nspname::text AS namespace, c.relname::text AS name,
+           c.xmin AS row_xmin
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    UNION ALL
+    SELECT 'function', n.nspname::text, p.proname::text, p.xmin
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    UNION ALL
+    SELECT 'type', n.nspname::text, t.typname::text, t.xmin
+      FROM pg_catalog.pg_type t
+      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+    UNION ALL
+    SELECT 'constraint', n.nspname::text, k.conname::text, k.xmin
+      FROM pg_catalog.pg_constraint k
+      JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace
+    UNION ALL
+    SELECT 'trigger', n.nspname::text, g.tgname::text, g.xmin
+      FROM pg_catalog.pg_trigger g
+      JOIN pg_catalog.pg_class c ON c.oid = g.tgrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    UNION ALL
+    SELECT 'policy', n.nspname::text, y.polname::text, y.xmin
+      FROM pg_catalog.pg_policy y
+      JOIN pg_catalog.pg_class c ON c.oid = y.polrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    UNION ALL
+    SELECT 'rule', n.nspname::text, r.rulename::text, r.xmin
+      FROM pg_catalog.pg_rewrite r
+      JOIN pg_catalog.pg_class c ON c.oid = r.ev_class
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    UNION ALL
+    SELECT 'operator', n.nspname::text, o.oprname::text, o.xmin
+      FROM pg_catalog.pg_operator o
+      JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
+    UNION ALL
+    SELECT 'extension', n.nspname::text, e.extname::text, e.xmin
+      FROM pg_catalog.pg_extension e
+      JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+    UNION ALL
+    SELECT 'schema', n.nspname::text, n.nspname::text, n.xmin
+      FROM pg_catalog.pg_namespace n
+) AS touched
+WHERE touched.row_xmin::text = (pg_catalog.txid_current() % 4294967296)::text
+  AND touched.namespace <> $1
+  AND touched.namespace <> 'pg_toast'
+ORDER BY 1, 2, 3";
+
+/// Refuse a pack migration that created or changed an object outside the store's schema.
+///
+/// Runs inside the migration transaction right after the migration's text, so a refusal rolls
+/// the migration back with every other pending migration of the call. Rows written by a
+/// subtransaction (a PL/pgSQL block with an exception handler) carry the subtransaction's id and
+/// are not listed.
+async fn refuse_objects_outside_schema(
+    transaction: &Transaction<'_>,
+    schema: &str,
+    pack: &str,
+    migration: &PackPostgresMigration,
+) -> Result<(), StorageError> {
+    let rows = transaction
+        .query_typed(OBJECTS_OUTSIDE_SCHEMA_SQL, &[(&schema, Type::TEXT)])
+        .await
+        .map_err(driver(PACK_MIGRATE))?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut touched = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let kind: String = row.try_get(0).map_err(driver(PACK_MIGRATE))?;
+        let namespace: String = row.try_get(1).map_err(driver(PACK_MIGRATE))?;
+        let name: String = row.try_get(2).map_err(driver(PACK_MIGRATE))?;
+        touched.push(format!("{kind} {namespace}.{name}"));
+    }
+    Err(StorageError::InvalidInput {
+        capability: StorageCapability::Sql,
+        operation: PACK_MIGRATE.into(),
+        message: format!(
+            "pack {pack} migration {} ({}) wrote outside schema {schema}: {}; a pack migration creates and changes objects in the store's schema only",
+            migration.version,
+            migration.name,
+            touched.join(", ")
+        ),
+    })
+}
+
 impl PostgresStore {
     /// Apply and verify a pack's forward-only Postgres migrations against this
     /// store's schema.
@@ -91,6 +186,11 @@ impl PostgresStore {
     /// - In either mode, a missing migration, a checksum mismatch, or a
     ///   recorded version not present in `migrations` refuses by name, naming
     ///   both `pack` and the version.
+    /// - Pending migrations run with `search_path` set to `pg_catalog` for the
+    ///   transaction, so an unqualified relation name neither resolves nor is
+    ///   created. After each one the store reads the system catalogs and
+    ///   refuses, rolling back every pending migration of the call, when the
+    ///   migration created or changed an object outside the store's schema.
     ///
     /// Migration text is rendered with [`render_schema_sql`], which replaces
     /// **every** `{schema}` occurrence in the script, including inside string
@@ -237,6 +337,10 @@ impl PostgresStore {
 
         let transaction = self.write_transaction(PACK_MIGRATE).await?;
         acquire_migration_lock(&transaction, &schema, PACK_MIGRATE).await?;
+        transaction
+            .batch_execute("SET LOCAL search_path = pg_catalog")
+            .await
+            .map_err(driver(PACK_MIGRATE))?;
         if !relation_exists(&transaction, &ledger, PACK_MIGRATE).await? {
             transaction
                 .batch_execute(&pack_ledger_ddl(&schema))
@@ -294,6 +398,7 @@ impl PostgresStore {
                 .batch_execute(&rendered)
                 .await
                 .map_err(driver(PACK_MIGRATE))?;
+            refuse_objects_outside_schema(&transaction, &schema, pack, migration).await?;
             transaction
                 .query_typed(
                     &format!(
