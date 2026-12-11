@@ -19,7 +19,7 @@ use khive_runtime::{
     AtomicOpPlan, AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError,
     VerbRegistry,
 };
-use khive_storage::{Edge, Entity, SqlValue};
+use khive_storage::{Edge, Entity, SqlAccess, SqlValue};
 use khive_types::{EdgeRelation, EntityKind, Id128, Namespace, PropertyValue, Timestamp};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -31,9 +31,8 @@ use crate::graph::{
     Target, TypeGraph, FIELD, GRAPH_REVISION, OPERATION_TYPE, REQUIREMENT, SLOT, STATUS_WORD,
     STEP_TYPE,
 };
-use crate::pack::{
-    checked_definition, col_i64, col_opt_text, col_text, neighbourhoods, stmt, text,
-};
+use crate::pack::{checked_definition, col_i64, col_opt_text, col_text, neighbourhoods, text};
+use crate::queries::{statement as query_stmt, Query};
 
 /// How many times one id is read and tried before its write is reported failed.
 const ATTEMPTS: usize = 3;
@@ -209,13 +208,14 @@ pub(crate) async fn check_document(
 /// Write the graph of each target in turn and report each one's outcome.
 pub(crate) async fn write_graphs(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     registry: &VerbRegistry,
     token: &NamespaceToken,
     targets: &[(&'static str, String)],
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(targets.len());
     for (kind, id) in targets {
-        out.push(write_graph(runtime, registry, token, kind, id).await);
+        out.push(write_graph_with_sql(runtime, sql, registry, token, kind, id).await);
     }
     out
 }
@@ -226,6 +226,7 @@ fn outcome(kind: &str, id: &str, status: &str) -> Value {
 
 /// Write one id's graph: read, plan and commit, reading again when the commit finds that
 /// something it read moved, up to [`ATTEMPTS`] times.
+#[cfg(test)]
 pub(crate) async fn write_graph(
     runtime: &KhiveRuntime,
     registry: &VerbRegistry,
@@ -233,15 +234,28 @@ pub(crate) async fn write_graph(
     kind: &str,
     id: &str,
 ) -> Value {
+    let sql = runtime.sql();
+    write_graph_with_sql(runtime, sql.as_ref(), registry, token, kind, id).await
+}
+
+async fn write_graph_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    kind: &str,
+    id: &str,
+) -> Value {
     let mut last = String::new();
     for _ in 0..ATTEMPTS {
-        let planned = match plan(runtime, registry, token, kind, id).await {
-            Ok(planned) => planned,
-            Err(error) => {
-                last = error;
-                continue;
-            }
-        };
+        let planned =
+            match plan_between_with_sql(runtime, sql, registry, token, kind, id, None).await {
+                Ok(planned) => planned,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
         if planned.plans.is_empty() {
             let mut reply = outcome(kind, id, "unchanged");
             reply["shown_version"] = json!(planned.shown);
@@ -280,15 +294,17 @@ struct Version {
 
 /// Every published version of one id, highest first, each read back against its digest.
 async fn versions(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     namespace: &str,
     kind: &str,
     id: &str,
 ) -> Result<Vec<Version>, String> {
-    let mut reader = runtime.sql().reader().await.map_err(reason)?;
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(reason)?;
     let rows = reader
-        .query_all(stmt(
-            include_str!("../sql/definition-versions.sql"),
+        .query_all(query_stmt(
+            Query::DefinitionVersions,
+            dialect,
             vec![text(namespace), text(id)],
         ))
         .await
@@ -318,7 +334,7 @@ async fn versions(
 /// The graph one published version's bytes give: a step type's own, or an operation type's
 /// with the graphs of the step types given inside it, read at their pins.
 async fn version_graph(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     namespace: &str,
     kind: &str,
     id: &str,
@@ -332,7 +348,8 @@ async fn version_graph(
     let type_: OperationType = serde_json::from_slice(&version.bytes)
         .map_err(|e| format!("{id} v{}: {e}", version.version))?;
     let mut graph = TypeGraph::of_operation_type(&type_, &version.digest);
-    let mut reader = runtime.sql().reader().await.map_err(reason)?;
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(reason)?;
     for pin in type_
         .steps
         .iter()
@@ -340,8 +357,9 @@ async fn version_graph(
         .filter(|pin| is_shorthand(&pin.id))
     {
         let row = reader
-            .query_row(stmt(
-                include_str!("../sql/definition-get.sql"),
+            .query_row(query_stmt(
+                Query::DefinitionGet,
+                dialect,
                 vec![
                     text(namespace),
                     text(&pin.id),
@@ -376,20 +394,31 @@ struct Desired {
     known: BTreeSet<String>,
 }
 
+#[cfg(test)]
 async fn desired(
     runtime: &KhiveRuntime,
     namespace: &str,
     kind: &str,
     id: &str,
 ) -> Result<Desired, String> {
-    let versions = versions(runtime, namespace, kind, id).await?;
+    let sql = runtime.sql();
+    desired_with_sql(sql.as_ref(), namespace, kind, id).await
+}
+
+async fn desired_with_sql(
+    sql: &dyn SqlAccess,
+    namespace: &str,
+    kind: &str,
+    id: &str,
+) -> Result<Desired, String> {
+    let versions = versions(sql, namespace, kind, id).await?;
     let Some(shown) = versions.first() else {
         return Err(format!("{id} is not published in {namespace}"));
     };
-    let mut graph = version_graph(runtime, namespace, kind, id, shown).await?;
+    let mut graph = version_graph(sql, namespace, kind, id, shown).await?;
     let mut known: BTreeSet<String> = graph.nodes.keys().cloned().collect();
     for older in &versions[1..] {
-        let older = version_graph(runtime, namespace, kind, id, older).await?;
+        let older = version_graph(sql, namespace, kind, id, older).await?;
         known.extend(older.nodes.into_keys());
     }
     // A name goes to the node the highest version that gives it names (A2.10), so a node that
@@ -668,6 +697,7 @@ pub(crate) type Between<'a> =
 
 /// Read the shown version and the store, and plan the write that makes the store hold the
 /// shown version's graph. The plan is empty when it already does.
+#[cfg(test)]
 pub(crate) async fn plan(
     runtime: &KhiveRuntime,
     registry: &VerbRegistry,
@@ -679,8 +709,22 @@ pub(crate) async fn plan(
 }
 
 /// `plan()` with `between` run after the definition-node read and before the version read.
+#[cfg(test)]
 pub(crate) async fn plan_between(
     runtime: &KhiveRuntime,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    kind: &str,
+    id: &str,
+    between: Between<'_>,
+) -> Result<Planned, String> {
+    let sql = runtime.sql();
+    plan_between_with_sql(runtime, sql.as_ref(), registry, token, kind, id, between).await
+}
+
+async fn plan_between_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     registry: &VerbRegistry,
     token: &NamespaceToken,
     kind: &str,
@@ -704,7 +748,7 @@ pub(crate) async fn plan_between(
         graph: desired,
         names,
         known,
-    } = desired(runtime, namespace.as_str(), kind, id).await?;
+    } = desired_with_sql(sql, namespace.as_str(), kind, id).await?;
     let Some(owner_spec) = desired.nodes.get(&owner_key) else {
         return Err(format!("{id} v{shown} gives no node for {owner_key}"));
     };

@@ -4,10 +4,10 @@ use serde_json::json;
 
 use super::{
     check_document_types, check_places, check_terms, check_value_types, col_bytes, col_i64,
-    col_opt_text, col_text, compile_document, digest, named_fields, read_fields, step_type_refs,
-    stmt, text, write_canonical_field_names, Applied, Available, BTreeMap, Document, HashMap,
-    NamespaceToken, OperationPack, OperationType, Params, RuntimeError, SqlValue, StepType, Value,
-    VerbRegistry,
+    col_opt_text, col_text, compile_document, digest, named_fields, query_stmt, read_fields,
+    step_type_refs, text, write_canonical_field_names, Applied, Available, BTreeMap, Document,
+    HashMap, NamespaceToken, OperationPack, OperationType, Params, Query, RuntimeError, SqlValue,
+    StepType, Value, VerbRegistry,
 };
 
 /// The most applying records one conform read of an operation takes.
@@ -135,10 +135,11 @@ impl OperationPack {
         operation_id: &str,
         as_of_us: i64,
     ) -> Result<Option<Vec<Applied>>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/conformance-records.sql"),
+            .query_all(query_stmt(
+                Query::ConformanceRecords,
+                self.dialect(),
                 vec![
                     text(operation_id),
                     SqlValue::Integer(as_of_us),

@@ -11,10 +11,10 @@ use uuid::Uuid;
 use super::conformance::{measure_applied, measured_type};
 use super::traces::{forms_namespace, named_forms, read_voided, FormRead, Kept, Lines, Selection};
 use super::{
-    boxed, col_text, digest, fold, format_time, newest_word_list, now_us, read_fields, reads_form,
-    stmt, text, unit_value, Applied, AtomicUnitOp, BTreeMap, BTreeSet, HashMap, NamespaceToken,
-    OperationPack, OperationType, Params, Payload, Placed, Refusal, RequestIdentity, RuntimeError,
-    SqlValue, Target, Value, VerbRegistry, WordList, WordMeans,
+    boxed, col_text, digest, fold, format_time, newest_word_list, now_us, query_stmt, read_fields,
+    reads_form, text, unit_value, Applied, AtomicUnitOp, BTreeMap, BTreeSet, HashMap,
+    NamespaceToken, OperationPack, OperationType, Params, Payload, Placed, Query, Refusal,
+    RequestIdentity, RuntimeError, SqlValue, Target, Value, VerbRegistry, WordList, WordMeans,
 };
 use crate::definition::{canonical_json, Slot};
 use crate::propose::{self, Bound, By, Forms, Member};
@@ -653,8 +653,9 @@ impl OperationPack {
             &params,
             registry,
             token,
-            stmt(
-                include_str!("../sql/operation-proposals-same.sql"),
+            query_stmt(
+                Query::OperationProposalsSame,
+                self.dialect(),
                 [
                     namespace.as_str(),
                     type_id.as_str(),
@@ -822,19 +823,17 @@ impl OperationPack {
             .to_owned();
         let row = row(&proposal_id);
         let verb = params.verb.clone();
+        let dialect = self.dialect();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 writer
-                    .execute(stmt(
-                        include_str!("../sql/operation-proposal-insert.sql"),
-                        row,
-                    ))
+                    .execute(query_stmt(Query::OperationProposalInsert, dialect, row))
                     .await?;
                 Ok(boxed(Value::Null))
             })
         });
         let written: Result<(), RuntimeError> = async {
-            let out = self.runtime.sql().atomic_unit(op).await?;
+            let out = self.sql.atomic_unit(op).await?;
             unit_value(out, &verb)?;
             Ok(())
         }
@@ -866,10 +865,11 @@ impl OperationPack {
 
     /// Whether `namespace` publishes a version of the operation type `type_id`.
     async fn type_published(&self, namespace: &str, type_id: &str) -> Result<bool, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-versions.sql"),
+            .query_all(query_stmt(
+                Query::DefinitionVersions,
+                self.dialect(),
                 vec![text(namespace), text(type_id)],
             ))
             .await?;
@@ -897,7 +897,7 @@ impl OperationPack {
         set_digest: &str,
         alike: &str,
     ) -> Result<(), RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader.query_all(same).await?;
         drop(reader);
         if rows.is_empty() {
@@ -1008,7 +1008,7 @@ impl OperationPack {
         let list = match words.get(&namespace) {
             Some(list) => list.clone(),
             None => {
-                let list = newest_word_list(&self.runtime, &namespace)
+                let list = newest_word_list(self.sql.as_ref(), &namespace)
                     .await?
                     .map(|(_, list)| list);
                 words.insert(namespace, list.clone());

@@ -1,4 +1,4 @@
 SELECT definition_id
-FROM operation_definitions
+FROM {schema}.operation_definitions
 WHERE namespace = ?1
 LIMIT 1

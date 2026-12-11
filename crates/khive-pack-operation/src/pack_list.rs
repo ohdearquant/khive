@@ -6,8 +6,8 @@ use serde_json::json;
 use super::traces::{read_voided, Lines, MAX_TRACED_OPERATIONS};
 use super::{
     col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, format_time, newest_word_list,
-    parse_read_identity, stmt, text, HashMap, NamespaceToken, OperationPack, Params, Payload,
-    RuntimeError, SqlRow, SqlValue, Value, VerbRegistry, WordList,
+    parse_read_identity, query_stmt, text, HashMap, NamespaceToken, OperationPack, Params, Payload,
+    Query, RuntimeError, SqlRow, SqlValue, Value, VerbRegistry, WordList,
 };
 
 /// The most headers one page of `list` holds.
@@ -102,10 +102,11 @@ impl OperationPack {
             })),
             _ => None,
         };
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let records = reader
-            .query_all(stmt(
-                include_str!("../sql/operation-header-records.sql"),
+            .query_all(query_stmt(
+                Query::OperationHeaderRecords,
+                self.dialect(),
                 vec![text(&operation_id)],
             ))
             .await?;
@@ -166,7 +167,7 @@ impl OperationPack {
                     let list = match words.get(&namespace) {
                         Some(list) => list.clone(),
                         None => {
-                            let list = newest_word_list(&self.runtime, &namespace)
+                            let list = newest_word_list(self.sql.as_ref(), &namespace)
                                 .await?
                                 .map(|(_, list)| list);
                             words.insert(namespace.clone(), list.clone());
@@ -205,10 +206,11 @@ impl OperationPack {
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
         let id = params.str("id")?;
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let row = reader
-            .query_row(stmt(
-                include_str!("../sql/operation-get.sql"),
+            .query_row(query_stmt(
+                Query::OperationGet,
+                self.dialect(),
                 vec![text(&id)],
             ))
             .await?;
@@ -267,11 +269,13 @@ impl OperationPack {
             Some(_) => MAX_TRACED_OPERATIONS,
         };
         let mut rows: Vec<((i64, String), SqlRow)> = Vec::new();
-        let mut reader = self.runtime.sql().reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
         for namespace in super::operation_namespaces(token) {
             let held = reader
-                .query_all(stmt(
-                    include_str!("../sql/operations-to-list.sql"),
+                .query_all(query_stmt(
+                    Query::OperationsToList,
+                    dialect,
                     vec![
                         text(namespace),
                         SqlValue::from_opt_i64(opened_from),

@@ -3,9 +3,9 @@
 use serde_json::json;
 
 use super::{
-    check_type_namespace_readable, checked_definition, col_text, stmt, text, type_not_found,
+    check_type_namespace_readable, checked_definition, col_text, query_stmt, text, type_not_found,
     visible_namespaces_json, BTreeMap, BTreeSet, NamespaceToken, OperationPack, OperationType,
-    Params, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value,
+    Params, Query, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value,
 };
 
 impl OperationPack {
@@ -124,14 +124,16 @@ impl OperationPack {
             ));
         }
         let order = ordered_steps(&definition)?;
-        let mut reader = self.runtime.sql().reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
         let mut step_types = BTreeMap::new();
         for index in &order {
             let step = &definition.steps[*index];
             let pin = &step.step_type;
             let row = reader
-                .query_row(stmt(
-                    include_str!("../sql/definition-get.sql"),
+                .query_row(query_stmt(
+                    Query::DefinitionGet,
+                    dialect,
                     vec![
                         text(&namespace),
                         text(&pin.id),
@@ -181,10 +183,11 @@ impl OperationPack {
         version: Option<i64>,
         type_namespace: Option<&str>,
     ) -> Result<SqlRow, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-find.sql"),
+            .query_all(query_stmt(
+                Query::DefinitionFind,
+                self.dialect(),
                 vec![
                     text(type_id),
                     text(&visible_namespaces_json(token)),

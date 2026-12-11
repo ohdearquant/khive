@@ -3,7 +3,7 @@
 //! publishes a version 1 proposal.
 
 use khive_storage::types::PageRequest;
-use khive_storage::EventFilter;
+use khive_storage::{EventFilter, SqlDialect};
 use khive_types::EventKind;
 use serde_json::json;
 use uuid::Uuid;
@@ -13,11 +13,11 @@ use super::proposing::{as_caller, digest_of, proposal_statuses};
 use super::record_items::{prepare, Prepared};
 use super::{
     boxed, check_type_namespace_readable, col_i64, col_opt_text, col_text, compile_document,
-    format_time, held_same, insert_definition, newest_approver_list, now_us, refuse,
-    step_type_refs, stmt, text, unit_value, visible_namespaces_json, ApproverList, AtomicUnitOp,
+    format_time, held_same, insert_definition, newest_approver_list, now_us, query_stmt, refuse,
+    step_type_refs, text, unit_value, visible_namespaces_json, ApproverList, AtomicUnitOp,
     Available, BTreeMap, BTreeSet, Document, HashMap, NamespaceToken, OperationPack, OperationType,
-    Params, Payload, Publisher, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult,
-    Target, Value, VerbRegistry,
+    Params, Payload, Publisher, Query, Refusal, RuntimeError, SqlRow, SqlValue, StepType,
+    StorageResult, Target, Value, VerbRegistry,
 };
 
 /// Where a version 1 proposal sits in kg's `ProposalCreated` payload (A23.1): the note its change
@@ -90,9 +90,14 @@ fn approvals(rows: &[SqlRow]) -> StorageResult<Vec<Approval>> {
         .collect()
 }
 
-fn approvals_of_type(namespace: &str, type_id: &str) -> khive_storage::SqlStatement {
-    stmt(
-        include_str!("../sql/approvals-of-type.sql"),
+fn approvals_of_type(
+    dialect: SqlDialect,
+    namespace: &str,
+    type_id: &str,
+) -> khive_storage::SqlStatement {
+    query_stmt(
+        Query::ApprovalsOfType,
+        dialect,
         vec![text(namespace), text(type_id)],
     )
 }
@@ -397,9 +402,13 @@ impl OperationPack {
         let (parts, removed) = self
             .proposal_parts(&params, token, &proposal, parts)
             .await?;
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(approvals_of_type(&proposal.namespace, &proposal.type_id))
+            .query_all(approvals_of_type(
+                self.dialect(),
+                &proposal.namespace,
+                &proposal.type_id,
+            ))
             .await?;
         drop(reader);
         let rows = approvals(&rows)?;
@@ -500,9 +509,13 @@ impl OperationPack {
         let (author, from_proposal) = self
             .definition_author(&publishing, type_id, version)
             .await?;
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let rows = reader
-            .query_all(approvals_of_type(approvals_namespace, type_id))
+            .query_all(approvals_of_type(
+                self.dialect(),
+                approvals_namespace,
+                type_id,
+            ))
             .await?;
         drop(reader);
         let rows = approvals(&rows)?;
@@ -635,10 +648,11 @@ impl OperationPack {
         let type_namespace = params.opt_str("type_namespace")?;
         check_type_namespace_readable(params, token, type_namespace.as_deref())?;
         // A version not yet published is approved through its proposal.
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let found = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-find.sql"),
+            .query_all(query_stmt(
+                Query::DefinitionFind,
+                self.dialect(),
                 vec![
                     text(&call.type_id),
                     text(&visible_namespaces_json(token)),
@@ -676,9 +690,10 @@ impl OperationPack {
         };
         let allowed = find_part(params, &parts, &call.part, &call.part_digest)?;
         let verb = params.verb.clone();
+        let dialect = self.dialect();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
-                let list = newest_approver_list(&mut *writer, &call.namespace).await?;
+                let list = newest_approver_list(&mut *writer, dialect, &call.namespace).await?;
                 check_approver(
                     &verb,
                     list,
@@ -688,9 +703,9 @@ impl OperationPack {
                     &allowed,
                     author.as_deref(),
                 )?;
-                let written = call.write(&mut *writer, None).await?;
+                let written = call.write(&mut *writer, dialect, None).await?;
                 let rows = writer
-                    .query_all(approvals_of_type(&call.namespace, &call.type_id))
+                    .query_all(approvals_of_type(dialect, &call.namespace, &call.type_id))
                     .await?;
                 let (_, approved) = with_approvals(parts, &approvals(&rows)?, author.as_deref());
                 let mut reply = call.view(written);
@@ -699,7 +714,7 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         unit_value(out, &params.verb)
     }
 
@@ -765,6 +780,7 @@ impl OperationPack {
             .then(|| status.clone().unwrap_or_else(|| "closed".to_owned()));
         let now = now_us();
         let verb = params.verb.clone();
+        let dialect = self.dialect();
         let proposer = proposal.proposer.clone();
         let proposal_id = proposal.id.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
@@ -772,13 +788,14 @@ impl OperationPack {
                 // Published from this proposal already, by an approval that committed first:
                 // write nothing and answer with that version, whatever kg's status (A23.1).
                 let from = writer
-                    .query_all(stmt(
-                        include_str!("../sql/definition-from-proposal.sql"),
+                    .query_all(query_stmt(
+                        Query::DefinitionFromProposal,
+                        dialect,
                         vec![text(&proposal_id)],
                     ))
                     .await?;
                 if let Some(row) = from.first() {
-                    let list = newest_approver_list(&mut *writer, &call.namespace).await?;
+                    let list = newest_approver_list(&mut *writer, dialect, &call.namespace).await?;
                     check_approver(
                         &verb,
                         list,
@@ -790,7 +807,7 @@ impl OperationPack {
                     )?;
                     // No row is written for this call: `already_approved` says whether its row
                     // was held already, and the version is approved.
-                    let held = call.held(&mut *writer).await?;
+                    let held = call.held(&mut *writer, dialect).await?;
                     let mut reply = call.view(false);
                     reply["already_approved"] = json!(held);
                     reply["approved"] = json!(true);
@@ -818,8 +835,9 @@ impl OperationPack {
                 // Of two proposals that would publish the type, one publishes (A23.1); of two
                 // later proposals from one base, the first to complete publishes (A37.3).
                 let versions = writer
-                    .query_all(stmt(
-                        include_str!("../sql/definition-versions.sql"),
+                    .query_all(query_stmt(
+                        Query::DefinitionVersions,
+                        dialect,
                         vec![text(&call.namespace), text(&call.type_id)],
                     ))
                     .await?;
@@ -859,7 +877,7 @@ impl OperationPack {
                     }
                     _ => {}
                 }
-                let list = newest_approver_list(&mut *writer, &call.namespace).await?;
+                let list = newest_approver_list(&mut *writer, dialect, &call.namespace).await?;
                 check_approver(
                     &verb,
                     list,
@@ -869,9 +887,11 @@ impl OperationPack {
                     &allowed,
                     Some(&proposer),
                 )?;
-                let written = call.write(&mut *writer, Some(&proposal_id)).await?;
+                let written = call
+                    .write(&mut *writer, dialect, Some(&proposal_id))
+                    .await?;
                 let rows = writer
-                    .query_all(approvals_of_type(&call.namespace, &call.type_id))
+                    .query_all(approvals_of_type(dialect, &call.namespace, &call.type_id))
                     .await?;
                 let rows = approvals(&rows)?;
                 let (_, approved) = with_approvals(parts, &rows, Some(&proposer));
@@ -888,9 +908,11 @@ impl OperationPack {
                         proposal: Some(&proposal_id),
                     };
                     for stored in &document.step_types {
-                        if !held_same(&mut *writer, &verb, &call.namespace, stored).await? {
+                        if !held_same(&mut *writer, dialect, &verb, &call.namespace, stored).await?
+                        {
                             insert_definition(
                                 &mut *writer,
+                                dialect,
                                 &call.namespace,
                                 stored,
                                 now,
@@ -906,12 +928,14 @@ impl OperationPack {
                             .chain(std::iter::once(&type_.operation_type))
                         {
                             if stored.kind == "step_type"
-                                && held_same(&mut *writer, &verb, &call.namespace, stored).await?
+                                && held_same(&mut *writer, dialect, &verb, &call.namespace, stored)
+                                    .await?
                             {
                                 continue;
                             }
                             insert_definition(
                                 &mut *writer,
+                                dialect,
                                 &call.namespace,
                                 stored,
                                 now,
@@ -925,14 +949,21 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.sql.atomic_unit(op).await?;
         let mut reply = unit_value(out, &params.verb)?;
         if !reply["published"].is_null() {
             // The publish has committed and stands whatever the graph write and the settling
             // review do (A2.10, A23.1). An approve that finds the version already published from
             // the proposal writes the graph again, so a stop before that write is mended.
             reply["graph"] = Value::Array(
-                crate::graph_write::write_graphs(&self.runtime, registry, token, &targets).await,
+                crate::graph_write::write_graphs(
+                    &self.runtime,
+                    self.sql.as_ref(),
+                    registry,
+                    token,
+                    &targets,
+                )
+                .await,
             );
             reply["review"] = if status.as_deref() == Some("open") {
                 self.settle(registry, token, &proposal).await
@@ -1033,10 +1064,11 @@ impl OperationPack {
                 .map_err(RuntimeError::Storage)?;
             if let Some(event) = page.items.into_iter().next() {
                 // The row first: a kg proposal no row names is unknown, whatever its note holds.
-                let mut reader = self.runtime.sql().reader().await?;
+                let mut reader = self.sql.reader().await?;
                 let row = reader
-                    .query_row(stmt(
-                        include_str!("../sql/operation-proposal-get.sql"),
+                    .query_row(query_stmt(
+                        Query::OperationProposalGet,
+                        self.dialect(),
                         vec![text(&id)],
                     ))
                     .await?;
@@ -1064,10 +1096,11 @@ impl OperationPack {
         &self,
         proposal: &str,
     ) -> Result<Option<(String, i64, String)>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let row = reader
-            .query_row(stmt(
-                include_str!("../sql/definition-from-proposal.sql"),
+            .query_row(query_stmt(
+                Query::DefinitionFromProposal,
+                self.dialect(),
                 vec![text(proposal)],
             ))
             .await?;
@@ -1090,10 +1123,11 @@ impl OperationPack {
         type_id: &str,
         version: i64,
     ) -> Result<(Option<String>, Option<String>), RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let row = reader
-            .query_row(stmt(
-                include_str!("../sql/definition-author.sql"),
+            .query_row(query_stmt(
+                Query::DefinitionAuthor,
+                self.dialect(),
                 vec![text(namespace), text(type_id), SqlValue::Integer(version)],
             ))
             .await?;
@@ -1205,10 +1239,15 @@ struct Call {
 
 impl Call {
     /// True when the namespace holds this call's approval row already.
-    async fn held(&self, writer: &mut dyn khive_storage::SqlWriter) -> StorageResult<bool> {
+    async fn held(
+        &self,
+        writer: &mut dyn khive_storage::SqlWriter,
+        dialect: SqlDialect,
+    ) -> StorageResult<bool> {
         let held = writer
-            .query_all(stmt(
-                include_str!("../sql/approval-held.sql"),
+            .query_all(query_stmt(
+                Query::ApprovalHeld,
+                dialect,
                 vec![
                     text(&self.namespace),
                     text(&self.type_id),
@@ -1227,14 +1266,16 @@ impl Call {
     async fn write(
         &self,
         writer: &mut dyn khive_storage::SqlWriter,
+        dialect: SqlDialect,
         proposal: Option<&str>,
     ) -> StorageResult<bool> {
-        if self.held(&mut *writer).await? {
+        if self.held(&mut *writer, dialect).await? {
             return Ok(false);
         }
         writer
-            .execute(stmt(
-                include_str!("../sql/approval-insert.sql"),
+            .execute(query_stmt(
+                Query::ApprovalInsert,
+                dialect,
                 vec![
                     text(&self.namespace),
                     text(&self.type_id),
