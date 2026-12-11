@@ -18,10 +18,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{json, Map, Value};
 
-use khive_storage::{SqlRow, SqlStatement, SqlValue, SqlWriter, StorageError, StorageResult};
+use khive_storage::{SqlDialect, SqlRow, SqlValue, SqlWriter, StorageError, StorageResult};
 
 use crate::lang::definition::{Definition, PhaseDef, Route};
 use crate::lang::{canonical_json, digest};
+use crate::queries::{statement as query_stmt, Query};
 
 /// The producer recorded on observations the engine writes itself.
 pub const ENGINE_PRODUCER: &str = "charter";
@@ -65,10 +66,6 @@ fn evidence_conflict(message: impl Into<String>) -> StorageError {
         operation: "EvidenceConflict".into(),
         message: message.into(),
     }
-}
-
-fn stmt(sql: &str, params: Vec<SqlValue>) -> SqlStatement {
-    SqlStatement::new(sql, params)
 }
 
 fn text(value: &str) -> SqlValue {
@@ -145,9 +142,13 @@ struct PhaseRow {
     round: i64,
 }
 
-async fn load_run(w: &mut dyn SqlWriter, run_id: &str) -> StorageResult<Option<RunRow>> {
+async fn load_run(
+    w: &mut dyn SqlWriter,
+    dialect: SqlDialect,
+    run_id: &str,
+) -> StorageResult<Option<RunRow>> {
     let Some(row) = w
-        .query_row(stmt(include_str!("../sql/run-get.sql"), vec![text(run_id)]))
+        .query_row(query_stmt(Query::RunGet, dialect, vec![text(run_id)]))
         .await?
     else {
         return Ok(None);
@@ -168,21 +169,29 @@ async fn load_run(w: &mut dyn SqlWriter, run_id: &str) -> StorageResult<Option<R
 
 async fn load_definition(
     w: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     domain: &str,
     charter_id: &str,
     version: Option<i64>,
 ) -> StorageResult<Option<(i64, String, Definition)>> {
     let row = match version {
         Some(v) => {
-            w.query_row(stmt(
-                include_str!("../sql/definition-get.sql"),
-                vec![text(domain), text(charter_id), SqlValue::Integer(v)],
+            w.query_row(query_stmt(
+                Query::DefinitionGet,
+                dialect,
+                vec![
+                    text(domain),
+                    text(charter_id),
+                    SqlValue::Integer(v),
+                    SqlValue::Null,
+                ],
             ))
             .await?
         }
         None => {
-            w.query_row(stmt(
-                include_str!("../sql/definition-latest.sql"),
+            w.query_row(query_stmt(
+                Query::DefinitionLatest,
+                dialect,
                 vec![text(domain), text(charter_id)],
             ))
             .await?
@@ -198,12 +207,14 @@ async fn load_definition(
 
 async fn load_phases(
     w: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     domain: &str,
     run_id: &str,
 ) -> StorageResult<BTreeMap<String, PhaseRow>> {
     let rows = w
-        .query_all(stmt(
-            include_str!("../sql/phases-for-run.sql"),
+        .query_all(query_stmt(
+            Query::PhasesForRun,
+            dialect,
             vec![text(domain), text(run_id)],
         ))
         .await?;
@@ -222,14 +233,16 @@ async fn load_phases(
 /// that visit's own entry.
 async fn previous_visit_end(
     w: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     domain: &str,
     run_id: &str,
     phase_id: &str,
     round: i64,
 ) -> StorageResult<i64> {
     let rows = w
-        .query_all(stmt(
-            include_str!("../sql/entries-for-run.sql"),
+        .query_all(query_stmt(
+            Query::EntriesForRun,
+            dialect,
             vec![text(domain), text(run_id)],
         ))
         .await?;
@@ -248,13 +261,15 @@ async fn previous_visit_end(
 
 async fn observations_since(
     w: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     domain: &str,
     run_id: &str,
     after: i64,
 ) -> StorageResult<Vec<Obs>> {
     let rows = w
-        .query_all(stmt(
-            include_str!("../sql/evidence-since.sql"),
+        .query_all(query_stmt(
+            Query::EvidenceSince,
+            dialect,
             vec![text(domain), text(run_id), SqlValue::Integer(after)],
         ))
         .await?;
@@ -280,6 +295,7 @@ async fn observations_since(
 #[allow(clippy::too_many_arguments)]
 async fn append(
     w: &mut dyn SqlWriter,
+    dialect: SqlDialect,
     scope: &Scope,
     run_id: &str,
     kind: &str,
@@ -291,8 +307,9 @@ async fn append(
     let bytes = canonical_json(payload);
     let payload_digest = digest(&bytes);
     if let Some(row) = w
-        .query_row(stmt(
-            include_str!("../sql/evidence-find.sql"),
+        .query_row(query_stmt(
+            Query::EvidenceFind,
+            dialect,
             vec![
                 text(&scope.domain),
                 text(run_id),
@@ -312,15 +329,17 @@ async fn append(
         return Ok((col_i64(&row, "sequence")?, false));
     }
     let next = w
-        .query_row(stmt(
-            include_str!("../sql/evidence-next.sql"),
+        .query_row(query_stmt(
+            Query::EvidenceNext,
+            dialect,
             vec![text(&scope.domain), text(run_id)],
         ))
         .await?
         .ok_or_else(|| corrupt("evidence sequence"))?;
     let sequence = col_i64(&next, "next")?;
-    w.execute(stmt(
-        include_str!("../sql/evidence-insert.sql"),
+    w.execute(query_stmt(
+        Query::EvidenceInsert,
+        dialect,
         vec![
             text(&scope.domain),
             text(run_id),
@@ -524,6 +543,7 @@ pub struct Journal {
 
 pub struct Engine<'w> {
     w: &'w mut dyn SqlWriter,
+    dialect: SqlDialect,
     scope: Scope,
     queue: VecDeque<Work>,
     pub journal: Journal,
@@ -532,13 +552,22 @@ pub struct Engine<'w> {
 
 impl<'w> Engine<'w> {
     pub fn new(w: &'w mut dyn SqlWriter, scope: Scope) -> Self {
+        Self::with_dialect(w, SqlDialect::Sqlite, scope)
+    }
+
+    pub fn with_dialect(w: &'w mut dyn SqlWriter, dialect: SqlDialect, scope: Scope) -> Self {
         Self {
             w,
+            dialect,
             scope,
             queue: VecDeque::new(),
             journal: Journal::default(),
             definitions: BTreeMap::new(),
         }
+    }
+
+    pub fn dialect(&self) -> SqlDialect {
+        self.dialect
     }
 
     pub fn writer(&mut self) -> &mut dyn SqlWriter {
@@ -566,8 +595,9 @@ impl<'w> Engine<'w> {
         );
         if let Some(row) = self
             .w
-            .query_row(stmt(
-                include_str!("../sql/generation-trigger-find.sql"),
+            .query_row(query_stmt(
+                Query::GenerationTriggerFind,
+                self.dialect,
                 vec![text(&self.scope.domain), text(&caller), text(event_id)],
             ))
             .await?
@@ -580,8 +610,9 @@ impl<'w> Engine<'w> {
             return Ok(true);
         }
         self.w
-            .execute(stmt(
-                include_str!("../sql/generation-trigger-insert.sql"),
+            .execute(query_stmt(
+                Query::GenerationTriggerInsert,
+                self.dialect,
                 vec![
                     text(&self.scope.domain),
                     text(&caller),
@@ -601,14 +632,19 @@ impl<'w> Engine<'w> {
         if let Some(d) = self.definitions.get(&key) {
             return Ok(d.clone());
         }
-        let (_, _, d) =
-            load_definition(&mut *self.w, &self.scope.domain, charter_id, Some(version))
-                .await?
-                .ok_or_else(|| {
-                    corrupt(format!(
-                        "run pins missing definition {charter_id} v{version}"
-                    ))
-                })?;
+        let (_, _, d) = load_definition(
+            &mut *self.w,
+            self.dialect,
+            &self.scope.domain,
+            charter_id,
+            Some(version),
+        )
+        .await?
+        .ok_or_else(|| {
+            corrupt(format!(
+                "run pins missing definition {charter_id} v{version}"
+            ))
+        })?;
         self.definitions.insert(key, d.clone());
         Ok(d)
     }
@@ -617,11 +653,18 @@ impl<'w> Engine<'w> {
         &mut self,
         charter_id: &str,
     ) -> StorageResult<Option<(i64, String, Definition)>> {
-        load_definition(&mut *self.w, &self.scope.domain, charter_id, None).await
+        load_definition(
+            &mut *self.w,
+            self.dialect,
+            &self.scope.domain,
+            charter_id,
+            None,
+        )
+        .await
     }
 
     pub async fn pinned_definition(&mut self, run_id: &str) -> StorageResult<Definition> {
-        let run = load_run(&mut *self.w, run_id)
+        let run = load_run(&mut *self.w, self.dialect, run_id)
             .await?
             .ok_or_else(|| corrupt(format!("unknown run {run_id}")))?;
         self.definition(&run.charter_id, run.definition_version)
@@ -682,8 +725,9 @@ impl<'w> Engine<'w> {
     ) -> StorageResult<(String, i64, Option<String>)> {
         let found = self
             .w
-            .query_row(stmt(
-                include_str!("../sql/subject-get.sql"),
+            .query_row(query_stmt(
+                Query::SubjectGet,
+                self.dialect,
                 vec![text(kind), text(reference)],
             ))
             .await?;
@@ -692,8 +736,9 @@ impl<'w> Engine<'w> {
         let Some(row) = found else {
             let subject_id = format!("{kind}:{reference}");
             self.w
-                .execute(stmt(
-                    include_str!("../sql/subject-insert.sql"),
+                .execute(query_stmt(
+                    Query::SubjectInsert,
+                    self.dialect,
                     vec![
                         text(&self.scope.domain),
                         text(&subject_id),
@@ -717,8 +762,9 @@ impl<'w> Engine<'w> {
             Some(g) if held.as_deref() != Some(g) && establishes => {
                 let affected = self
                     .w
-                    .execute(stmt(
-                        include_str!("../sql/subject-generation.sql"),
+                    .execute(query_stmt(
+                        Query::SubjectGeneration,
+                        self.dialect,
                         vec![
                             text(&subject_id),
                             text(&digest(&bytes)),
@@ -751,8 +797,9 @@ impl<'w> Engine<'w> {
     ) -> StorageResult<Vec<(String, String)>> {
         let rows = self
             .w
-            .query_all(stmt(
-                include_str!("../sql/runs-open-for-subject.sql"),
+            .query_all(query_stmt(
+                Query::RunsOpenForSubject,
+                self.dialect,
                 vec![text(&self.scope.domain), text(subject_id)],
             ))
             .await?;
@@ -768,8 +815,9 @@ impl<'w> Engine<'w> {
     ) -> StorageResult<Option<String>> {
         let row = self
             .w
-            .query_row(stmt(
-                include_str!("../sql/run-open-for-charter.sql"),
+            .query_row(query_stmt(
+                Query::RunOpenForCharter,
+                self.dialect,
                 vec![text(&self.scope.domain), text(charter_id), text(subject_id)],
             ))
             .await?;
@@ -795,8 +843,9 @@ impl<'w> Engine<'w> {
         });
         let bytes = canonical_json(&candidate);
         self.w
-            .execute(stmt(
-                include_str!("../sql/run-insert.sql"),
+            .execute(query_stmt(
+                Query::RunInsert,
+                self.dialect,
                 vec![
                     text(&self.scope.domain),
                     text(&run_id),
@@ -823,8 +872,9 @@ impl<'w> Engine<'w> {
                 None => ("actor", self.scope.actor.clone()),
             };
             self.w
-                .execute(stmt(
-                    include_str!("../sql/phase-insert.sql"),
+                .execute(query_stmt(
+                    Query::PhaseInsert,
+                    self.dialect,
                     vec![
                         text(&self.scope.domain),
                         text(&run_id),
@@ -871,6 +921,7 @@ impl<'w> Engine<'w> {
     ) -> StorageResult<(i64, bool)> {
         let (sequence, fresh) = append(
             &mut *self.w,
+            self.dialect,
             &self.scope,
             run_id,
             kind,
@@ -928,7 +979,7 @@ impl<'w> Engine<'w> {
         definition: &Definition,
         requested: &str,
     ) -> StorageResult<()> {
-        let phases = load_phases(&mut *self.w, &self.scope.domain, run_id).await?;
+        let phases = load_phases(&mut *self.w, self.dialect, &self.scope.domain, run_id).await?;
         let mut target = requested.to_owned();
         let mut hops = 0;
         loop {
@@ -956,6 +1007,7 @@ impl<'w> Engine<'w> {
         let round = phases[&target].round + 1;
         let (sequence, _) = append(
             &mut *self.w,
+            self.dialect,
             &self.scope,
             run_id,
             "charter.entered",
@@ -966,8 +1018,9 @@ impl<'w> Engine<'w> {
         )
         .await?;
         self.w
-            .execute(stmt(
-                include_str!("../sql/phase-enter.sql"),
+            .execute(query_stmt(
+                Query::PhaseEnter,
+                self.dialect,
                 vec![
                     text(&self.scope.domain),
                     text(run_id),
@@ -979,8 +1032,9 @@ impl<'w> Engine<'w> {
             .await?;
         let affected = self
             .w
-            .execute(stmt(
-                include_str!("../sql/run-set-phase.sql"),
+            .execute(query_stmt(
+                Query::RunSetPhase,
+                self.dialect,
                 vec![
                     text(&self.scope.domain),
                     text(run_id),
@@ -1006,7 +1060,7 @@ impl<'w> Engine<'w> {
     }
 
     async fn advance(&mut self, run_id: &str) -> StorageResult<()> {
-        let Some(run) = load_run(&mut *self.w, run_id).await? else {
+        let Some(run) = load_run(&mut *self.w, self.dialect, run_id).await? else {
             return Err(corrupt(format!("unknown run {run_id}")));
         };
         if run.state != "open" {
@@ -1029,7 +1083,7 @@ impl<'w> Engine<'w> {
             .current_phase_id
             .clone()
             .ok_or_else(|| corrupt("open run has no current phase"))?;
-        let phases = load_phases(&mut *self.w, &self.scope.domain, run_id).await?;
+        let phases = load_phases(&mut *self.w, self.dialect, &self.scope.domain, run_id).await?;
         let row = &phases[&phase_id];
         let def = definition
             .phase(&phase_id)
@@ -1043,6 +1097,7 @@ impl<'w> Engine<'w> {
         let window = if row.round > 1 {
             previous_visit_end(
                 &mut *self.w,
+                self.dialect,
                 &self.scope.domain,
                 run_id,
                 &phase_id,
@@ -1052,14 +1107,20 @@ impl<'w> Engine<'w> {
         } else {
             0
         };
-        let obs: Vec<Obs> = observations_since(&mut *self.w, &self.scope.domain, run_id, window)
-            .await?
-            .into_iter()
-            .filter(|o| {
-                o.generation.as_deref() == subject_generation.as_deref()
-                    && o.epoch == Some(subject_epoch)
-            })
-            .collect();
+        let obs: Vec<Obs> = observations_since(
+            &mut *self.w,
+            self.dialect,
+            &self.scope.domain,
+            run_id,
+            window,
+        )
+        .await?
+        .into_iter()
+        .filter(|o| {
+            o.generation.as_deref() == subject_generation.as_deref()
+                && o.epoch == Some(subject_epoch)
+        })
+        .collect();
         match evaluate(&def, &phase_id, row.round, &obs) {
             Eval::Wait {
                 state,
@@ -1068,8 +1129,9 @@ impl<'w> Engine<'w> {
                 waiting_on["round"] = json!(row.round);
                 waiting_on["owner"] = json!(def.owner);
                 self.w
-                    .execute(stmt(
-                        include_str!("../sql/phase-state.sql"),
+                    .execute(query_stmt(
+                        Query::PhaseState,
+                        self.dialect,
                         vec![
                             text(&self.scope.domain),
                             text(run_id),
@@ -1113,8 +1175,9 @@ impl<'w> Engine<'w> {
     async fn subject_generation(&mut self, run: &RunRow) -> StorageResult<(Option<String>, i64)> {
         let row = self
             .w
-            .query_row(stmt(
-                include_str!("../sql/subject-get.sql"),
+            .query_row(query_stmt(
+                Query::SubjectGet,
+                self.dialect,
                 vec![text(&run.subject_kind), text(&run.subject_ref)],
             ))
             .await?
@@ -1127,8 +1190,9 @@ impl<'w> Engine<'w> {
 
     async fn leave(&mut self, run_id: &str, phase_id: &str) -> StorageResult<()> {
         self.w
-            .execute(stmt(
-                include_str!("../sql/phase-state.sql"),
+            .execute(query_stmt(
+                Query::PhaseState,
+                self.dialect,
                 vec![
                     text(&self.scope.domain),
                     text(run_id),
@@ -1148,7 +1212,7 @@ impl<'w> Engine<'w> {
         state: &'static str,
         reason: Option<String>,
     ) -> StorageResult<()> {
-        let Some(run) = load_run(&mut *self.w, run_id).await? else {
+        let Some(run) = load_run(&mut *self.w, self.dialect, run_id).await? else {
             return Err(corrupt(format!("unknown run {run_id}")));
         };
         if run.state != "open" {
@@ -1159,6 +1223,7 @@ impl<'w> Engine<'w> {
         }
         append(
             &mut *self.w,
+            self.dialect,
             &self.scope,
             run_id,
             "charter.ended",
@@ -1170,8 +1235,9 @@ impl<'w> Engine<'w> {
         .await?;
         let affected = self
             .w
-            .execute(stmt(
-                include_str!("../sql/run-end.sql"),
+            .execute(query_stmt(
+                Query::RunEnd,
+                self.dialect,
                 vec![
                     text(&self.scope.domain),
                     text(run_id),
@@ -1188,8 +1254,9 @@ impl<'w> Engine<'w> {
         }));
         let children = self
             .w
-            .query_all(stmt(
-                include_str!("../sql/runs-open-children.sql"),
+            .query_all(query_stmt(
+                Query::RunsOpenChildren,
+                self.dialect,
                 vec![text(&self.scope.domain), text(run_id)],
             ))
             .await?;
@@ -1201,12 +1268,13 @@ impl<'w> Engine<'w> {
             });
         }
         if let Some(parent) = &run.parent_run_id {
-            let parent_open = load_run(&mut *self.w, parent)
+            let parent_open = load_run(&mut *self.w, self.dialect, parent)
                 .await?
                 .is_some_and(|p| p.state == "open");
             if parent_open {
                 append(
                     &mut *self.w,
+                    self.dialect,
                     &self.scope,
                     parent,
                     &run.charter_id,
@@ -1229,7 +1297,7 @@ impl<'w> Engine<'w> {
     }
 
     async fn start_child(&mut self, parent_run_id: &str, charter_id: &str) -> StorageResult<()> {
-        let Some(parent) = load_run(&mut *self.w, parent_run_id).await? else {
+        let Some(parent) = load_run(&mut *self.w, self.dialect, parent_run_id).await? else {
             return Err(corrupt(format!("unknown run {parent_run_id}")));
         };
         if parent.state != "open" {
@@ -1241,7 +1309,7 @@ impl<'w> Engine<'w> {
             if !visited_runs.insert(run_id.clone()) {
                 return Err(corrupt("perform_cycle: run ancestry contains a cycle"));
             }
-            let Some(run) = load_run(&mut *self.w, &run_id).await? else {
+            let Some(run) = load_run(&mut *self.w, self.dialect, &run_id).await? else {
                 return Err(corrupt(format!(
                     "run ancestry references missing run {run_id}"
                 )));
@@ -1260,6 +1328,7 @@ impl<'w> Engine<'w> {
             // inconsistent store, recorded on the parent as a cancelled child.
             append(
                 &mut *self.w,
+                self.dialect,
                 &self.scope,
                 parent_run_id,
                 charter_id,
@@ -1293,8 +1362,9 @@ impl<'w> Engine<'w> {
         let generation = parent.candidate["generation"].as_str().map(str::to_owned);
         let subject_epoch = self
             .w
-            .query_row(stmt(
-                include_str!("../sql/subject-get.sql"),
+            .query_row(query_stmt(
+                Query::SubjectGet,
+                self.dialect,
                 vec![text(&parent.subject_kind), text(&parent.subject_ref)],
             ))
             .await?
@@ -1309,7 +1379,13 @@ impl<'w> Engine<'w> {
             .current_phase_id
             .as_deref()
             .ok_or_else(|| corrupt("open parent run has no current phase"))?;
-        let phases = load_phases(&mut *self.w, &self.scope.domain, parent_run_id).await?;
+        let phases = load_phases(
+            &mut *self.w,
+            self.dialect,
+            &self.scope.domain,
+            parent_run_id,
+        )
+        .await?;
         let round = phases
             .get(phase_id)
             .ok_or_else(|| corrupt(format!("parent run has no phase {phase_id}")))?
@@ -1326,6 +1402,7 @@ impl<'w> Engine<'w> {
             .await?;
         append(
             &mut *self.w,
+            self.dialect,
             &self.scope,
             parent_run_id,
             charter_id,
