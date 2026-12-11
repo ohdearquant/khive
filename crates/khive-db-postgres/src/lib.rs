@@ -36,4 +36,6 @@ pub use store::{Maintenance, OpenMode, PostgresStore};
 #[cfg(feature = "postgres")]
 pub use stores::PostgresStores;
 #[cfg(feature = "postgres")]
+pub use transfer::parity_report;
+#[cfg(feature = "postgres")]
 pub use transfer::{export_ndjson, import_ndjson, TransferSummary};

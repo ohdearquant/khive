@@ -2171,3 +2171,896 @@ async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
     drop_schema(&mut upgraded).await;
     drop_schema(&mut witness).await;
 }
+
+async fn dump_sqlite_core_tables(backend: &khive_db::StorageBackend) -> Vec<Vec<String>> {
+    use khive_storage::SqlStatement;
+
+    let sql = backend.sql();
+    let mut reader = sql.reader().await.expect("sqlite reader");
+    let queries = [
+        "SELECT id, namespace, kind, entity_type, name, description, properties, tags, \
+                created_at, updated_at, version, deleted_at, merged_into, merge_event_id, \
+                (SELECT a.content_ref FROM attachments a \
+                 WHERE a.record_uuid = entities.id AND a.substrate = 'entity' AND a.role = 'content') AS content_ref \
+         FROM entities ORDER BY id ASC",
+        "SELECT namespace, kind, key, entity_id, created_at, released_at \
+         FROM entity_keys ORDER BY namespace ASC, entity_id ASC, kind ASC, key ASC",
+        "SELECT namespace, entity_id, alias, origin, created_at \
+         FROM entity_aliases ORDER BY namespace ASC, entity_id ASC, alias ASC",
+        "SELECT namespace, id, source_id, target_id, relation, weight, \
+                created_at, updated_at, deleted_at, metadata, target_backend \
+         FROM graph_edges ORDER BY namespace ASC, id ASC",
+        "SELECT id, namespace, kind, status, name, content, salience, decay_factor, \
+                expires_at, properties, created_at, updated_at, deleted_at, key, \
+                version, hex(strict_due_key) AS strict_due_key, due_source \
+         FROM notes ORDER BY id ASC",
+        "SELECT id, namespace, verb, substrate, actor, kind, outcome, payload, \
+                payload_schema_version, profile_state_version, duration_us, target_id, \
+                session_id, aggregate_kind, aggregate_id, created_at, op_index, ref_resolution \
+         FROM events ORDER BY created_at ASC, id ASC",
+        "SELECT event_id, entity_id, referent_kind, role, position \
+         FROM event_observations ORDER BY event_id ASC, role ASC, position ASC",
+    ];
+    let mut tables = Vec::with_capacity(queries.len());
+    for query in queries {
+        let rows = reader
+            .query_all(SqlStatement::new(query, Vec::new()))
+            .await
+            .expect("dump sqlite table");
+        tables.push(
+            rows.into_iter()
+                .map(|row| serde_json::to_string(&row).expect("serialize sql row"))
+                .collect(),
+        );
+    }
+    tables
+}
+
+async fn dump_postgres_core_tables(store: &mut PostgresStore) -> Vec<Vec<String>> {
+    let s = format!("\"{}\"", store.schema());
+    let tx = store.read_transaction().await.expect("read tx");
+    let mut out = Vec::with_capacity(7);
+
+    // 1. Entities
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT id, namespace, kind, entity_type, name, description, properties, tags, \
+                        created_at, updated_at, version, deleted_at, merged_into, \
+                        merge_event_id, content_ref \
+                 FROM {s}.entities ORDER BY id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump entities");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let props = r
+                    .get::<_, Option<String>>(6)
+                    .map(|text| serde_json::from_str::<serde_json::Value>(&text).expect("json"));
+                let tags = serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(7))
+                    .expect("tags json");
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, Option<String>>(3),
+                    r.get::<_, String>(4),
+                    r.get::<_, Option<String>>(5),
+                    props,
+                    tags,
+                    r.get::<_, i64>(8),
+                    r.get::<_, i64>(9),
+                    r.get::<_, i64>(10),
+                    r.get::<_, Option<i64>>(11),
+                    r.get::<_, Option<String>>(12),
+                    r.get::<_, Option<String>>(13),
+                    r.get::<_, Option<String>>(14),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 2. Entity keys
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT namespace, kind, key, entity_id, created_at, released_at \
+                 FROM {s}.entity_keys \
+                 ORDER BY namespace ASC, entity_id ASC, kind ASC, key ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump keys");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, i64>(4),
+                    r.get::<_, Option<i64>>(5),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 3. Entity aliases
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT namespace, entity_id, alias, origin, created_at \
+                 FROM {s}.entity_aliases \
+                 ORDER BY namespace ASC, entity_id ASC, alias ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump aliases");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, i64>(4),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 4. Graph edges
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT namespace, id, source_id, target_id, relation, weight, \
+                        created_at, updated_at, deleted_at, metadata, target_backend \
+                 FROM {s}.graph_edges ORDER BY namespace ASC, id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump edges");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let metadata = r
+                    .get::<_, Option<String>>(9)
+                    .map(|text| serde_json::from_str::<serde_json::Value>(&text).expect("json"));
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, String>(4),
+                    r.get::<_, f64>(5),
+                    r.get::<_, i64>(6),
+                    r.get::<_, i64>(7),
+                    r.get::<_, Option<i64>>(8),
+                    metadata,
+                    r.get::<_, Option<String>>(10),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 5. Notes
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT id, namespace, kind, status, name, content, salience, decay_factor, \
+                        expires_at, properties, created_at, updated_at, deleted_at, key, \
+                        version, strict_due_key, due_source \
+                 FROM {s}.notes ORDER BY id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump notes");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let props = r
+                    .get::<_, Option<String>>(9)
+                    .map(|text| serde_json::from_str::<serde_json::Value>(&text).expect("json"));
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, Option<String>>(4),
+                    r.get::<_, String>(5),
+                    r.get::<_, Option<f64>>(6),
+                    r.get::<_, Option<f64>>(7),
+                    r.get::<_, Option<i64>>(8),
+                    props,
+                    r.get::<_, i64>(10),
+                    r.get::<_, i64>(11),
+                    r.get::<_, Option<i64>>(12),
+                    r.get::<_, Option<String>>(13),
+                    r.get::<_, i64>(14),
+                    r.get::<_, Option<Vec<u8>>>(15),
+                    r.get::<_, Option<String>>(16),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 6. Events
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT id, namespace, verb, substrate, actor, kind, outcome, payload, \
+                        payload_schema_version, profile_state_version, duration_us, target_id, \
+                        session_id, aggregate_kind, aggregate_id, created_at, op_index, \
+                        ref_resolution \
+                 FROM {s}.events ORDER BY created_at ASC, id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump events");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                let payload = serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(7))
+                    .expect("payload json");
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, String>(4),
+                    r.get::<_, String>(5),
+                    r.get::<_, String>(6),
+                    payload,
+                    r.get::<_, i64>(8),
+                    r.get::<_, Option<i64>>(9),
+                    r.get::<_, i64>(10),
+                    r.get::<_, Option<String>>(11),
+                    r.get::<_, Option<String>>(12),
+                    r.get::<_, Option<String>>(13),
+                    r.get::<_, Option<String>>(14),
+                    r.get::<_, i64>(15),
+                    r.get::<_, Option<i64>>(16),
+                    r.get::<_, Option<String>>(17),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 7. Event observations
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT event_id, entity_id, referent_kind, role, position \
+                 FROM {s}.event_observations \
+                 ORDER BY event_id ASC, role ASC, position ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump event_observations");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, i64>(4),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    tx.commit().await.expect("commit dump");
+    out
+}
+
+#[tokio::test]
+async fn sqlite_to_postgres_to_sqlite_round_trip_preserves_rows_and_parity() {
+    use chrono::{TimeZone, Utc};
+    use khive_db::StorageBackend;
+    use khive_storage::{
+        parity_report, Attachment, AttachmentSubstrate, ContentRef, DeleteMode, Edge, EdgeRelation,
+        Entity, Event, EventOutcome, LinkId, Note, NoteStore, SubstrateKind, TransferStore,
+        TransferTable,
+    };
+    use khive_types::{EventKind, RefResolution};
+
+    let Some(url) = live_url() else { return };
+    let pg_schema = fresh_schema("sq_pg_sq");
+
+    let sqlite_a = StorageBackend::memory().expect("open sqlite_a");
+    sqlite_a.prepare_core_schema().expect("migrate sqlite_a");
+    let sqlite_b = StorageBackend::memory().expect("open sqlite_b");
+    sqlite_b.prepare_core_schema().expect("migrate sqlite_b");
+
+    let entities = sqlite_a
+        .entities_for_namespace("ns_alpha")
+        .expect("entities");
+    let graph = sqlite_a.graph_for_namespace("ns_alpha").expect("graph");
+    let notes = sqlite_a.notes_for_namespace("ns_alpha").expect("notes");
+    let events = sqlite_a.events_for_namespace("ns_alpha").expect("events");
+
+    // 1. Entity updated three times (version 4), non-ASCII + embedded newline + canonical content_ref.
+    let e_v4_id = Uuid::new_v4();
+    let content_ref = ContentRef::from_hex("cd".repeat(32)).expect("content_ref");
+    let e_v4 = Entity::minimal(e_v4_id, "ns_alpha", "concept", "Alpha — 日本語", 100, 110)
+        .with_entity_type(Some("term"))
+        .with_description("first line\nsecond line with café")
+        .with_properties(serde_json::json!({
+            "nested": {"x": 1, "label": "αβγ"},
+            "flag": true
+        }))
+        .with_tags(vec!["tag-1".to_owned(), "tag-2".to_owned()]);
+    entities
+        .upsert_entity_with_attachments(
+            e_v4.clone(),
+            vec![Attachment {
+                record_uuid: e_v4_id,
+                substrate: AttachmentSubstrate::Entity,
+                role: "content".to_owned(),
+                content_ref,
+                media_type: None,
+                size_bytes: None,
+                created_at: 100,
+            }],
+        )
+        .await
+        .expect("insert v1");
+    for (step, ts) in [(2, 120), (3, 130), (4, 140)] {
+        let mut updated = e_v4.clone();
+        updated.name = format!("Alpha v{step} — 日本語");
+        updated.updated_at = ts;
+        entities
+            .upsert_entity(updated)
+            .await
+            .expect("update entity");
+    }
+
+    // 2. Soft-deleted entity in ns_alpha.
+    let e_dead_id = Uuid::new_v4();
+    entities
+        .upsert_entity(Entity::minimal(
+            e_dead_id, "ns_alpha", "concept", "Gone", 200, 210,
+        ))
+        .await
+        .expect("insert dead");
+
+    // 3. Target + merged entity in ns_beta.
+    let e_target_id = Uuid::new_v4();
+    entities
+        .upsert_entity(Entity::minimal(
+            e_target_id,
+            "ns_beta",
+            "concept",
+            "Target",
+            300,
+            310,
+        ))
+        .await
+        .expect("insert target");
+    let e_merged_id = Uuid::new_v4();
+    let merge_event_id = Uuid::new_v4();
+    let mut e_merged = Entity::minimal(e_merged_id, "ns_beta", "concept", "Merged", 320, 330);
+    e_merged.merged_into = Some(e_target_id);
+    e_merged.merge_event_id = Some(merge_event_id);
+    entities
+        .upsert_entity(e_merged)
+        .await
+        .expect("insert merged");
+    assert!(entities
+        .delete_entity(e_merged_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete merged"));
+
+    // Keys and aliases across both namespaces.
+    {
+        let mut writer = sqlite_a.sql().writer().await.expect("sqlite writer");
+        writer
+            .execute_script(format!(
+                "INSERT INTO entity_keys (namespace, kind, key, entity_id, created_at) \
+                 VALUES ('ns_alpha', 'concept', 'k-live', '{e_v4_id}', 101), \
+                        ('ns_alpha', 'concept', 'k-dead', '{e_dead_id}', 201), \
+                        ('ns_beta', 'concept', 'k-target', '{e_target_id}', 301); \
+                 INSERT INTO entity_aliases (namespace, entity_id, alias, origin, created_at) \
+                 VALUES ('ns_alpha', '{e_v4_id}', 'alpha', 'caller', 102), \
+                        ('ns_alpha', '{e_v4_id}', 'Alpha — 日本語', 'rename', 121), \
+                        ('ns_beta', '{e_target_id}', 'Merged', 'merge', 340);"
+            ))
+            .await
+            .expect("seed sqlite keys and aliases");
+    }
+    assert!(entities
+        .delete_entity(e_dead_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete e_dead"));
+
+    // Notes with nested JSON properties, external_id, non-ASCII, embedded newline, and tombstone.
+    let n_alpha_id = Uuid::new_v4();
+    let mut n_alpha = Note::new("ns_alpha", "message", "Hello café\nSecond line — テスト")
+        .with_name("Note Alpha");
+    n_alpha.id = n_alpha_id;
+    n_alpha.created_at = 500;
+    n_alpha.updated_at = 510;
+    n_alpha.salience = Some(0.875);
+    n_alpha.decay_factor = Some(0.25);
+    n_alpha.expires_at = Some(9999);
+    n_alpha.key = Some("nk-alpha".to_owned());
+    n_alpha.properties = Some(serde_json::json!({
+        "external_id": "ext-sq-pg-001",
+        "channel_kind": "email",
+        "channel_slug": "inbox",
+        "next_attempt_at": "2026-12-11T12:30:00Z",
+        "meta": {"author": "José", "tags": ["a", "b"], "depth": 2}
+    }));
+    notes.upsert_note(n_alpha).await.expect("upsert n_alpha");
+    assert!(notes
+        .set_note_property(n_alpha_id, "reviewed", serde_json::json!(true), 520)
+        .await
+        .expect("patch n_alpha"));
+
+    let n_beta_id = Uuid::new_v4();
+    let mut n_beta = Note::new("ns_beta", "observation", "Beta note");
+    n_beta.id = n_beta_id;
+    n_beta.created_at = 600;
+    n_beta.updated_at = 600;
+    notes.upsert_note(n_beta).await.expect("upsert n_beta");
+    assert!(notes
+        .delete_note(n_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete n_beta"));
+
+    // Edges with weights, metadata, target_backend, and tombstone.
+    let t1 = Utc.timestamp_micros(700).unwrap();
+    let t2 = Utc.timestamp_micros(750).unwrap();
+    let edge_alpha_id = LinkId::from(Uuid::new_v4());
+    let edge_alpha = Edge {
+        id: edge_alpha_id,
+        namespace: "ns_alpha".to_owned(),
+        source_id: e_v4_id,
+        target_id: n_alpha_id,
+        relation: EdgeRelation::Supports,
+        weight: 0.625,
+        created_at: t1,
+        updated_at: t2,
+        deleted_at: None,
+        metadata: Some(serde_json::json!({
+            "reason": "linked\nwith detail",
+            "nested": {"confidence": 0.9}
+        })),
+        target_backend: Some("primary".to_owned()),
+    };
+    let edge_beta_id = LinkId::from(Uuid::new_v4());
+    let edge_beta = Edge {
+        id: edge_beta_id,
+        namespace: "ns_beta".to_owned(),
+        source_id: e_merged_id,
+        target_id: e_target_id,
+        relation: EdgeRelation::DerivedFrom,
+        weight: 0.5,
+        created_at: t1,
+        updated_at: t1,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    graph
+        .upsert_edges(vec![edge_alpha, edge_beta])
+        .await
+        .expect("upsert edges");
+    assert!(graph
+        .delete_edge(edge_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete edge_beta"));
+
+    // Events with observations and attribution.
+    let mut ev1 = Event::new(
+        "ns_alpha",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(e_v4_id)
+    .with_payload(serde_json::json!({"name": "Alpha — 日本語\nv1"}));
+    ev1.created_at = 800;
+    ev1.op_index = Some(0);
+    ev1.ref_resolution = Some(RefResolution::Literal);
+
+    let mut ev2 = Event::new(
+        "ns_beta",
+        "link",
+        EventKind::LinkCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(Uuid::from(edge_beta_id))
+    .with_profile_state_version(3)
+    .with_session_id(Uuid::new_v4())
+    .with_aggregate("kg", e_target_id)
+    .with_payload(serde_json::json!({
+        "source_id": e_merged_id.to_string(),
+        "target_id": e_target_id.to_string(),
+        "source_kind": "entity",
+        "target_kind": "entity"
+    }));
+    ev2.created_at = 810;
+    events
+        .append_events(vec![ev1, ev2])
+        .await
+        .expect("append events");
+
+    // SQLite A -> NDJSON -> Postgres -> NDJSON -> SQLite B.
+    let ndjson_1 = TransferStore::export_ndjson(&sqlite_a)
+        .await
+        .expect("export sqlite_a");
+    let report_sqlite_a = parity_report(&sqlite_a).await.expect("parity sqlite_a");
+
+    let pg_stores = PostgresStores::new(
+        PostgresStore::open(&url, &pg_schema, OpenMode::ReadWrite)
+            .await
+            .expect("open pg"),
+    );
+    TransferStore::import_ndjson(&pg_stores, &ndjson_1)
+        .await
+        .expect("import pg");
+    let report_pg = parity_report(&pg_stores).await.expect("parity pg");
+    assert_eq!(
+        report_sqlite_a, report_pg,
+        "parity report must match across SQLite and Postgres"
+    );
+
+    let ndjson_2 = TransferStore::export_ndjson(&pg_stores)
+        .await
+        .expect("export pg");
+    assert_eq!(
+        ndjson_1, ndjson_2,
+        "NDJSON exported from Postgres must be byte-identical to SQLite export"
+    );
+
+    TransferStore::import_ndjson(&sqlite_b, &ndjson_2)
+        .await
+        .expect("import sqlite_b");
+    let report_sqlite_b = parity_report(&sqlite_b).await.expect("parity sqlite_b");
+    assert_eq!(report_sqlite_a, report_sqlite_b);
+
+    assert_eq!(
+        dump_sqlite_core_tables(&sqlite_a).await,
+        dump_sqlite_core_tables(&sqlite_b).await,
+        "first and last SQLite stores must match row for row in all six tables"
+    );
+
+    // Mutate one field in one row on Postgres and verify parity report differs
+    // in exactly that namespace and table.
+    assert!(pg_stores
+        .set_note_property(n_alpha_id, "drift", serde_json::json!("changed"), 950)
+        .await
+        .expect("mutate pg note"));
+    let report_pg_mutated = parity_report(&pg_stores).await.expect("parity pg mutated");
+    assert_eq!(
+        report_sqlite_a.differences(&report_pg_mutated),
+        vec![("ns_alpha".to_owned(), TransferTable::Notes)]
+    );
+
+    drop(pg_stores);
+    let mut admin = PostgresStore::open(&url, &pg_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn postgres_to_sqlite_to_postgres_round_trip_preserves_rows_and_parity() {
+    use chrono::{TimeZone, Utc};
+    use khive_db::StorageBackend;
+    use khive_storage::{
+        parity_report, DeleteMode, Edge, EdgeRelation, Entity, Event, EventOutcome, EventStore,
+        GraphStore, LinkId, Note, NoteStore, SubstrateKind, TransferStore, TransferTable,
+    };
+    use khive_types::{EventKind, RefResolution};
+
+    let Some(url) = live_url() else { return };
+    let schema_a = fresh_schema("pg_sq_pg_a");
+    let schema_b = fresh_schema("pg_sq_pg_b");
+
+    let mut raw_a = PostgresStore::open(&url, &schema_a, OpenMode::ReadWrite)
+        .await
+        .expect("open raw_a");
+    let mut raw_b = PostgresStore::open(&url, &schema_b, OpenMode::ReadWrite)
+        .await
+        .expect("open raw_b");
+
+    let pg_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema_a, OpenMode::ReadWrite)
+            .await
+            .expect("open pg_a"),
+    );
+    let pg_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema_b, OpenMode::ReadWrite)
+            .await
+            .expect("open pg_b"),
+    );
+
+    // 1. Entity updated three times (version 4) with non-ASCII, newline, and canonical content_ref.
+    let e_v4_id = Uuid::new_v4();
+    let content_ref_hex = "ef".repeat(32);
+    let e_v4 = Entity::minimal(e_v4_id, "ns_alpha", "concept", "Alpha — 日本語", 100, 110)
+        .with_entity_type(Some("term"))
+        .with_description("first line\nsecond line with café")
+        .with_properties(serde_json::json!({
+            "nested": {"x": 1, "label": "αβγ"},
+            "flag": true
+        }))
+        .with_tags(vec!["tag-1".to_owned(), "tag-2".to_owned()]);
+    pg_a.upsert_entity(e_v4.clone()).await.expect("insert v1");
+    let mut e_v2 = e_v4.clone();
+    e_v2.name = "Alpha v2 — 日本語".to_owned();
+    e_v2.updated_at = 120;
+    pg_a.upsert_entity(e_v2).await.expect("update v2");
+    let mut e_v3 = e_v4.clone();
+    e_v3.name = "Alpha v3 — 日本語".to_owned();
+    e_v3.updated_at = 130;
+    pg_a.upsert_entity(e_v3).await.expect("update v3");
+
+    // 2. Soft-deleted entity in ns_alpha.
+    let e_dead_id = Uuid::new_v4();
+    pg_a.upsert_entity(Entity::minimal(
+        e_dead_id, "ns_alpha", "concept", "Gone", 200, 210,
+    ))
+    .await
+    .expect("insert dead");
+
+    // 3. Target + merged entity in ns_beta.
+    let e_target_id = Uuid::new_v4();
+    pg_a.upsert_entity(Entity::minimal(
+        e_target_id,
+        "ns_beta",
+        "concept",
+        "Target",
+        300,
+        310,
+    ))
+    .await
+    .expect("insert target");
+    let e_merged_id = Uuid::new_v4();
+    let merge_event_id = Uuid::new_v4();
+    let mut e_merged = Entity::minimal(e_merged_id, "ns_beta", "concept", "Merged", 320, 330);
+    e_merged.merged_into = Some(e_target_id);
+    e_merged.merge_event_id = Some(merge_event_id);
+    pg_a.upsert_entity(e_merged).await.expect("insert merged");
+    assert!(pg_a
+        .delete_entity(e_merged_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete merged"));
+
+    // Advance e_v4 to version 4 with canonical content_ref and seed keys & aliases.
+    {
+        let tx = raw_a
+            .write_transaction("seed_pg_fixture")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "UPDATE \"{schema_a}\".entities \
+             SET content_ref = '{content_ref_hex}', updated_at = 140, version = 4 \
+             WHERE id = '{e_v4_id}'; \
+             INSERT INTO \"{schema_a}\".entity_keys (namespace, kind, key, entity_id, created_at) \
+             VALUES ('ns_alpha', 'concept', 'k-live', '{e_v4_id}', 101), \
+                    ('ns_alpha', 'concept', 'k-dead', '{e_dead_id}', 201), \
+                    ('ns_beta', 'concept', 'k-target', '{e_target_id}', 301); \
+             INSERT INTO \"{schema_a}\".entity_aliases (namespace, entity_id, alias, origin, created_at) \
+             VALUES ('ns_alpha', '{e_v4_id}', 'alpha', 'caller', 102), \
+                    ('ns_alpha', '{e_v4_id}', 'Alpha — 日本語', 'rename', 121), \
+                    ('ns_beta', '{e_target_id}', 'Merged', 'merge', 340);"
+        ))
+        .await
+        .expect("seed pg keys and aliases");
+        tx.commit().await.expect("commit seed");
+    }
+    assert!(pg_a
+        .delete_entity(e_dead_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete e_dead"));
+
+    // Notes with nested JSON properties, external_id, non-ASCII, embedded newline, and tombstone.
+    let n_alpha_id = Uuid::new_v4();
+    let mut n_alpha = Note::new("ns_alpha", "message", "Hello café\nSecond line — テスト")
+        .with_name("Note Alpha");
+    n_alpha.id = n_alpha_id;
+    n_alpha.created_at = 500;
+    n_alpha.updated_at = 510;
+    n_alpha.salience = Some(0.875);
+    n_alpha.decay_factor = Some(0.25);
+    n_alpha.expires_at = Some(9999);
+    n_alpha.key = Some("nk-alpha".to_owned());
+    n_alpha.properties = Some(serde_json::json!({
+        "external_id": "ext-pg-sq-001",
+        "channel_kind": "email",
+        "channel_slug": "inbox",
+        "next_attempt_at": "2026-12-11T12:30:00Z",
+        "meta": {"author": "José", "tags": ["a", "b"], "depth": 2}
+    }));
+    pg_a.upsert_note(n_alpha).await.expect("upsert n_alpha");
+    assert!(pg_a
+        .set_note_property(n_alpha_id, "reviewed", serde_json::json!(true), 520)
+        .await
+        .expect("patch n_alpha"));
+
+    let n_beta_id = Uuid::new_v4();
+    let mut n_beta = Note::new("ns_beta", "observation", "Beta note");
+    n_beta.id = n_beta_id;
+    n_beta.created_at = 600;
+    n_beta.updated_at = 600;
+    pg_a.upsert_note(n_beta).await.expect("upsert n_beta");
+    assert!(pg_a
+        .delete_note(n_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete n_beta"));
+
+    // Edges with weights, metadata, target_backend, and tombstone.
+    let t1 = Utc.timestamp_micros(700).unwrap();
+    let t2 = Utc.timestamp_micros(750).unwrap();
+    let edge_alpha_id = LinkId::from(Uuid::new_v4());
+    let edge_alpha = Edge {
+        id: edge_alpha_id,
+        namespace: "ns_alpha".to_owned(),
+        source_id: e_v4_id,
+        target_id: n_alpha_id,
+        relation: EdgeRelation::Supports,
+        weight: 0.625,
+        created_at: t1,
+        updated_at: t2,
+        deleted_at: None,
+        metadata: Some(serde_json::json!({
+            "reason": "linked\nwith detail",
+            "nested": {"confidence": 0.9}
+        })),
+        target_backend: Some("primary".to_owned()),
+    };
+    let edge_beta_id = LinkId::from(Uuid::new_v4());
+    let edge_beta = Edge {
+        id: edge_beta_id,
+        namespace: "ns_beta".to_owned(),
+        source_id: e_merged_id,
+        target_id: e_target_id,
+        relation: EdgeRelation::DerivedFrom,
+        weight: 0.5,
+        created_at: t1,
+        updated_at: t1,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    pg_a.upsert_edges(vec![edge_alpha, edge_beta])
+        .await
+        .expect("upsert edges");
+    assert!(pg_a
+        .delete_edge(edge_beta_id, DeleteMode::Soft)
+        .await
+        .expect("soft delete edge_beta"));
+
+    // Events with observations and attribution.
+    let mut ev1 = Event::new(
+        "ns_alpha",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(e_v4_id)
+    .with_payload(serde_json::json!({"name": "Alpha — 日本語\nv1"}));
+    ev1.created_at = 800;
+    ev1.op_index = Some(0);
+    ev1.ref_resolution = Some(RefResolution::Literal);
+
+    let mut ev2 = Event::new(
+        "ns_beta",
+        "link",
+        EventKind::LinkCreated,
+        SubstrateKind::Entity,
+        "tester",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(Uuid::from(edge_beta_id))
+    .with_profile_state_version(3)
+    .with_session_id(Uuid::new_v4())
+    .with_aggregate("kg", e_target_id)
+    .with_payload(serde_json::json!({
+        "source_id": e_merged_id.to_string(),
+        "target_id": e_target_id.to_string(),
+        "source_kind": "entity",
+        "target_kind": "entity"
+    }));
+    ev2.created_at = 810;
+    pg_a.append_events(vec![ev1, ev2])
+        .await
+        .expect("append events");
+
+    // Postgres A -> NDJSON -> SQLite -> NDJSON -> Postgres B.
+    let ndjson_1 = TransferStore::export_ndjson(&pg_a)
+        .await
+        .expect("export pg_a");
+    let report_pg_a = parity_report(&pg_a).await.expect("parity pg_a");
+
+    let sqlite_mid = StorageBackend::memory().expect("open sqlite_mid");
+    sqlite_mid
+        .prepare_core_schema()
+        .expect("migrate sqlite_mid");
+    TransferStore::import_ndjson(&sqlite_mid, &ndjson_1)
+        .await
+        .expect("import sqlite_mid");
+    let report_sqlite = parity_report(&sqlite_mid).await.expect("parity sqlite_mid");
+    assert_eq!(
+        report_pg_a, report_sqlite,
+        "parity report must match across Postgres and SQLite"
+    );
+
+    let ndjson_2 = TransferStore::export_ndjson(&sqlite_mid)
+        .await
+        .expect("export sqlite_mid");
+    assert_eq!(
+        ndjson_1, ndjson_2,
+        "NDJSON exported from SQLite must be byte-identical to Postgres export"
+    );
+
+    TransferStore::import_ndjson(&pg_b, &ndjson_2)
+        .await
+        .expect("import pg_b");
+    let report_pg_b = parity_report(&pg_b).await.expect("parity pg_b");
+    assert_eq!(report_pg_a, report_pg_b);
+
+    assert_eq!(
+        dump_postgres_core_tables(&mut raw_a).await,
+        dump_postgres_core_tables(&mut raw_b).await,
+        "first and last Postgres schemas must match row for row in all six tables"
+    );
+
+    // Mutate one field in one row on SQLite and verify parity report differs
+    // in exactly that namespace and table.
+    let mid_entities = sqlite_mid
+        .entities_for_namespace("ns_beta")
+        .expect("entities");
+    let mut mutated_target = mid_entities
+        .get_entity(e_target_id)
+        .await
+        .expect("get target")
+        .expect("present");
+    mutated_target.description = Some("changed one field".to_owned());
+    mutated_target.updated_at = 999;
+    mid_entities
+        .upsert_entity(mutated_target)
+        .await
+        .expect("update target");
+    let report_sqlite_mutated = parity_report(&sqlite_mid)
+        .await
+        .expect("parity sqlite mutated");
+    assert_eq!(
+        report_pg_a.differences(&report_sqlite_mutated),
+        vec![("ns_beta".to_owned(), TransferTable::Entities)]
+    );
+
+    drop(pg_b);
+    drop(pg_a);
+    drop_schema(&mut raw_b).await;
+    drop_schema(&mut raw_a).await;
+}

@@ -32,6 +32,7 @@ serde_json = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+khive-db = { version = "0.28.0", path = "../khive-db" }
 tokio = { workspace = true }
 
 [features]

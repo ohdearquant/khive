@@ -1,4 +1,5 @@
-//! Preservation-mode NDJSON export and import of one Postgres schema (ADR-228 R11).
+//! Preservation-mode NDJSON export, import, and parity reporting of one Postgres
+//! schema (ADR-228 R11).
 //!
 //! Every row of the six core tables (`entities`, `entity_keys`, `entity_aliases`,
 //! `graph_edges`, `notes`, `events`, plus each event's `event_observations`) is written
@@ -13,153 +14,19 @@
 
 use std::collections::HashMap;
 
+use async_trait::async_trait;
+pub use khive_storage::transfer::TransferSummary;
+use khive_storage::transfer::{
+    encode_hex, parity_report_from_ndjson, parse_ndjson, push_record_line, AliasRecord, EdgeRecord,
+    EntityRecord, EventObservationRecord, EventRecord, KeyRecord, NoteRecord, ParityReport,
+    TransferRecord, TransferStore, EXPORT_NDJSON_OP, IMPORT_NDJSON_OP,
+};
 use khive_storage::{StorageCapability, StorageError, StorageResult};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio_postgres::types::Type;
 
 use crate::schema::quote_ident;
 use crate::store::PostgresStore;
 use crate::stores::PostgresStores;
-
-const EXPORT_OP: &str = "export_ndjson";
-const IMPORT_OP: &str = "import_ndjson";
-
-/// Counts of records loaded by [`import_ndjson`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TransferSummary {
-    pub entities: u64,
-    pub keys: u64,
-    pub aliases: u64,
-    pub edges: u64,
-    pub notes: u64,
-    pub events: u64,
-    pub event_observations: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum TransferRecord {
-    Entity(EntityRecord),
-    Key(KeyRecord),
-    Alias(AliasRecord),
-    Edge(EdgeRecord),
-    Note(NoteRecord),
-    Event(EventRecord),
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EntityRecord {
-    id: String,
-    namespace: String,
-    entity_kind: String,
-    entity_type: Option<String>,
-    name: String,
-    description: Option<String>,
-    properties: Option<Value>,
-    tags: Vec<String>,
-    created_at: i64,
-    updated_at: i64,
-    version: i64,
-    deleted_at: Option<i64>,
-    merged_into: Option<String>,
-    merge_event_id: Option<String>,
-    content_ref: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyRecord {
-    namespace: String,
-    entity_kind: String,
-    key: String,
-    entity_id: String,
-    created_at: i64,
-    released_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AliasRecord {
-    namespace: String,
-    entity_id: String,
-    alias: String,
-    origin: String,
-    created_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EdgeRecord {
-    namespace: String,
-    id: String,
-    source_id: String,
-    target_id: String,
-    relation: String,
-    weight: f64,
-    created_at: i64,
-    updated_at: i64,
-    deleted_at: Option<i64>,
-    metadata: Option<Value>,
-    target_backend: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoteRecord {
-    id: String,
-    namespace: String,
-    note_kind: String,
-    status: String,
-    name: Option<String>,
-    content: String,
-    salience: Option<f64>,
-    decay_factor: Option<f64>,
-    expires_at: Option<i64>,
-    properties: Option<Value>,
-    created_at: i64,
-    updated_at: i64,
-    deleted_at: Option<i64>,
-    key: Option<String>,
-    version: i64,
-    strict_due_key: Option<String>,
-    due_source: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EventObservationRecord {
-    entity_id: String,
-    referent_kind: String,
-    role: String,
-    position: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EventRecord {
-    id: String,
-    namespace: String,
-    verb: String,
-    substrate: String,
-    actor: String,
-    event_kind: String,
-    outcome: String,
-    payload: Value,
-    payload_schema_version: i64,
-    profile_state_version: Option<i64>,
-    duration_us: i64,
-    target_id: Option<String>,
-    session_id: Option<String>,
-    aggregate_kind: Option<String>,
-    aggregate_id: Option<String>,
-    created_at: i64,
-    op_index: Option<i64>,
-    ref_resolution: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    observations: Vec<EventObservationRecord>,
-}
 
 fn failed(operation: &'static str) -> impl Fn(tokio_postgres::Error) -> StorageError {
     move |error| StorageError::driver(StorageCapability::Sql, operation, error)
@@ -180,120 +47,8 @@ fn undecodable(
     )
 }
 
-fn invalid_input(operation: &'static str, message: impl Into<String>) -> StorageError {
-    StorageError::InvalidInput {
-        capability: StorageCapability::Sql,
-        operation: operation.into(),
-        message: message.into(),
-    }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
-    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err("hex string must have even length".to_owned());
-    }
-    let mut out = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> Result<u8, String> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(format!("invalid hex byte 0x{byte:02x}")),
-    }
-}
-
 fn table(schema_quoted: &str, name: &str) -> String {
     format!("{schema_quoted}.{name}")
-}
-
-fn push_line(out: &mut String, record: &TransferRecord) -> StorageResult<()> {
-    let line = serde_json::to_string(record).map_err(|error| {
-        StorageError::driver(
-            StorageCapability::Sql,
-            EXPORT_OP,
-            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
-        )
-    })?;
-    out.push_str(&line);
-    out.push('\n');
-    Ok(())
-}
-
-struct ParsedTransfer {
-    entities: Vec<EntityRecord>,
-    keys: Vec<KeyRecord>,
-    aliases: Vec<AliasRecord>,
-    edges: Vec<EdgeRecord>,
-    notes: Vec<(NoteRecord, Option<Vec<u8>>)>,
-    events: Vec<EventRecord>,
-}
-
-fn parse_ndjson(ndjson: &str) -> StorageResult<ParsedTransfer> {
-    let mut parsed = ParsedTransfer {
-        entities: Vec::new(),
-        keys: Vec::new(),
-        aliases: Vec::new(),
-        edges: Vec::new(),
-        notes: Vec::new(),
-        events: Vec::new(),
-    };
-    for (idx, line) in ndjson.lines().enumerate() {
-        let line_no = idx + 1;
-        let record: TransferRecord = serde_json::from_str(line)
-            .map_err(|error| invalid_input(IMPORT_OP, format!("line {line_no}: {error}")))?;
-        match record {
-            TransferRecord::Entity(entity) => {
-                if entity.version < 1 {
-                    return Err(invalid_input(
-                        IMPORT_OP,
-                        format!(
-                            "line {line_no}: entity {} version must be >= 1, got {}",
-                            entity.id, entity.version
-                        ),
-                    ));
-                }
-                parsed.entities.push(entity);
-            }
-            TransferRecord::Key(key) => parsed.keys.push(key),
-            TransferRecord::Alias(alias) => parsed.aliases.push(alias),
-            TransferRecord::Edge(edge) => parsed.edges.push(edge),
-            TransferRecord::Note(note) => {
-                let due_bytes = note
-                    .strict_due_key
-                    .as_deref()
-                    .map(decode_hex)
-                    .transpose()
-                    .map_err(|error| {
-                        invalid_input(
-                            IMPORT_OP,
-                            format!("line {line_no}: invalid strict_due_key: {error}"),
-                        )
-                    })?;
-                parsed.notes.push((note, due_bytes));
-            }
-            TransferRecord::Event(event) => parsed.events.push(event),
-        }
-    }
-    Ok(parsed)
 }
 
 /// Export every entity, key, alias, edge, note, and event (with observations) of `store`'s
@@ -324,9 +79,9 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             &[],
         )
         .await
-        .map_err(failed(EXPORT_OP))?;
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     for row in entity_rows {
-        let get = failed(EXPORT_OP);
+        let get = failed(EXPORT_NDJSON_OP);
         let properties: Option<String> = row.try_get(6).map_err(&get)?;
         let tags: String = row.try_get(7).map_err(&get)?;
         let record = TransferRecord::Entity(EntityRecord {
@@ -338,12 +93,13 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             description: row.try_get(5).map_err(&get)?,
             properties: properties
                 .map(|text| {
-                    serde_json::from_str(&text)
-                        .map_err(|error| undecodable(EXPORT_OP, "entities.properties", error))
+                    serde_json::from_str(&text).map_err(|error| {
+                        undecodable(EXPORT_NDJSON_OP, "entities.properties", error)
+                    })
                 })
                 .transpose()?,
             tags: serde_json::from_str(&tags)
-                .map_err(|error| undecodable(EXPORT_OP, "entities.tags", error))?,
+                .map_err(|error| undecodable(EXPORT_NDJSON_OP, "entities.tags", error))?,
             created_at: row.try_get(8).map_err(&get)?,
             updated_at: row.try_get(9).map_err(&get)?,
             version: row.try_get(10).map_err(&get)?,
@@ -352,7 +108,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             merge_event_id: row.try_get(13).map_err(&get)?,
             content_ref: row.try_get(14).map_err(&get)?,
         });
-        push_line(&mut out, &record)?;
+        push_record_line(&mut out, &record)?;
     }
 
     // 2. Entity keys
@@ -366,9 +122,9 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             &[],
         )
         .await
-        .map_err(failed(EXPORT_OP))?;
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     for row in key_rows {
-        let get = failed(EXPORT_OP);
+        let get = failed(EXPORT_NDJSON_OP);
         let record = TransferRecord::Key(KeyRecord {
             namespace: row.try_get(0).map_err(&get)?,
             entity_kind: row.try_get(1).map_err(&get)?,
@@ -377,7 +133,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             created_at: row.try_get(4).map_err(&get)?,
             released_at: row.try_get(5).map_err(&get)?,
         });
-        push_line(&mut out, &record)?;
+        push_record_line(&mut out, &record)?;
     }
 
     // 3. Entity aliases
@@ -391,9 +147,9 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             &[],
         )
         .await
-        .map_err(failed(EXPORT_OP))?;
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     for row in alias_rows {
-        let get = failed(EXPORT_OP);
+        let get = failed(EXPORT_NDJSON_OP);
         let record = TransferRecord::Alias(AliasRecord {
             namespace: row.try_get(0).map_err(&get)?,
             entity_id: row.try_get(1).map_err(&get)?,
@@ -401,7 +157,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             origin: row.try_get(3).map_err(&get)?,
             created_at: row.try_get(4).map_err(&get)?,
         });
-        push_line(&mut out, &record)?;
+        push_record_line(&mut out, &record)?;
     }
 
     // 4. Graph edges
@@ -416,9 +172,9 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             &[],
         )
         .await
-        .map_err(failed(EXPORT_OP))?;
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     for row in edge_rows {
-        let get = failed(EXPORT_OP);
+        let get = failed(EXPORT_NDJSON_OP);
         let metadata: Option<String> = row.try_get(9).map_err(&get)?;
         let record = TransferRecord::Edge(EdgeRecord {
             namespace: row.try_get(0).map_err(&get)?,
@@ -432,13 +188,14 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             deleted_at: row.try_get(8).map_err(&get)?,
             metadata: metadata
                 .map(|text| {
-                    serde_json::from_str(&text)
-                        .map_err(|error| undecodable(EXPORT_OP, "graph_edges.metadata", error))
+                    serde_json::from_str(&text).map_err(|error| {
+                        undecodable(EXPORT_NDJSON_OP, "graph_edges.metadata", error)
+                    })
                 })
                 .transpose()?,
             target_backend: row.try_get(10).map_err(&get)?,
         });
-        push_line(&mut out, &record)?;
+        push_record_line(&mut out, &record)?;
     }
 
     // 5. Notes
@@ -454,9 +211,9 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             &[],
         )
         .await
-        .map_err(failed(EXPORT_OP))?;
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     for row in note_rows {
-        let get = failed(EXPORT_OP);
+        let get = failed(EXPORT_NDJSON_OP);
         let properties: Option<String> = row.try_get(9).map_err(&get)?;
         let strict_due_key: Option<Vec<u8>> = row.try_get(15).map_err(&get)?;
         let record = TransferRecord::Note(NoteRecord {
@@ -472,7 +229,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             properties: properties
                 .map(|text| {
                     serde_json::from_str(&text)
-                        .map_err(|error| undecodable(EXPORT_OP, "notes.properties", error))
+                        .map_err(|error| undecodable(EXPORT_NDJSON_OP, "notes.properties", error))
                 })
                 .transpose()?,
             created_at: row.try_get(10).map_err(&get)?,
@@ -483,7 +240,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             strict_due_key: strict_due_key.as_deref().map(encode_hex),
             due_source: row.try_get(16).map_err(&get)?,
         });
-        push_line(&mut out, &record)?;
+        push_record_line(&mut out, &record)?;
     }
 
     // 6. Events and their observations
@@ -497,10 +254,10 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             &[],
         )
         .await
-        .map_err(failed(EXPORT_OP))?;
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     let mut observations_by_event: HashMap<String, Vec<EventObservationRecord>> = HashMap::new();
     for row in obs_rows {
-        let get = failed(EXPORT_OP);
+        let get = failed(EXPORT_NDJSON_OP);
         let event_id: String = row.try_get(0).map_err(&get)?;
         observations_by_event
             .entry(event_id)
@@ -526,9 +283,9 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             &[],
         )
         .await
-        .map_err(failed(EXPORT_OP))?;
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     for row in event_rows {
-        let get = failed(EXPORT_OP);
+        let get = failed(EXPORT_NDJSON_OP);
         let id: String = row.try_get(0).map_err(&get)?;
         let payload: String = row.try_get(7).map_err(&get)?;
         let observations = observations_by_event.remove(&id).unwrap_or_default();
@@ -541,7 +298,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             event_kind: row.try_get(5).map_err(&get)?,
             outcome: row.try_get(6).map_err(&get)?,
             payload: serde_json::from_str(&payload)
-                .map_err(|error| undecodable(EXPORT_OP, "events.payload", error))?,
+                .map_err(|error| undecodable(EXPORT_NDJSON_OP, "events.payload", error))?,
             payload_schema_version: row.try_get(8).map_err(&get)?,
             profile_state_version: row.try_get(9).map_err(&get)?,
             duration_us: row.try_get(10).map_err(&get)?,
@@ -554,10 +311,13 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
             ref_resolution: row.try_get(17).map_err(&get)?,
             observations,
         });
-        push_line(&mut out, &record)?;
+        push_record_line(&mut out, &record)?;
     }
 
-    transaction.commit().await.map_err(failed(EXPORT_OP))?;
+    transaction
+        .commit()
+        .await
+        .map_err(failed(EXPORT_NDJSON_OP))?;
     Ok(out)
 }
 
@@ -577,7 +337,7 @@ pub async fn import_ndjson(
     let events_tbl = table(&schema_quoted, "events");
     let obs_tbl = table(&schema_quoted, "event_observations");
 
-    let transaction = store.write_transaction(IMPORT_OP).await?;
+    let transaction = store.write_transaction(IMPORT_NDJSON_OP).await?;
 
     let non_empty_rows = transaction
         .query_typed(
@@ -593,17 +353,17 @@ pub async fn import_ndjson(
             &[],
         )
         .await
-        .map_err(failed(IMPORT_OP))?;
+        .map_err(failed(IMPORT_NDJSON_OP))?;
     let non_empty: bool = non_empty_rows
         .first()
         .map(|row| row.try_get(0))
         .transpose()
-        .map_err(failed(IMPORT_OP))?
+        .map_err(failed(IMPORT_NDJSON_OP))?
         .unwrap_or(false);
     if non_empty {
         return Err(StorageError::Conflict {
             capability: StorageCapability::Sql,
-            operation: IMPORT_OP.into(),
+            operation: IMPORT_NDJSON_OP.into(),
             message: "cannot import into a non-empty schema".to_owned(),
         });
     }
@@ -616,7 +376,7 @@ pub async fn import_ndjson(
         transaction
             .batch_execute("SET LOCAL khive.import_versions = 'on'")
             .await
-            .map_err(failed(IMPORT_OP))?;
+            .map_err(failed(IMPORT_NDJSON_OP))?;
     }
     let entity_insert_sql = format!(
         "INSERT INTO {entities_tbl} \
@@ -653,7 +413,7 @@ pub async fn import_ndjson(
                 ],
             )
             .await
-            .map_err(failed(IMPORT_OP))?;
+            .map_err(failed(IMPORT_NDJSON_OP))?;
         summary.entities += 1;
     }
 
@@ -677,7 +437,7 @@ pub async fn import_ndjson(
                 ],
             )
             .await
-            .map_err(failed(IMPORT_OP))?;
+            .map_err(failed(IMPORT_NDJSON_OP))?;
         summary.keys += 1;
     }
 
@@ -700,7 +460,7 @@ pub async fn import_ndjson(
                 ],
             )
             .await
-            .map_err(failed(IMPORT_OP))?;
+            .map_err(failed(IMPORT_NDJSON_OP))?;
         summary.aliases += 1;
     }
 
@@ -734,7 +494,7 @@ pub async fn import_ndjson(
                 ],
             )
             .await
-            .map_err(failed(IMPORT_OP))?;
+            .map_err(failed(IMPORT_NDJSON_OP))?;
         summary.edges += 1;
     }
 
@@ -775,7 +535,7 @@ pub async fn import_ndjson(
                 ],
             )
             .await
-            .map_err(failed(IMPORT_OP))?;
+            .map_err(failed(IMPORT_NDJSON_OP))?;
         summary.notes += 1;
     }
 
@@ -819,7 +579,7 @@ pub async fn import_ndjson(
                 ],
             )
             .await
-            .map_err(failed(IMPORT_OP))?;
+            .map_err(failed(IMPORT_NDJSON_OP))?;
         summary.events += 1;
         for obs in &event.observations {
             transaction
@@ -834,13 +594,23 @@ pub async fn import_ndjson(
                     ],
                 )
                 .await
-                .map_err(failed(IMPORT_OP))?;
+                .map_err(failed(IMPORT_NDJSON_OP))?;
             summary.event_observations += 1;
         }
     }
 
-    transaction.commit().await.map_err(failed(IMPORT_OP))?;
+    transaction
+        .commit()
+        .await
+        .map_err(failed(IMPORT_NDJSON_OP))?;
     Ok(summary)
+}
+
+/// Compute a per-namespace, per-table [`ParityReport`] over the six core tables
+/// in `store`'s schema.
+pub async fn parity_report(store: &mut PostgresStore) -> StorageResult<ParityReport> {
+    let ndjson = export_ndjson(store).await?;
+    parity_report_from_ndjson(&ndjson)
 }
 
 impl PostgresStores {
@@ -855,163 +625,25 @@ impl PostgresStores {
         let mut store = self.store().await;
         import_ndjson(&mut store, ndjson).await
     }
+
+    /// Compute a per-namespace, per-table parity report over the schema behind this handle.
+    pub async fn parity_report(&self) -> StorageResult<ParityReport> {
+        let mut store = self.store().await;
+        parity_report(&mut store).await
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_codec_round_trips_and_rejects_bad_input() {
-        let bytes = [0x00, 0x0f, 0x80, 0xa5, 0xff];
-        let encoded = encode_hex(&bytes);
-        assert_eq!(encoded, "000f80a5ff");
-        assert_eq!(decode_hex(&encoded).unwrap(), bytes);
-        assert!(decode_hex("abc").is_err());
-        assert!(decode_hex("zz").is_err());
+#[async_trait]
+impl TransferStore for PostgresStores {
+    async fn export_ndjson(&self) -> StorageResult<String> {
+        PostgresStores::export_ndjson(self).await
     }
 
-    #[test]
-    fn each_record_serializes_with_a_unique_kind_tag() {
-        let samples = [
-            TransferRecord::Entity(EntityRecord {
-                id: "e1".into(),
-                namespace: "ns".into(),
-                entity_kind: "concept".into(),
-                entity_type: Some("term".into()),
-                name: "Alpha".into(),
-                description: None,
-                properties: Some(serde_json::json!({"a": 1})),
-                tags: vec!["t".into()],
-                created_at: 1,
-                updated_at: 2,
-                version: 3,
-                deleted_at: None,
-                merged_into: None,
-                merge_event_id: None,
-                content_ref: None,
-            }),
-            TransferRecord::Key(KeyRecord {
-                namespace: "ns".into(),
-                entity_kind: "concept".into(),
-                key: "k1".into(),
-                entity_id: "e1".into(),
-                created_at: 1,
-                released_at: None,
-            }),
-            TransferRecord::Alias(AliasRecord {
-                namespace: "ns".into(),
-                entity_id: "e1".into(),
-                alias: "A".into(),
-                origin: "caller".into(),
-                created_at: 1,
-            }),
-            TransferRecord::Edge(EdgeRecord {
-                namespace: "ns".into(),
-                id: "g1".into(),
-                source_id: "e1".into(),
-                target_id: "e2".into(),
-                relation: "supports".into(),
-                weight: 0.75,
-                created_at: 1,
-                updated_at: 2,
-                deleted_at: None,
-                metadata: None,
-                target_backend: None,
-            }),
-            TransferRecord::Note(NoteRecord {
-                id: "n1".into(),
-                namespace: "ns".into(),
-                note_kind: "observation".into(),
-                status: "active".into(),
-                name: None,
-                content: "hello".into(),
-                salience: Some(0.5),
-                decay_factor: None,
-                expires_at: None,
-                properties: None,
-                created_at: 1,
-                updated_at: 2,
-                deleted_at: None,
-                key: Some("nk".into()),
-                version: 2,
-                strict_due_key: Some("0001".into()),
-                due_source: None,
-            }),
-            TransferRecord::Event(EventRecord {
-                id: "ev1".into(),
-                namespace: "ns".into(),
-                verb: "create".into(),
-                substrate: "entity".into(),
-                actor: "actor".into(),
-                event_kind: "entity_created".into(),
-                outcome: "success".into(),
-                payload: serde_json::json!({"ok": true}),
-                payload_schema_version: 1,
-                profile_state_version: None,
-                duration_us: 10,
-                target_id: Some("e1".into()),
-                session_id: None,
-                aggregate_kind: None,
-                aggregate_id: None,
-                created_at: 5,
-                op_index: Some(0),
-                ref_resolution: Some("literal".into()),
-                observations: vec![EventObservationRecord {
-                    entity_id: "e1".into(),
-                    referent_kind: "entity".into(),
-                    role: "target".into(),
-                    position: 0,
-                }],
-            }),
-        ];
-        let mut ndjson = String::new();
-        for record in &samples {
-            push_line(&mut ndjson, record).unwrap();
-        }
-        let expected_kinds = ["entity", "key", "alias", "edge", "note", "event"];
-        for (line, expected_kind) in ndjson.lines().zip(expected_kinds) {
-            let value: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(value["kind"], expected_kind);
-        }
-        let parsed = parse_ndjson(&ndjson).unwrap();
-        assert_eq!(parsed.entities.len(), 1);
-        assert_eq!(parsed.keys.len(), 1);
-        assert_eq!(parsed.aliases.len(), 1);
-        assert_eq!(parsed.edges.len(), 1);
-        assert_eq!(parsed.notes.len(), 1);
-        assert_eq!(parsed.events.len(), 1);
-        assert_eq!(parsed.events[0].observations.len(), 1);
+    async fn import_ndjson(&self, ndjson: &str) -> StorageResult<TransferSummary> {
+        PostgresStores::import_ndjson(self, ndjson).await
     }
 
-    #[test]
-    fn parse_ndjson_refuses_bad_lines_and_invalid_entity_versions() {
-        assert!(parse_ndjson("").is_ok());
-        assert!(matches!(
-            parse_ndjson("{not json}\n"),
-            Err(StorageError::InvalidInput { operation, .. }) if operation == IMPORT_OP
-        ));
-        let bad_version = serde_json::json!({
-            "kind": "entity",
-            "id": "e1",
-            "namespace": "ns",
-            "entity_kind": "concept",
-            "entity_type": null,
-            "name": "Bad",
-            "description": null,
-            "properties": null,
-            "tags": [],
-            "created_at": 1,
-            "updated_at": 1,
-            "version": 0,
-            "deleted_at": null,
-            "merged_into": null,
-            "merge_event_id": null,
-            "content_ref": null
-        });
-        assert!(matches!(
-            parse_ndjson(&format!("{bad_version}\n")),
-            Err(StorageError::InvalidInput { message, .. }) if message.contains("version")
-        ));
+    async fn parity_report(&self) -> StorageResult<ParityReport> {
+        PostgresStores::parity_report(self).await
     }
 }

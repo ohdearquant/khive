@@ -23,6 +23,7 @@ pub mod telemetry;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod text;
+pub mod transfer;
 pub mod tx_registry;
 pub mod types;
 pub mod usage;
@@ -81,6 +82,10 @@ pub use telemetry::{
     PhaseCompletedPayload, PhaseStartedPayload,
 };
 pub use text::{TextSearch, TextSearchFactory};
+pub use transfer::{
+    parity_report, parity_report_from_ndjson, parity_report_from_parsed, ParityReport, TableParity,
+    TransferStore, TransferSummary, TransferTable,
+};
 pub use types::StorageResult;
 pub use vectors::{VectorStore, VectorStoreFactory};
 
