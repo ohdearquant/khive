@@ -47,6 +47,29 @@ fn sample_entity(name: &str) -> Entity {
     }
 }
 
+fn held_holder(
+    stores: &PostgresStores,
+    expected_project: &str,
+    expected_lease: Duration,
+) -> String {
+    match stores.writer_claim_status() {
+        WriterClaimStatus::Held {
+            project,
+            holder,
+            lease,
+        } => {
+            assert_eq!(project, expected_project);
+            assert_eq!(lease, expected_lease);
+            assert!(
+                Uuid::parse_str(&holder).is_ok(),
+                "generated holder identity must be a UUID, got '{holder}'"
+            );
+            holder
+        }
+        other => panic!("expected Held for '{expected_project}', got {other:?}"),
+    }
+}
+
 fn assert_lost_error(err: StorageError, project: &str) {
     match err {
         StorageError::Conflict { message, .. } => {
@@ -165,27 +188,31 @@ async fn second_holder_is_refused_with_holder_host_and_ages_and_clones_share_sta
     assert_eq!(stores_a.writer_claim_status(), WriterClaimStatus::None);
     let lease = Duration::from_secs(10);
     stores_a
-        .take_writer_claim("proj-alpha", "holder-a", "host-alpha.local", lease)
+        .take_writer_claim("proj-alpha", "worker-a@host-alpha.local", lease)
         .await
         .expect("holder A takes claim");
 
+    let holder_a = held_holder(&stores_a, "proj-alpha", lease);
     let expected_held = WriterClaimStatus::Held {
         project: "proj-alpha".to_owned(),
-        holder: "holder-a".to_owned(),
+        holder: holder_a.clone(),
         lease,
     };
     assert_eq!(stores_a.writer_claim_status(), expected_held);
     assert_eq!(stores_a_clone.writer_claim_status(), expected_held);
 
     let err = stores_b
-        .take_writer_claim("proj-alpha", "holder-b", "host-beta.local", lease)
+        .take_writer_claim("proj-alpha", "worker-b@host-beta.local", lease)
         .await
         .expect_err("second holder must be refused");
     match err {
         StorageError::Conflict { message, .. } => {
             assert!(message.contains("proj-alpha"), "{message}");
-            assert!(message.contains("holder-a"), "{message}");
-            assert!(message.contains("host-alpha.local"), "{message}");
+            assert!(message.contains("worker-a@host-alpha.local"), "{message}");
+            assert!(
+                !message.contains(&holder_a),
+                "refusal should name the holder label rather than printing its UUID: {message}"
+            );
             assert!(message.contains("claimed"), "{message}");
             assert!(message.contains("heartbeat"), "{message}");
         }
@@ -217,18 +244,25 @@ async fn same_holder_reclaims_and_distinct_projects_in_same_schema_are_independe
 
     let lease = Duration::from_secs(10);
     stores_a
-        .take_writer_claim("proj-one", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-one", "host-a", lease)
         .await
         .expect("first claim");
+    let holder_a = held_holder(&stores_a, "proj-one", lease);
     stores_a
-        .take_writer_claim("proj-one", "holder-a", "host-a-updated", lease)
+        .take_writer_claim("proj-one", "host-a-updated", lease)
         .await
         .expect("same holder claiming again succeeds");
+    assert_eq!(held_holder(&stores_a, "proj-one", lease), holder_a);
 
     stores_b
-        .take_writer_claim("proj-two", "holder-b", "host-b", lease)
+        .take_writer_claim("proj-two", "host-b", lease)
         .await
         .expect("different project in same schema is independent");
+    let holder_b = held_holder(&stores_b, "proj-two", lease);
+    assert_ne!(
+        holder_a, holder_b,
+        "separately opened handles must mint distinct holder identities"
+    );
 
     let e_a = sample_entity("from-proj-one");
     let e_b = sample_entity("from-proj-two");
@@ -282,13 +316,15 @@ async fn expired_claim_superseded_by_second_holder_refuses_per_call_write_write_
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-expire", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-expire", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-expire", lease);
     stores_a_unit_first
-        .take_writer_claim("proj-expire-unit", "holder-a2", "host-a2", lease)
+        .take_writer_claim("proj-expire-unit", "host-a2", lease)
         .await
         .expect("A2 takes claim");
+    let holder_a2 = held_holder(&stores_a_unit_first, "proj-expire-unit", lease);
 
     // Verify a valid write works before expiry so we have a readable row later.
     let before_expiry = sample_entity("before-expiry");
@@ -302,7 +338,7 @@ async fn expired_claim_superseded_by_second_holder_refuses_per_call_write_write_
 
     // Second holder supersedes both expired projects.
     stores_b
-        .take_writer_claim("proj-expire", "holder-b", "host-b", Duration::from_secs(10))
+        .take_writer_claim("proj-expire", "host-b", Duration::from_secs(10))
         .await
         .expect("B supersedes expired proj-expire");
     let stores_b2 = PostgresStores::new(
@@ -311,12 +347,7 @@ async fn expired_claim_superseded_by_second_holder_refuses_per_call_write_write_
             .expect("open B2"),
     );
     stores_b2
-        .take_writer_claim(
-            "proj-expire-unit",
-            "holder-b2",
-            "host-b2",
-            Duration::from_secs(10),
-        )
+        .take_writer_claim("proj-expire-unit", "host-b2", Duration::from_secs(10))
         .await
         .expect("B2 supersedes expired proj-expire-unit");
 
@@ -341,7 +372,7 @@ async fn expired_claim_superseded_by_second_holder_refuses_per_call_write_write_
     // Status is Lost across all clones of A.
     let expected_lost = WriterClaimStatus::Lost {
         project: "proj-expire".to_owned(),
-        holder: "holder-a".to_owned(),
+        holder: holder_a,
     };
     assert_eq!(stores_a.writer_claim_status(), expected_lost);
     assert_eq!(stores_a_clone.writer_claim_status(), expected_lost);
@@ -391,7 +422,7 @@ async fn expired_claim_superseded_by_second_holder_refuses_per_call_write_write_
         stores_a_unit_first.writer_claim_status(),
         WriterClaimStatus::Lost {
             project: "proj-expire-unit".to_owned(),
-            holder: "holder-a2".to_owned(),
+            holder: holder_a2,
         }
     );
     let err = stores_a_unit_first
@@ -424,7 +455,7 @@ async fn spawned_renewal_keeps_claim_alive_past_lease_and_exits_when_handle_drop
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-renew", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-renew", "holder-a@host-a", lease)
         .await
         .expect("A takes claim");
     let renewal_task = stores_a.spawn_writer_claim_renewal();
@@ -437,13 +468,12 @@ async fn spawned_renewal_keeps_claim_alive_past_lease_and_exits_when_handle_drop
         "claim should remain held after 5s with renewal running"
     );
     let err = stores_b
-        .take_writer_claim("proj-renew", "holder-b", "host-b", lease)
+        .take_writer_claim("proj-renew", "holder-b@host-b", lease)
         .await
         .expect_err("second holder must still be refused while renewal is running");
     match err {
         StorageError::Conflict { message, .. } => {
-            assert!(message.contains("holder-a"), "{message}");
-            assert!(message.contains("host-a"), "{message}");
+            assert!(message.contains("holder-a@host-a"), "{message}");
         }
         other => panic!("expected Conflict, got {other:?}"),
     }
@@ -479,7 +509,7 @@ async fn shared_lock_in_write_unit_blocks_takeover_past_lease_until_commit() {
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-lock", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-lock", "host-a", lease)
         .await
         .expect("A takes 2s lease");
 
@@ -501,7 +531,7 @@ async fn shared_lock_in_write_unit_blocks_takeover_past_lease_until_commit() {
     let stores_b_task = stores_b.clone();
     let mut b_claim = tokio::spawn(async move {
         stores_b_task
-            .take_writer_claim("proj-lock", "holder-b", "host-b", Duration::from_secs(10))
+            .take_writer_claim("proj-lock", "host-b", Duration::from_secs(10))
             .await
     });
 
@@ -577,7 +607,7 @@ async fn release_lets_another_holder_claim_immediately_and_resets_handle_to_uncl
     // Take a long lease so expiry cannot explain B succeeding.
     let long_lease = Duration::from_secs(60);
     stores_a
-        .take_writer_claim("proj-release", "holder-a", "host-a", long_lease)
+        .take_writer_claim("proj-release", "host-a", long_lease)
         .await
         .expect("A takes claim");
 
@@ -589,7 +619,7 @@ async fn release_lets_another_holder_claim_immediately_and_resets_handle_to_uncl
 
     // Another holder claims immediately without waiting for the 60s lease.
     stores_b
-        .take_writer_claim("proj-release", "holder-b", "host-b", long_lease)
+        .take_writer_claim("proj-release", "host-b", long_lease)
         .await
         .expect("B claims immediately after A's release");
 
@@ -626,12 +656,7 @@ async fn release_lets_another_holder_claim_immediately_and_resets_handle_to_uncl
 
     // Once A takes a new claim on an independent project, checks resume for that new claim.
     stores_a
-        .take_writer_claim(
-            "proj-second",
-            "holder-a-new",
-            "host-a",
-            Duration::from_secs(2),
-        )
+        .take_writer_claim("proj-second", "host-a", Duration::from_secs(2))
         .await
         .expect("A takes new claim on proj-second");
     assert!(stores_a.writer_claim_status().is_held());
@@ -658,7 +683,7 @@ async fn take_writer_claim_refuses_on_read_only_store_without_touching_database(
     );
 
     let err = ro_stores
-        .take_writer_claim("proj-ro", "holder-ro", "host-ro", Duration::from_secs(5))
+        .take_writer_claim("proj-ro", "host-ro", Duration::from_secs(5))
         .await
         .expect_err("read-only store must refuse take_writer_claim");
     match err {
@@ -695,15 +720,12 @@ async fn spawned_renewal_marks_lost_and_exits_when_claim_row_disappears() {
             .await
             .expect("open A"),
     );
+    let lease = Duration::from_millis(600);
     stores_a
-        .take_writer_claim(
-            "proj-vanish",
-            "holder-a",
-            "host-a",
-            Duration::from_millis(600),
-        )
+        .take_writer_claim("proj-vanish", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-vanish", lease);
     let renewal_task = stores_a.spawn_writer_claim_renewal();
 
     // Remove the claim row externally (simulating takeover or admin revocation).
@@ -730,7 +752,7 @@ async fn spawned_renewal_marks_lost_and_exits_when_claim_row_disappears() {
         stores_a.writer_claim_status(),
         WriterClaimStatus::Lost {
             project: "proj-vanish".to_owned(),
-            holder: "holder-a".to_owned(),
+            holder: holder_a,
         }
     );
 
@@ -760,14 +782,15 @@ async fn expired_own_claim_renews_in_place_on_per_call_write() {
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-stall-write", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-stall-write", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-stall-write", lease);
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         claim_row_state(&mut admin, "proj-stall-write").await,
-        Some(("holder-a".to_owned(), false)),
+        Some((holder_a.clone(), false)),
         "claim row should be expired before the next write"
     );
 
@@ -781,13 +804,13 @@ async fn expired_own_claim_renews_in_place_on_per_call_write() {
         stores_a.writer_claim_status(),
         WriterClaimStatus::Held {
             project: "proj-stall-write".to_owned(),
-            holder: "holder-a".to_owned(),
+            holder: holder_a.clone(),
             lease,
         }
     );
     assert_eq!(
         claim_row_state(&mut admin, "proj-stall-write").await,
-        Some(("holder-a".to_owned(), true)),
+        Some((holder_a, true)),
         "claim row expiry should be back in the future after write"
     );
     assert!(
@@ -818,14 +841,15 @@ async fn expired_own_claim_renews_in_place_on_write_unit() {
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-stall-unit", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-stall-unit", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-stall-unit", lease);
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         claim_row_state(&mut admin, "proj-stall-unit").await,
-        Some(("holder-a".to_owned(), false)),
+        Some((holder_a.clone(), false)),
         "claim row should be expired before opening write_unit"
     );
 
@@ -845,13 +869,13 @@ async fn expired_own_claim_renews_in_place_on_write_unit() {
         stores_a.writer_claim_status(),
         WriterClaimStatus::Held {
             project: "proj-stall-unit".to_owned(),
-            holder: "holder-a".to_owned(),
+            holder: holder_a.clone(),
             lease,
         }
     );
     assert_eq!(
         claim_row_state(&mut admin, "proj-stall-unit").await,
-        Some(("holder-a".to_owned(), true)),
+        Some((holder_a, true)),
         "claim row expiry should be back in the future after write_unit commit"
     );
     assert!(
@@ -882,14 +906,15 @@ async fn expired_own_claim_renews_directly_and_stays_held() {
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-stall-renew", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-stall-renew", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-stall-renew", lease);
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         claim_row_state(&mut admin, "proj-stall-renew").await,
-        Some(("holder-a".to_owned(), false)),
+        Some((holder_a.clone(), false)),
         "claim row should be expired before renew_writer_claim"
     );
 
@@ -902,13 +927,13 @@ async fn expired_own_claim_renews_directly_and_stays_held() {
         stores_a.writer_claim_status(),
         WriterClaimStatus::Held {
             project: "proj-stall-renew".to_owned(),
-            holder: "holder-a".to_owned(),
+            holder: holder_a.clone(),
             lease,
         }
     );
     assert_eq!(
         claim_row_state(&mut admin, "proj-stall-renew").await,
-        Some(("holder-a".to_owned(), true)),
+        Some((holder_a, true)),
         "claim row expiry should be back in the future after renewal"
     );
 
@@ -936,21 +961,20 @@ async fn expired_claim_taken_by_second_holder_refuses_first_holder_renewal_and_w
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-taken-renew", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-taken-renew", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-taken-renew", lease);
 
     tokio::time::sleep(Duration::from_secs(3)).await;
 
+    let lease_b = Duration::from_secs(10);
     stores_b
-        .take_writer_claim(
-            "proj-taken-renew",
-            "holder-b",
-            "host-b",
-            Duration::from_secs(10),
-        )
+        .take_writer_claim("proj-taken-renew", "host-b", lease_b)
         .await
         .expect("B takes expired claim");
+    let holder_b = held_holder(&stores_b, "proj-taken-renew", lease_b);
+    assert_ne!(holder_a, holder_b);
 
     let err = stores_a
         .renew_writer_claim()
@@ -962,12 +986,12 @@ async fn expired_claim_taken_by_second_holder_refuses_first_holder_renewal_and_w
         stores_a.writer_claim_status(),
         WriterClaimStatus::Lost {
             project: "proj-taken-renew".to_owned(),
-            holder: "holder-a".to_owned(),
+            holder: holder_a,
         }
     );
     assert_eq!(
         claim_row_state(&mut admin, "proj-taken-renew").await,
-        Some(("holder-b".to_owned(), true)),
+        Some((holder_b, true)),
         "claim row must still name the second holder"
     );
 
@@ -1003,15 +1027,12 @@ async fn deleted_claim_row_refuses_next_write_and_marks_lost() {
             .expect("open A"),
     );
 
+    let lease = Duration::from_secs(10);
     stores_a
-        .take_writer_claim(
-            "proj-deleted",
-            "holder-a",
-            "host-a",
-            Duration::from_secs(10),
-        )
+        .take_writer_claim("proj-deleted", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-deleted", lease);
 
     {
         let tx = admin
@@ -1036,7 +1057,7 @@ async fn deleted_claim_row_refuses_next_write_and_marks_lost() {
         stores_a.writer_claim_status(),
         WriterClaimStatus::Lost {
             project: "proj-deleted".to_owned(),
-            holder: "holder-a".to_owned(),
+            holder: holder_a,
         }
     );
     assert!(
@@ -1072,15 +1093,16 @@ async fn spawned_renewal_renews_expired_own_claim_after_stall() {
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-timer-stall", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-timer-stall", "host-a", lease)
         .await
         .expect("A takes claim");
+    let holder_a = held_holder(&stores_a, "proj-timer-stall", lease);
 
     // Simulate a stall past the lease before the timer ticks.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         claim_row_state(&mut admin, "proj-timer-stall").await,
-        Some(("holder-a".to_owned(), false))
+        Some((holder_a.clone(), false))
     );
 
     let renewal_task = stores_a.spawn_writer_claim_renewal();
@@ -1090,13 +1112,13 @@ async fn spawned_renewal_renews_expired_own_claim_after_stall() {
         stores_a.writer_claim_status(),
         WriterClaimStatus::Held {
             project: "proj-timer-stall".to_owned(),
-            holder: "holder-a".to_owned(),
+            holder: holder_a.clone(),
             lease,
         }
     );
     assert_eq!(
         claim_row_state(&mut admin, "proj-timer-stall").await,
-        Some(("holder-a".to_owned(), true)),
+        Some((holder_a, true)),
         "timer tick after stall should renew the expired own claim"
     );
 
@@ -1136,10 +1158,12 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                         .expect("open B"),
                 );
 
+                let lease_a = Duration::from_secs(2);
                 stores_a
-                    .take_writer_claim(&project, "holder-a", "host-a", Duration::from_secs(2))
+                    .take_writer_claim(&project, "host-a", lease_a)
                     .await
                     .expect("A takes 2s lease");
+                let holder_a = held_holder(&stores_a, &project, lease_a);
 
                 tokio::time::sleep(Duration::from_secs(3)).await;
 
@@ -1162,12 +1186,7 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                     let task_b = tokio::spawn(async move {
                         b_barrier.wait().await;
                         b_stores
-                            .take_writer_claim(
-                                &b_project,
-                                "holder-b",
-                                "host-b",
-                                Duration::from_secs(10),
-                            )
+                            .take_writer_claim(&b_project, "host-b", Duration::from_secs(10))
                             .await
                     });
                     (
@@ -1178,12 +1197,7 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                     let task_b = tokio::spawn(async move {
                         b_barrier.wait().await;
                         b_stores
-                            .take_writer_claim(
-                                &b_project,
-                                "holder-b",
-                                "host-b",
-                                Duration::from_secs(10),
-                            )
+                            .take_writer_claim(&b_project, "host-b", Duration::from_secs(10))
                             .await
                     });
                     let task_a = tokio::spawn(async move {
@@ -1220,37 +1234,43 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                     in_future,
                     "round {round}: winning claim for '{winner}' must have expiry in the future"
                 );
-                match winner.as_str() {
-                    "holder-a" => {
-                        assert!(
-                            write_res.is_ok(),
-                            "round {round}: row names holder-a so write must have succeeded, got {write_res:?}"
-                        );
-                        assert!(
-                            matches!(take_res, Err(StorageError::Conflict { .. })),
-                            "round {round}: row names holder-a so second holder must be refused, got {take_res:?}"
-                        );
-                        assert!(entity_present, "round {round}: holder-a's entity must exist");
-                        assert!(status_a.is_held(), "round {round}: holder-a must be Held");
-                        assert!(status_b.is_none(), "round {round}: holder-b must be None");
-                    }
-                    "holder-b" => {
-                        let err = write_res.expect_err(
-                            "row names holder-b so holder-a's write must have refused",
-                        );
-                        assert_lost_error(err, &project);
-                        assert!(
-                            take_res.is_ok(),
-                            "round {round}: row names holder-b so takeover must have succeeded, got {take_res:?}"
-                        );
-                        assert!(
-                            !entity_present,
-                            "round {round}: holder-a's refused entity must be absent"
-                        );
-                        assert!(status_a.is_lost(), "round {round}: holder-a must be Lost");
-                        assert!(status_b.is_held(), "round {round}: holder-b must be Held");
-                    }
-                    other => panic!("round {round}: unexpected holder '{other}' in claim row"),
+                if winner == holder_a {
+                    assert!(
+                        write_res.is_ok(),
+                        "round {round}: row names holder A so write must have succeeded, got {write_res:?}"
+                    );
+                    assert!(
+                        matches!(take_res, Err(StorageError::Conflict { .. })),
+                        "round {round}: row names holder A so second holder must be refused, got {take_res:?}"
+                    );
+                    assert!(entity_present, "round {round}: holder A's entity must exist");
+                    assert!(status_a.is_held(), "round {round}: holder A must be Held");
+                    assert!(status_b.is_none(), "round {round}: holder B must be None");
+                } else {
+                    let holder_b = match &status_b {
+                        WriterClaimStatus::Held { holder, .. } => holder.clone(),
+                        other => panic!(
+                            "round {round}: row names unexpected holder '{winner}' while holder B is {other:?}"
+                        ),
+                    };
+                    assert_eq!(
+                        winner, holder_b,
+                        "round {round}: winning row must name holder A or holder B"
+                    );
+                    let err = write_res.expect_err(
+                        "row names holder B so holder A's write must have refused",
+                    );
+                    assert_lost_error(err, &project);
+                    assert!(
+                        take_res.is_ok(),
+                        "round {round}: row names holder B so takeover must have succeeded, got {take_res:?}"
+                    );
+                    assert!(
+                        !entity_present,
+                        "round {round}: holder A's refused entity must be absent"
+                    );
+                    assert!(status_a.is_lost(), "round {round}: holder A must be Lost");
+                    assert!(status_b.is_held(), "round {round}: holder B must be Held");
                 }
             }));
         }
@@ -1369,12 +1389,7 @@ async fn unclaimed_read_write_handle_refuses_writes_and_write_unit_then_writes_a
 
     // After taking the writer claim, the same handle writes via per-call methods and write_unit().
     stores
-        .take_writer_claim(
-            "proj-unclaimed",
-            "holder-a",
-            "host-a",
-            Duration::from_secs(10),
-        )
+        .take_writer_claim("proj-unclaimed", "host-a", Duration::from_secs(10))
         .await
         .expect("take writer claim");
     assert!(stores.writer_claim_status().is_held());
@@ -1437,7 +1452,7 @@ async fn unclaimed_second_handle_refuses_with_not_taken_while_first_holds_claim(
     );
 
     stores_a
-        .take_writer_claim("proj-shared", "holder-a", "host-a", Duration::from_secs(10))
+        .take_writer_claim("proj-shared", "host-a", Duration::from_secs(10))
         .await
         .expect("A takes claim");
 
@@ -1512,12 +1527,7 @@ async fn ndjson_import_refuses_without_claim_and_succeeds_after_taking_claim() {
             .expect("open src stores"),
     );
     src_stores
-        .take_writer_claim(
-            "proj-src",
-            "holder-src",
-            "host-src",
-            Duration::from_secs(10),
-        )
+        .take_writer_claim("proj-src", "host-src", Duration::from_secs(10))
         .await
         .expect("src takes claim");
 
@@ -1561,12 +1571,7 @@ async fn ndjson_import_refuses_without_claim_and_succeeds_after_taking_claim() {
 
     // Taking the claim allows import_ndjson to succeed.
     dst_stores
-        .take_writer_claim(
-            "proj-dst",
-            "holder-dst",
-            "host-dst",
-            Duration::from_secs(10),
-        )
+        .take_writer_claim("proj-dst", "host-dst", Duration::from_secs(10))
         .await
         .expect("dst takes claim");
     let summary = dst_stores
@@ -1685,5 +1690,322 @@ async fn unclaimed_read_write_handle_refuses_without_touching_server() {
     assert_not_taken_error(err, "import_ndjson");
 
     drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn two_handles_with_same_label_refuse_second_and_only_holder_and_clone_can_write() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_same_label");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+    let stores_a_clone = stores_a.clone();
+    let stores_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open B"),
+    );
+
+    let lease = Duration::from_secs(10);
+    let shared_label = "worker@shared-host:4242";
+    stores_a
+        .take_writer_claim("proj-same-label", shared_label, lease)
+        .await
+        .expect("first handle claims project");
+    let holder_a = held_holder(&stores_a, "proj-same-label", lease);
+    assert_eq!(
+        stores_a_clone.writer_claim_status(),
+        stores_a.writer_claim_status(),
+        "clone must share holder identity and Held status"
+    );
+
+    // A separately opened handle supplying the exact same label must be refused while A is live.
+    let err = stores_b
+        .take_writer_claim("proj-same-label", shared_label, lease)
+        .await
+        .expect_err("second handle with same label must be refused");
+    match err {
+        StorageError::Conflict {
+            operation, message, ..
+        } => {
+            assert_eq!(operation, "take_writer_claim");
+            assert!(message.contains("proj-same-label"), "{message}");
+            assert!(message.contains(shared_label), "{message}");
+            assert!(
+                !message.contains(&holder_a),
+                "refusal must show the label rather than another holder's UUID: {message}"
+            );
+            assert!(message.contains("claimed"), "{message}");
+            assert!(message.contains("heartbeat"), "{message}");
+        }
+        other => panic!("expected Conflict for same-label contender, got {other:?}"),
+    }
+    assert_eq!(stores_b.writer_claim_status(), WriterClaimStatus::None);
+
+    // Only the holding handle and its clone can write; the refused second handle cannot.
+    let entity_a = sample_entity("written-by-holder-a");
+    stores_a
+        .upsert_entity(entity_a.clone())
+        .await
+        .expect("holder A writes");
+
+    let entity_clone = sample_entity("written-by-clone-per-call");
+    stores_a_clone
+        .upsert_entity(entity_clone.clone())
+        .await
+        .expect("clone of holding handle performs per-call write");
+
+    let entity_clone_unit = sample_entity("written-by-clone-unit");
+    let unit = stores_a_clone
+        .write_unit()
+        .await
+        .expect("clone of holding handle opens write_unit");
+    unit.upsert_entity(entity_clone_unit.clone())
+        .await
+        .expect("clone writes inside write_unit");
+    unit.commit().await.expect("clone commits write_unit");
+
+    let entity_b = sample_entity("blocked-on-second-handle");
+    let err = stores_b
+        .upsert_entity(entity_b.clone())
+        .await
+        .expect_err("refused second handle must not write");
+    assert_not_taken_error(err, "upsert_entity");
+
+    let err = stores_b
+        .write_unit()
+        .await
+        .expect_err("refused second handle must not open write_unit");
+    assert_not_taken_error(err, "write_unit");
+
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        3,
+        "only holder A and its clone's writes should be persisted"
+    );
+    assert!(stores_b
+        .get_entity(entity_a.id)
+        .await
+        .expect("read entity A")
+        .is_some());
+    assert!(stores_b
+        .get_entity(entity_clone.id)
+        .await
+        .expect("read clone entity")
+        .is_some());
+    assert!(stores_b
+        .get_entity(entity_clone_unit.id)
+        .await
+        .expect("read clone unit entity")
+        .is_some());
+    assert!(stores_b
+        .get_entity(entity_b.id)
+        .await
+        .expect("read blocked entity")
+        .is_none());
+
+    // When a holder supplies no label, refusal messages fall back to its UUID so the message
+    // remains informative.
+    let stores_unlabeled = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open unlabeled handle"),
+    );
+    stores_unlabeled
+        .take_writer_claim("proj-unlabeled", "", lease)
+        .await
+        .expect("empty label is accepted");
+    let holder_unlabeled = held_holder(&stores_unlabeled, "proj-unlabeled", lease);
+    let err = stores_b
+        .take_writer_claim("proj-unlabeled", "", lease)
+        .await
+        .expect_err("second handle must be refused on unlabeled claim");
+    match err {
+        StorageError::Conflict {
+            operation, message, ..
+        } => {
+            assert_eq!(operation, "take_writer_claim");
+            assert!(message.contains("proj-unlabeled"), "{message}");
+            assert!(
+                message.contains(&holder_unlabeled),
+                "unlabeled holder refusal should fall back to holder UUID: {message}"
+            );
+        }
+        other => panic!("expected Conflict on unlabeled claim, got {other:?}"),
+    }
+
+    drop(stores_a_clone);
+    drop(stores_a);
+    drop(stores_b);
+    drop(stores_unlabeled);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn second_project_claim_refuses_while_holding_and_succeeds_after_release() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_second_project");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+    let stores_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open B"),
+    );
+
+    let initial_lease = Duration::from_secs(5);
+    stores_a
+        .take_writer_claim("proj-first", "worker-a@host-a", initial_lease)
+        .await
+        .expect("A claims first project");
+    let holder_a = held_holder(&stores_a, "proj-first", initial_lease);
+
+    // Taking a second project while holding the first refuses by name without touching the DB.
+    let err = stores_a
+        .take_writer_claim("proj-second", "worker-a@host-a", Duration::from_secs(10))
+        .await
+        .expect_err("taking a second project on a holding handle must refuse");
+    match err {
+        StorageError::Conflict {
+            operation, message, ..
+        } => {
+            assert_eq!(operation, "take_writer_claim");
+            assert!(message.contains("proj-first"), "{message}");
+            assert!(message.contains("proj-second"), "{message}");
+            assert!(
+                message.to_ascii_lowercase().contains("release"),
+                "expected release guidance in error: {message}"
+            );
+        }
+        other => panic!("expected Conflict on second project claim, got {other:?}"),
+    }
+
+    // The first claim is still held locally and in Postgres, and no row was created for the second.
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Held {
+            project: "proj-first".to_owned(),
+            holder: holder_a.clone(),
+            lease: initial_lease,
+        }
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-first").await,
+        Some((holder_a.clone(), true))
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-second").await,
+        None,
+        "refused second project must not create a claim row"
+    );
+
+    // The first claim remains renewable via both renew_writer_claim() and taking the same project.
+    stores_a
+        .renew_writer_claim()
+        .await
+        .expect("first claim remains renewable via renew_writer_claim");
+
+    let renewed_lease = Duration::from_secs(12);
+    stores_a
+        .take_writer_claim("proj-first", "worker-a@host-a-v2", renewed_lease)
+        .await
+        .expect("taking the same project again renews the held claim");
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Held {
+            project: "proj-first".to_owned(),
+            holder: holder_a.clone(),
+            lease: renewed_lease,
+        }
+    );
+
+    // A contender sees the renewed label and is still blocked on proj-first.
+    let err = stores_b
+        .take_writer_claim("proj-first", "worker-b@host-b", Duration::from_secs(10))
+        .await
+        .expect_err("B must still be refused on proj-first");
+    match err {
+        StorageError::Conflict { message, .. } => {
+            assert!(message.contains("worker-a@host-a-v2"), "{message}");
+            assert!(!message.contains(&holder_a), "{message}");
+        }
+        other => panic!("expected Conflict on proj-first, got {other:?}"),
+    }
+
+    // Writes under the first claim still work.
+    let first_entity = sample_entity("under-first-project");
+    stores_a
+        .upsert_entity(first_entity.clone())
+        .await
+        .expect("write under first claim still succeeds");
+
+    // Releasing lets A claim the second project and lets B immediately claim the first project.
+    stores_a
+        .release_writer_claim()
+        .await
+        .expect("A releases first project");
+    assert_eq!(stores_a.writer_claim_status(), WriterClaimStatus::None);
+    assert_eq!(claim_row_state(&mut admin, "proj-first").await, None);
+
+    let second_lease = Duration::from_secs(10);
+    stores_a
+        .take_writer_claim("proj-second", "worker-a@host-a", second_lease)
+        .await
+        .expect("A claims second project after releasing the first");
+    assert_eq!(
+        stores_a.writer_claim_status(),
+        WriterClaimStatus::Held {
+            project: "proj-second".to_owned(),
+            holder: holder_a.clone(),
+            lease: second_lease,
+        }
+    );
+    assert_eq!(
+        claim_row_state(&mut admin, "proj-second").await,
+        Some((holder_a, true))
+    );
+
+    let second_entity = sample_entity("under-second-project");
+    stores_a
+        .upsert_entity(second_entity.clone())
+        .await
+        .expect("write succeeds under second project");
+
+    stores_b
+        .take_writer_claim("proj-first", "worker-b@host-b", Duration::from_secs(10))
+        .await
+        .expect("B claims released first project immediately");
+
+    assert!(stores_b
+        .get_entity(first_entity.id)
+        .await
+        .expect("read first entity")
+        .is_some());
+    assert!(stores_b
+        .get_entity(second_entity.id)
+        .await
+        .expect("read second entity")
+        .is_some());
+
+    drop(stores_a);
+    drop(stores_b);
     drop_schema(&mut admin).await;
 }

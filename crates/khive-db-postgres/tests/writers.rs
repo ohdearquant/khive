@@ -950,7 +950,7 @@ async fn two_schemas_hold_separate_rows_and_role_privileges_isolate_them() {
             .map_err(|error| format!("role A failed to open schema one: {error}"))?;
         let role_a_stores = PostgresStores::new(role_a_store);
         role_a_stores
-            .take_writer_claim("iso-role-a", "role-a", "test-host", Duration::from_secs(60))
+            .take_writer_claim("iso-role-a", "role-a@test-host", Duration::from_secs(60))
             .await
             .map_err(|error| format!("role A failed to take writer claim: {error}"))?;
 

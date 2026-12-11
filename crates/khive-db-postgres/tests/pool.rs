@@ -397,7 +397,7 @@ async fn writer_claim_renewal_keeps_claim_held_during_five_second_write_unit() {
 
     let lease = Duration::from_secs(2);
     stores_a
-        .take_writer_claim("proj-long-unit", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-long-unit", "holder-a@host-a", lease)
         .await
         .expect("A takes 2s writer claim");
     let renewal_task = stores_a.spawn_writer_claim_renewal();
@@ -418,14 +418,14 @@ async fn writer_claim_renewal_keeps_claim_held_during_five_second_write_unit() {
     );
     let mid_err = tokio::time::timeout(
         Duration::from_secs(1),
-        stores_b.take_writer_claim("proj-long-unit", "holder-b", "host-b", lease),
+        stores_b.take_writer_claim("proj-long-unit", "holder-b@host-b", lease),
     )
     .await
     .expect("contender refusal must not block while claim is live")
     .expect_err("second holder must be refused while unit is open past 2s lease");
     match mid_err {
         StorageError::Conflict { message, .. } => {
-            assert!(message.contains("holder-a"), "{message}");
+            assert!(message.contains("holder-a@host-a"), "{message}");
         }
         other => panic!("expected Conflict mid-unit, got {other:?}"),
     }
@@ -447,12 +447,12 @@ async fn writer_claim_renewal_keeps_claim_held_during_five_second_write_unit() {
 
     // Second holder is still refused after the unit commits.
     let post_err = stores_b
-        .take_writer_claim("proj-long-unit", "holder-b", "host-b", lease)
+        .take_writer_claim("proj-long-unit", "holder-b@host-b", lease)
         .await
         .expect_err("second holder must still be refused after commit");
     match post_err {
         StorageError::Conflict { message, .. } => {
-            assert!(message.contains("holder-a"), "{message}");
+            assert!(message.contains("holder-a@host-a"), "{message}");
         }
         other => panic!("expected Conflict post-commit, got {other:?}"),
     }
@@ -1114,7 +1114,7 @@ async fn renewal_advances_expires_at_while_write_unit_is_open_past_one_third_of_
 
     let lease = Duration::from_secs(3);
     stores
-        .take_writer_claim("proj-renew-adv", "holder-a", "host-a", lease)
+        .take_writer_claim("proj-renew-adv", "holder-a@host-a", lease)
         .await
         .expect("take 3s writer claim");
     let renewal_task = stores.spawn_writer_claim_renewal();

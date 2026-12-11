@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use khive_storage::{StorageCapability, StorageError, StorageResult};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
+use uuid::Uuid;
 
 use crate::pool::WeakPostgresPool;
 use crate::schema::WRITER_CLAIM_TABLE;
@@ -35,15 +36,17 @@ pub enum WriterClaimStatus {
     /// No writer claim is held by this handle; every data write on a read-write handle refuses
     /// until [`PostgresStores::take_writer_claim`] succeeds.
     None,
-    /// This handle holds the writer claim for `project` as `holder` with renewal lease `lease`.
+    /// This handle holds the writer claim for `project` under its generated `holder` UUID with
+    /// renewal lease `lease`.
     Held {
         project: String,
         holder: String,
         lease: Duration,
     },
-    /// This handle previously held the writer claim for `project` as `holder`, but a write or
-    /// renewal observed that the claim row was missing or held by another holder. Every subsequent
-    /// write and renewal on this handle refuses without querying the database.
+    /// This handle previously held the writer claim for `project` under its generated `holder`
+    /// UUID, but a write or renewal observed that the claim row was missing or held by another
+    /// holder. Every subsequent write and renewal on this handle refuses without querying the
+    /// database.
     Lost { project: String, holder: String },
 }
 
@@ -61,33 +64,84 @@ impl WriterClaimStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeAction {
+    /// No active claim is held locally (`None` or `Lost`): acquire `project` via upsert.
+    Acquire,
+    /// This handle already holds `project`: renew in place with the supplied label and lease.
+    RenewSameProject,
+}
+
+#[derive(Debug)]
+struct WriterClaimInner {
+    /// Random UUID minted once per [`PostgresStores`] handle family (shared across clones).
+    holder: String,
+    state: StdMutex<WriterClaimStatus>,
+    /// Serializes `take_writer_claim` and `release_writer_claim` across clones of one handle.
+    claim_gate: AsyncMutex<()>,
+}
+
 /// Shared interior state for a handle's writer claim, safe to inspect synchronously without
 /// holding the async connection mutex.
 #[derive(Debug, Clone)]
 pub(crate) struct WriterClaimCell {
-    state: Arc<StdMutex<WriterClaimStatus>>,
+    inner: Arc<WriterClaimInner>,
 }
 
 impl WriterClaimCell {
     pub(crate) fn new() -> Self {
         Self {
-            state: Arc::new(StdMutex::new(WriterClaimStatus::None)),
+            inner: Arc::new(WriterClaimInner {
+                holder: Uuid::new_v4().to_string(),
+                state: StdMutex::new(WriterClaimStatus::None),
+                claim_gate: AsyncMutex::new(()),
+            }),
         }
     }
 
-    fn from_arc(state: Arc<StdMutex<WriterClaimStatus>>) -> Self {
-        Self { state }
+    fn from_arc(inner: Arc<WriterClaimInner>) -> Self {
+        Self { inner }
     }
 
-    fn downgrade(&self) -> Weak<StdMutex<WriterClaimStatus>> {
-        Arc::downgrade(&self.state)
+    fn downgrade(&self) -> Weak<WriterClaimInner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    pub(crate) fn holder(&self) -> &str {
+        &self.inner.holder
+    }
+
+    async fn lock_claim_gate(&self) -> AsyncMutexGuard<'_, ()> {
+        self.inner.claim_gate.lock().await
     }
 
     pub(crate) fn status(&self) -> WriterClaimStatus {
-        self.state
+        self.inner
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn prepare_take(&self, project: &str) -> StorageResult<TakeAction> {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*guard {
+            WriterClaimStatus::None | WriterClaimStatus::Lost { .. } => Ok(TakeAction::Acquire),
+            WriterClaimStatus::Held {
+                project: held_project,
+                ..
+            } => {
+                if held_project == project {
+                    Ok(TakeAction::RenewSameProject)
+                } else {
+                    Err(writer_claim_already_held_error(held_project, project))
+                }
+            }
+        }
     }
 
     /// Inspect the claim before opening a write transaction.
@@ -99,6 +153,7 @@ impl WriterClaimCell {
         operation: &'static str,
     ) -> StorageResult<(String, String, Duration)> {
         let guard = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -115,20 +170,22 @@ impl WriterClaimCell {
         }
     }
 
-    pub(crate) fn set_held(&self, project: String, holder: String, lease: Duration) {
+    pub(crate) fn set_held(&self, project: String, lease: Duration) {
         let mut guard = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = WriterClaimStatus::Held {
             project,
-            holder,
+            holder: self.inner.holder.clone(),
             lease,
         };
     }
 
     pub(crate) fn mark_lost(&self, project: &str, holder: &str) {
         let mut guard = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -149,6 +206,7 @@ impl WriterClaimCell {
 
     pub(crate) fn clear(&self) {
         let mut guard = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -157,6 +215,7 @@ impl WriterClaimCell {
 
     fn held_lease(&self) -> Option<Duration> {
         let guard = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -175,6 +234,7 @@ impl WriterClaimCell {
 
     fn project_and_holder(&self) -> Option<(String, String)> {
         let guard = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -204,6 +264,38 @@ pub(crate) fn writer_claim_not_taken_error(operation: &'static str) -> StorageEr
         operation: operation.into(),
         message: "handle has not taken the writer claim for its project".to_owned(),
     }
+}
+
+pub(crate) fn writer_claim_already_held_error(
+    held_project: &str,
+    requested_project: &str,
+) -> StorageError {
+    StorageError::Conflict {
+        capability: StorageCapability::Sql,
+        operation: TAKE_WRITER_CLAIM.into(),
+        message: format!(
+            "handle already holds writer claim for project '{held_project}'; \
+             release it before claiming project '{requested_project}'"
+        ),
+    }
+}
+
+fn format_held_by_other_message(
+    project: &str,
+    current_holder: &str,
+    current_label: &str,
+    claimed_ago: i64,
+    heartbeat_ago: i64,
+) -> String {
+    let display_holder = if current_label.trim().is_empty() {
+        current_holder
+    } else {
+        current_label
+    };
+    format!(
+        "writer claim for project '{project}' is held by '{display_holder}' \
+         (claimed {claimed_ago}s ago, last heartbeat {heartbeat_ago}s ago)"
+    )
 }
 
 fn invalid_claim_input(operation: &'static str, message: &str) -> StorageError {
@@ -302,7 +394,7 @@ struct WeakPostgresStores {
     schema_name: Arc<str>,
     mode: OpenMode,
     identity: Arc<str>,
-    writer_claim: Weak<StdMutex<WriterClaimStatus>>,
+    writer_claim: Weak<WriterClaimInner>,
 }
 
 impl WeakPostgresStores {
@@ -329,18 +421,23 @@ impl PostgresStores {
         self.writer_claim().status()
     }
 
-    /// Acquire or refresh the single-writer claim for `project` as `holder` running on `host`,
-    /// with a lease of `lease` evaluated against the database clock.
+    /// Acquire or refresh the single-writer claim for `project` with a human-readable `label`
+    /// (for example host and process) and a lease of `lease` evaluated against the database clock.
+    ///
+    /// Each [`PostgresStores`] handle family mints its own random UUID holder identity shared
+    /// across its clones, so two separately opened handles passing the same `label` cannot share
+    /// a claim. Calling this for a different project while this handle already holds a claim
+    /// refuses without touching the database (release first); calling it again for the same
+    /// project renews the held claim in place with the updated `label` and `lease`.
     ///
     /// On a read-only store this refuses before touching the connection. When another holder owns
     /// a live lease for `project`, this refuses with [`StorageError::Conflict`] naming the
-    /// project, current holder, its host, and how many seconds ago it claimed and last sent a
-    /// heartbeat.
+    /// project, the current holder's label (falling back to its UUID only if no label was
+    /// supplied), and how many seconds ago it claimed and last sent a heartbeat.
     pub async fn take_writer_claim(
         &self,
         project: &str,
-        holder: &str,
-        host: &str,
+        label: &str,
         lease: Duration,
     ) -> StorageResult<()> {
         check_writable(self.mode(), TAKE_WRITER_CLAIM)?;
@@ -350,20 +447,67 @@ impl PostgresStores {
                 "project must not be empty",
             ));
         }
-        if holder.is_empty() {
-            return Err(invalid_claim_input(
-                TAKE_WRITER_CLAIM,
-                "holder must not be empty",
-            ));
-        }
         if lease.is_zero() {
             return Err(invalid_claim_input(
                 TAKE_WRITER_CLAIM,
                 "lease duration must be greater than zero",
             ));
         }
+
+        // Refuse immediately without waiting on the claim gate or touching the database when this
+        // handle already holds a claim for a different project.
+        let _ = self.writer_claim().prepare_take(project)?;
+
+        let _claim_guard = self.writer_claim().lock_claim_gate().await;
+        let action = self.writer_claim().prepare_take(project)?;
+
+        let holder = self.writer_claim().holder();
         let lease_secs = lease.as_secs_f64();
         let table = Self::table_for(self.quoted_schema(), WRITER_CLAIM_TABLE);
+
+        if action == TakeAction::RenewSameProject {
+            let mut store = self.store().await?;
+            let transaction = store.write_transaction_unchecked(TAKE_WRITER_CLAIM).await?;
+            let renew_sql = format!(
+                "UPDATE {table} \
+                 SET host = $3, \
+                     heartbeat_at = clock_timestamp(), \
+                     expires_at = clock_timestamp() + ($4 * interval '1 second') \
+                 WHERE project = $1 \
+                   AND holder = $2 \
+                 RETURNING holder"
+            );
+            let rows = match transaction
+                .query_typed(
+                    &renew_sql,
+                    &[
+                        (&project, Type::TEXT),
+                        (&holder, Type::TEXT),
+                        (&label, Type::TEXT),
+                        (&lease_secs, Type::FLOAT8),
+                    ],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    let _ = transaction.rollback().await;
+                    return Err(driver(TAKE_WRITER_CLAIM)(error));
+                }
+            };
+            if rows.is_empty() {
+                let _ = transaction.rollback().await;
+                self.writer_claim().mark_lost(project, holder);
+                return Err(writer_claim_lost_error(TAKE_WRITER_CLAIM, project));
+            }
+            transaction
+                .commit()
+                .await
+                .map_err(driver(TAKE_WRITER_CLAIM))?;
+            self.writer_claim().set_held(project.to_owned(), lease);
+            return Ok(());
+        }
+
         let claim_sql = format!(
             "INSERT INTO {table} (project, holder, host, claimed_at, heartbeat_at, expires_at) \
              VALUES ($1, $2, $3, clock_timestamp(), clock_timestamp(), \
@@ -411,16 +555,19 @@ impl PostgresStores {
             let actively_held_by_other: bool = row.try_get(4).map_err(driver(TAKE_WRITER_CLAIM))?;
             if actively_held_by_other {
                 let current_holder: String = row.try_get(0).map_err(driver(TAKE_WRITER_CLAIM))?;
-                let current_host: String = row.try_get(1).map_err(driver(TAKE_WRITER_CLAIM))?;
+                let current_label: String = row.try_get(1).map_err(driver(TAKE_WRITER_CLAIM))?;
                 let claimed_ago: i64 = row.try_get(2).map_err(driver(TAKE_WRITER_CLAIM))?;
                 let heartbeat_ago: i64 = row.try_get(3).map_err(driver(TAKE_WRITER_CLAIM))?;
                 let _ = transaction.rollback().await;
                 return Err(StorageError::Conflict {
                     capability: StorageCapability::Sql,
                     operation: TAKE_WRITER_CLAIM.into(),
-                    message: format!(
-                        "writer claim for project '{project}' is held by '{current_holder}' on host \
-                         '{current_host}' (claimed {claimed_ago}s ago, last heartbeat {heartbeat_ago}s ago)"
+                    message: format_held_by_other_message(
+                        project,
+                        &current_holder,
+                        &current_label,
+                        claimed_ago,
+                        heartbeat_ago,
                     ),
                 });
             }
@@ -443,7 +590,7 @@ impl PostgresStores {
                 &[
                     (&project, Type::TEXT),
                     (&holder, Type::TEXT),
-                    (&host, Type::TEXT),
+                    (&label, Type::TEXT),
                     (&lease_secs, Type::FLOAT8),
                 ],
             )
@@ -461,8 +608,7 @@ impl PostgresStores {
                 .commit()
                 .await
                 .map_err(driver(TAKE_WRITER_CLAIM))?;
-            self.writer_claim()
-                .set_held(project.to_owned(), holder.to_owned(), lease);
+            self.writer_claim().set_held(project.to_owned(), lease);
             return Ok(());
         }
 
@@ -487,12 +633,15 @@ impl PostgresStores {
 
         let message = if let Some(row) = holder_rows.first() {
             let current_holder: String = row.try_get(0).map_err(driver(TAKE_WRITER_CLAIM))?;
-            let current_host: String = row.try_get(1).map_err(driver(TAKE_WRITER_CLAIM))?;
+            let current_label: String = row.try_get(1).map_err(driver(TAKE_WRITER_CLAIM))?;
             let claimed_ago: i64 = row.try_get(2).map_err(driver(TAKE_WRITER_CLAIM))?;
             let heartbeat_ago: i64 = row.try_get(3).map_err(driver(TAKE_WRITER_CLAIM))?;
-            format!(
-                "writer claim for project '{project}' is held by '{current_holder}' on host \
-                 '{current_host}' (claimed {claimed_ago}s ago, last heartbeat {heartbeat_ago}s ago)"
+            format_held_by_other_message(
+                project,
+                &current_holder,
+                &current_label,
+                claimed_ago,
+                heartbeat_ago,
             )
         } else {
             format!(
@@ -599,18 +748,19 @@ impl PostgresStores {
     /// Release this handle's writer claim by deleting the row keyed on its project and holder,
     /// and forget the claim locally.
     ///
-    /// After release, another holder can claim the project immediately. With no claim remembered
-    /// (`WriterClaimStatus::None`), every subsequent data write on this handle refuses until it
-    /// takes a new claim.
+    /// After release, another holder can claim the project immediately, and this handle may claim
+    /// another project. With no claim remembered (`WriterClaimStatus::None`), every subsequent
+    /// data write on this handle refuses until it takes a new claim.
     pub async fn release_writer_claim(&self) -> StorageResult<()> {
         check_writable(self.mode(), RELEASE_WRITER_CLAIM)?;
         if self.writer_claim().project_and_holder().is_none() {
             return Ok(());
         }
-        let mut store = self.store().await?;
+        let _claim_guard = self.writer_claim().lock_claim_gate().await;
         let Some((project, holder)) = self.writer_claim().project_and_holder() else {
             return Ok(());
         };
+        let mut store = self.store().await?;
         let table = Self::table_for(self.quoted_schema(), WRITER_CLAIM_TABLE);
         let sql = format!(
             "DELETE FROM {table} \
@@ -641,10 +791,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cell_mints_distinct_uuid_per_handle_and_shares_across_clones() {
+        let cell_a = WriterClaimCell::new();
+        let cell_a_clone = cell_a.clone();
+        let cell_b = WriterClaimCell::new();
+
+        assert!(Uuid::parse_str(cell_a.holder()).is_ok());
+        assert!(Uuid::parse_str(cell_b.holder()).is_ok());
+        assert_eq!(cell_a.holder(), cell_a_clone.holder());
+        assert_ne!(cell_a.holder(), cell_b.holder());
+    }
+
+    #[test]
     fn cell_transitions_from_none_to_held_to_lost_and_clears() {
         let cell = WriterClaimCell::new();
+        let holder = cell.holder().to_owned();
         assert_eq!(cell.status(), WriterClaimStatus::None);
         assert!(cell.status().is_none());
+        assert_eq!(cell.prepare_take("proj-a").unwrap(), TakeAction::Acquire);
+
         let err = cell
             .prepare_write_check("upsert")
             .expect_err("unclaimed handle must refuse");
@@ -660,23 +825,41 @@ mod tests {
         }
 
         let lease = Duration::from_secs(2);
-        cell.set_held("proj-a".to_owned(), "holder-1".to_owned(), lease);
+        cell.set_held("proj-a".to_owned(), lease);
         assert!(cell.status().is_held());
         assert_eq!(
             cell.prepare_write_check("upsert").unwrap(),
-            ("proj-a".to_owned(), "holder-1".to_owned(), lease)
+            ("proj-a".to_owned(), holder.clone(), lease)
         );
+        assert_eq!(
+            cell.prepare_take("proj-a").unwrap(),
+            TakeAction::RenewSameProject
+        );
+        let err = cell
+            .prepare_take("proj-b")
+            .expect_err("holding handle must refuse a second project");
+        match err {
+            StorageError::Conflict {
+                operation, message, ..
+            } => {
+                assert_eq!(operation, TAKE_WRITER_CLAIM);
+                assert!(message.contains("proj-a"), "{message}");
+                assert!(message.contains("proj-b"), "{message}");
+                assert!(message.contains("release"), "{message}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
 
         // Mismatched project/holder does not flip the state.
         cell.mark_lost("proj-a", "other-holder");
         assert!(cell.status().is_held());
 
-        cell.mark_lost("proj-a", "holder-1");
+        cell.mark_lost("proj-a", &holder);
         assert_eq!(
             cell.status(),
             WriterClaimStatus::Lost {
                 project: "proj-a".to_owned(),
-                holder: "holder-1".to_owned(),
+                holder: holder.clone(),
             }
         );
         let err = cell
@@ -695,6 +878,7 @@ mod tests {
 
         cell.clear();
         assert_eq!(cell.status(), WriterClaimStatus::None);
+        assert_eq!(cell.prepare_take("proj-b").unwrap(), TakeAction::Acquire);
         let err = cell
             .prepare_write_check("upsert")
             .expect_err("cleared handle must refuse again");
@@ -707,6 +891,26 @@ mod tests {
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn held_by_other_message_prefers_label_and_falls_back_to_uuid() {
+        let uuid = Uuid::new_v4().to_string();
+        let with_label = format_held_by_other_message("proj-x", &uuid, "worker@host-a:42", 12, 3);
+        assert!(with_label.contains("proj-x"), "{with_label}");
+        assert!(with_label.contains("worker@host-a:42"), "{with_label}");
+        assert!(!with_label.contains(&uuid), "{with_label}");
+        assert!(with_label.contains("claimed 12s ago"), "{with_label}");
+        assert!(with_label.contains("last heartbeat 3s ago"), "{with_label}");
+
+        let without_label = format_held_by_other_message("proj-x", &uuid, "   ", 5, 1);
+        assert!(without_label.contains("proj-x"), "{without_label}");
+        assert!(without_label.contains(&uuid), "{without_label}");
+        assert!(without_label.contains("claimed 5s ago"), "{without_label}");
+        assert!(
+            without_label.contains("last heartbeat 1s ago"),
+            "{without_label}"
+        );
     }
 
     #[test]

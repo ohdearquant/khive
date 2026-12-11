@@ -57,10 +57,10 @@ pub async fn count(store: &mut PostgresStore, query: &str) -> i64 {
     value
 }
 
-/// Take a writer claim on `stores` for `project` as `holder` with a generous test lease.
-pub async fn take_test_claim(stores: &PostgresStores, project: &str, holder: &str) {
+/// Take a writer claim on `stores` for `project` with `label` and a generous test lease.
+pub async fn take_test_claim(stores: &PostgresStores, project: &str, label: &str) {
     stores
-        .take_writer_claim(project, holder, "test-host", Duration::from_secs(60))
+        .take_writer_claim(project, label, Duration::from_secs(60))
         .await
         .expect("take test writer claim");
 }
