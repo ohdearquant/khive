@@ -143,9 +143,9 @@ No slice changes khive-db's stores, pool, SQL files, WAL handling or the SQLite 
 
 ## Amendment 1 (2026-12-11): shared projects, one writer, tenants and pack tables
 
-- **Status:** Proposed 2026-12-11
+- **Status:** Accepted 2026-12-11 (#7735)
 
-The first production use is a host application that embeds khive behind its own MCP server, with several people on one shared project, most of them reading. This amendment records the decisions that use needs, under *Decisions*, and the design each one implies in the sections after it. The design is open until this amendment is accepted; a paragraph marked *proposed* is one whose shape is still an open choice beside the others.
+The first production use is a host application that embeds khive behind its own MCP server, with several people on one shared project, most of them reading. This amendment records the decisions that use needs, under *Decisions*, and the design each one implies in the sections after it. A paragraph marked *proposed* is a shape that its first change may still revise, stating the revision here.
 
 ### Decisions
 
