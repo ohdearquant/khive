@@ -260,6 +260,10 @@ pub(super) fn build_pack_runtime(
     .with_core_embedders_from(main_runtime)
     .with_code_map_registry_from(main_runtime)
     .with_project_serving_from(main_runtime);
+    // One registry of Postgres pools for the whole process: every pack runtime's project
+    // binding shares the pools of the main runtime (ADR-228).
+    #[cfg(feature = "postgres")]
+    let rt = rt.with_postgres_pools_from(main_runtime);
     Ok(if backend_name != BackendId::MAIN {
         rt.with_core_backend(main_backend.clone())
     } else {

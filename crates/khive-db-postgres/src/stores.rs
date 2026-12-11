@@ -118,21 +118,30 @@ impl PostgresStores {
     /// `cap` connections opened lazily (minimum 1; values below 1 are raised to 1) and a
     /// 30-second checkout timeout.
     pub fn with_pool_cap(store: PostgresStore, cap: usize) -> Self {
-        let writer_claim = WriterClaimCell::new();
-        let schema: Arc<str> = quote_ident(store.schema()).into();
-        let schema_name: Arc<str> = store.schema().into();
+        let schema_name = store.schema().to_owned();
         let mode = store.mode();
-        let identity: Arc<str> = store.identity().into();
-        let pool = PostgresPool::new(store, cap);
+        let identity = store.identity().to_owned();
+        Self::from_pool(PostgresPool::new(store, cap), &schema_name, mode, &identity)
+    }
+
+    /// Serve the storage traits for the binding `schema_name`, `mode` and `identity` over `pool`,
+    /// which other bindings may share. The binding has a write gate and a writer claim of its
+    /// own, and a 30-second checkout timeout.
+    pub(crate) fn from_pool(
+        pool: PostgresPool,
+        schema_name: &str,
+        mode: OpenMode,
+        identity: &str,
+    ) -> Self {
         Self {
             pool,
             write_gate: Arc::new(AsyncMutex::new(())),
             checkout_timeout: DEFAULT_CHECKOUT_TIMEOUT,
-            schema,
-            schema_name,
+            schema: quote_ident(schema_name).into(),
+            schema_name: schema_name.into(),
             mode,
-            identity,
-            writer_claim,
+            identity: identity.into(),
+            writer_claim: WriterClaimCell::new(),
             namespace: None,
         }
     }

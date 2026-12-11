@@ -255,6 +255,15 @@ fn schema_refusal(message: String) -> StorageError {
 }
 
 /// The refusal of a write on a store opened read-only, or none.
+/// Refuse a schema name the store does not open, before anything connects.
+pub(crate) fn check_schema_name(schema: &str) -> Result<(), StorageError> {
+    validate_postgres_schema_name(schema).map_err(|error| StorageError::InvalidInput {
+        capability: StorageCapability::Sql,
+        operation: "postgres_open".into(),
+        message: error.to_string(),
+    })
+}
+
 pub(crate) fn check_writable(mode: OpenMode, operation: &'static str) -> Result<(), StorageError> {
     match mode {
         OpenMode::ReadWrite => Ok(()),
@@ -761,18 +770,14 @@ impl PostgresStore {
         mode: OpenMode,
         options: &OpenOptions,
     ) -> Result<Self, StorageError> {
-        validate_postgres_schema_name(schema).map_err(|error| StorageError::InvalidInput {
-            capability: StorageCapability::Sql,
-            operation: "postgres_open".into(),
-            message: error.to_string(),
-        })?;
+        check_schema_name(schema)?;
         let settings = settings_with_options(url, options)?;
         let conn = PgConnection::connect(settings).await?;
         let mut store = Self {
             conn,
             schema: schema.to_owned(),
             mode,
-            identity: format!("postgres://{}#{schema}", url.server_identity()),
+            identity: Self::identity_for(url, schema),
         };
         if mode == OpenMode::ReadWrite {
             for migration in MIGRATIONS {
@@ -781,6 +786,12 @@ impl PostgresStore {
         }
         store.verify_schema().await?;
         Ok(store)
+    }
+
+    /// What tells the store of `schema` in the database `url` names apart from another: the
+    /// server, the database and the schema, never a password or a query parameter.
+    pub(crate) fn identity_for(url: &PostgresUrl, schema: &str) -> String {
+        format!("postgres://{}#{schema}", url.server_identity())
     }
 
     /// Dress a pooled connection in a handle's binding for one checkout. Sends nothing: the
@@ -1035,7 +1046,7 @@ impl PostgresStore {
         Ok(held)
     }
 
-    async fn verify_schema(&mut self) -> Result<(), StorageError> {
+    pub(crate) async fn verify_schema(&mut self) -> Result<(), StorageError> {
         let held = self.applied_migrations().await?;
         if held.is_empty() {
             return Err(schema_refusal(
@@ -1053,7 +1064,7 @@ impl PostgresStore {
     /// Exempt from the single-writer project claim: schema migrations are serialized by the
     /// schema's transaction-scoped advisory lock (`pg_advisory_xact_lock`), are idempotent, and
     /// run at open before any writer claim exists.
-    async fn apply(&mut self, migration: &Migration) -> Result<(), StorageError> {
+    pub(crate) async fn apply(&mut self, migration: &Migration) -> Result<(), StorageError> {
         let schema = self.schema.clone();
         let checksum = migration.checksum();
         let transaction = self.write_transaction_unchecked(MIGRATE).await?;

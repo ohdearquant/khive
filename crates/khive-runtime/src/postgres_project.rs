@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use khive_db_postgres::{OpenMode, OpenOptions, PostgresStore, PostgresStores};
+use khive_db_postgres::{OpenMode, OpenOptions, PostgresPools, PostgresStores};
 use khive_storage::{
     Direction, EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit, NeighborQuery,
     NoteStore, PostgresUrl, SqlAccess, StorageResult,
@@ -121,29 +121,45 @@ fn host_name() -> String {
 }
 
 impl KhiveRuntime {
+    /// Take `main`'s Postgres pool registry, so this runtime's project bindings share the pools
+    /// of the whole process rather than a registry of their own.
+    pub fn with_postgres_pools_from(mut self, main: &KhiveRuntime) -> Self {
+        self.postgres_pools = main.postgres_pools.clone();
+        self
+    }
+
+    /// The Postgres pool registry this runtime's project bindings open through.
+    pub fn postgres_pools(&self) -> &PostgresPools {
+        &self.postgres_pools
+    }
+
     /// Open `project` and return a runtime whose core stores are that schema, serving the
     /// verbs of `packs` there. A read-write open applies the migrations the schema lacks and
     /// then takes the schema's writer claim, labelled `hostname:pid`. While another holder's
     /// claim on the schema is live it waits up to one lease plus a margin for it, and is refused
     /// naming that holder if the claim is still held. A read-only open runs no DDL and takes no
-    /// claim. The returned runtime's binding
-    /// ([`Self::core_store_binding`]) is the one a registry built over it gives each of
-    /// `packs`. Register only `packs` on the returned runtime: every typed accessor of it
-    /// reads the project.
+    /// claim. The open goes through this runtime's [`PostgresPools`], so bindings with the same
+    /// connection settings share one pool of [`PostgresPools::DEFAULT_CAP`] connections, and a
+    /// binding opened while that pool holds an idle connection connects nothing new. The
+    /// returned runtime's binding ([`Self::core_store_binding`]) is the one a registry built
+    /// over it gives each of `packs`. Register only `packs` on the returned runtime: every typed
+    /// accessor of it reads the project.
     pub async fn bind_postgres_project(
         &self,
         packs: &[&str],
         project: PostgresProject,
     ) -> RuntimeResult<KhiveRuntime> {
         let verbs = served_verbs(packs)?;
-        let store = PostgresStore::open_with_options(
-            &project.url,
-            &project.schema,
-            project.access,
-            &project.options,
-        )
-        .await?;
-        let stores = PostgresStores::new(store);
+        let stores: PostgresStores = self
+            .postgres_pools
+            .open(
+                &project.url,
+                &project.schema,
+                project.access,
+                &project.options,
+                PostgresPools::DEFAULT_CAP,
+            )
+            .await?;
         if matches!(project.access, OpenMode::ReadWrite) {
             // One writer per project schema: the read-write open takes the schema's writer claim
             // before it serves anything, and renews it every third of its lease for as long as

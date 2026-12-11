@@ -189,6 +189,39 @@ impl PostgresPool {
         }
     }
 
+    /// Build an empty pool that opens its first connection on its first checkout. Caps below 1
+    /// are raised to 1.
+    pub(crate) fn empty(settings: Settings, cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            inner: Arc::new(PoolInner {
+                settings,
+                cap,
+                semaphore: Arc::new(Semaphore::new(cap)),
+                state: StdMutex::new(PoolState {
+                    idle: Vec::with_capacity(cap),
+                    open: 0,
+                }),
+            }),
+        }
+    }
+
+    /// The connection settings every connection of this pool opens with.
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.inner.settings
+    }
+
+    /// The most connections this pool holds open at once.
+    pub(crate) fn cap(&self) -> usize {
+        self.inner.cap
+    }
+
+    /// Whether `self` and `other` are handles to one pool.
+    #[cfg(test)]
+    pub(crate) fn same_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub(crate) fn downgrade(&self) -> WeakPostgresPool {
         WeakPostgresPool {
             inner: Arc::downgrade(&self.inner),

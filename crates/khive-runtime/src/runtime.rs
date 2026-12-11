@@ -490,6 +490,11 @@ pub struct KhiveRuntime {
     /// The core stores serving the typed accessors in place of `backend`'s own (ADR-228, R1).
     /// `None` serves them from `backend`.
     core_stores: Option<crate::core_stores::CoreStoreBinding>,
+    /// The Postgres connection pools a project binding opens through (ADR-228), so bindings with
+    /// the same connection settings share one pool. Shared by every clone and view, and by a pack
+    /// runtime that takes the main runtime's through `with_postgres_pools_from`.
+    #[cfg(feature = "postgres")]
+    pub(crate) postgres_pools: khive_db_postgres::PostgresPools,
 }
 
 impl KhiveRuntime {
@@ -1005,6 +1010,8 @@ impl KhiveRuntime {
             fusion_executors: Arc::new(RwLock::new(HashMap::new())),
             recipient_ingress: crate::comm_recipient::IngressState::new(),
             core_stores: None,
+            #[cfg(feature = "postgres")]
+            postgres_pools: Default::default(),
         }
     }
 
@@ -1222,6 +1229,8 @@ impl KhiveRuntime {
                     fusion_executors: self.fusion_executors.clone(),
                     recipient_ingress: crate::comm_recipient::IngressState::sealed(),
                     core_stores: self.core_stores.clone(),
+                    #[cfg(feature = "postgres")]
+                    postgres_pools: self.postgres_pools.clone(),
                 }
             }
         }
