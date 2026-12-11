@@ -10,8 +10,9 @@
 --     lowercased simple-token tsvector serving unspaced CJK substrings, mixed
 --     CJK+Latin text, and non-English scripts across Plain, Phrase, and AnyTerm
 --     modes without English stop-word deletion or Snowball distortion.
--- Trigram GIN indexes serve fuzzy matching on entity names, entity aliases,
--- note names, and indexed document text.
+-- Trigram GIN indexes serve fuzzy name matching on entity names, entity
+-- aliases, and note names. Full-text search on text_documents uses search_tsv
+-- and search_ngram_tsv exclusively.
 
 CREATE TABLE IF NOT EXISTS {schema}.text_documents (
     namespace        TEXT COLLATE "C" NOT NULL,
@@ -88,14 +89,6 @@ BEGIN
     );
     EXECUTE format(
         'CREATE INDEX IF NOT EXISTS idx_notes_name_trgm ON {schema}.notes USING GIN (name %I.gin_trgm_ops) WHERE name IS NOT NULL',
-        trgm_schema
-    );
-    EXECUTE format(
-        'CREATE INDEX IF NOT EXISTS idx_text_documents_title_trgm ON {schema}.text_documents USING GIN (title %I.gin_trgm_ops)',
-        trgm_schema
-    );
-    EXECUTE format(
-        'CREATE INDEX IF NOT EXISTS idx_text_documents_body_trgm ON {schema}.text_documents USING GIN (body %I.gin_trgm_ops)',
         trgm_schema
     );
 END;

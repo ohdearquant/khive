@@ -16,7 +16,7 @@ The two backends do **not** produce identical rankings or identical match sets. 
 
 The corpus and queries are defined in [`crates/khive-db-postgres/tests/text_live/ranking.rs`](../../crates/khive-db-postgres/tests/text_live/ranking.rs) (`ranking_comparison_corpus_against_sqlite`):
 
-- **32 short documents** (`D01`–`D32`, deterministic UUIDs `00000000-0000-4000-8000-000000000001` through `00000000-0000-4000-8000-000000000020`) spanning definitions, decisions, procedures, and observations in one namespace (`ranking_corpus`).
+- **32 short documents** (`D01`–`D32`, deterministic UUIDs `00000000-0000-4000-8000-000000000001` for `id = 1` through `00000000-0000-4000-8000-000000000020` for `id = 32`, hex `0x01`–`0x20`) spanning definitions, decisions, procedures, and observations in one namespace (`ranking_corpus`).
 - **15 queries** (`Q01`–`Q15`) evaluated with `top_k = 5` and `snippet_chars = 0`, covering `Plain`, `Phrase`, and `AnyTerm` modes, English inflection, hyphenated crate names, short acronyms (`KV`), slash units (`900 GB/s`), `record_kind` filtering, and broad single-term queries with more than 5 matching documents (`Q13`–`Q15`).
 
 To reproduce the numbers against a live Postgres 17 instance:
@@ -57,7 +57,7 @@ Summary across the 15 queries against SQLite `trigram`:
 - **Exact ordered list match:** 6 / 15 queries (`Q02`, `Q03`, `Q04`, `Q06`, `Q08`, `Q10`).
 - **Top-1 agreement:** 13 / 15 queries (diverges on `Q01` and `Q05`).
 - **Broad >5-hit cutoff queries (`Q12`–`Q15`):** 17 / 20 shared top-5 slots (85% set overlap; 4/5 on `Q13`, `Q14`, `Q15`, and 5/5 on `Q12`), with rank-order differences on all four queries.
-- **Total shared hits across all 15 queries:** 39 shared documents out of 45 Postgres hits and 45 SQLite `trigram` hits (mean Jaccard over returned sets: 0.81).
+- **Total shared hits across all 15 queries:** 39 shared documents out of 45 Postgres hits and 44 SQLite `trigram` hits (mean Jaccard over returned sets: 0.82).
 
 ### Postgres vs SQLite FTS5 `unicode61` (reference)
 
@@ -79,7 +79,7 @@ Summary across the 15 queries against SQLite `trigram`:
 | `Q14` | `D01, D04, D09, D03, D05` | `D01, D09, D04, D05, D14` | 4/5 (4/5) | No |
 | `Q15` | `D07, D09, D06, D08, D10` | `D07, D09, D08, D31, D06` | 4/5 (4/5) | No |
 
-Summary against SQLite `unicode61`: 8 / 15 exact ordered matches, 13 / 15 top-1 agreement, 38 shared documents total.
+Summary against SQLite `unicode61`: 8 / 15 exact ordered matches, 13 / 15 top-1 agreement, 38 shared documents out of 45 Postgres hits and 42 SQLite `unicode61` hits.
 
 ## Measured causes of divergence
 
@@ -130,7 +130,7 @@ Two candidate mechanisms were evaluated on stock Postgres 17 (`en_US.UTF-8`, ICU
 
 The CJK and mixed-script corpus is defined in [`crates/khive-db-postgres/tests/text_live/ranking.rs`](../../crates/khive-db-postgres/tests/text_live/ranking.rs) (`cjk_ranking_comparison_corpus_against_sqlite`):
 
-- **18 short documents** (`C01`–`C18`, deterministic UUIDs `00000000-0000-4000-8000-000000000101` through `00000000-0000-4000-8000-000000000112`) spanning Simplified Chinese (`C01`–`C06`), Japanese Kanji/Hiragana/Katakana (`C07`–`C12`), Korean spaced and agglutinative text (`C13`–`C18`), and unspaced mixed CJK+Latin titles and bodies (`C03`, `C06`, `C08`, `C09`, `C10`, `C14`, `C15`).
+- **18 short documents** (`C01`–`C18`, deterministic UUIDs `00000000-0000-4000-8000-000000000101` for `id = 1` through `00000000-0000-4000-8000-000000000112` for `id = 18`, hex `0x101`–`0x112`) spanning Simplified Chinese (`C01`–`C06`), Japanese Kanji/Hiragana/Katakana (`C07`–`C12`), Korean spaced and agglutinative text (`C13`–`C18`), and unspaced mixed CJK+Latin titles and bodies (`C03`, `C06`, `C08`, `C09`, `C10`, `C14`, `C15`).
 - **12 queries** (`CQ01`–`CQ12`) evaluated with `top_k = 5` and `snippet_chars = 0` across `Plain`, `Phrase`, and `AnyTerm` modes.
 
 To reproduce against Postgres 17:

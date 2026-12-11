@@ -1,7 +1,7 @@
 mod ranking;
 
 use chrono::{TimeZone, Utc};
-use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores};
+use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
 use khive_storage::types::DEFAULT_SHORT_TERM_SCAN_ROWS;
 use khive_storage::{
     BatchWriteErrorClass, IndexRebuildScope, StorageError, SubstrateKind, TextDocument, TextFilter,
@@ -58,8 +58,6 @@ async fn migration_creates_text_documents_and_trigram_indexes_for_fuzzy_name_mat
         "idx_entities_name_lower_trgm",
         "idx_entity_aliases_alias_trgm",
         "idx_notes_name_trgm",
-        "idx_text_documents_title_trgm",
-        "idx_text_documents_body_trgm",
     ];
     let index_list = expected_indexes
         .iter()
@@ -78,6 +76,20 @@ async fn migration_creates_text_documents_and_trigram_indexes_for_fuzzy_name_mat
         index_count,
         expected_indexes.len() as i64,
         "every tsvector and pg_trgm GIN index must exist"
+    );
+
+    let dropped_trgm_indexes = count(
+        &mut store,
+        &format!(
+            "SELECT count(*) FROM pg_indexes \
+             WHERE schemaname = '{schema}' \
+               AND indexname IN ('idx_text_documents_title_trgm', 'idx_text_documents_body_trgm')"
+        ),
+    )
+    .await;
+    assert_eq!(
+        dropped_trgm_indexes, 0,
+        "unused title/body trigram indexes must not be created"
     );
 
     // Seed entities, aliases, and notes and verify pg_trgm fuzzy name matching.
@@ -1566,4 +1578,333 @@ async fn non_english_alphabetic_scripts_search_without_english_stopword_loss() {
         .await
         .unwrap();
     drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn snippet_respects_character_bounds_on_latin_and_cjk_text() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("text_snip_bounds");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    let stores = PostgresStores::new(writer);
+
+    let latin_id = Uuid::new_v4();
+    let cjk_id = Uuid::new_v4();
+    let latin_term = "Postgres";
+    let cjk_term = "全文検索";
+
+    let latin_body = format!(
+        "{} {latin_term} connection pooler runs stateless transactions {} end of document.",
+        "alpha bravo charlie delta echo foxtrot ".repeat(20),
+        "golf hotel india juliet kilo lima ".repeat(25),
+    );
+    let cjk_body = format!(
+        "{}東京タワーの{cjk_term}エンジンと日本語の索引構築手順{}末尾の補足説明。",
+        "前置背景説明テキストを十分に長く並べて文字数上限の動作を検証する文章です。".repeat(20),
+        "後続の運用記録と検索遅延に関する詳細な検証データを整理した内容です。".repeat(25),
+    );
+    assert!(latin_body.chars().count() > 1200);
+    assert!(cjk_body.chars().count() > 1200);
+
+    let summary = stores
+        .upsert_documents(vec![
+            make_doc(latin_id, "ns", Some("Latin Snippet Fixture"), &latin_body),
+            make_doc(cjk_id, "ns", Some("日本語スニペット検証"), &cjk_body),
+        ])
+        .await
+        .unwrap();
+    assert_eq!((summary.affected, summary.failed), (2, 0));
+
+    for bound in [1usize, 16, 200, 1000] {
+        // Latin text (English search_tsv path).
+        let latin_hits = stores
+            .search(TextSearchRequest {
+                query: latin_term.to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 5,
+                snippet_chars: bound,
+            })
+            .await
+            .unwrap();
+        assert_eq!(latin_hits.len(), 1);
+        assert_eq!(latin_hits[0].subject_id, latin_id);
+        let latin_snip = latin_hits[0]
+            .snippet
+            .as_deref()
+            .expect("latin snippet present");
+        let latin_len = latin_snip.chars().count();
+        assert!(
+            latin_len <= bound,
+            "latin snippet length {latin_len} exceeded bound {bound}: {latin_snip:?}"
+        );
+        assert!(latin_len >= 1);
+        if bound >= latin_term.chars().count() {
+            assert!(
+                latin_snip.contains(latin_term),
+                "latin bound {bound} must keep {latin_term:?} visible: {latin_snip:?}"
+            );
+        }
+        if bound == 1000 {
+            assert!(
+                latin_len > 900,
+                "latin bound 1000 must not saturate at 64 words, got {latin_len}"
+            );
+        }
+
+        // CJK text (multilingual search_ngram_tsv path).
+        let cjk_hits = stores
+            .search(TextSearchRequest {
+                query: cjk_term.to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 5,
+                snippet_chars: bound,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cjk_hits.len(), 1);
+        assert_eq!(cjk_hits[0].subject_id, cjk_id);
+        let cjk_snip = cjk_hits[0].snippet.as_deref().expect("cjk snippet present");
+        let cjk_len = cjk_snip.chars().count();
+        assert!(
+            cjk_len <= bound,
+            "cjk snippet length {cjk_len} exceeded bound {bound}: {cjk_snip:?}"
+        );
+        assert!(cjk_len >= 1);
+        if bound >= cjk_term.chars().count() {
+            assert!(
+                cjk_snip.contains(cjk_term),
+                "cjk bound {bound} must keep {cjk_term:?} visible: {cjk_snip:?}"
+            );
+        }
+        if bound == 1000 {
+            assert!(
+                cjk_len > 900,
+                "cjk bound 1000 must use its character budget, got {cjk_len}"
+            );
+        }
+    }
+
+    // 1-char CJK match fits inside bound=1 without splitting multi-byte UTF-8.
+    let single_cjk = stores
+        .search(TextSearchRequest {
+            query: "全".to_owned(),
+            mode: TextQueryMode::Plain,
+            filter: Some(ns_filter("ns")),
+            top_k: 5,
+            snippet_chars: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(single_cjk.len(), 1);
+    let single_snip = single_cjk[0].snippet.as_deref().unwrap();
+    assert_eq!(single_snip.chars().count(), 1);
+    assert_eq!(single_snip, "全");
+
+    // RankWithinCap honors the same character bound.
+    let capped = stores
+        .search_with_options(
+            TextSearchRequest {
+                query: latin_term.to_owned(),
+                mode: TextQueryMode::Plain,
+                filter: Some(ns_filter("ns")),
+                top_k: 5,
+                snippet_chars: 16,
+            },
+            TextSearchOptions {
+                gather_mode: TextGatherMode::RankWithinCap,
+                gather_limit: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped.len(), 1);
+    let capped_snip = capped[0].snippet.as_deref().unwrap();
+    assert!(capped_snip.chars().count() <= 16, "{capped_snip:?}");
+    assert!(capped_snip.contains(latin_term), "{capped_snip:?}");
+
+    drop(stores);
+    let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    drop_schema(&mut cleanup).await;
+}
+
+#[tokio::test]
+async fn migration_applies_002_on_schema_already_at_version_3() {
+    let Some(url) = live_url() else { return };
+    let witness_schema = fresh_schema("v3_witness");
+    let target_schema = fresh_schema("v3_target");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    let target_q = format!("\"{target_schema}\"");
+    let ledger = format!("{target_q}.{LEDGER_TABLE}");
+    let mig1 = &MIGRATIONS[0];
+    let mig2 = &MIGRATIONS[1];
+    assert_eq!(mig1.version, 1);
+    assert_eq!(mig2.version, 2);
+
+    // Seed target_schema by hand with migration 001 and a stand-in version 3,
+    // omitting 002. Timestamp version 1 < version 3 < now() so version 2's
+    // arrival timestamp is strictly after version 3.
+    {
+        let tx = witness.write_transaction("seed_v3").await.expect("write");
+        tx.batch_execute(&format!(
+            "CREATE SCHEMA {target_q};
+             CREATE TABLE {ledger} (
+                 version BIGINT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 checksum TEXT NOT NULL,
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+             );"
+        ))
+        .await
+        .expect("create target schema and ledger");
+        tx.batch_execute(&mig1.render(&target_schema))
+            .await
+            .expect("apply 001 by hand");
+        tx.query_typed(
+            &format!(
+                "INSERT INTO {ledger} (version, name, checksum, applied_at) \
+                 VALUES (1, $1, $2, now() - interval '2 seconds')"
+            ),
+            &[
+                (&mig1.name, tokio_postgres::types::Type::TEXT),
+                (&mig1.checksum(), tokio_postgres::types::Type::TEXT),
+            ],
+        )
+        .await
+        .expect("record version 1");
+        tx.batch_execute(&format!(
+            "CREATE TABLE {target_q}.stand_in_v3 (id BIGINT PRIMARY KEY);"
+        ))
+        .await
+        .expect("apply stand-in version 3 DDL");
+        tx.query_typed(
+            &format!(
+                "INSERT INTO {ledger} (version, name, checksum, applied_at) \
+                 VALUES (3, 'stand-in-v3', repeat('3', 64), now() - interval '1 second')"
+            ),
+            &[],
+        )
+        .await
+        .expect("record stand-in version 3");
+        tx.commit().await.expect("commit seed");
+    }
+
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!(
+                "SELECT count(*) FROM information_schema.tables \
+                 WHERE table_schema = '{target_schema}' AND table_name = 'text_documents'"
+            ),
+        )
+        .await,
+        0,
+        "text_documents must not exist before migrating"
+    );
+
+    // Migrating with the current code applies missing migration 002 in its own
+    // transaction; verify_schema then refuses the unknown stand-in version 3.
+    match PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite).await {
+        Err(StorageError::Conflict {
+            operation, message, ..
+        }) => {
+            assert_eq!(operation, "postgres_schema_version");
+            assert!(
+                message.contains("migration 3") && message.contains("does not know"),
+                "unexpected conflict message: {message}"
+            );
+        }
+        other => panic!("expected postgres_schema_version refusal for unknown v3, got {other:?}"),
+    }
+
+    // Migration 002 applied: text_documents and its indexes now exist.
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!(
+                "SELECT count(*) FROM information_schema.tables \
+                 WHERE table_schema = '{target_schema}' AND table_name = 'text_documents'"
+            ),
+        )
+        .await,
+        1,
+        "text_documents table must exist after migrating"
+    );
+    assert_eq!(
+        count(
+            &mut witness,
+            &format!(
+                "SELECT count(*) FROM pg_indexes \
+                 WHERE schemaname = '{target_schema}' \
+                   AND indexname IN (\
+                       'idx_text_documents_search_tsv', \
+                       'idx_text_documents_search_ngram_tsv', \
+                       'idx_entities_name_trgm', \
+                       'idx_entities_name_lower_trgm', \
+                       'idx_entity_aliases_alias_trgm', \
+                       'idx_notes_name_trgm'\
+                   )"
+            ),
+        )
+        .await,
+        6,
+        "migration 002 indexes must exist"
+    );
+
+    // Ledger history records versions 1, 3, and 2, with 2 arriving strictly after 3.
+    {
+        let tx = witness.read_transaction().await.expect("read ledger");
+        let rows = tx
+            .query_typed(
+                &format!(
+                    "SELECT version, name, checksum \
+                     FROM {ledger} \
+                     ORDER BY applied_at ASC, version ASC"
+                ),
+                &[],
+            )
+            .await
+            .expect("read history");
+        let versions: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
+        assert_eq!(
+            versions,
+            vec![1, 3, 2],
+            "recorded version history must show migration 2 arriving after 3"
+        );
+        let v2_name: String = rows[2].get(1);
+        let v2_checksum: String = rows[2].get(2);
+        assert_eq!(v2_name, mig2.name);
+        assert_eq!(v2_checksum, mig2.checksum());
+
+        let strictly_after = tx
+            .query_typed(
+                &format!(
+                    "SELECT (SELECT applied_at FROM {ledger} WHERE version = 2) \
+                          > (SELECT applied_at FROM {ledger} WHERE version = 3)"
+                ),
+                &[],
+            )
+            .await
+            .expect("compare applied_at");
+        let arrived_after: bool = strictly_after[0].get(0);
+        assert!(arrived_after, "version 2 applied_at must be > version 3");
+        tx.commit().await.expect("commit read");
+    }
+
+    // Clean up both target_schema and witness_schema.
+    {
+        let tx = witness.write_transaction("drop_target").await.unwrap();
+        tx.batch_execute(&format!("DROP SCHEMA {target_q} CASCADE"))
+            .await
+            .expect("drop target schema");
+        tx.commit().await.unwrap();
+    }
+    drop_schema(&mut witness).await;
 }

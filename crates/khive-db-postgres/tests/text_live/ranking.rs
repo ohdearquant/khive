@@ -416,6 +416,23 @@ fn overlap_count(a: &[&str], b: &[&str]) -> usize {
     b.iter().filter(|id| set_a.contains(**id)).count()
 }
 
+fn jaccard(a: &[&str], b: &[&str]) -> f64 {
+    let set_a: HashSet<&str> = a.iter().copied().collect();
+    let set_b: HashSet<&str> = b.iter().copied().collect();
+    let union = set_a.union(&set_b).count();
+    if union == 0 {
+        1.0
+    } else {
+        set_a.intersection(&set_b).count() as f64 / union as f64
+    }
+}
+
+fn sets_equal(a: &[&str], b: &[&str]) -> bool {
+    let set_a: HashSet<&str> = a.iter().copied().collect();
+    let set_b: HashSet<&str> = b.iter().copied().collect();
+    set_a == set_b
+}
+
 #[tokio::test]
 async fn ranking_comparison_corpus_against_sqlite() {
     let Some(url) = live_url() else { return };
@@ -455,10 +472,31 @@ async fn ranking_comparison_corpus_against_sqlite() {
         .expect("sqlite unicode61 seed");
     assert_eq!(uni_summary.affected, CORPUS.len() as u64);
 
+    let mut total_pg_hits = 0usize;
+    let mut total_tri_hits = 0usize;
+    let mut total_uni_hits = 0usize;
     let mut total_trigram_overlap = 0usize;
     let mut total_unicode61_overlap = 0usize;
+    let mut exact_order_tri = 0usize;
+    let mut exact_order_uni = 0usize;
     let mut top1_trigram_matches = 0usize;
     let mut top1_unicode61_matches = 0usize;
+    let mut jaccard_tri_sum = 0.0f64;
+    let mut broad_tri_overlap = 0usize;
+    let mut broad_slots = 0usize;
+
+    let first_entry = CORPUS.first().unwrap();
+    let last_entry = CORPUS.last().unwrap();
+    eprintln!(
+        "RANK_CORPUS|docs={}|first={} (id={} uuid={})|last={} (id={} uuid={})",
+        CORPUS.len(),
+        first_entry.label,
+        first_entry.id,
+        doc_uuid(first_entry.id),
+        last_entry.label,
+        last_entry.id,
+        doc_uuid(last_entry.id),
+    );
 
     for q in QUERIES {
         let mut filter = TextFilter {
@@ -516,13 +554,27 @@ async fn ranking_comparison_corpus_against_sqlite() {
 
         let ov_tri = overlap_count(&pg_labels, &tri_labels);
         let ov_uni = overlap_count(&pg_labels, &uni_labels);
+        total_pg_hits += pg_labels.len();
+        total_tri_hits += tri_labels.len();
+        total_uni_hits += uni_labels.len();
         total_trigram_overlap += ov_tri;
         total_unicode61_overlap += ov_uni;
+        jaccard_tri_sum += jaccard(&pg_labels, &tri_labels);
+        if pg_labels == tri_labels {
+            exact_order_tri += 1;
+        }
+        if pg_labels == uni_labels {
+            exact_order_uni += 1;
+        }
         if pg_labels.first() == tri_labels.first() && !pg_labels.is_empty() {
             top1_trigram_matches += 1;
         }
         if pg_labels.first() == uni_labels.first() && !pg_labels.is_empty() {
             top1_unicode61_matches += 1;
+        }
+        if pg_labels.len() == 5 && tri_labels.len() == 5 {
+            broad_tri_overlap += ov_tri;
+            broad_slots += 5;
         }
 
         eprintln!(
@@ -539,11 +591,19 @@ async fn ranking_comparison_corpus_against_sqlite() {
         );
     }
     eprintln!(
-        "RANK_SUMMARY|queries={}|total_ov_tri={}|top1_tri={}|total_ov_uni={}|top1_uni={}",
+        "RANK_SUMMARY|queries={}|pg_hits={}|tri_hits={}|uni_hits={}|total_ov_tri={}|exact_order_tri={}|top1_tri={}|mean_jaccard_tri={:.2}|broad_tri={}/{}|total_ov_uni={}|exact_order_uni={}|top1_uni={}",
         QUERIES.len(),
+        total_pg_hits,
+        total_tri_hits,
+        total_uni_hits,
         total_trigram_overlap,
+        exact_order_tri,
         top1_trigram_matches,
+        jaccard_tri_sum / QUERIES.len() as f64,
+        broad_tri_overlap,
+        broad_slots,
         total_unicode61_overlap,
+        exact_order_uni,
         top1_unicode61_matches
     );
 
@@ -843,9 +903,28 @@ async fn cjk_ranking_comparison_corpus_against_sqlite() {
         .expect("sqlite unicode61 cjk seed");
     assert_eq!(uni_summary.affected, CJK_CORPUS.len() as u64);
 
+    let mut total_pg_hits = 0usize;
+    let mut total_tri_hits = 0usize;
+    let mut total_uni_hits = 0usize;
     let mut total_trigram_overlap = 0usize;
     let mut total_unicode61_overlap = 0usize;
+    let mut exact_set_tri = 0usize;
+    let mut exact_order_tri = 0usize;
     let mut top1_trigram_matches = 0usize;
+    let mut uni_empty_queries = 0usize;
+
+    let first_cjk = CJK_CORPUS.first().unwrap();
+    let last_cjk = CJK_CORPUS.last().unwrap();
+    eprintln!(
+        "CJK_RANK_CORPUS|docs={}|first={} (id={} uuid={})|last={} (id={} uuid={})",
+        CJK_CORPUS.len(),
+        first_cjk.label,
+        first_cjk.id,
+        cjk_doc_uuid(first_cjk.id),
+        last_cjk.label,
+        last_cjk.id,
+        cjk_doc_uuid(last_cjk.id),
+    );
 
     for q in CJK_QUERIES {
         let filter = TextFilter {
@@ -901,10 +980,22 @@ async fn cjk_ranking_comparison_corpus_against_sqlite() {
 
         let ov_tri = overlap_count(&pg_labels, &tri_labels);
         let ov_uni = overlap_count(&pg_labels, &uni_labels);
+        total_pg_hits += pg_labels.len();
+        total_tri_hits += tri_labels.len();
+        total_uni_hits += uni_labels.len();
         total_trigram_overlap += ov_tri;
         total_unicode61_overlap += ov_uni;
+        if sets_equal(&pg_labels, &tri_labels) {
+            exact_set_tri += 1;
+        }
+        if pg_labels == tri_labels {
+            exact_order_tri += 1;
+        }
         if pg_labels.first() == tri_labels.first() && !pg_labels.is_empty() {
             top1_trigram_matches += 1;
+        }
+        if uni_labels.is_empty() {
+            uni_empty_queries += 1;
         }
 
         eprintln!(
@@ -920,11 +1011,17 @@ async fn cjk_ranking_comparison_corpus_against_sqlite() {
         );
     }
     eprintln!(
-        "CJK_RANK_SUMMARY|queries={}|total_ov_tri={}|top1_tri={}|total_ov_uni={}",
+        "CJK_RANK_SUMMARY|queries={}|pg_hits={}|tri_hits={}|uni_hits={}|total_ov_tri={}|exact_set_tri={}|exact_order_tri={}|top1_tri={}|total_ov_uni={}|uni_empty={}",
         CJK_QUERIES.len(),
+        total_pg_hits,
+        total_tri_hits,
+        total_uni_hits,
         total_trigram_overlap,
+        exact_set_tri,
+        exact_order_tri,
         top1_trigram_matches,
-        total_unicode61_overlap
+        total_unicode61_overlap,
+        uni_empty_queries
     );
 
     drop(pg);

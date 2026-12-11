@@ -430,59 +430,358 @@ fn build_ngram_tsquery(query: &str, mode: &TextQueryMode) -> Option<String> {
     }
 }
 
-/// Extract a bounded plain-text snippet around the first query match in `body`
-/// for the multilingual/CJK search path, avoiding `ts_headline`'s inability to
-/// split unspaced CJK runs.
-fn extract_multilingual_snippet(body: &str, query: &str, snippet_chars: usize) -> Option<String> {
+/// Parse single-quoted lexemes out of Postgres's `tsquery::text` rendering
+/// (for example `'run' & 'migrat'` -> `["run", "migrat"]`).
+fn parse_tsquery_lexemes(tsq_text: &str) -> Vec<String> {
+    let mut lexemes = Vec::new();
+    let mut chars = tsq_text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue;
+        }
+        let mut lexeme = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    lexeme.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                lexeme.push(ch);
+            }
+        }
+        if !lexeme.is_empty() && !lexemes.contains(&lexeme) {
+            lexemes.push(lexeme);
+        }
+    }
+    lexemes
+}
+
+fn is_non_cjk_word_char(c: char) -> bool {
+    !is_cjk_char(c) && (c.is_alphanumeric() || is_combining_mark(c))
+}
+
+fn chars_eq_ci(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+fn find_chars_ci(haystack: &[char], needle: &[char], whole_word: bool) -> Option<(usize, usize)> {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return None;
+    }
+    for start in 0..=haystack.len() - nlen {
+        let end = start + nlen;
+        if whole_word {
+            if start > 0 && is_non_cjk_word_char(haystack[start - 1]) {
+                continue;
+            }
+            if end < haystack.len() && is_non_cjk_word_char(haystack[end]) {
+                continue;
+            }
+        }
+        if haystack[start..end]
+            .iter()
+            .zip(needle.iter())
+            .all(|(&hc, &nc)| chars_eq_ci(hc, nc))
+        {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// Whether a lowercased non-CJK word could have been stemmed by Postgres's
+/// `english` dictionary into `lexeme`.
+fn matches_english_lexeme(word: &str, lexeme: &str) -> bool {
+    if word == lexeme || word.starts_with(lexeme) {
+        return true;
+    }
+    let lex_len = lexeme.chars().count();
+    if lex_len < 3 {
+        return false;
+    }
+    let common = word
+        .chars()
+        .zip(lexeme.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    common >= lex_len.saturating_sub(1).max(3) && word.chars().count() >= lex_len
+}
+
+fn find_stemmed_english_span(body_chars: &[char], lexemes: &[String]) -> Option<(usize, usize)> {
+    if lexemes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    while i < body_chars.len() {
+        if !is_non_cjk_word_char(body_chars[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < body_chars.len() && is_non_cjk_word_char(body_chars[i]) {
+            i += 1;
+        }
+        let word_lower: String = body_chars[start..i]
+            .iter()
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if lexemes
+            .iter()
+            .any(|lex| matches_english_lexeme(&word_lower, lex))
+        {
+            return Some((start, i));
+        }
+    }
+    None
+}
+
+/// Locate the best matching character span `(start, end)` in `body_chars` to
+/// keep visible inside a snippet of at most `snippet_chars` characters.
+fn find_match_span(
+    body_chars: &[char],
+    query: &str,
+    mode: &TextQueryMode,
+    english_lexemes: &[String],
+    snippet_chars: usize,
+) -> (usize, usize) {
+    // 1. Phrase mode: match the literal phrase first (or contiguous segments
+    // for spaced CJK phrases against unspaced runs).
+    if *mode == TextQueryMode::Phrase {
+        let trimmed = query.trim();
+        let phrase_chars: Vec<char> = trimmed.chars().collect();
+        if let Some(span) = find_chars_ci(body_chars, &phrase_chars, false) {
+            return span;
+        }
+        let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed != trimmed {
+            let collapsed_chars: Vec<char> = collapsed.chars().collect();
+            if let Some(span) = find_chars_ci(body_chars, &collapsed_chars, false) {
+                return span;
+            }
+        }
+        let joined: Vec<char> = tokenize_segments(trimmed)
+            .into_iter()
+            .flat_map(|seg| match seg {
+                Segment::Cjk(chars) => chars,
+                Segment::Word(word) => word.chars().collect(),
+            })
+            .collect();
+        if !joined.is_empty() {
+            if let Some(span) = find_chars_ci(body_chars, &joined, false) {
+                return span;
+            }
+        }
+    }
+
+    // 2. Collect candidate match spans from raw query tokens and tokenized
+    // segments, skipping dropped English stop words when `english_lexemes` is
+    // provided.
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+
+    for raw in query.split_whitespace() {
+        let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && !is_cjk_char(c));
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_punct = trimmed
+            .chars()
+            .any(|c| !c.is_alphanumeric() && !is_cjk_char(c));
+        if has_punct {
+            let needle: Vec<char> = trimmed.chars().collect();
+            if let Some(span) = find_chars_ci(body_chars, &needle, false) {
+                candidates.push(span);
+            }
+        }
+    }
+
+    for segment in tokenize_segments(query) {
+        match segment {
+            Segment::Cjk(chars) => {
+                if let Some(span) = find_chars_ci(body_chars, &chars, false) {
+                    candidates.push(span);
+                }
+            }
+            Segment::Word(word) => {
+                if !english_lexemes.is_empty()
+                    && !english_lexemes
+                        .iter()
+                        .any(|lex| matches_english_lexeme(&word, lex))
+                {
+                    continue;
+                }
+                let needle: Vec<char> = word.chars().collect();
+                if let Some(span) = find_chars_ci(body_chars, &needle, true)
+                    .or_else(|| find_chars_ci(body_chars, &needle, false))
+                {
+                    candidates.push(span);
+                }
+            }
+        }
+    }
+
+    // Prefer a match that fits completely within `snippet_chars`; pick the
+    // earliest start (breaking ties by longest span).
+    if let Some(&span) = candidates
+        .iter()
+        .filter(|&&(s, e)| e - s <= snippet_chars)
+        .min_by_key(|&&(s, e)| (s, std::cmp::Reverse(e - s)))
+    {
+        return span;
+    }
+    if let Some(&span) = candidates
+        .iter()
+        .min_by_key(|&&(s, e)| (s, std::cmp::Reverse(e - s)))
+    {
+        return span;
+    }
+
+    // 3. Fallback for stemmed English matches (e.g., query "migrations"
+    // matching "migration" in body).
+    if let Some(span) = find_stemmed_english_span(body_chars, english_lexemes) {
+        return span;
+    }
+
+    // 4. Match occurred in title only: anchor at the start of body.
+    (0, 0)
+}
+
+fn snap_window_start(
+    chars: &[char],
+    mut win_start: usize,
+    match_start: usize,
+    win_end: usize,
+) -> usize {
+    if win_start == 0 || win_start >= match_start {
+        return win_start;
+    }
+    if is_non_cjk_word_char(chars[win_start - 1]) && is_non_cjk_word_char(chars[win_start]) {
+        let mut cursor = win_start;
+        while cursor < match_start && cursor < win_end && is_non_cjk_word_char(chars[cursor]) {
+            cursor += 1;
+        }
+        if cursor < win_end && !is_non_cjk_word_char(chars[cursor]) {
+            win_start = cursor;
+        }
+    }
+    while win_start < match_start && win_start < win_end && chars[win_start].is_whitespace() {
+        win_start += 1;
+    }
+    win_start
+}
+
+fn snap_window_end(
+    chars: &[char],
+    win_start: usize,
+    match_end: usize,
+    mut win_end: usize,
+) -> usize {
+    let total = chars.len();
+    let floor = match_end.max(win_start + 1);
+    if win_end >= total || win_end <= floor {
+        return win_end;
+    }
+    if is_non_cjk_word_char(chars[win_end - 1]) && is_non_cjk_word_char(chars[win_end]) {
+        let mut cursor = win_end;
+        while cursor > floor && is_non_cjk_word_char(chars[cursor - 1]) {
+            cursor -= 1;
+        }
+        if cursor > win_start && !is_non_cjk_word_char(chars[cursor - 1]) {
+            win_end = cursor;
+        }
+    }
+    while win_end > floor && chars[win_end - 1].is_whitespace() {
+        win_end -= 1;
+    }
+    win_end
+}
+
+/// Extract a plain-text body snippet bounded to at most `snippet_chars` Unicode
+/// scalar values (`char`s), never splitting a multi-byte character, adding
+/// `"..."` on truncated ends when budget allows without sacrificing the match,
+/// and keeping a matching term visible whenever `snippet_chars` is at least its
+/// character length.
+fn extract_snippet(
+    body: &str,
+    query: &str,
+    mode: &TextQueryMode,
+    english_lexemes: &[String],
+    snippet_chars: usize,
+) -> Option<String> {
     if snippet_chars == 0 || body.is_empty() {
         return None;
     }
-    let body_chars: Vec<char> = body.chars().collect();
-    let window = snippet_chars.max(8);
-    if body_chars.len() <= window {
+    let chars: Vec<char> = body.chars().collect();
+    let total = chars.len();
+    if total <= snippet_chars {
         return Some(body.to_owned());
     }
 
-    let mut needles: Vec<Vec<char>> = tokenize_segments(query)
-        .into_iter()
-        .map(|seg| match seg {
-            Segment::Cjk(chars) => chars,
-            Segment::Word(word) => word.chars().collect(),
-        })
-        .filter(|n| !n.is_empty())
-        .collect();
-    needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    const ELLIPSIS: &str = "...";
+    const ELLIPSIS_LEN: usize = 3;
 
-    let match_pos = needles
-        .iter()
-        .filter_map(|needle| {
-            let nlen = needle.len();
-            if nlen > body_chars.len() {
-                return None;
-            }
-            (0..=body_chars.len() - nlen).find(|&start| {
-                body_chars[start..start + nlen]
-                    .iter()
-                    .zip(needle.iter())
-                    .all(|(bc, nc)| bc.to_lowercase().eq(nc.to_lowercase()))
-            })
-        })
-        .min()
-        .unwrap_or(0);
+    let (m_start, m_end) = find_match_span(&chars, query, mode, english_lexemes, snippet_chars);
+    let m_len = m_end.saturating_sub(m_start);
 
-    let start = match_pos.saturating_sub(window / 3);
-    let end = (start + window).min(body_chars.len());
-    let start = end.saturating_sub(window);
-
-    let mut snippet = String::new();
-    if start > 0 {
-        snippet.push_str("...");
+    // Case 1: match fits near the start of body with trailing "..." only.
+    if snippet_chars > ELLIPSIS_LEN && m_end <= snippet_chars - ELLIPSIS_LEN {
+        let text_budget = snippet_chars - ELLIPSIS_LEN;
+        let win_end = snap_window_end(&chars, 0, m_end, text_budget);
+        let mut out = String::new();
+        out.extend(&chars[0..win_end]);
+        out.push_str(ELLIPSIS);
+        return Some(out);
     }
-    snippet.extend(&body_chars[start..end]);
-    if end < body_chars.len() {
-        snippet.push_str("...");
+
+    // Case 2: match fits near the end of body with leading "..." only.
+    if snippet_chars > ELLIPSIS_LEN && total.saturating_sub(m_start) <= snippet_chars - ELLIPSIS_LEN
+    {
+        let text_budget = snippet_chars - ELLIPSIS_LEN;
+        let win_start = snap_window_start(&chars, total - text_budget, m_start, total);
+        let mut out = String::new();
+        out.push_str(ELLIPSIS);
+        out.extend(&chars[win_start..total]);
+        return Some(out);
     }
-    Some(snippet)
+
+    // Case 3: match sits in the middle and both "..." fit alongside it.
+    if m_len.saturating_add(2 * ELLIPSIS_LEN) <= snippet_chars && snippet_chars > 2 * ELLIPSIS_LEN {
+        let text_budget = snippet_chars - 2 * ELLIPSIS_LEN;
+        let context = text_budget.saturating_sub(m_len);
+        let before = context / 3;
+        let mut win_start = m_start.saturating_sub(before);
+        let mut win_end = (win_start + text_budget).min(total);
+        win_start = win_end.saturating_sub(text_budget);
+
+        win_start = snap_window_start(&chars, win_start, m_start, win_end);
+        win_end = snap_window_end(&chars, win_start, m_end, win_end);
+
+        let mut out = String::new();
+        if win_start > 0 {
+            out.push_str(ELLIPSIS);
+        }
+        out.extend(&chars[win_start..win_end]);
+        if win_end < total {
+            out.push_str(ELLIPSIS);
+        }
+        return Some(out);
+    }
+
+    // Case 4: tight bound where ellipses would crowd out the match (or
+    // snippet_chars <= 3). Spend the full character budget on body text.
+    let (win_start, win_end) = if m_len <= snippet_chars {
+        let before = (snippet_chars - m_len) / 2;
+        let start = m_start.saturating_sub(before);
+        let end = (start + snippet_chars).min(total);
+        (end.saturating_sub(snippet_chars), end)
+    } else {
+        let start = m_start.min(total.saturating_sub(snippet_chars));
+        (start, (start + snippet_chars).min(total))
+    };
+    Some(chars[win_start..win_end].iter().collect())
 }
 
 fn dt_to_micros(dt: &DateTime<Utc>) -> i64 {
@@ -617,42 +916,50 @@ impl FilterParams {
     }
 }
 
-/// Target column and snippet strategy selected for one search request.
+/// Target column and snippet context selected for one search request.
 enum SearchTarget {
-    /// Pure ASCII queries use `search_tsv` (`english` stemming/stop words) and
-    /// Postgres `ts_headline`.
-    English,
-    /// CJK, mixed CJK+Latin, and non-English queries use `search_ngram_tsv`
-    /// and character-bounded snippet extraction.
-    Multilingual { query: String },
+    /// Pure ASCII queries use `search_tsv` (`english` stemming/stop words).
+    English { query: String, mode: TextQueryMode },
+    /// CJK, mixed CJK+Latin, and non-English queries use `search_ngram_tsv`.
+    Multilingual { query: String, mode: TextQueryMode },
 }
 
 impl SearchTarget {
     fn tsv_column(&self) -> &'static str {
         match self {
-            Self::English => "search_tsv",
+            Self::English { .. } => "search_tsv",
             Self::Multilingual { .. } => "search_ngram_tsv",
         }
     }
 
-    fn snippet_select_sql(&self, snippet_chars: usize) -> String {
+    fn snippet_select_sql(&self, snippet_chars: usize) -> &'static str {
         if snippet_chars == 0 {
-            return "NULL::text AS snippet".to_owned();
+            return "NULL::text AS snippet, NULL::text AS tsq_text";
         }
         match self {
-            Self::English => snippet_sql(snippet_chars),
+            Self::English { .. } => {
+                "CASE WHEN d.body = '' THEN NULL ELSE d.body END AS snippet, q.tsq::text AS tsq_text"
+            }
             Self::Multilingual { .. } => {
-                "CASE WHEN d.body = '' THEN NULL ELSE d.body END AS snippet".to_owned()
+                "CASE WHEN d.body = '' THEN NULL ELSE d.body END AS snippet, NULL::text AS tsq_text"
             }
         }
     }
 
-    fn finalize_snippet(&self, raw: Option<String>, snippet_chars: usize) -> Option<String> {
-        let text = raw.filter(|s| !s.is_empty())?;
+    fn finalize_snippet(
+        &self,
+        raw_body: Option<String>,
+        tsq_text: Option<&str>,
+        snippet_chars: usize,
+    ) -> Option<String> {
+        let body = raw_body.filter(|s| !s.is_empty())?;
         match self {
-            Self::English => Some(text),
-            Self::Multilingual { query } => {
-                extract_multilingual_snippet(&text, query, snippet_chars)
+            Self::English { query, mode } => {
+                let lexemes = tsq_text.map(parse_tsquery_lexemes).unwrap_or_default();
+                extract_snippet(&body, query, mode, &lexemes, snippet_chars)
+            }
+            Self::Multilingual { query, mode } => {
+                extract_snippet(&body, query, mode, &[], snippet_chars)
             }
         }
     }
@@ -676,19 +983,26 @@ impl QueryBinding {
             return Some((
                 Self::Text(tsq),
                 "SELECT $1::tsquery AS tsq".to_owned(),
-                SearchTarget::Multilingual { query: sanitized },
+                SearchTarget::Multilingual {
+                    query: sanitized,
+                    mode: mode.clone(),
+                },
             ));
         }
+        let target = SearchTarget::English {
+            query: sanitized.clone(),
+            mode: mode.clone(),
+        };
         match mode {
             TextQueryMode::Plain => Some((
                 Self::Text(sanitized),
                 format!("SELECT plainto_tsquery('{TS_CONFIG}', $1) AS tsq"),
-                SearchTarget::English,
+                target,
             )),
             TextQueryMode::Phrase => Some((
                 Self::Text(sanitized),
                 format!("SELECT phraseto_tsquery('{TS_CONFIG}', $1) AS tsq"),
-                SearchTarget::English,
+                target,
             )),
             TextQueryMode::AnyTerm => {
                 let tokens: Vec<String> = sanitized
@@ -706,7 +1020,7 @@ impl QueryBinding {
                      WHERE numnode(part) > 0\
                      ) AS tsq"
                 );
-                Some((Self::Tokens(tokens), cte, SearchTarget::English))
+                Some((Self::Tokens(tokens), cte, target))
             }
         }
     }
@@ -717,22 +1031,6 @@ impl QueryBinding {
             Self::Tokens(tokens) => (tokens, Type::TEXT_ARRAY),
         }
     }
-}
-
-/// SQL expression producing a plain-text body snippet or `NULL` when snippets
-/// are disabled (`snippet_chars == 0`).
-fn snippet_sql(snippet_chars: usize) -> String {
-    if snippet_chars == 0 {
-        return "NULL::text AS snippet".to_owned();
-    }
-    let max_words = snippet_chars.clamp(2, 64);
-    let min_words = (max_words / 2).max(1);
-    format!(
-        "CASE WHEN d.body = '' THEN NULL \
-         ELSE ts_headline('{TS_CONFIG}', d.body, q.tsq, \
-         'StartSel=\"\", StopSel=\"\", FragmentDelimiter=..., MaxFragments=0, \
-          MinWords={min_words}, MaxWords={max_words}') END AS snippet"
-    )
 }
 
 struct RawRankedHit {
@@ -825,11 +1123,12 @@ fn read_ranked_rows(
         let raw_rank: f64 = row.try_get(1).map_err(&get)?;
         let title: String = row.try_get(2).map_err(&get)?;
         let snippet: Option<String> = row.try_get(3).map_err(&get)?;
+        let tsq_text: Option<String> = row.try_get(4).map_err(&get)?;
         raw.push(RawRankedHit {
             subject_id: parse_uuid(operation, "subject_id", &id_str)?,
             raw_rank,
             title: (!title.is_empty()).then_some(title),
-            snippet: target.finalize_snippet(snippet, snippet_chars),
+            snippet: target.finalize_snippet(snippet, tsq_text.as_deref(), snippet_chars),
         });
     }
     Ok(normalize_ranked_hits(raw))
@@ -1008,7 +1307,7 @@ impl PostgresStores {
                    AND d.{tsv_col} @@ q.tsq{filter_clause} \
                  LIMIT $2\
              ) \
-             SELECT subject_id, raw_rank, title, snippet \
+             SELECT subject_id, raw_rank, title, snippet, tsq_text \
              FROM gathered \
              ORDER BY raw_rank DESC, subject_id ASC \
              LIMIT $3"
@@ -1236,8 +1535,6 @@ impl TextSearch for PostgresStores {
         let indexes = [
             self.table("idx_text_documents_search_tsv"),
             self.table("idx_text_documents_search_ngram_tsv"),
-            self.table("idx_text_documents_title_trgm"),
-            self.table("idx_text_documents_body_trgm"),
         ];
 
         let mut store = self.store().await;
@@ -1520,12 +1817,104 @@ mod tests {
     }
 
     #[test]
-    fn snippet_sql_omits_ts_headline_when_zero_and_clamps_bounds() {
-        assert_eq!(snippet_sql(0), "NULL::text AS snippet");
-        let small = snippet_sql(1);
-        assert!(small.contains("MinWords=1, MaxWords=2"), "{small}");
-        let large = snippet_sql(1000);
-        assert!(large.contains("MinWords=32, MaxWords=64"), "{large}");
+    fn parse_tsquery_lexemes_extracts_quoted_stems() {
+        assert_eq!(
+            parse_tsquery_lexemes("'run' & 'migrat' <-> 'o''clock'"),
+            vec!["run", "migrat", "o'clock"]
+        );
+        assert!(parse_tsquery_lexemes("").is_empty());
+    }
+
+    #[test]
+    fn extract_snippet_respects_character_bounds_on_latin_and_cjk() {
+        let latin = format!(
+            "{} Postgres connection pooler {}",
+            "alpha bravo charlie delta ".repeat(25),
+            "echo foxtrot golf hotel ".repeat(25)
+        );
+        for bound in [1usize, 8, 16, 200, 1000] {
+            let snippet = extract_snippet(
+                &latin,
+                "Postgres",
+                &TextQueryMode::Plain,
+                &["postgr".to_owned()],
+                bound,
+            )
+            .expect("latin snippet");
+            let len = snippet.chars().count();
+            assert!(
+                len <= bound,
+                "latin snippet length {len} exceeded bound {bound}: {snippet:?}"
+            );
+            assert!(len >= 1);
+            if bound >= "Postgres".chars().count() {
+                assert!(
+                    snippet.contains("Postgres"),
+                    "bound {bound} must retain match: {snippet:?}"
+                );
+            }
+        }
+        // Large bound does not saturate at 64 words like ts_headline MaxWords.
+        let large_latin = extract_snippet(
+            &latin,
+            "Postgres",
+            &TextQueryMode::Plain,
+            &["postgr".to_owned()],
+            1000,
+        )
+        .unwrap();
+        assert!(
+            large_latin.chars().count() > 900,
+            "1000-char snippet on 1200+ char body should use its budget, got {}",
+            large_latin.chars().count()
+        );
+
+        // Stemmed match fallback keeps matched stem visible and ignores stop words.
+        let stemmed_body = format!(
+            "The opening preface {} forward-only schema migration runs cleanly {}",
+            "filler text here ".repeat(20),
+            "trailing notes ".repeat(20)
+        );
+        let stemmed_snip = extract_snippet(
+            &stemmed_body,
+            "the migrations",
+            &TextQueryMode::Plain,
+            &["migrat".to_owned()],
+            32,
+        )
+        .unwrap();
+        assert!(stemmed_snip.chars().count() <= 32, "{stemmed_snip:?}");
+        assert!(stemmed_snip.contains("migration"), "{stemmed_snip:?}");
+
+        let cjk = format!(
+            "{}中国北京城市规划方案{}",
+            "前置背景说明文字非常长用来测试摘要窗口是否正确定位".repeat(30),
+            "后续执行细节以及跨区域轨道交通规划内容".repeat(30)
+        );
+        for bound in [1usize, 2, 16, 200, 1000] {
+            let snippet =
+                extract_snippet(&cjk, "北京", &TextQueryMode::Plain, &[], bound).expect("cjk");
+            let len = snippet.chars().count();
+            assert!(
+                len <= bound,
+                "cjk snippet length {len} exceeded bound {bound}: {snippet:?}"
+            );
+            assert!(len >= 1);
+            if bound >= "北京".chars().count() {
+                assert!(
+                    snippet.contains("北京"),
+                    "bound {bound} must retain CJK match: {snippet:?}"
+                );
+            }
+        }
+        assert_eq!(
+            extract_snippet(&cjk, "北京", &TextQueryMode::Plain, &[], 0),
+            None
+        );
+        assert_eq!(
+            extract_snippet("", "北京", &TextQueryMode::Plain, &[], 16),
+            None
+        );
     }
 
     #[test]
@@ -1607,13 +1996,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_multilingual_snippet_centers_on_cjk_match_within_budget() {
+    fn extract_snippet_centers_on_cjk_match_with_ellipses_inside_bound() {
         let body = "前置背景说明文字非常长用来测试摘要窗口是否正确定位中国北京城市规划方案的核心内容以及后续执行细节";
-        let snippet = extract_multilingual_snippet(body, "北京", 16).expect("snippet");
+        let snippet =
+            extract_snippet(body, "北京", &TextQueryMode::Plain, &[], 16).expect("snippet");
+        assert!(snippet.chars().count() <= 16, "{snippet}");
         assert!(snippet.contains("北京"), "{snippet}");
         assert!(snippet.starts_with("..."), "{snippet}");
         assert!(snippet.ends_with("..."), "{snippet}");
-        assert_eq!(extract_multilingual_snippet(body, "北京", 0), None);
-        assert_eq!(extract_multilingual_snippet("", "北京", 16), None);
     }
 }
