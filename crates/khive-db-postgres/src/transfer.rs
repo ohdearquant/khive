@@ -63,7 +63,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
     let events_tbl = table(&schema_quoted, "events");
     let obs_tbl = table(&schema_quoted, "event_observations");
 
-    let transaction = store.read_transaction().await?;
+    let transaction = store.begin_read_transaction().await?;
     let mut out = String::new();
 
     // 1. Entities
@@ -337,7 +337,7 @@ pub async fn import_ndjson(
     let events_tbl = table(&schema_quoted, "events");
     let obs_tbl = table(&schema_quoted, "event_observations");
 
-    let transaction = store.write_transaction(IMPORT_NDJSON_OP).await?;
+    let transaction = store.begin_write_transaction(IMPORT_NDJSON_OP).await?;
 
     let non_empty_rows = transaction
         .query_typed(
@@ -361,6 +361,7 @@ pub async fn import_ndjson(
         .map_err(failed(IMPORT_NDJSON_OP))?
         .unwrap_or(false);
     if non_empty {
+        let _ = transaction.rollback().await;
         return Err(StorageError::Conflict {
             capability: StorageCapability::Sql,
             operation: IMPORT_NDJSON_OP.into(),

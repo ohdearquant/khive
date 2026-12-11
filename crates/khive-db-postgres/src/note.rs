@@ -514,7 +514,7 @@ impl NoteStore for PostgresStores {
         const OP: &str = "assign_note_key_if_unset";
         validate_note_key_for_store(key, OP)?;
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let outcome =
             assign_note_key_if_unset_in_tx(&mut tx, self.quoted_schema(), id, key, namespace)
@@ -525,7 +525,7 @@ impl NoteStore for PostgresStores {
 
     async fn upsert_note(&self, note: Note) -> StorageResult<()> {
         let mut store = self.store_for_write("upsert_note").await?;
-        let transaction = store.write_transaction("upsert_note").await?;
+        let transaction = store.begin_write_transaction("upsert_note").await?;
         let mut tx = PgTx::new(transaction.client());
         upsert_note_in_tx(&mut tx, self.quoted_schema(), &note).await?;
         transaction.commit().await.map_err(failed("upsert_note"))?;
@@ -535,7 +535,7 @@ impl NoteStore for PostgresStores {
     async fn insert_note_if_absent(&self, note: Note) -> StorageResult<bool> {
         const OP: &str = "insert_note_if_absent";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let inserted = insert_note_if_absent_in_tx(&mut tx, self.quoted_schema(), &note).await?;
         transaction.commit().await.map_err(failed(OP))?;
@@ -550,7 +550,7 @@ impl NoteStore for PostgresStores {
     ) -> StorageResult<bool> {
         const OP: &str = "replace_note_if_unchanged";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let replaced = replace_note_if_unchanged_in_tx(
             &mut tx,
@@ -567,7 +567,7 @@ impl NoteStore for PostgresStores {
     async fn upsert_notes(&self, notes: Vec<Note>) -> StorageResult<BatchWriteSummary> {
         const OP: &str = "upsert_notes";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let summary = upsert_notes_in_tx(&mut tx, self.quoted_schema(), &notes).await?;
         transaction.commit().await.map_err(failed(OP))?;
@@ -585,7 +585,7 @@ impl NoteStore for PostgresStores {
     async fn delete_note(&self, id: Uuid, mode: DeleteMode) -> StorageResult<bool> {
         const OP: &str = "delete_note";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let deleted = delete_note_in_tx(&mut tx, self.quoted_schema(), id, mode).await?;
         transaction.commit().await.map_err(failed(OP))?;
@@ -600,7 +600,7 @@ impl NoteStore for PostgresStores {
     ) -> StorageResult<bool> {
         const OP: &str = "update_note_properties";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let updated =
             update_note_properties_in_tx(&mut tx, self.quoted_schema(), id, properties, updated_at)
@@ -625,7 +625,7 @@ impl NoteStore for PostgresStores {
             });
         }
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let updated =
             set_note_property_in_tx(&mut tx, self.quoted_schema(), id, key, value, updated_at)
@@ -680,7 +680,7 @@ impl NoteStore for PostgresStores {
     async fn try_insert_note(&self, note: Note) -> StorageResult<bool> {
         const OP: &str = "try_insert_note";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let inserted = try_insert_note_in_tx(&mut tx, self.quoted_schema(), &note).await?;
         transaction.commit().await.map_err(failed(OP))?;

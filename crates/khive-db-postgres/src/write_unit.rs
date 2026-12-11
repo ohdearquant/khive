@@ -60,18 +60,19 @@ impl fmt::Debug for PgWriteUnit<'_> {
 impl Drop for PgWriteUnit<'_> {
     fn drop(&mut self) {
         if let Some(held) = self.guard.get_mut().take() {
-            // Marked first: if no runtime is current, or the spawned task never runs, the pool
-            // heals (or discards) this connection before handing it to the next caller.
+            // Marked first: if no runtime is current, or the spawned task never runs or is
+            // cancelled mid-rollback, the pool heals (or discards) this connection before handing
+            // it to the next caller.
             held.store.mark_abandoned_transaction();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let HeldUnit { store, _write_gate } = held;
-                    if !store.roll_back_abandoned_transaction().await {
+                    if !held.store.roll_back_abandoned_transaction().await {
+                        let HeldUnit { store, _write_gate } = held;
                         store.discard();
+                        drop(_write_gate);
                     } else {
-                        drop(store);
+                        drop(held);
                     }
-                    drop(_write_gate);
                 });
             }
             // With no current runtime, `held` drops here: `store` returns to the pool marked
@@ -115,39 +116,48 @@ impl<'a> PgWriteUnit<'a> {
     /// Commit the unit's transaction, return its connection to the pool, and release the write
     /// gate.
     pub async fn commit(mut self) -> StorageResult<()> {
-        let HeldUnit { store, _write_gate } =
-            self.guard
-                .get_mut()
-                .take()
-                .ok_or_else(|| StorageError::Transaction {
-                    operation: WRITE_UNIT_COMMIT.into(),
-                    message: "write unit transaction is no longer active".to_owned(),
-                })?;
-        if let Err(error) = store.client().batch_execute("COMMIT").await {
-            store.mark_abandoned_transaction();
-            if !store.roll_back_abandoned_transaction().await {
-                store.discard();
-            } else {
-                drop(store);
+        let held = self
+            .guard
+            .get_mut()
+            .take()
+            .ok_or_else(|| StorageError::Transaction {
+                operation: WRITE_UNIT_COMMIT.into(),
+                message: "write unit transaction is no longer active".to_owned(),
+            })?;
+        // Mark before awaiting COMMIT so dropping this future at any await point returns the
+        // connection marked abandoned and the pool heals or discards it at next checkout. Keep
+        // `held` intact across awaits so `store` always drops before `_write_gate`.
+        held.store.mark_abandoned_transaction();
+        match held.store.client().batch_execute("COMMIT").await {
+            Ok(()) => {
+                held.store.clear_abandoned_transaction();
+                drop(held);
+                Ok(())
             }
-            drop(_write_gate);
-            return Err(driver(WRITE_UNIT_COMMIT)(error));
+            Err(error) => {
+                if !held.store.roll_back_abandoned_transaction().await {
+                    let HeldUnit { store, _write_gate } = held;
+                    store.discard();
+                    drop(_write_gate);
+                } else {
+                    drop(held);
+                }
+                Err(driver(WRITE_UNIT_COMMIT)(error))
+            }
         }
-        drop(store);
-        drop(_write_gate);
-        Ok(())
     }
 }
 
-async fn rollback_unit(unit: &mut PgWriteUnit<'_>) {
-    if let Some(HeldUnit { store, _write_gate }) = unit.guard.get_mut().take() {
-        if store.client().batch_execute("ROLLBACK").await.is_err() {
-            store.mark_abandoned_transaction();
+pub(crate) async fn rollback_unit(unit: &mut PgWriteUnit<'_>) {
+    if let Some(held) = unit.guard.get_mut().take() {
+        held.store.mark_abandoned_transaction();
+        if !held.store.roll_back_abandoned_transaction().await {
+            let HeldUnit { store, _write_gate } = held;
             store.discard();
+            drop(_write_gate);
         } else {
-            drop(store);
+            drop(held);
         }
-        drop(_write_gate);
     }
 }
 

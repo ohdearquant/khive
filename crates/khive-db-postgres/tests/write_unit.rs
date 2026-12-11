@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
-use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores};
+use khive_db_postgres::{OpenMode, PoolStatus, PostgresStore, PostgresStores};
 use khive_storage::note::NoteKeyAssignOutcome;
 use khive_storage::{
     DeleteMode, Edge, EdgeRelation, Entity, EntityFilter, EntityStore, Event, EventOutcome,
@@ -1312,6 +1312,325 @@ async fn unit_dropped_on_a_thread_without_a_runtime_is_rolled_back_before_the_ne
         .await
         .expect("count rows");
     assert_eq!(rows[0].i64("n").expect("n"), 1);
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+async fn poll_once_and_drop<F: std::future::Future>(fut: F) {
+    let mut completed = false;
+    {
+        let mut fut = std::pin::pin!(fut);
+        tokio::select! {
+            biased;
+            _ = &mut fut => {
+                completed = true;
+            }
+            () = std::future::ready(()) => {}
+        }
+    }
+    assert!(
+        !completed,
+        "future completed synchronously on first poll instead of suspending at the await"
+    );
+}
+
+#[tokio::test]
+async fn write_unit_commit_dropped_after_one_poll_heals_and_recovers() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wu_commit_drop");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    admin
+        .apply_pack_migrations("alpha", ALPHA_MIGRATIONS)
+        .await
+        .expect("apply alpha");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    take_test_claim(&stores, "wu-commit-drop", "holder").await;
+    let alpha = stores
+        .register_owner_statements(
+            "alpha",
+            ALPHA_MIGRATIONS,
+            &[
+                (
+                    "insert_item",
+                    "INSERT INTO {schema}.alpha_items (id, label) VALUES (?1, ?2)",
+                ),
+                (
+                    "select_item",
+                    "SELECT id FROM {schema}.alpha_items WHERE id = ?1",
+                ),
+                (
+                    "check_xid",
+                    "SELECT pg_current_xact_id_if_assigned()::text AS xid",
+                ),
+            ],
+        )
+        .await
+        .expect("register alpha");
+    let insert_item = alpha.get("insert_item").expect("insert_item");
+    let select_item = alpha.get("select_item").expect("select_item");
+    let check_xid = alpha.get("check_xid").expect("check_xid");
+
+    // 1. Write two rows in one unit, poll commit() once and drop it.
+    let dropped_entity = sample_entity("dropped-commit-row");
+    let dropped_entity_id = dropped_entity.id;
+    let unit = stores.write_unit().await.expect("open write unit");
+    unit.upsert_entity(dropped_entity)
+        .await
+        .expect("upsert entity in unit");
+    unit.execute_owned(
+        insert_item,
+        &[
+            SqlValue::Text("drop-1".to_owned()),
+            SqlValue::Text("pending".to_owned()),
+        ],
+    )
+    .await
+    .expect("insert owned row in unit");
+    poll_once_and_drop(unit.commit()).await;
+
+    // Next checkout heals the single pooled connection, sees no leftover transaction id, and a
+    // fresh write succeeds and commits cleanly.
+    let xid_rows = stores
+        .query_owned(check_xid, &[])
+        .await
+        .expect("check xid after dropped commit");
+    assert!(
+        matches!(xid_rows[0].columns[0].value, SqlValue::Null),
+        "expected NULL pg_current_xact_id_if_assigned, got {:?}",
+        xid_rows[0].columns[0].value
+    );
+
+    let fresh = sample_entity("fresh-after-dropped-commit");
+    let fresh_id = fresh.id;
+    stores
+        .upsert_entity(fresh)
+        .await
+        .expect("fresh write succeeds on same cap-1 handle");
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{fresh_id}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        stores.pool_status(),
+        PoolStatus {
+            open: 1,
+            idle: 1,
+            cap: 1,
+        }
+    );
+
+    // The dropped unit's rows must be either both committed or both absent, matching across
+    // independent connections.
+    let entity_on_admin = count(
+        &mut admin,
+        &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{dropped_entity_id}'"),
+    )
+    .await
+        == 1;
+    let entity_on_stores = stores
+        .get_entity(dropped_entity_id)
+        .await
+        .expect("read dropped entity on stores")
+        .is_some();
+    let item_on_admin = count(
+        &mut admin,
+        &format!("SELECT count(*) FROM \"{schema}\".alpha_items WHERE id = 'drop-1'"),
+    )
+    .await
+        == 1;
+    let item_on_stores = !stores
+        .query_owned(select_item, &[SqlValue::Text("drop-1".to_owned())])
+        .await
+        .expect("read dropped item on stores")
+        .is_empty();
+    assert_eq!(entity_on_admin, entity_on_stores);
+    assert_eq!(item_on_admin, item_on_stores);
+    assert_eq!(entity_on_admin, item_on_admin);
+
+    // 2. Verify via the pool's HealingSlot that a dropped commit actually marked the connection
+    // abandoned: cancelling the very next checkout after one poll discards the healing slot
+    // (`open == 0`), whereas an unmarked connection would return to idle (`open == 1`).
+    let unit2 = stores.write_unit().await.expect("open second write unit");
+    unit2
+        .upsert_entity(sample_entity("dropped-commit-mark-check"))
+        .await
+        .expect("upsert in second unit");
+    poll_once_and_drop(unit2.commit()).await;
+    poll_once_and_drop(stores.get_entity(Uuid::new_v4())).await;
+    assert_eq!(
+        stores.pool_status(),
+        PoolStatus {
+            open: 0,
+            idle: 0,
+            cap: 1,
+        },
+        "dropped PgWriteUnit::commit must mark the connection so the next checkout enters HealingSlot"
+    );
+
+    // A replacement connection opens lazily and succeeds.
+    let after_discard = sample_entity("after-healing-discard");
+    let after_discard_id = after_discard.id;
+    stores
+        .upsert_entity(after_discard)
+        .await
+        .expect("fresh write opens replacement connection");
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{after_discard_id}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        stores.pool_status(),
+        PoolStatus {
+            open: 1,
+            idle: 1,
+            cap: 1,
+        }
+    );
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn pooled_operations_dropped_after_one_poll_enter_healing_and_recover() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wu_ops_drop");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    admin
+        .apply_pack_migrations("alpha", ALPHA_MIGRATIONS)
+        .await
+        .expect("apply alpha");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    take_test_claim(&stores, "wu-ops-drop", "holder").await;
+    let alpha = stores
+        .register_owner_statements(
+            "alpha",
+            ALPHA_MIGRATIONS,
+            &[(
+                "check_xid",
+                "SELECT pg_current_xact_id_if_assigned()::text AS xid",
+            )],
+        )
+        .await
+        .expect("register alpha");
+    let check_xid = alpha.get("check_xid").expect("check_xid");
+
+    // Helper: after any pooled operation is polled once and dropped on the cap-1 handle, polling a
+    // follow-up checkout once and dropping it must discard via HealingSlot (`open == 0`), and a
+    // subsequent xid check + write must succeed cleanly.
+    let assert_marked_and_recover = |label: &'static str| {
+        let stores = stores.clone();
+        let check_xid = check_xid.clone();
+        async move {
+            poll_once_and_drop(stores.get_entity(Uuid::new_v4())).await;
+            assert_eq!(
+                stores.pool_status(),
+                PoolStatus {
+                    open: 0,
+                    idle: 0,
+                    cap: 1,
+                },
+                "{label}: dropped operation must mark connection so next checkout enters HealingSlot"
+            );
+            let xid_rows = stores
+                .query_owned(&check_xid, &[])
+                .await
+                .expect("xid check after healing discard");
+            assert!(
+                matches!(xid_rows[0].columns[0].value, SqlValue::Null),
+                "{label}: expected NULL pg_current_xact_id_if_assigned, got {:?}",
+                xid_rows[0].columns[0].value
+            );
+        }
+    };
+
+    // Per-call write (`begin_write_transaction`).
+    poll_once_and_drop(stores.upsert_entity(sample_entity("cancel-upsert"))).await;
+    assert_marked_and_recover("upsert_entity").await;
+
+    // Per-call reader (`begin_read_transaction`).
+    poll_once_and_drop(stores.get_entity(Uuid::new_v4())).await;
+    assert_marked_and_recover("get_entity").await;
+
+    // Owned reader (`query_owned`).
+    poll_once_and_drop(stores.query_owned(check_xid, &[])).await;
+    assert_marked_and_recover("query_owned").await;
+
+    // Pack verification (`register_owner_statements` -> `verify_pack_migrations`).
+    poll_once_and_drop(stores.register_owner_statements(
+        "alpha",
+        ALPHA_MIGRATIONS,
+        &[("sel", "SELECT id FROM {schema}.alpha_items")],
+    ))
+    .await;
+    assert_marked_and_recover("register_owner_statements").await;
+
+    // Transfer export (`export_ndjson`).
+    poll_once_and_drop(stores.export_ndjson()).await;
+    assert_marked_and_recover("export_ndjson").await;
+
+    // Transfer import (`import_ndjson`).
+    poll_once_and_drop(stores.import_ndjson("")).await;
+    assert_marked_and_recover("import_ndjson").await;
+
+    // Writer claim renewal (`renew_writer_claim`).
+    poll_once_and_drop(stores.renew_writer_claim()).await;
+    assert_marked_and_recover("renew_writer_claim").await;
+
+    // Writer claim release (`release_writer_claim`).
+    poll_once_and_drop(stores.release_writer_claim()).await;
+    assert_marked_and_recover("release_writer_claim").await;
+    stores
+        .release_writer_claim()
+        .await
+        .expect("complete release");
+
+    // Writer claim take (`take_writer_claim`).
+    poll_once_and_drop(stores.take_writer_claim("wu-ops-drop", "holder", Duration::from_secs(60)))
+        .await;
+    assert_marked_and_recover("take_writer_claim").await;
+    take_test_claim(&stores, "wu-ops-drop", "holder").await;
+
+    // Fresh write succeeds after all cancellations.
+    let final_entity = sample_entity("final-after-all-ops-drop");
+    let final_id = final_entity.id;
+    stores
+        .upsert_entity(final_entity)
+        .await
+        .expect("final write succeeds");
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{final_id}'")
+        )
+        .await,
+        1
+    );
 
     drop(stores);
     drop_schema(&mut admin).await;

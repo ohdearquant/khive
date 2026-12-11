@@ -393,7 +393,7 @@ impl GraphStore for PostgresStores {
     async fn upsert_edge(&self, edge: Edge) -> StorageResult<()> {
         const OP: &str = "upsert_edge";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         execute_edge_upsert(&mut tx, self.quoted_schema(), OP, &edge).await?;
         transaction.commit().await.map_err(failed(OP))?;
@@ -403,7 +403,7 @@ impl GraphStore for PostgresStores {
     async fn insert_edge_if_absent(&self, edge: Edge) -> StorageResult<bool> {
         const OP: &str = "insert_edge_if_absent";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let inserted = insert_edge_if_absent_in_tx(&mut tx, self.quoted_schema(), &edge).await?;
         transaction.commit().await.map_err(failed(OP))?;
@@ -418,7 +418,7 @@ impl GraphStore for PostgresStores {
     ) -> StorageResult<bool> {
         const OP: &str = "replace_edge_if_unchanged";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let replaced = replace_edge_if_unchanged_in_tx(
             &mut tx,
@@ -435,7 +435,7 @@ impl GraphStore for PostgresStores {
     async fn upsert_edges(&self, edges: Vec<Edge>) -> StorageResult<BatchWriteSummary> {
         const OP: &str = "upsert_edges";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let summary = upsert_edges_in_tx(&mut tx, self.quoted_schema(), &edges).await?;
         transaction.commit().await.map_err(failed(OP))?;
@@ -466,7 +466,7 @@ impl GraphStore for PostgresStores {
     async fn delete_edge(&self, id: LinkId, mode: DeleteMode) -> StorageResult<bool> {
         const OP: &str = "delete_edge";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let deleted = delete_edge_in_tx(&mut tx, self.quoted_schema(), id, mode).await?;
         transaction.commit().await.map_err(failed(OP))?;
@@ -514,7 +514,7 @@ impl GraphStore for PostgresStores {
     async fn purge_incident_edges(&self, node_id: Uuid) -> StorageResult<u64> {
         const OP: &str = "purge_incident_edges";
         let mut store = self.store_for_write(OP).await?;
-        let transaction = store.write_transaction(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
         let mut tx = PgTx::new(transaction.client());
         let deleted = purge_incident_edges_in_tx(&mut tx, self.quoted_schema(), node_id).await?;
         transaction.commit().await.map_err(failed(OP))?;

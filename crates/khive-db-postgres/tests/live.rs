@@ -5104,3 +5104,142 @@ async fn postgres_to_sqlite_to_postgres_round_trip_preserves_rows_and_parity() {
     drop_schema(&mut raw_b).await;
     drop_schema(&mut raw_a).await;
 }
+
+#[tokio::test]
+async fn write_unit_commit_and_pooled_tx_dropped_after_one_poll_heal_and_recover() {
+    use khive_db_postgres::PoolStatus;
+    use khive_storage::Entity;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("live_cancel_heal");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    take_test_claim(&stores, "live-cancel-heal", "holder").await;
+
+    async fn poll_once_and_drop<F: std::future::Future>(fut: F) {
+        let mut completed = false;
+        {
+            let mut fut = std::pin::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => {
+                    completed = true;
+                }
+                () = std::future::ready(()) => {}
+            }
+        }
+        assert!(
+            !completed,
+            "future must suspend at its network await on first poll"
+        );
+    }
+
+    let make_entity = |name: &str| Entity {
+        id: Uuid::new_v4(),
+        namespace: "default".to_owned(),
+        kind: "concept".to_owned(),
+        entity_type: None,
+        name: name.to_owned(),
+        description: None,
+        properties: None,
+        tags: Vec::new(),
+        created_at: 1_000,
+        updated_at: 1_000,
+        version: 1,
+        deleted_at: None,
+        merged_into: None,
+        merge_event_id: None,
+        content_ref: None,
+        aliases: Vec::new(),
+    };
+
+    // 1. PgWriteUnit::commit polled once and dropped: fresh write succeeds, dropped row is
+    // atomically present or absent across independent connections.
+    let dropped_entity = make_entity("live-dropped-commit");
+    let dropped_id = dropped_entity.id;
+    let unit = stores.write_unit().await.expect("open unit");
+    unit.upsert_entity(dropped_entity)
+        .await
+        .expect("upsert in unit");
+    poll_once_and_drop(unit.commit()).await;
+
+    let fresh = make_entity("live-fresh-after-commit-drop");
+    let fresh_id = fresh.id;
+    stores
+        .upsert_entity(fresh)
+        .await
+        .expect("fresh write after dropped commit");
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{fresh_id}'")
+        )
+        .await,
+        1
+    );
+    let dropped_on_admin = count(
+        &mut admin,
+        &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{dropped_id}'"),
+    )
+    .await
+        == 1;
+    let dropped_on_stores = stores
+        .get_entity(dropped_id)
+        .await
+        .expect("read dropped entity")
+        .is_some();
+    assert_eq!(dropped_on_admin, dropped_on_stores);
+
+    // 2. Dropping PgWriteUnit::commit marks the connection so the next checkout enters HealingSlot
+    // (dropping that checkout mid-heal discards the connection to open=0).
+    let unit2 = stores.write_unit().await.expect("open second unit");
+    unit2
+        .upsert_entity(make_entity("live-dropped-commit-heal-check"))
+        .await
+        .expect("upsert in second unit");
+    poll_once_and_drop(unit2.commit()).await;
+    poll_once_and_drop(stores.get_entity(Uuid::new_v4())).await;
+    assert_eq!(
+        stores.pool_status(),
+        PoolStatus {
+            open: 0,
+            idle: 0,
+            cap: 1,
+        }
+    );
+
+    // Replacement connection opens cleanly and serves writes.
+    let recovered = make_entity("live-recovered-write");
+    let recovered_id = recovered.id;
+    stores
+        .upsert_entity(recovered)
+        .await
+        .expect("write after healing discard");
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities WHERE id = '{recovered_id}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        stores.pool_status(),
+        PoolStatus {
+            open: 1,
+            idle: 1,
+            cap: 1,
+        }
+    );
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
