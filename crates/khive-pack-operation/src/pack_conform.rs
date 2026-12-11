@@ -256,17 +256,22 @@ pub(super) fn pins(own: Option<&Value>, read: &Value) -> bool {
 
 /// The `operations` list: 1 to [`POPULATION_LIMIT`] ids, none repeated.
 pub(super) fn population(params: &Params) -> Result<Vec<String>, RuntimeError> {
-    let Some(Value::Array(items)) = params.opt_value("operations") else {
-        return Err(params.invalid("operations must be an array of operation ids"));
+    population_in(params, "operations")
+}
+
+/// A list of 1 to [`POPULATION_LIMIT`] operation ids, none repeated, given as `key`.
+pub(super) fn population_in(params: &Params, key: &str) -> Result<Vec<String>, RuntimeError> {
+    let Some(Value::Array(items)) = params.opt_value(key) else {
+        return Err(params.invalid(format!("{key} must be an array of operation ids")));
     };
     if items.is_empty() {
-        return Err(params.invalid("operations must name at least one operation"));
+        return Err(params.invalid(format!("{key} must name at least one operation")));
     }
     if items.len() > POPULATION_LIMIT {
         return Err(params.refused(Refusal::new(
             "replay_too_large",
             format!(
-                "operations names {} operations; at most {POPULATION_LIMIT} are read in one call",
+                "{key} names {} operations; at most {POPULATION_LIMIT} are read in one call",
                 items.len()
             ),
         )));
@@ -275,10 +280,10 @@ pub(super) fn population(params: &Params) -> Result<Vec<String>, RuntimeError> {
     let mut ids = Vec::with_capacity(items.len());
     for item in items {
         let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
-            return Err(params.invalid("operations must be an array of operation ids"));
+            return Err(params.invalid(format!("{key} must be an array of operation ids")));
         };
         if !seen.insert(id) {
-            return Err(params.invalid(format!("operations names {id} more than once")));
+            return Err(params.invalid(format!("{key} names {id} more than once")));
         }
         ids.push(id.to_owned());
     }

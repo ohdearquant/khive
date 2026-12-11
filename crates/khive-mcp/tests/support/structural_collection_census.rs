@@ -93,7 +93,13 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ("operation.list", &["headers"]),
     (
         "operation.propose",
-        &["order_not_observed", "partial", "sources", "unbound"],
+        &[
+            "diff",
+            "order_not_observed",
+            "partial",
+            "sources",
+            "unbound",
+        ],
     ),
     ("operation.resolve", &["lapsed", "subjects"]),
     ("operation.trace", &["elements", "left_out", "sent_back"]),

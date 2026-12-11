@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 mod conformance;
 mod forms;
 mod placement;
-pub(crate) use conformance::{measure, measure_pinned, project_for_read};
+pub(crate) use conformance::{measure, measure_pinned, project_for_read, selected_variant};
 mod conformance_budget;
 pub(crate) use conformance_budget::check_work;
 mod gap_codes;
