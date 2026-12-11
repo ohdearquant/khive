@@ -163,6 +163,8 @@ A binding's access is `read_only` on its `[[backends]]` entry. A read-only bindi
 
 A read-only open runs no DDL and creates nothing. It checks the core ledger and the pack ledger with reads alone. A missing ledger where migrations are declared refuses with the core path's wording: open it read-write once.
 
+Readers and caches. A runtime bound read-only to a project shares it with a writer on another machine, so nothing it holds in memory is current. A read-only binding serves committed state read from the database on every read. Any cache on a Postgres binding, read-only or read-write, is either off or checked against the database on each read before it answers. The inventory of the runtime's and the packs' caches in front of a Postgres binding is a slice 1 item, done before readers are served; the list under *Before the one-writer rule lifts* keeps only the caches on the writer's side.
+
 Audit rows (proposed). A dispatch on a runtime with no writable main backend cannot write its audit row to the shared project. The row goes to the runtime's own writable backend when it has one. When it has none, the row is emitted as a structured log record with the same fields, and the runtime reports its audit as not durable. A read is never refused for lack of an audit sink.
 
 ### The writer claim
@@ -176,6 +178,8 @@ The read-write runtime of a project holds a claim row. The claim works through a
 - A clean close deletes its own row. A dead writer's claim expires after the lease.
 
 The two-writer acceptance test becomes: the second read-write open is refused, naming the first.
+
+The shared-project acceptance test stands beside it: three runtimes on one schema, one read-write and two read-only. Every `kg` read verb answers on the two readers, every `kg` write verb on them refuses by name, and a write through the first is visible to the other two on their next read, with no restart and no reconnect.
 
 ### Namespace enforcement
 
@@ -229,7 +233,7 @@ Each of these is correct today only because a project has one writer:
 - `brain` profile snapshots and implicit mass ([`persist.rs`](../../crates/khive-pack-brain/src/persist.rs) lines 418 to 578, [`fold_gate.rs`](../../crates/khive-pack-brain/src/fold_gate.rs) lines 368 to 436) read, fold and write back with no conflict check.
 - A namespace move counts, moves and recounts in one transaction. Under `READ COMMITTED` a second writer can land a row in the source between the last count and the commit. The move primitive takes a lock on the moved tables itself.
 - A host's tenancy layer holds in-process locks: the deletion barrier, the eviction lease and the maintenance hold. Each becomes a database lock or a claim row.
-- Runtime caches that assume they are the only writer, to be inventoried before the rule lifts.
+- Caches on the writer's side that assume they are the only writer: a value read once, changed in memory and written back, such as a cached sequence, count or folded state. They are inventoried before the rule lifts. Caches on the reader's side are settled under *Read-only bindings*.
 
 ### The multi-tenant base (proposed)
 
