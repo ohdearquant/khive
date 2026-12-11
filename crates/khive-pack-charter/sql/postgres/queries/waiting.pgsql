@@ -25,6 +25,11 @@ selected AS MATERIALIZED (
 cursor AS (
     SELECT coalesce(max(commit_order), 0) AS commit_order
     FROM {schema}.charter_waiting_changes
+    WHERE policy_domain = ?1
+        AND namespace IN (
+            SELECT value
+            FROM pg_catalog.jsonb_array_elements_text(?2::text::jsonb) AS t(value)
+        )
 )
 SELECT 0::bigint AS cursor_only, selected.view_bytes, cursor.commit_order AS cursor_order
 FROM selected CROSS JOIN cursor

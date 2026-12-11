@@ -158,8 +158,34 @@ impl BackendInstance {
     }
 
     async fn call_as(&self, actor: &str, namespace: &str, verb: &str, params: Value) -> Value {
+        self.call_as_visible(actor, namespace, &[], verb, params)
+            .await
+    }
+
+    async fn call_as_visible(
+        &self,
+        actor: &str,
+        namespace: &str,
+        extra_visible: &[&str],
+        verb: &str,
+        mut params: Value,
+    ) -> Value {
+        let mut identity = identity_for(namespace, actor);
+        if extra_visible.is_empty() {
+            if namespace != "local" {
+                params
+                    .as_object_mut()
+                    .expect("verb params must be an object")
+                    .insert("namespace".to_owned(), json!(namespace));
+            }
+        } else {
+            identity.visible_namespaces = std::iter::once(namespace)
+                .chain(extra_visible.iter().copied())
+                .map(str::to_owned)
+                .collect();
+        }
         self.registry
-            .dispatch_with_identity(verb, params.clone(), Some(identity_for(namespace, actor)))
+            .dispatch_with_identity(verb, params.clone(), Some(identity))
             .await
             .unwrap_or_else(|e| {
                 panic!(
@@ -173,6 +199,32 @@ impl BackendInstance {
         match self.registry.dispatch(verb, params.clone()).await {
             Ok(v) => panic!(
                 "[{:?}] {verb} {params} unexpectedly succeeded: {v}",
+                self.sql.dialect()
+            ),
+            Err(e) => error_text(&e),
+        }
+    }
+
+    async fn refused_as(
+        &self,
+        actor: &str,
+        namespace: &str,
+        verb: &str,
+        mut params: Value,
+    ) -> String {
+        if namespace != "local" {
+            params
+                .as_object_mut()
+                .expect("verb params must be an object")
+                .insert("namespace".to_owned(), json!(namespace));
+        }
+        match self
+            .registry
+            .dispatch_with_identity(verb, params.clone(), Some(identity_for(namespace, actor)))
+            .await
+        {
+            Ok(v) => panic!(
+                "[{:?}] ({actor}@{namespace}) {verb} {params} unexpectedly succeeded: {v}",
                 self.sql.dialect()
             ),
             Err(e) => error_text(&e),
@@ -230,9 +282,43 @@ impl ParityFixture {
         (sq, pg)
     }
 
+    async fn call_both_as_visible(
+        &self,
+        actor: &str,
+        namespace: &str,
+        extra_visible: &[&str],
+        verb: &str,
+        params: Value,
+    ) -> (Value, Value) {
+        let sq = self
+            .sqlite
+            .call_as_visible(actor, namespace, extra_visible, verb, params.clone())
+            .await;
+        let pg = self
+            .pg
+            .call_as_visible(actor, namespace, extra_visible, verb, params)
+            .await;
+        (sq, pg)
+    }
+
     async fn refused_both(&self, verb: &str, params: Value) -> (String, String) {
         let sq = self.sqlite.refused(verb, params.clone()).await;
         let pg = self.pg.refused(verb, params).await;
+        (sq, pg)
+    }
+
+    async fn refused_both_as(
+        &self,
+        actor: &str,
+        namespace: &str,
+        verb: &str,
+        params: Value,
+    ) -> (String, String) {
+        let sq = self
+            .sqlite
+            .refused_as(actor, namespace, verb, params.clone())
+            .await;
+        let pg = self.pg.refused_as(actor, namespace, verb, params).await;
         (sq, pg)
     }
 }
@@ -1425,6 +1511,615 @@ workflow:
         .await;
     assert!(sq_err.contains("changed_since"), "{sq_err}");
     assert_eq!(sq_err, pg_err);
+
+    f.cleanup().await;
+}
+
+fn waiting_cursor_seq(cursor: &str) -> i64 {
+    let hex = cursor
+        .strip_prefix("cc1:")
+        .unwrap_or_else(|| panic!("expected cc1: cursor, got {cursor:?}"));
+    i64::from_str_radix(hex, 16)
+        .unwrap_or_else(|e| panic!("expected hex sequence in cursor {cursor:?}: {e}"))
+}
+
+#[tokio::test]
+async fn waiting_cursor_is_scoped_to_visible_namespaces_parity() {
+    let Some(f) = ParityFixture::open("wait_ns").await else {
+        return;
+    };
+
+    let shared_charter = "\
+charter shared_work v1
+subject pull_request
+
+roles:
+    author
+
+workflow:
+    phase work by author:
+        action fix.push by author
+        complete
+";
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_SPLIT, "namespace": "team_b"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": shared_charter, "namespace": "shared"}),
+    )
+    .await;
+
+    let (sq_empty, pg_empty) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    assert_eq!(sq_empty["count"], 0);
+    assert_eq!(sq_empty["cursor"], "cc1:0");
+    assert_json_parity("waiting empty team_a", &sq_empty, &pg_empty);
+
+    // A write in hidden namespace team_b leaves team_a's empty cursor at cc1:0.
+    let (sq_hidden, pg_hidden) = f
+        .call_both(
+            "charter.start",
+            json!({
+                "charter": "pr_split",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#ns-b1",
+                "bindings": {"author": "bob"},
+                "namespace": "team_b",
+            }),
+        )
+        .await;
+    let (sq_b1, pg_b1) = f
+        .call_both_as("bob", "team_b", "charter.waiting", json!({}))
+        .await;
+    assert!(waiting_cursor_seq(sq_b1["cursor"].as_str().unwrap()) > 0);
+    assert_json_parity("waiting team_b after start", &sq_b1, &pg_b1);
+
+    let (sq_still_empty, pg_still_empty) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    assert_eq!(sq_still_empty["cursor"], "cc1:0", "{sq_still_empty}");
+    assert_eq!(pg_still_empty["cursor"], "cc1:0", "{pg_still_empty}");
+    assert_json_parity(
+        "waiting team_a still empty after hidden write",
+        &sq_still_empty,
+        &pg_still_empty,
+    );
+
+    // A write in team_a advances team_a's cursor.
+    let (sq_run_a, pg_run_a) = f
+        .call_both(
+            "charter.start",
+            json!({
+                "charter": "pr_fix",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#ns-a1",
+                "bindings": {"author": "alice"},
+                "namespace": "team_a",
+            }),
+        )
+        .await;
+    let (sq_a1, pg_a1) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    assert_eq!(sq_a1["count"], 1);
+    let cursor_a1 = sq_a1["cursor"].as_str().unwrap().to_owned();
+    assert!(waiting_cursor_seq(&cursor_a1) > 0);
+    assert_json_parity("waiting team_a after own start", &sq_a1, &pg_a1);
+
+    // Optional charter and subject_kind filters narrow rows, not the cursor.
+    let (sq_by_charter, pg_by_charter) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"charter": "pr_split"}),
+        )
+        .await;
+    assert_eq!(sq_by_charter["count"], 0);
+    assert_eq!(sq_by_charter["cursor"], cursor_a1);
+    assert_json_parity(
+        "waiting team_a filtered by charter",
+        &sq_by_charter,
+        &pg_by_charter,
+    );
+    let (sq_by_kind, pg_by_kind) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"subject_kind": "task"}),
+        )
+        .await;
+    assert_eq!(sq_by_kind["count"], 0);
+    assert_eq!(sq_by_kind["cursor"], cursor_a1);
+    assert_json_parity(
+        "waiting team_a filtered by subject_kind",
+        &sq_by_kind,
+        &pg_by_kind,
+    );
+
+    // Another write in hidden namespace team_b does not change team_a's cursor.
+    f.sqlite
+        .call(
+            "charter.cancel",
+            json!({"run_id": sq_hidden["run_id"], "namespace": "team_b"}),
+        )
+        .await;
+    f.pg.call(
+        "charter.cancel",
+        json!({"run_id": pg_hidden["run_id"], "namespace": "team_b"}),
+    )
+    .await;
+    let (sq_b2, pg_b2) = f
+        .call_both_as("bob", "team_b", "charter.waiting", json!({}))
+        .await;
+    assert!(waiting_cursor_seq(sq_b2["cursor"].as_str().unwrap()) > waiting_cursor_seq(&cursor_a1));
+    assert_json_parity("waiting team_b after cancel", &sq_b2, &pg_b2);
+
+    let (sq_after_hidden, pg_after_hidden) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    assert_eq!(sq_after_hidden["cursor"], cursor_a1, "{sq_after_hidden}");
+    assert_eq!(pg_after_hidden["cursor"], cursor_a1, "{pg_after_hidden}");
+    assert_json_parity(
+        "waiting team_a unchanged after hidden cancel",
+        &sq_after_hidden,
+        &pg_after_hidden,
+    );
+
+    // Earlier cursor stays accepted as changed_since after hidden writes and returns nothing new.
+    let (sq_unchanged, pg_unchanged) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": cursor_a1}),
+        )
+        .await;
+    assert_eq!(sq_unchanged["waiting"], json!([]));
+    assert_eq!(sq_unchanged["cursor"], cursor_a1);
+    assert_json_parity(
+        "waiting team_a changed_since after hidden writes",
+        &sq_unchanged,
+        &pg_unchanged,
+    );
+
+    // Extra visible namespace advances a caller with visibility, not one without.
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "shared_work",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#ns-shared",
+            "bindings": {"author": "alice"},
+            "namespace": "shared",
+        }),
+    )
+    .await;
+    let (sq_iso, pg_iso) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    assert_eq!(sq_iso["cursor"], cursor_a1);
+    assert_json_parity("waiting team_a ignores shared", &sq_iso, &pg_iso);
+
+    let (mut sq_shared, mut pg_shared) = f
+        .call_both_as_visible("alice", "team_a", &["shared"], "charter.waiting", json!({}))
+        .await;
+    assert_eq!(sq_shared["count"], 2);
+    assert!(
+        waiting_cursor_seq(sq_shared["cursor"].as_str().unwrap()) > waiting_cursor_seq(&cursor_a1)
+    );
+    // `waiting` has no outer ORDER BY and `run_id` is a random UUID per backend, so sort the
+    // multi-run array by charter before checking structural parity.
+    for payload in [&mut sq_shared, &mut pg_shared] {
+        payload["waiting"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by(|a, b| a["charter"].as_str().cmp(&b["charter"].as_str()));
+    }
+    assert_json_parity("waiting team_a with visible shared", &sq_shared, &pg_shared);
+
+    // A write in team_a itself advances team_a's cursor and surfaces under changed_since.
+    f.sqlite
+        .call(
+            "charter.cancel",
+            json!({"run_id": sq_run_a["run_id"], "namespace": "team_a"}),
+        )
+        .await;
+    f.pg.call(
+        "charter.cancel",
+        json!({"run_id": pg_run_a["run_id"], "namespace": "team_a"}),
+    )
+    .await;
+    let (sq_changed, pg_changed) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": cursor_a1}),
+        )
+        .await;
+    assert_eq!(sq_changed["count"], 1);
+    assert_eq!(sq_changed["waiting"][0]["state"], "cancelled");
+    assert!(
+        waiting_cursor_seq(sq_changed["cursor"].as_str().unwrap()) > waiting_cursor_seq(&cursor_a1)
+    );
+    assert_json_parity(
+        "waiting team_a changed_since after own cancel",
+        &sq_changed,
+        &pg_changed,
+    );
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn waiting_cursor_is_scoped_to_policy_domain_parity() {
+    let Some(f) = ParityFixture::open("wait_dom").await else {
+        return;
+    };
+
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "domain": "alpha"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "domain": "beta"}),
+    )
+    .await;
+
+    let (sq_alpha_run, pg_alpha_run) = f
+        .call_both(
+            "charter.start",
+            json!({
+                "charter": "pr_fix",
+                "subject_kind": "pull_request",
+                "subject_ref": "acme/widgets#dom-alpha",
+                "bindings": {"author": "alice"},
+                "domain": "alpha",
+            }),
+        )
+        .await;
+    let (sq_alpha_1, pg_alpha_1) = f
+        .call_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"domain": "alpha"}),
+        )
+        .await;
+    assert_eq!(sq_alpha_1["count"], 1);
+    let cursor_alpha_1 = sq_alpha_1["cursor"].as_str().unwrap().to_owned();
+    assert!(waiting_cursor_seq(&cursor_alpha_1) > 0);
+    assert_json_parity("waiting alpha after start", &sq_alpha_1, &pg_alpha_1);
+
+    // Another policy domain with no changes stays at cc1:0.
+    let (sq_beta_empty, pg_beta_empty) = f
+        .call_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"domain": "beta"}),
+        )
+        .await;
+    assert_eq!(sq_beta_empty["count"], 0);
+    assert_eq!(sq_beta_empty["cursor"], "cc1:0", "{sq_beta_empty}");
+    assert_eq!(pg_beta_empty["cursor"], "cc1:0", "{pg_beta_empty}");
+    assert_json_parity("waiting beta empty", &sq_beta_empty, &pg_beta_empty);
+
+    // A write in domain beta advances beta's cursor without changing alpha's cursor.
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "pr_fix",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#dom-beta",
+            "bindings": {"author": "alice"},
+            "domain": "beta",
+        }),
+    )
+    .await;
+    let (sq_beta_1, pg_beta_1) = f
+        .call_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"domain": "beta"}),
+        )
+        .await;
+    let cursor_beta_1 = sq_beta_1["cursor"].as_str().unwrap().to_owned();
+    assert!(waiting_cursor_seq(&cursor_beta_1) > waiting_cursor_seq(&cursor_alpha_1));
+    assert_json_parity("waiting beta after start", &sq_beta_1, &pg_beta_1);
+
+    let (sq_alpha_after_beta, pg_alpha_after_beta) = f
+        .call_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"domain": "alpha"}),
+        )
+        .await;
+    assert_eq!(
+        sq_alpha_after_beta["cursor"], cursor_alpha_1,
+        "{sq_alpha_after_beta}"
+    );
+    assert_eq!(
+        pg_alpha_after_beta["cursor"], cursor_alpha_1,
+        "{pg_alpha_after_beta}"
+    );
+    assert_json_parity(
+        "waiting alpha unchanged after beta write",
+        &sq_alpha_after_beta,
+        &pg_alpha_after_beta,
+    );
+
+    let (sq_alpha_unchanged, pg_alpha_unchanged) = f
+        .call_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"domain": "alpha", "changed_since": cursor_alpha_1}),
+        )
+        .await;
+    assert_eq!(sq_alpha_unchanged["waiting"], json!([]));
+    assert_eq!(sq_alpha_unchanged["cursor"], cursor_alpha_1);
+    assert_json_parity(
+        "waiting alpha changed_since after beta write",
+        &sq_alpha_unchanged,
+        &pg_alpha_unchanged,
+    );
+
+    // A write in domain alpha advances alpha's cursor while leaving beta's cursor unchanged.
+    f.sqlite
+        .call(
+            "charter.cancel",
+            json!({"run_id": sq_alpha_run["run_id"], "domain": "alpha"}),
+        )
+        .await;
+    f.pg.call(
+        "charter.cancel",
+        json!({"run_id": pg_alpha_run["run_id"], "domain": "alpha"}),
+    )
+    .await;
+    let (sq_alpha_changed, pg_alpha_changed) = f
+        .call_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"domain": "alpha", "changed_since": cursor_alpha_1}),
+        )
+        .await;
+    assert_eq!(sq_alpha_changed["count"], 1);
+    assert_eq!(sq_alpha_changed["waiting"][0]["state"], "cancelled");
+    assert!(
+        waiting_cursor_seq(sq_alpha_changed["cursor"].as_str().unwrap())
+            > waiting_cursor_seq(&cursor_alpha_1)
+    );
+    assert_json_parity(
+        "waiting alpha changed_since after own cancel",
+        &sq_alpha_changed,
+        &pg_alpha_changed,
+    );
+
+    let (sq_beta_still, pg_beta_still) = f
+        .call_both_as(
+            "alice",
+            "local",
+            "charter.waiting",
+            json!({"domain": "beta"}),
+        )
+        .await;
+    assert_eq!(sq_beta_still["cursor"], cursor_beta_1);
+    assert_json_parity(
+        "waiting beta unchanged after alpha cancel",
+        &sq_beta_still,
+        &pg_beta_still,
+    );
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn waiting_refuses_changed_since_above_scoped_cursor_parity() {
+    let Some(f) = ParityFixture::open("wait_probe").await else {
+        return;
+    };
+
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_SPLIT, "namespace": "team_b"}),
+    )
+    .await;
+    f.call_both(
+        "charter.publish",
+        json!({"source": PR_FIX, "namespace": "team_a", "domain": "other_domain"}),
+    )
+    .await;
+
+    // Populate a hidden namespace so global max > 0 while team_a's scoped max is still 0.
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "pr_split",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#probe-b1",
+            "bindings": {"author": "bob"},
+            "namespace": "team_b",
+        }),
+    )
+    .await;
+    let (sq_hidden_w, pg_hidden_w) = f
+        .call_both_as("bob", "team_b", "charter.waiting", json!({}))
+        .await;
+    let hidden_cursor = sq_hidden_w["cursor"].as_str().unwrap().to_owned();
+    assert!(waiting_cursor_seq(&hidden_cursor) > 0);
+    assert_json_parity("waiting team_b probe setup", &sq_hidden_w, &pg_hidden_w);
+
+    // team_a (empty scope) refuses probes above 0 even though global max > 0, and accepts cc1:0.
+    let (sq_err_one, pg_err_one) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": "cc1:1"}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting probe cc1:1 on empty scope",
+        &sq_err_one,
+        &pg_err_one,
+        "changed_since is not a cursor issued by this store",
+    );
+    let (sq_err_hidden, pg_err_hidden) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": hidden_cursor}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting probe hidden cursor on empty scope",
+        &sq_err_hidden,
+        &pg_err_hidden,
+        "changed_since is not a cursor issued by this store",
+    );
+
+    let (sq_zero, pg_zero) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": "cc1:0"}),
+        )
+        .await;
+    assert_eq!(sq_zero["waiting"], json!([]));
+    assert_eq!(sq_zero["cursor"], "cc1:0");
+    assert_json_parity(
+        "waiting team_a empty changed_since cc1:0",
+        &sq_zero,
+        &pg_zero,
+    );
+
+    // Advance team_a's scope, then write in both another namespace and another domain so global
+    // max exceeds team_a's scoped max.
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "pr_fix",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#probe-a1",
+            "bindings": {"author": "alice"},
+            "namespace": "team_a",
+        }),
+    )
+    .await;
+    let (sq_scoped_w, pg_scoped_w) = f
+        .call_both_as("alice", "team_a", "charter.waiting", json!({}))
+        .await;
+    let scoped_cursor = sq_scoped_w["cursor"].as_str().unwrap().to_owned();
+    let scoped_seq = waiting_cursor_seq(&scoped_cursor);
+    assert!(scoped_seq > 0);
+    assert_json_parity("waiting team_a scoped baseline", &sq_scoped_w, &pg_scoped_w);
+
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "pr_split",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#probe-b2",
+            "bindings": {"author": "bob"},
+            "namespace": "team_b",
+        }),
+    )
+    .await;
+    f.call_both(
+        "charter.start",
+        json!({
+            "charter": "pr_fix",
+            "subject_kind": "pull_request",
+            "subject_ref": "acme/widgets#probe-dom",
+            "bindings": {"author": "alice"},
+            "namespace": "team_a",
+            "domain": "other_domain",
+        }),
+    )
+    .await;
+    let (sq_other_dom, pg_other_dom) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"domain": "other_domain"}),
+        )
+        .await;
+    let other_domain_cursor = sq_other_dom["cursor"].as_str().unwrap().to_owned();
+    assert!(waiting_cursor_seq(&other_domain_cursor) > scoped_seq);
+    assert_json_parity(
+        "waiting other_domain higher cursor",
+        &sq_other_dom,
+        &pg_other_dom,
+    );
+
+    // team_a's own earlier cursor stays accepted.
+    let (sq_ok, pg_ok) = f
+        .call_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": scoped_cursor}),
+        )
+        .await;
+    assert_eq!(sq_ok["waiting"], json!([]));
+    assert_eq!(sq_ok["cursor"], scoped_cursor);
+    assert_json_parity("waiting team_a own cursor accepted", &sq_ok, &pg_ok);
+
+    // Probing scoped_seq + 1 or the higher global cursor is refused identically on both backends.
+    let probe_next = format!("cc1:{:x}", scoped_seq + 1);
+    let (sq_err_next, pg_err_next) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": probe_next}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting probe scoped_seq + 1",
+        &sq_err_next,
+        &pg_err_next,
+        "changed_since is not a cursor issued by this store",
+    );
+    let (sq_err_global, pg_err_global) = f
+        .refused_both_as(
+            "alice",
+            "team_a",
+            "charter.waiting",
+            json!({"changed_since": other_domain_cursor}),
+        )
+        .await;
+    assert_refusal_parity(
+        "waiting probe global cursor",
+        &sq_err_global,
+        &pg_err_global,
+        "changed_since is not a cursor issued by this store",
+    );
 
     f.cleanup().await;
 }
