@@ -2887,6 +2887,7 @@ dependencies = [
  "chrono",
  "inventory",
  "khive-changeset",
+ "khive-db-postgres",
  "khive-pack-forms",
  "khive-pack-kg",
  "khive-runtime",

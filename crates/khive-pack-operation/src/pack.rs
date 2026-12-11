@@ -368,7 +368,7 @@ impl Pack for OperationPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
         statements: crate::schema::OPERATION_SCHEMA_STATEMENTS,
-        postgres: &[],
+        postgres: crate::schema::OPERATION_POSTGRES_MIGRATIONS,
     });
     const SCHEMA_COLUMN_ADDITIONS: &'static [khive_types::PackColumnAddition] =
         crate::schema::OPERATION_COLUMN_ADDITIONS;

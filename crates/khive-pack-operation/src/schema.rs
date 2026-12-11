@@ -85,3 +85,29 @@ pub(crate) const OPERATION_TABLE_REPLACEMENTS: &[khive_types::PackTableReplaceme
         rebuilds: &["operation_records", "operation_record_actors"],
         script: include_str!("../sql/replace-operation-records.sql"),
     }];
+
+/// Forward-only Postgres migrations for the operation pack's current schema end state
+/// (ADR-228, R6, R7, R10). Each entry creates one logical table group with its primary keys,
+/// constraints, indexes, and append-only trigger functions inside `{schema}`.
+pub(crate) const OPERATION_POSTGRES_MIGRATIONS: &[khive_types::PackPostgresMigration] = &[
+    khive_types::PackPostgresMigration {
+        version: 1,
+        name: "operation_definitions",
+        text: include_str!("../sql/postgres/001-operation-definitions.pgsql"),
+    },
+    khive_types::PackPostgresMigration {
+        version: 2,
+        name: "operations_and_records",
+        text: include_str!("../sql/postgres/002-operations-and-records.pgsql"),
+    },
+    khive_types::PackPostgresMigration {
+        version: 3,
+        name: "namespace_lists_and_decisions",
+        text: include_str!("../sql/postgres/003-namespace-lists-and-decisions.pgsql"),
+    },
+    khive_types::PackPostgresMigration {
+        version: 4,
+        name: "proposals_approvals_scoreboards",
+        text: include_str!("../sql/postgres/004-proposals-approvals-scoreboards.pgsql"),
+    },
+];
