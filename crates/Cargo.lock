@@ -2544,6 +2544,7 @@ dependencies = [
  "blake3",
  "chrono",
  "inventory",
+ "khive-db-postgres",
  "khive-runtime",
  "khive-storage",
  "khive-types",

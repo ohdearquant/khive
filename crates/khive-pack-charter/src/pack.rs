@@ -298,7 +298,7 @@ impl Pack for CharterPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
         statements: crate::schema::CHARTER_SCHEMA_STATEMENTS,
-        postgres: &[],
+        postgres: crate::schema::CHARTER_POSTGRES_MIGRATIONS,
     });
     const SCHEMA_COLUMN_ADDITIONS: &'static [PackColumnAddition] = CHARTER_COLUMN_ADDITIONS;
 }

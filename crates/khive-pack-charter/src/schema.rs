@@ -15,6 +15,8 @@
 //! unit as revisions. This schema alone does not enforce that unit. Definition
 //! activation and revocation require separate records in a later migration.
 
+use khive_types::PackPostgresMigration;
+
 /// One entry per table. Each entry opens with its table's `CREATE TABLE` and carries that
 /// table's index and triggers: the pack-schema collision check reads the table name from the
 /// first statement of an entry, so a table that does not open its own entry is not checked.
@@ -28,6 +30,24 @@ pub(crate) const CHARTER_SCHEMA_STATEMENTS: &[&str] = &[
     include_str!("../sql/007-charter-commands.sql"),
     include_str!("../sql/008-charter-vocabularies.sql"),
     include_str!("../sql/009-charter-waiting-changes.sql"),
+];
+
+pub(crate) const CHARTER_POSTGRES_MIGRATIONS: &[PackPostgresMigration] = &[
+    PackPostgresMigration {
+        version: 1,
+        name: "charter_definitions_and_vocabularies",
+        text: include_str!("../sql/postgres/001-charter-definitions-and-vocabularies.pgsql"),
+    },
+    PackPostgresMigration {
+        version: 2,
+        name: "charter_runs_and_execution",
+        text: include_str!("../sql/postgres/002-charter-runs-and-execution.pgsql"),
+    },
+    PackPostgresMigration {
+        version: 3,
+        name: "charter_waiting_changes",
+        text: include_str!("../sql/postgres/003-charter-waiting-changes.pgsql"),
+    },
 ];
 
 #[cfg(test)]

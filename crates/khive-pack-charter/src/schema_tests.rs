@@ -1,4 +1,4 @@
-use super::CHARTER_SCHEMA_STATEMENTS;
+use super::{CHARTER_POSTGRES_MIGRATIONS, CHARTER_SCHEMA_STATEMENTS};
 
 #[test]
 fn every_schema_entry_opens_with_its_one_table() {
@@ -19,4 +19,10 @@ fn every_schema_entry_opens_with_its_one_table() {
     tables.sort_unstable();
     tables.dedup();
     assert_eq!(tables.len(), 9, "{tables:?}");
+}
+
+#[test]
+fn postgres_migrations_pass_validation() {
+    khive_storage::validate_pack_postgres_migrations(CHARTER_POSTGRES_MIGRATIONS)
+        .expect("charter Postgres migrations must be valid");
 }
