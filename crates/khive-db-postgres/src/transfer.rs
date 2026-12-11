@@ -1,10 +1,11 @@
 //! Preservation-mode NDJSON export, import, and parity reporting of one Postgres
 //! schema (ADR-228 R11).
 //!
-//! Every row of the six core tables (`entities`, `entity_keys`, `entity_aliases`,
-//! `graph_edges`, `notes`, `events`, plus each event's `event_observations`) is written
-//! as one JSON object per line terminated by `\n`, tagged by `"kind"`:
-//! `"entity"`, `"key"`, `"alias"`, `"edge"`, `"note"`, or `"event"`.
+//! Every row of the core tables (`entities`, `entity_keys`, `entity_aliases`,
+//! `graph_edges`, `notes`, `events`, each event's `event_observations`, and
+//! `attachments`) is written as one JSON object per line terminated by `\n`, tagged by
+//! `"kind"`: `"entity"`, `"key"`, `"alias"`, `"edge"`, `"note"`, `"event"`, or
+//! `"attachment"`.
 //!
 //! Exports read the whole schema inside one `READ ONLY` transaction in a total,
 //! deterministic order. Imports parse and validate the entire stream first, refuse any
@@ -17,13 +18,17 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 pub use khive_storage::transfer::TransferSummary;
 use khive_storage::transfer::{
-    encode_hex, parity_report_from_ndjson, parse_ndjson, push_record_line, AliasRecord, EdgeRecord,
-    EntityRecord, EventObservationRecord, EventRecord, KeyRecord, NoteRecord, ParityReport,
-    TransferRecord, TransferStore, EXPORT_NDJSON_OP, IMPORT_NDJSON_OP,
+    encode_hex, parity_report_from_ndjson, parse_ndjson, push_record_line,
+    verify_attachment_counts, AliasRecord, AttachmentCounts, EdgeRecord, EntityRecord,
+    EventObservationRecord, EventRecord, KeyRecord, NoteRecord, ParityReport, TransferRecord,
+    TransferStore, EXPORT_NDJSON_OP, IMPORT_NDJSON_OP,
 };
 use khive_storage::{StorageCapability, StorageError, StorageResult};
 use tokio_postgres::types::Type;
 
+use crate::attachment::{
+    count_attachments_in_tx, insert_attachment_record_in_tx, list_attachment_records_in_tx,
+};
 use crate::schema::quote_ident;
 use crate::store::PostgresStore;
 use crate::stores::PostgresStores;
@@ -62,6 +67,7 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
     let notes_tbl = table(&schema_quoted, "notes");
     let events_tbl = table(&schema_quoted, "events");
     let obs_tbl = table(&schema_quoted, "event_observations");
+    let attachments_tbl = table(&schema_quoted, "attachments");
 
     let transaction = store.begin_read_transaction().await?;
     let mut out = String::new();
@@ -314,6 +320,17 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
         push_record_line(&mut out, &record)?;
     }
 
+    // 7. Attachments
+    let attachment_records = list_attachment_records_in_tx(
+        transaction.as_transaction(),
+        &attachments_tbl,
+        EXPORT_NDJSON_OP,
+    )
+    .await?;
+    for attachment in attachment_records {
+        push_record_line(&mut out, &TransferRecord::Attachment(attachment))?;
+    }
+
     transaction
         .commit()
         .await
@@ -336,6 +353,7 @@ pub async fn import_ndjson(
     let notes_tbl = table(&schema_quoted, "notes");
     let events_tbl = table(&schema_quoted, "events");
     let obs_tbl = table(&schema_quoted, "event_observations");
+    let attachments_tbl = table(&schema_quoted, "attachments");
 
     let transaction = store.begin_write_transaction(IMPORT_NDJSON_OP).await?;
 
@@ -348,7 +366,8 @@ pub async fn import_ndjson(
                      OR EXISTS (SELECT 1 FROM {edges_tbl}) \
                      OR EXISTS (SELECT 1 FROM {notes_tbl}) \
                      OR EXISTS (SELECT 1 FROM {events_tbl}) \
-                     OR EXISTS (SELECT 1 FROM {obs_tbl})"
+                     OR EXISTS (SELECT 1 FROM {obs_tbl}) \
+                     OR EXISTS (SELECT 1 FROM {attachments_tbl})"
             ),
             &[],
         )
@@ -599,6 +618,28 @@ pub async fn import_ndjson(
             summary.event_observations += 1;
         }
     }
+
+    // 7. Attachments.
+    for attachment in &parsed.attachments {
+        insert_attachment_record_in_tx(
+            transaction.as_transaction(),
+            &attachments_tbl,
+            attachment,
+            IMPORT_NDJSON_OP,
+        )
+        .await?;
+        summary.attachments += 1;
+    }
+
+    // 8. Verify imported attachment counts (total and per substrate) before committing.
+    let expected_counts = AttachmentCounts::from_records(&parsed.attachments);
+    let actual_counts = count_attachments_in_tx(
+        transaction.as_transaction(),
+        &attachments_tbl,
+        IMPORT_NDJSON_OP,
+    )
+    .await?;
+    verify_attachment_counts(expected_counts, actual_counts)?;
 
     transaction
         .commit()

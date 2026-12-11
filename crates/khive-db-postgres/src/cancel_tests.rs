@@ -882,3 +882,78 @@ async fn store_trait_writes_and_reads_dropped_after_one_poll_mark_and_recover() 
     drop(stores);
     drop_schema(&mut admin).await;
 }
+
+#[tokio::test]
+async fn attachment_insert_and_list_dropped_after_one_poll_mark_and_recover() {
+    use khive_storage::{Attachment, AttachmentSubstrate, ContentRef};
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("cancel_attach");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    stores
+        .take_writer_claim("cancel-attach", "holder", Duration::from_secs(60))
+        .await
+        .expect("take claim");
+
+    let attachment = Attachment {
+        record_uuid: Uuid::new_v4(),
+        substrate: AttachmentSubstrate::Entity,
+        role: "content".to_owned(),
+        content_ref: ContentRef::from_hex("ab".repeat(32)).expect("valid content_ref"),
+        media_type: None,
+        size_bytes: None,
+        created_at: 1,
+    };
+
+    // 1. insert_attachment dropped mid-await: nothing persists, the connection is marked.
+    poll_once_and_drop(stores.insert_attachment(attachment.clone())).await;
+    assert_eq!(
+        stores.pool().idle_abandoned_count(),
+        1,
+        "dropping insert_attachment mid-await must mark the connection abandoned"
+    );
+    assert_healed_with_no_leftover_xid(&stores).await;
+    assert!(
+        stores
+            .list_all_attachments()
+            .await
+            .expect("list after dropped insert")
+            .is_empty(),
+        "an insert cancelled before commit must not persist its row"
+    );
+
+    // 2. list_all_attachments dropped mid-await.
+    poll_once_and_drop(stores.list_all_attachments()).await;
+    assert_eq!(
+        stores.pool().idle_abandoned_count(),
+        1,
+        "dropping list_all_attachments mid-await must mark the connection abandoned"
+    );
+    assert_healed_with_no_leftover_xid(&stores).await;
+
+    // 3. The same insert succeeds after recovery.
+    stores
+        .insert_attachment(attachment.clone())
+        .await
+        .expect("insert after recovery");
+    assert_eq!(
+        stores
+            .list_all_attachments()
+            .await
+            .expect("list after recovery")
+            .len(),
+        1
+    );
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}

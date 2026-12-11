@@ -8,6 +8,8 @@
 //! transaction-mode pooler. `PostgresStores` serves the storage traits over one store; an
 //! operation it does not serve yet refuses by name.
 
+#[cfg(feature = "postgres")]
+mod attachment;
 #[cfg(all(test, feature = "postgres"))]
 mod cancel_tests;
 #[cfg(feature = "postgres")]

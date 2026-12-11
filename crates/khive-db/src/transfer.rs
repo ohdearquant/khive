@@ -12,15 +12,18 @@
 //! before writing any row, and load every record atomically inside one
 //! `BEGIN IMMEDIATE` write transaction routed through the pool's existing writer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use khive_storage::transfer::{
-    encode_hex, parity_report_from_ndjson, parse_ndjson, push_record_line, AliasRecord, EdgeRecord,
+    encode_hex, parity_report_from_ndjson, parse_ndjson, push_record_line,
+    verify_attachment_counts, AliasRecord, AttachmentCounts, AttachmentRecord, EdgeRecord,
     EntityRecord, EventObservationRecord, EventRecord, KeyRecord, NoteRecord, ParsedTransfer,
     TransferRecord, TransferStore, EXPORT_NDJSON_OP, IMPORT_NDJSON_OP,
 };
-pub use khive_storage::transfer::{ParityReport, TableParity, TransferSummary, TransferTable};
+pub use khive_storage::transfer::{
+    AttachmentParity, ParityReport, TableParity, TransferSummary, TransferTable,
+};
 use khive_storage::{StorageCapability, StorageError, StorageResult};
 use rusqlite::{params, Connection};
 
@@ -80,6 +83,32 @@ VALUES (?1, 'entity', 'content', ?2, NULL, NULL, ?3)";
 
 fn failed(operation: &'static str) -> impl Fn(rusqlite::Error) -> StorageError {
     move |error| StorageError::driver(StorageCapability::Sql, operation, error)
+}
+
+fn map_sqlite_attachment_error(
+    error: rusqlite::Error,
+    record_uuid: &str,
+    role: &str,
+) -> StorageError {
+    if matches!(
+        error,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                ..
+            },
+            _
+        )
+    ) {
+        return StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            operation: IMPORT_NDJSON_OP.into(),
+            message: format!(
+                "attachment record_uuid={record_uuid:?} role={role:?} violates constraint: {error}"
+            ),
+        };
+    }
+    StorageError::driver(StorageCapability::Sql, IMPORT_NDJSON_OP, error)
 }
 
 fn undecodable(
@@ -456,22 +485,58 @@ fn export_in_tx(conn: &Connection) -> StorageResult<String> {
         }
     }
 
+    // 7. Attachments
+    if has_attachments {
+        let mut stmt = conn
+            .prepare(
+                "SELECT record_uuid, substrate, role, content_ref, media_type, size_bytes, \
+                        created_at \
+                 FROM attachments \
+                 ORDER BY record_uuid ASC, role ASC",
+            )
+            .map_err(failed(EXPORT_NDJSON_OP))?;
+        let mut rows = stmt.query([]).map_err(failed(EXPORT_NDJSON_OP))?;
+        while let Some(row) = rows.next().map_err(failed(EXPORT_NDJSON_OP))? {
+            let get = failed(EXPORT_NDJSON_OP);
+            let record = TransferRecord::Attachment(AttachmentRecord {
+                record_uuid: row.get(0).map_err(&get)?,
+                substrate: row.get(1).map_err(&get)?,
+                role: row.get(2).map_err(&get)?,
+                content_ref: row.get(3).map_err(&get)?,
+                media_type: row.get(4).map_err(&get)?,
+                size_bytes: row.get(5).map_err(&get)?,
+                created_at: row.get(6).map_err(&get)?,
+            });
+            push_record_line(&mut out, &record)?;
+        }
+    }
+
     Ok(out)
 }
 
 fn import_in_tx(conn: &Connection, parsed: &ParsedTransfer) -> StorageResult<TransferSummary> {
+    let has_attachments =
+        sqlite_table_exists(conn, "attachments").map_err(failed(IMPORT_NDJSON_OP))?;
+    let non_empty_sql = if has_attachments {
+        "SELECT EXISTS (SELECT 1 FROM entities) \
+             OR EXISTS (SELECT 1 FROM entity_keys) \
+             OR EXISTS (SELECT 1 FROM entity_aliases) \
+             OR EXISTS (SELECT 1 FROM graph_edges) \
+             OR EXISTS (SELECT 1 FROM notes) \
+             OR EXISTS (SELECT 1 FROM events) \
+             OR EXISTS (SELECT 1 FROM event_observations) \
+             OR EXISTS (SELECT 1 FROM attachments)"
+    } else {
+        "SELECT EXISTS (SELECT 1 FROM entities) \
+             OR EXISTS (SELECT 1 FROM entity_keys) \
+             OR EXISTS (SELECT 1 FROM entity_aliases) \
+             OR EXISTS (SELECT 1 FROM graph_edges) \
+             OR EXISTS (SELECT 1 FROM notes) \
+             OR EXISTS (SELECT 1 FROM events) \
+             OR EXISTS (SELECT 1 FROM event_observations)"
+    };
     let non_empty: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM entities) \
-                 OR EXISTS (SELECT 1 FROM entity_keys) \
-                 OR EXISTS (SELECT 1 FROM entity_aliases) \
-                 OR EXISTS (SELECT 1 FROM graph_edges) \
-                 OR EXISTS (SELECT 1 FROM notes) \
-                 OR EXISTS (SELECT 1 FROM events) \
-                 OR EXISTS (SELECT 1 FROM event_observations)",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(non_empty_sql, [], |row| row.get(0))
         .map_err(failed(IMPORT_NDJSON_OP))?;
     if non_empty {
         return Err(StorageError::Conflict {
@@ -481,10 +546,15 @@ fn import_in_tx(conn: &Connection, parsed: &ParsedTransfer) -> StorageResult<Tra
         });
     }
 
-    let has_attachments =
-        sqlite_table_exists(conn, "attachments").map_err(failed(IMPORT_NDJSON_OP))?;
     let has_entity_content_ref =
         sqlite_column_exists(conn, "entities", "content_ref").map_err(failed(IMPORT_NDJSON_OP))?;
+    if !has_attachments && !parsed.attachments.is_empty() {
+        return Err(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation: IMPORT_NDJSON_OP.into(),
+            message: "cannot import attachments: SQLite store lacks attachments table".to_owned(),
+        });
+    }
     if !has_attachments
         && !has_entity_content_ref
         && parsed.entities.iter().any(|e| e.content_ref.is_some())
@@ -496,6 +566,13 @@ fn import_in_tx(conn: &Connection, parsed: &ParsedTransfer) -> StorageResult<Tra
                 .to_owned(),
         });
     }
+
+    let explicit_attachment_keys: HashSet<(&str, &str)> = parsed
+        .attachments
+        .iter()
+        .map(|attachment| (attachment.record_uuid.as_str(), attachment.role.as_str()))
+        .collect();
+    let mut synthesized_entity_attachments = 0u64;
 
     let mut summary = TransferSummary::default();
 
@@ -576,8 +653,13 @@ fn import_in_tx(conn: &Connection, parsed: &ParsedTransfer) -> StorageResult<Tra
                         .map_err(failed(IMPORT_NDJSON_OP))?;
                 }
                 if let (Some(stmt), Some(content_ref)) = (&mut attach_stmt, &entity.content_ref) {
-                    stmt.execute(params![&entity.id, content_ref, entity.created_at])
-                        .map_err(failed(IMPORT_NDJSON_OP))?;
+                    if !explicit_attachment_keys.contains(&(entity.id.as_str(), "content")) {
+                        stmt.execute(params![&entity.id, content_ref, entity.created_at])
+                            .map_err(|error| {
+                                map_sqlite_attachment_error(error, &entity.id, "content")
+                            })?;
+                        synthesized_entity_attachments += 1;
+                    }
                 }
                 summary.entities += 1;
             }
@@ -763,6 +845,59 @@ fn import_in_tx(conn: &Connection, parsed: &ParsedTransfer) -> StorageResult<Tra
                 summary.event_observations += 1;
             }
         }
+    }
+
+    // 7. Attachments.
+    if !parsed.attachments.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO attachments \
+                   (record_uuid, substrate, role, content_ref, media_type, size_bytes, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(failed(IMPORT_NDJSON_OP))?;
+        for attachment in &parsed.attachments {
+            stmt.execute(params![
+                &attachment.record_uuid,
+                &attachment.substrate,
+                &attachment.role,
+                &attachment.content_ref,
+                &attachment.media_type,
+                attachment.size_bytes,
+                attachment.created_at,
+            ])
+            .map_err(|error| {
+                map_sqlite_attachment_error(error, &attachment.record_uuid, &attachment.role)
+            })?;
+            summary.attachments += 1;
+        }
+    }
+
+    // 8. Verify imported attachment counts (total and per substrate) before committing.
+    if has_attachments {
+        let mut expected_counts = AttachmentCounts::from_records(&parsed.attachments);
+        expected_counts.total += synthesized_entity_attachments;
+        expected_counts.entity += synthesized_entity_attachments;
+        let actual_counts = conn
+            .query_row(
+                "SELECT COUNT(*), \
+                        COALESCE(SUM(CASE WHEN substrate = 'entity' THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN substrate = 'note' THEN 1 ELSE 0 END), 0) \
+                 FROM attachments",
+                [],
+                |row| {
+                    let total: i64 = row.get(0)?;
+                    let entity: i64 = row.get(1)?;
+                    let note: i64 = row.get(2)?;
+                    Ok(AttachmentCounts {
+                        total: u64::try_from(total).unwrap_or(0),
+                        entity: u64::try_from(entity).unwrap_or(0),
+                        note: u64::try_from(note).unwrap_or(0),
+                    })
+                },
+            )
+            .map_err(failed(IMPORT_NDJSON_OP))?;
+        verify_attachment_counts(expected_counts, actual_counts)?;
     }
 
     Ok(summary)
@@ -1154,6 +1289,8 @@ mod tests {
              FROM events ORDER BY created_at ASC, id ASC",
             "SELECT event_id, entity_id, referent_kind, role, position \
              FROM event_observations ORDER BY event_id ASC, role ASC, position ASC",
+            "SELECT record_uuid, substrate, role, content_ref, media_type, size_bytes, created_at \
+             FROM attachments ORDER BY record_uuid ASC, role ASC",
         ];
         queries
             .into_iter()
@@ -1214,6 +1351,7 @@ mod tests {
                 notes: 2,
                 events: 2,
                 event_observations: 4,
+                attachments: 1,
             }
         );
 
@@ -1645,5 +1783,274 @@ mod tests {
                 .is_err(),
             "entities_version_insert_guard must remain active after entity-insert rollback"
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_transfer_preserves_all_attachment_columns_roles_substrates_and_old_streams() {
+        let src = fresh_sqlite_memory();
+        let dst = fresh_sqlite_memory();
+
+        let entities = src.entities_for_namespace("ns").expect("entities");
+        let notes = src.notes_for_namespace("ns").expect("notes");
+        let attachments = src.attachments().expect("attachments");
+
+        let entity_id = Uuid::new_v4();
+        let note_id = Uuid::new_v4();
+        let ref_content = ContentRef::from_hex("11".repeat(32)).expect("ref content");
+        let ref_thumb = ContentRef::from_hex("22".repeat(32)).expect("ref thumb");
+        let ref_note_raw = ContentRef::from_hex("33".repeat(32)).expect("ref note raw");
+        let ref_note_nulls = ContentRef::from_hex("44".repeat(32)).expect("ref note nulls");
+
+        let entity = Entity::minimal(entity_id, "ns", "concept", "Doc", 100, 120);
+        entities
+            .upsert_entity_with_attachments(
+                entity,
+                vec![
+                    Attachment {
+                        record_uuid: entity_id,
+                        substrate: AttachmentSubstrate::Entity,
+                        role: "content".to_owned(),
+                        content_ref: ref_content.clone(),
+                        media_type: Some("text/markdown; charset=utf-8".to_owned()),
+                        size_bytes: Some(2048),
+                        created_at: 777, // Distinct from entity.created_at (100)
+                    },
+                    Attachment {
+                        record_uuid: entity_id,
+                        substrate: AttachmentSubstrate::Entity,
+                        role: "thumbnail".to_owned(),
+                        content_ref: ref_thumb.clone(),
+                        media_type: Some("image/png".to_owned()),
+                        size_bytes: Some(512),
+                        created_at: 888,
+                    },
+                ],
+            )
+            .await
+            .expect("insert entity with attachments");
+
+        let mut note = Note::new("ns", "observation", "note with attachments");
+        note.id = note_id;
+        note.created_at = 200;
+        note.updated_at = 210;
+        notes.upsert_note(note).await.expect("insert note");
+        attachments
+            .upsert_attachment(Attachment {
+                record_uuid: note_id,
+                substrate: AttachmentSubstrate::Note,
+                role: "raw".to_owned(),
+                content_ref: ref_note_raw.clone(),
+                media_type: Some("application/json".to_owned()),
+                size_bytes: Some(99),
+                created_at: 999,
+            })
+            .await
+            .expect("insert note raw attachment");
+        attachments
+            .upsert_attachment(Attachment {
+                record_uuid: note_id,
+                substrate: AttachmentSubstrate::Note,
+                role: "checksum".to_owned(),
+                content_ref: ref_note_nulls.clone(),
+                media_type: None,
+                size_bytes: None,
+                created_at: 1111,
+            })
+            .await
+            .expect("insert note null-metadata attachment");
+
+        let ndjson_src = export_ndjson(&src).await.expect("export src");
+        let report_src = khive_storage::parity_report(&src)
+            .await
+            .expect("parity src");
+        assert_eq!(report_src.attachments.total, 4);
+        assert_eq!(report_src.attachments.entity, 2);
+        assert_eq!(report_src.attachments.note, 2);
+
+        let summary = import_ndjson(&dst, &ndjson_src).await.expect("import dst");
+        assert_eq!(summary.entities, 1);
+        assert_eq!(summary.notes, 1);
+        assert_eq!(summary.attachments, 4);
+
+        let ndjson_dst = export_ndjson(&dst).await.expect("export dst");
+        assert_eq!(ndjson_src, ndjson_dst);
+        assert_eq!(dump_all_sqlite_rows(&src), dump_all_sqlite_rows(&dst));
+
+        let report_dst = khive_storage::parity_report(&dst)
+            .await
+            .expect("parity dst");
+        assert_eq!(report_src, report_dst);
+        assert!(report_src.differences(&report_dst).is_empty());
+
+        // Verify all 7 columns explicitly via AttachmentStore.
+        let dst_attachments = dst.attachments().expect("dst attachments");
+        let entity_rows = dst_attachments
+            .list_attachments(entity_id)
+            .await
+            .expect("list entity attachments");
+        assert_eq!(entity_rows.len(), 2);
+        assert_eq!(entity_rows[0].role, "content");
+        assert_eq!(
+            entity_rows[0].media_type.as_deref(),
+            Some("text/markdown; charset=utf-8")
+        );
+        assert_eq!(entity_rows[0].size_bytes, Some(2048));
+        assert_eq!(entity_rows[0].created_at, 777);
+        assert_eq!(entity_rows[1].role, "thumbnail");
+        assert_eq!(entity_rows[1].media_type.as_deref(), Some("image/png"));
+        assert_eq!(entity_rows[1].size_bytes, Some(512));
+        assert_eq!(entity_rows[1].created_at, 888);
+
+        let note_rows = dst_attachments
+            .list_attachments(note_id)
+            .await
+            .expect("list note attachments");
+        assert_eq!(note_rows.len(), 2);
+        assert_eq!(note_rows[0].role, "checksum");
+        assert_eq!(note_rows[0].substrate, AttachmentSubstrate::Note);
+        assert_eq!(note_rows[0].media_type, None);
+        assert_eq!(note_rows[0].size_bytes, None);
+        assert_eq!(note_rows[0].created_at, 1111);
+        assert_eq!(note_rows[1].role, "raw");
+        assert_eq!(note_rows[1].media_type.as_deref(), Some("application/json"));
+        assert_eq!(note_rows[1].size_bytes, Some(99));
+        assert_eq!(note_rows[1].created_at, 999);
+
+        // Altering media_type alone makes parity report differ on TransferTable::Attachments.
+        {
+            let writer = dst.pool().writer().expect("writer");
+            writer
+                .conn()
+                .execute(
+                    "UPDATE attachments SET media_type = 'text/plain' \
+                     WHERE record_uuid = ?1 AND role = 'content'",
+                    [entity_id.to_string()],
+                )
+                .expect("alter media_type");
+        }
+        let report_mutated = khive_storage::parity_report(&dst)
+            .await
+            .expect("parity mutated");
+        assert_ne!(report_src, report_mutated);
+        assert_eq!(
+            report_src.differences(&report_mutated),
+            vec![(String::new(), TransferTable::Attachments)]
+        );
+
+        // Old-format stream without attachment lines still imports and synthesizes legacy content row.
+        let legacy_target = fresh_sqlite_memory();
+        let legacy_id = Uuid::new_v4();
+        let legacy_hex = "55".repeat(32);
+        let legacy_stream = format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "entity",
+                "id": legacy_id.to_string(),
+                "namespace": "ns",
+                "entity_kind": "concept",
+                "entity_type": null,
+                "name": "Legacy",
+                "description": null,
+                "properties": null,
+                "tags": [],
+                "created_at": 420,
+                "updated_at": 420,
+                "version": 1,
+                "deleted_at": null,
+                "merged_into": null,
+                "merge_event_id": null,
+                "content_ref": legacy_hex
+            })
+        );
+        let legacy_summary = import_ndjson(&legacy_target, &legacy_stream)
+            .await
+            .expect("import legacy stream");
+        assert_eq!(legacy_summary.entities, 1);
+        assert_eq!(legacy_summary.attachments, 0);
+        let legacy_rows = legacy_target
+            .attachments()
+            .expect("legacy attachments")
+            .list_attachments(legacy_id)
+            .await
+            .expect("list legacy attachments");
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].substrate, AttachmentSubstrate::Entity);
+        assert_eq!(legacy_rows[0].role, "content");
+        assert_eq!(legacy_rows[0].content_ref.to_string(), legacy_hex);
+        assert_eq!(legacy_rows[0].media_type, None);
+        assert_eq!(legacy_rows[0].size_bytes, None);
+        assert_eq!(legacy_rows[0].created_at, 420);
+
+        // Stream with an invalid attachment row after a valid entity refuses by name and leaves target empty.
+        let bad_target = fresh_sqlite_memory();
+        let bad_entity_id = Uuid::new_v4();
+        let bad_stream = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "kind": "entity",
+                "id": bad_entity_id.to_string(),
+                "namespace": "ns",
+                "entity_kind": "concept",
+                "entity_type": null,
+                "name": "ShouldNotLand",
+                "description": null,
+                "properties": null,
+                "tags": [],
+                "created_at": 10,
+                "updated_at": 10,
+                "version": 1,
+                "deleted_at": null,
+                "merged_into": null,
+                "merge_event_id": null,
+                "content_ref": null
+            }),
+            serde_json::json!({
+                "kind": "attachment",
+                "record_uuid": bad_entity_id.to_string(),
+                "substrate": "entity",
+                "role": "bad\nrole",
+                "content_ref": "66".repeat(32),
+                "media_type": null,
+                "size_bytes": 10,
+                "created_at": 10
+            })
+        );
+        match import_ndjson(&bad_target, &bad_stream).await {
+            Err(StorageError::InvalidInput {
+                operation, message, ..
+            }) => {
+                assert_eq!(operation, IMPORT_NDJSON_OP);
+                assert!(message.contains(&bad_entity_id.to_string()), "{message}");
+                assert!(message.contains("attachments_role_check"), "{message}");
+            }
+            other => panic!("expected named InvalidInput refusal, got {other:?}"),
+        }
+        assert!(export_ndjson(&bad_target)
+            .await
+            .expect("export bad target")
+            .is_empty());
+
+        // A store containing only an attachment row is non-empty and refuses import.
+        let non_empty = fresh_sqlite_memory();
+        non_empty
+            .attachments()
+            .expect("non_empty attachments")
+            .upsert_attachment(Attachment {
+                record_uuid: Uuid::new_v4(),
+                substrate: AttachmentSubstrate::Note,
+                role: "solo".to_owned(),
+                content_ref: ref_note_nulls,
+                media_type: None,
+                size_bytes: None,
+                created_at: 1,
+            })
+            .await
+            .expect("seed solo attachment");
+        match import_ndjson(&non_empty, &legacy_stream).await {
+            Err(StorageError::Conflict { operation, .. }) => {
+                assert_eq!(operation, IMPORT_NDJSON_OP);
+            }
+            other => panic!("expected Conflict on attachment-only store, got {other:?}"),
+        }
     }
 }
