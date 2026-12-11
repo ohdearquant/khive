@@ -53,6 +53,10 @@ pub use git_public_write::{GitPublicWriteField, GitPublicWriteRule};
 #[path = "engine_config_load.rs"]
 mod load;
 
+#[path = "engine_config_postgres.rs"]
+mod postgres;
+pub use postgres::PostgresBackendSettings;
+
 #[path = "engine_config_gate_bindings.rs"]
 mod gate_bindings;
 pub use gate_bindings::NamespaceBindingRow;
@@ -174,6 +178,12 @@ pub enum ConfigError {
 
     #[error("invalid backend name {name:?}: {reason}")]
     InvalidBackendName { name: String, reason: String },
+
+    #[error("postgres backend {name:?}: {reason}")]
+    InvalidPostgresConfig { name: String, reason: String },
+
+    #[error("backend {name:?}: kind = \"postgres\" is not served by this build; it opens no Postgres store")]
+    PostgresBackendNotServed { name: String },
 
     #[error("backend {name:?}: `served_kinds` must not be empty when declared")]
     EmptyBackendServedKinds { name: String },
@@ -505,6 +515,10 @@ pub enum BackendKind {
     Sqlite,
     /// In-memory database — for testing only; state is lost on restart.
     Memory,
+    /// Postgres (ADR-228), configured by a `[postgres.<backend>]` table.
+    /// Accepted by the parser and refused by name at config load: this build
+    /// opens no Postgres store.
+    Postgres,
 }
 
 /// The configured WAL ceiling and the writer policy actually enforced by a backend.
@@ -1848,6 +1862,11 @@ pub struct KhiveConfig {
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
 
+    /// `[postgres.<backend>]` settings for each backend with `kind = "postgres"`
+    /// (ADR-228), keyed by backend name.
+    #[serde(default)]
+    pub postgres: BTreeMap<String, PostgresBackendSettings>,
+
     /// Absolute directory that bounds registered code-map files (ADR-139).
     #[serde(default)]
     pub code_map_root: Option<String>,
@@ -2628,6 +2647,11 @@ impl KhiveConfig {
                         name: backend.name.clone(),
                     });
                 }
+                // Judged by `validate_postgres_backends` below, never by the
+                // SQLite rules that follow.
+                if backend.kind == BackendKind::Postgres {
+                    continue;
+                }
 
                 // The field's static invariants are checked when the config
                 // file loads. The host resolves the environment fallback once
@@ -2664,6 +2688,8 @@ impl KhiveConfig {
                 }
             }
         }
+
+        postgres::validate_postgres_backends(&self.backends, &self.postgres)?;
 
         let defined: Vec<&str> = if self.backends.is_empty() {
             vec![BackendId::MAIN]

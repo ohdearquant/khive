@@ -14,6 +14,7 @@ pub mod event;
 pub mod graph;
 pub mod note;
 pub mod operation_context;
+pub mod postgres_url;
 pub mod request_context;
 pub mod secret_scan;
 pub mod sparse;
@@ -54,6 +55,10 @@ pub use khive_types::vector::{
     decode_f32_le, decode_f32_native, encode_f32_le, encode_f32_native, VectorCodecError,
 };
 pub use note::{FilterOp, Note, NoteFilter, NoteStore, NoteVisibility, SortDir};
+pub use postgres_url::{
+    validate_postgres_schema_name, PostgresSchemaNameError, PostgresUrl, PostgresUrlError,
+    DEFAULT_POSTGRES_PORT, MAX_POSTGRES_IDENTIFIER_BYTES,
+};
 pub use request_context::{
     await_request_read_phase, capture_request_read_context, current_request_client_cwd,
     current_request_id, effective_request_read_deadline, ensure_request_read_active,
@@ -66,8 +71,8 @@ pub use request_context::{
 };
 pub use sparse::{SparseStore, SparseStoreFactory};
 pub use sql::{
-    AtomicUnitOp, BoxFuture, DatabaseCopy, SqlAccess, SqlReader, SqlRowConsumer, SqlWriter,
-    TopLevelMaintenance,
+    AtomicUnitOp, BoxFuture, DatabaseCopy, SqlAccess, SqlDialect, SqlReader, SqlRowConsumer,
+    SqlWriter, TopLevelMaintenance,
 };
 pub use telemetry::{
     ChannelBackoffArmedPayload, ChannelBackoffResetPayload, ChannelHeartbeatPersistFailedPayload,

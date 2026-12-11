@@ -5,8 +5,8 @@ use khive_db::StorageBackend;
 use khive_runtime::{BackendHandle, BackendHandleError, RetrievalTier};
 use khive_storage::{
     Entity, EntityFilter, Note, SparseStore, SparseStoreFactory, SparseVector, SqlAccess,
-    SqlStatement, StorageCapability, StorageError, StorageResult, TextDocument, TextSearch,
-    TextSearchFactory, VectorStore, VectorStoreFactory, WriterTaskRequestState,
+    SqlDialect, SqlStatement, StorageCapability, StorageError, StorageResult, TextDocument,
+    TextSearch, TextSearchFactory, VectorStore, VectorStoreFactory, WriterTaskRequestState,
 };
 use khive_types::SubstrateKind;
 use uuid::Uuid;
@@ -425,6 +425,52 @@ fn each_optional_tier_fails_only_when_requested_and_names_the_missing_capability
 #[derive(Debug, thiserror::Error)]
 #[error("factory sentinel {0}")]
 struct FactorySentinel(u32);
+
+/// SQL access that reports the Postgres dialect and delegates everything else.
+struct PostgresDialectSql(Arc<dyn SqlAccess>);
+
+#[async_trait::async_trait]
+impl SqlAccess for PostgresDialectSql {
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
+    }
+
+    async fn reader(&self) -> StorageResult<Box<dyn khive_storage::SqlReader>> {
+        self.0.reader().await
+    }
+
+    async fn writer(&self) -> StorageResult<Box<dyn khive_storage::SqlWriter>> {
+        self.0.writer().await
+    }
+
+    async fn atomic_unit(
+        &self,
+        op: khive_storage::AtomicUnitOp,
+    ) -> StorageResult<Box<dyn std::any::Any + Send>> {
+        self.0.atomic_unit(op).await
+    }
+}
+
+#[test]
+fn dialect_is_read_from_the_sql_store_the_handle_holds() {
+    let core = BackendHandle::from_sqlite(Arc::new(StorageBackend::memory().unwrap()));
+    assert_eq!(core.dialect(), SqlDialect::Sqlite);
+    assert_eq!(core.sql().dialect(), SqlDialect::Sqlite);
+    assert_eq!(SqlDialect::default(), SqlDialect::Sqlite);
+
+    let postgres = BackendHandle::from_parts(
+        core.entity().clone(),
+        core.note().clone(),
+        core.graph().clone(),
+        core.event().clone(),
+        Arc::new(PostgresDialectSql(core.sql().clone())),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(postgres.dialect(), SqlDialect::Postgres);
+    assert_eq!(postgres.clone().dialect(), SqlDialect::Postgres);
+}
 
 #[test]
 fn present_factory_failures_retain_storage_classification_and_typed_source() {

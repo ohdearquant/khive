@@ -8,9 +8,10 @@ use khive_runtime::{
 };
 
 const SLUG: &str = "held@example.com";
-const FIELDS: [&str; 2] = [
+const FIELDS: [&str; 3] = [
     "held_external_id_unverifiable_rows",
     "held_delivery_unknown_rows",
+    "unrecorded_delivery_unknown_results",
 ];
 
 struct Fixture {
@@ -94,6 +95,7 @@ fn counts(external_id_unverifiable: u64, delivery_unknown: u64) -> Option<Outbou
     Some(OutboundHoldCounts {
         external_id_unverifiable,
         delivery_unknown,
+        unrecorded_delivery_unknown: 0,
     })
 }
 
@@ -157,6 +159,10 @@ async fn held_counts_from_real_backlog_snapshot_persist_and_reach_health() {
     assert_eq!(properties["outbox"]["backlog_observed_at"], observed);
     assert_eq!(properties["outbox"][FIELDS[0]], 1);
     assert_eq!(properties["outbox"][FIELDS[1]], 2);
+    assert_eq!(
+        properties["outbox"][FIELDS[2]], 0,
+        "the store holds no trace of an unrecorded result, so the snapshot reports zero"
+    );
     let health = f.health().await;
     assert_counts(&health, 1, 2);
     assert_eq!(health["channels"][0]["outbox"]["undelivered_rows"], 1);
@@ -179,7 +185,15 @@ async fn held_counts_from_real_backlog_snapshot_persist_and_reach_health() {
 #[tokio::test]
 async fn failure_retains_hold_snapshot_and_later_success_keeps_failure_evidence() {
     let f = Fixture::new();
-    f.record(success(100), counts(4, 7)).await;
+    f.record(
+        success(100),
+        Some(OutboundHoldCounts {
+            external_id_unverifiable: 4,
+            delivery_unknown: 7,
+            unrecorded_delivery_unknown: 5,
+        }),
+    )
+    .await;
     f.record(
         OutboxScan {
             completed_at: at(110),
@@ -194,6 +208,7 @@ async fn failure_retains_hold_snapshot_and_later_success_keeps_failure_evidence(
     let failed = f.health().await;
     assert_counts(&failed, 4, 7);
     let outbox = &failed["channels"][0]["outbox"];
+    assert_eq!(outbox[FIELDS[2]], 5, "a failed scan keeps the last count");
     assert_eq!(outbox["backlog_observed_at"], at(99).to_rfc3339());
     assert_eq!(outbox["last_success_at"], at(100).to_rfc3339());
     assert_eq!(outbox["last_failure_at"], at(110).to_rfc3339());
