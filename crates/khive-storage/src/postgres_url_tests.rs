@@ -109,11 +109,11 @@ fn password_never_reaches_debug_or_display() {
 }
 
 #[test]
-fn display_round_trips_without_the_password() {
+fn display_round_trips_a_url_without_password_or_query() {
     for text in [
-        "postgres://app@db.example.net:6543/graph?sslmode=require",
+        "postgres://app@db.example.net:6543/graph",
         "postgres://localhost:5432",
-        "postgres://a%40b@h:1/my%20db?x=%26",
+        "postgres://a%40b@h:1/my%20db",
         "postgres://[::1]:7000/kg",
     ] {
         let url = PostgresUrl::parse(text).unwrap();
@@ -126,6 +126,33 @@ fn display_keeps_the_mask_where_a_password_was() {
     let secret = marker();
     let url = PostgresUrl::parse(&url_with(&format!("app:{secret}"), "h/db")).unwrap();
     assert_eq!(url.to_string(), "postgres://app:***@h:5432/db");
+}
+
+#[test]
+fn query_parameter_values_never_reach_debug_or_display() {
+    let secret = marker();
+    let url = PostgresUrl::parse(&format!(
+        "postgres://app@h/db?sslmode=require&application_name={secret}"
+    ))
+    .unwrap();
+    assert_eq!(
+        url.params(),
+        [
+            ("sslmode".to_owned(), "require".to_owned()),
+            ("application_name".to_owned(), secret.clone()),
+        ]
+    );
+    assert_eq!(
+        url.to_string(),
+        "postgres://app@h:5432/db?sslmode=***&application_name=***"
+    );
+    for text in [format!("{url:?}"), format!("{url:#?}")] {
+        assert!(text.contains("sslmode"), "{text}");
+        assert!(text.contains("application_name"), "{text}");
+        assert!(!text.contains("require"), "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("***"), "{text}");
+    }
 }
 
 #[test]
@@ -184,6 +211,18 @@ fn refusals_name_the_rule_and_quote_nothing() {
         ),
         (
             format!("postgres://h/db?sslpassword={secret}"),
+            PostgresUrlError::PasswordInQuery,
+        ),
+        (
+            format!("postgres://h/db?Password={secret}"),
+            PostgresUrlError::PasswordInQuery,
+        ),
+        (
+            format!("postgres://h/db?sslmode=require&PASSWORD={secret}"),
+            PostgresUrlError::PasswordInQuery,
+        ),
+        (
+            format!("postgres://h/db?SslPassword={secret}"),
             PostgresUrlError::PasswordInQuery,
         ),
         (

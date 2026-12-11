@@ -1,7 +1,8 @@
 //! Postgres connection URL and schema name for the Postgres backend (ADR-228).
 //!
-//! The password a URL carries never reaches `Debug` or `Display` output, and
-//! no error from this module quotes any part of the text it was given.
+//! Neither the password a URL carries nor any query parameter value reaches
+//! `Debug` or `Display` output, and no error from this module quotes any part
+//! of the text it was given.
 
 use std::fmt;
 
@@ -38,7 +39,10 @@ pub enum PostgresUrlError {
 ///
 /// Form: `postgres://[user[:password]@]host[:port][/database][?name=value&...]`.
 /// Each part is percent-decoded. The password is read only through
-/// [`PostgresUrl::password`]; `Debug` and `Display` print `***` in its place.
+/// [`PostgresUrl::password`] and query parameter values only through
+/// [`PostgresUrl::params`]; `Debug` and `Display` print `***` in place of the
+/// password and of every query parameter value, whatever the parameter's name,
+/// so `Display` does not reproduce a URL that has query parameters.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PostgresUrl {
     user: Option<String>,
@@ -98,7 +102,8 @@ impl PostgresUrl {
                 if name.is_empty() {
                     return Err(PostgresUrlError::EmptyQueryName);
                 }
-                if name == "password" || name == "sslpassword" {
+                if name.eq_ignore_ascii_case("password") || name.eq_ignore_ascii_case("sslpassword")
+                {
                     return Err(PostgresUrlError::PasswordInQuery);
                 }
                 params.push((name, decode(value, "query parameter value")?));
@@ -136,7 +141,8 @@ impl PostgresUrl {
         self.database.as_deref()
     }
 
-    /// Query parameters in the order the URL gives them.
+    /// Query parameters in the order the URL gives them, with their real
+    /// values; `Debug` and `Display` print `***` for each value.
     pub fn params(&self) -> &[(String, String)] {
         &self.params
     }
@@ -180,11 +186,10 @@ impl fmt::Display for PostgresUrl {
             f.write_str("/")?;
             write_encoded(f, database)?;
         }
-        for (index, (name, value)) in self.params.iter().enumerate() {
+        for (index, (name, _)) in self.params.iter().enumerate() {
             f.write_str(if index == 0 { "?" } else { "&" })?;
             write_encoded(f, name)?;
-            f.write_str("=")?;
-            write_encoded(f, value)?;
+            f.write_str("=***")?;
         }
         Ok(())
     }
@@ -198,7 +203,14 @@ impl fmt::Debug for PostgresUrl {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("database", &self.database)
-            .field("params", &self.params)
+            .field(
+                "params",
+                &self
+                    .params
+                    .iter()
+                    .map(|(name, _)| (name.as_str(), "***"))
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
