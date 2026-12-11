@@ -12,11 +12,17 @@ use std::time::Duration;
 
 use common::{count, drop_schema, fresh_schema, live_url};
 use khive_db_postgres::{
-    OpenMode, PostgresStore, PostgresStores, WriterClaimStatus, WRITER_CLAIM_TABLE,
+    OpenMode, PostgresStore, PostgresStores, TransferSummary, WriterClaimStatus, WRITER_CLAIM_TABLE,
 };
-use khive_storage::{Entity, EntityStore, StorageError};
+use khive_storage::{
+    DeleteMode, Edge, EdgeRelation, Entity, EntityStore, Event, EventOutcome, EventStore,
+    GraphStore, LinkId, Note, NoteStore, PostgresUrl, StorageError, SubstrateKind,
+};
+use khive_types::EventKind;
 use serde_json::json;
-use tokio::sync::Barrier;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, Barrier};
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
@@ -55,6 +61,57 @@ fn assert_lost_error(err: StorageError, project: &str) {
         }
         other => panic!("expected Conflict for lost writer claim, got {other:?}"),
     }
+}
+
+fn assert_not_taken_error(err: StorageError, expected_op: &str) {
+    match err {
+        StorageError::Conflict {
+            operation, message, ..
+        } => {
+            assert_eq!(
+                operation, expected_op,
+                "expected operation '{expected_op}', got '{operation}' ({message})"
+            );
+            assert!(
+                message.contains("has not taken"),
+                "expected not-taken wording in error: {message}"
+            );
+            assert!(
+                !message.to_ascii_lowercase().contains("lost"),
+                "expected not-taken error rather than lost: {message}"
+            );
+        }
+        other => panic!("expected Conflict for untaken writer claim, got {other:?}"),
+    }
+}
+
+fn url_with_host_port(base: &PostgresUrl, host: &str, port: u16) -> PostgresUrl {
+    let mut text = String::from("postgres://");
+    if let Some(user) = base.user() {
+        text.push_str(user);
+        if let Some(password) = base.password() {
+            text.push(':');
+            text.push_str(password);
+        }
+        text.push('@');
+    }
+    text.push_str(&format!("{host}:{port}"));
+    if let Some(db) = base.database() {
+        text.push('/');
+        text.push_str(db);
+    }
+    if !base.params().is_empty() {
+        text.push('?');
+        for (index, (name, value)) in base.params().iter().enumerate() {
+            if index > 0 {
+                text.push('&');
+            }
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+        }
+    }
+    PostgresUrl::parse(&text).expect("valid proxy Postgres URL")
 }
 
 async fn claim_row_state(admin: &mut PostgresStore, project: &str) -> Option<(String, bool)> {
@@ -536,17 +593,36 @@ async fn release_lets_another_holder_claim_immediately_and_resets_handle_to_uncl
         .await
         .expect("B claims immediately after A's release");
 
-    // After release, A holds no claim and behaves as an unclaimed handle (writes without a check).
+    // After release, A holds no claim and refuses data writes until it takes a new claim.
     let unclaimed_write = sample_entity("after-release-unclaimed");
-    stores_a
+    let err = stores_a
         .upsert_entity(unclaimed_write.clone())
         .await
-        .expect("released handle with no claim writes without check");
-    assert!(stores_b
-        .get_entity(unclaimed_write.id)
-        .await
-        .expect("read unclaimed write")
-        .is_some());
+        .expect_err("released handle without a claim must refuse writes");
+    match err {
+        StorageError::Conflict {
+            operation, message, ..
+        } => {
+            assert_eq!(operation, "upsert_entity");
+            assert!(
+                message.contains("has not taken"),
+                "expected not-taken message, got {message}"
+            );
+            assert!(
+                !message.to_ascii_lowercase().contains("lost"),
+                "expected not-taken error rather than lost, got {message}"
+            );
+        }
+        other => panic!("expected Conflict on released unclaimed handle, got {other:?}"),
+    }
+    assert!(
+        stores_b
+            .get_entity(unclaimed_write.id)
+            .await
+            .expect("read after refused write")
+            .is_none(),
+        "refused write after release must not persist"
+    );
 
     // Once A takes a new claim on an independent project, checks resume for that new claim.
     stores_a
@@ -1183,4 +1259,431 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
             handle.await.expect("race round task did not panic");
         }
     }
+}
+
+#[tokio::test]
+async fn unclaimed_read_write_handle_refuses_writes_and_write_unit_then_writes_after_taking_claim()
+{
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_unclaimed");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open unclaimed read-write handle"),
+    );
+    assert_eq!(stores.writer_claim_status(), WriterClaimStatus::None);
+
+    // Reads succeed while no claim is held.
+    let entity_one = sample_entity("first-after-claim");
+    assert!(stores
+        .get_entity(entity_one.id)
+        .await
+        .expect("read without claim must succeed")
+        .is_none());
+
+    // Per-call writes across every storage trait refuse with the caller's operation name.
+    let err = stores
+        .upsert_entity(entity_one.clone())
+        .await
+        .expect_err("upsert_entity without claim must refuse");
+    assert_not_taken_error(err, "upsert_entity");
+
+    let err = stores
+        .insert_entity_if_absent(entity_one.clone())
+        .await
+        .expect_err("insert_entity_if_absent without claim must refuse");
+    assert_not_taken_error(err, "insert_entity_if_absent");
+
+    let err = stores
+        .delete_entity(entity_one.id, DeleteMode::Soft)
+        .await
+        .expect_err("delete_entity without claim must refuse");
+    assert_not_taken_error(err, "delete_entity");
+
+    let note = Note::new("default", "observation", "blocked note");
+    let err = stores
+        .upsert_note(note)
+        .await
+        .expect_err("upsert_note without claim must refuse");
+    assert_not_taken_error(err, "upsert_note");
+
+    let now = chrono::Utc::now();
+    let edge = Edge {
+        id: LinkId::from(Uuid::new_v4()),
+        namespace: "default".to_owned(),
+        source_id: entity_one.id,
+        target_id: Uuid::new_v4(),
+        relation: EdgeRelation::Supports,
+        weight: 1.0,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    let err = stores
+        .upsert_edge(edge)
+        .await
+        .expect_err("upsert_edge without claim must refuse");
+    assert_not_taken_error(err, "upsert_edge");
+
+    let event = Event::new(
+        "default",
+        "create",
+        EventKind::EntityCreated,
+        SubstrateKind::Entity,
+        "actor",
+    )
+    .with_outcome(EventOutcome::Success)
+    .with_target(entity_one.id);
+    let err = stores
+        .append_event(event)
+        .await
+        .expect_err("append_event without claim must refuse");
+    assert_not_taken_error(err, "append_event");
+
+    // write_unit() also refuses without a claim.
+    let err = stores
+        .write_unit()
+        .await
+        .expect_err("write_unit without claim must refuse");
+    assert_not_taken_error(err, "write_unit");
+
+    // Status stays None (never Lost) and every data table remains untouched.
+    assert_eq!(stores.writer_claim_status(), WriterClaimStatus::None);
+    for table in ["entities", "notes", "graph_edges", "events"] {
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!("SELECT count(*) FROM \"{schema}\".{table}")
+            )
+            .await,
+            0,
+            "{table} must be unchanged after refused writes"
+        );
+    }
+
+    // After taking the writer claim, the same handle writes via per-call methods and write_unit().
+    stores
+        .take_writer_claim(
+            "proj-unclaimed",
+            "holder-a",
+            "host-a",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("take writer claim");
+    assert!(stores.writer_claim_status().is_held());
+
+    stores
+        .upsert_entity(entity_one.clone())
+        .await
+        .expect("per-call write succeeds after taking claim");
+
+    let entity_two = sample_entity("second-in-unit");
+    let unit = stores
+        .write_unit()
+        .await
+        .expect("write_unit succeeds after taking claim");
+    unit.upsert_entity(entity_two.clone())
+        .await
+        .expect("upsert inside write_unit");
+    unit.commit().await.expect("commit write_unit");
+
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        2
+    );
+    assert!(stores
+        .get_entity(entity_one.id)
+        .await
+        .expect("read entity one")
+        .is_some());
+    assert!(stores
+        .get_entity(entity_two.id)
+        .await
+        .expect("read entity two")
+        .is_some());
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn unclaimed_second_handle_refuses_with_not_taken_while_first_holds_claim() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_second_unclaimed");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let stores_a = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open A"),
+    );
+    let stores_b = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open B"),
+    );
+
+    stores_a
+        .take_writer_claim("proj-shared", "holder-a", "host-a", Duration::from_secs(10))
+        .await
+        .expect("A takes claim");
+
+    let entity_a = sample_entity("written-by-holder-a");
+    stores_a
+        .upsert_entity(entity_a.clone())
+        .await
+        .expect("A writes under its claim");
+
+    // B never took the claim on the same schema and project: reads work, writes refuse with
+    // "not taken" rather than "lost".
+    assert_eq!(stores_b.writer_claim_status(), WriterClaimStatus::None);
+    assert!(stores_b
+        .get_entity(entity_a.id)
+        .await
+        .expect("B reads A's entity without a claim")
+        .is_some());
+
+    let entity_b = sample_entity("blocked-on-unclaimed-b");
+    let err = stores_b
+        .upsert_entity(entity_b.clone())
+        .await
+        .expect_err("unclaimed B must refuse per-call write while A holds claim");
+    assert_not_taken_error(err, "upsert_entity");
+
+    let err = stores_b
+        .write_unit()
+        .await
+        .expect_err("unclaimed B must refuse write_unit while A holds claim");
+    assert_not_taken_error(err, "write_unit");
+
+    assert_eq!(
+        stores_b.writer_claim_status(),
+        WriterClaimStatus::None,
+        "unclaimed handle must stay None rather than transitioning to Lost"
+    );
+    assert!(stores_a
+        .get_entity(entity_b.id)
+        .await
+        .expect("check B's entity absent")
+        .is_none());
+    assert_eq!(
+        count(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".entities")
+        )
+        .await,
+        1,
+        "only A's entity should exist"
+    );
+
+    drop(stores_a);
+    drop(stores_b);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn ndjson_import_refuses_without_claim_and_succeeds_after_taking_claim() {
+    let Some(url) = live_url() else { return };
+    let src_schema = fresh_schema("wc_import_src");
+    let dst_schema = fresh_schema("wc_import_dst");
+    let mut admin_src = PostgresStore::open(&url, &src_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin src");
+    let mut admin_dst = PostgresStore::open(&url, &dst_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin dst");
+
+    let src_stores = PostgresStores::new(
+        PostgresStore::open(&url, &src_schema, OpenMode::ReadWrite)
+            .await
+            .expect("open src stores"),
+    );
+    src_stores
+        .take_writer_claim(
+            "proj-src",
+            "holder-src",
+            "host-src",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("src takes claim");
+
+    let seeded = sample_entity("exported-entity");
+    src_stores
+        .upsert_entity(seeded.clone())
+        .await
+        .expect("seed src entity");
+    let ndjson = src_stores.export_ndjson().await.expect("export src");
+    assert!(!ndjson.is_empty());
+
+    let dst_stores = PostgresStores::new(
+        PostgresStore::open(&url, &dst_schema, OpenMode::ReadWrite)
+            .await
+            .expect("open dst stores"),
+    );
+    assert_eq!(dst_stores.writer_claim_status(), WriterClaimStatus::None);
+
+    // Export (read) succeeds without a claim.
+    assert!(dst_stores
+        .export_ndjson()
+        .await
+        .expect("export without claim succeeds")
+        .is_empty());
+
+    // Import refuses without a claim and leaves the destination empty.
+    let err = dst_stores
+        .import_ndjson(&ndjson)
+        .await
+        .expect_err("import_ndjson without claim must refuse");
+    assert_not_taken_error(err, "import_ndjson");
+    assert_eq!(
+        count(
+            &mut admin_dst,
+            &format!("SELECT count(*) FROM \"{dst_schema}\".entities")
+        )
+        .await,
+        0,
+        "destination must remain empty after refused import"
+    );
+
+    // Taking the claim allows import_ndjson to succeed.
+    dst_stores
+        .take_writer_claim(
+            "proj-dst",
+            "holder-dst",
+            "host-dst",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("dst takes claim");
+    let summary = dst_stores
+        .import_ndjson(&ndjson)
+        .await
+        .expect("import_ndjson succeeds with claim");
+    assert_eq!(
+        summary,
+        TransferSummary {
+            entities: 1,
+            ..TransferSummary::default()
+        }
+    );
+    let imported = dst_stores
+        .get_entity(seeded.id)
+        .await
+        .expect("read imported entity")
+        .expect("imported entity present");
+    assert_eq!(imported.name, "exported-entity");
+    assert_eq!(
+        dst_stores.export_ndjson().await.expect("re-export dst"),
+        ndjson
+    );
+
+    drop(src_stores);
+    drop(dst_stores);
+    drop_schema(&mut admin_src).await;
+    drop_schema(&mut admin_dst).await;
+}
+
+#[tokio::test]
+async fn unclaimed_read_write_handle_refuses_without_touching_server() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_no_server");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy listener");
+    let proxy_port = listener.local_addr().expect("proxy addr").port();
+    let upstream_host = url.host().to_owned();
+    let upstream_port = url.port();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let proxy_task = tokio::spawn(async move {
+        let mut active_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    for task in active_tasks {
+                        task.abort();
+                    }
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break };
+                    let target = format!("{upstream_host}:{upstream_port}");
+                    active_tasks.push(tokio::spawn(async move {
+                        if let Ok(mut outbound) = TcpStream::connect(&target).await {
+                            let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    }));
+                }
+            }
+        }
+    });
+
+    let proxy_url = url_with_host_port(&url, "127.0.0.1", proxy_port);
+    let stores = PostgresStores::new(
+        PostgresStore::open(&proxy_url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write store via proxy"),
+    );
+
+    // Confirm reads work while connected.
+    assert!(stores
+        .get_entity(Uuid::new_v4())
+        .await
+        .expect("read while connected")
+        .is_none());
+
+    // Sever the TCP connection to Postgres.
+    let _ = shutdown_tx.send(());
+    let _ = proxy_task.await;
+
+    // A real database read now fails with a Driver error.
+    let read_err = stores
+        .get_entity(Uuid::new_v4())
+        .await
+        .expect_err("read must fail once connection is severed");
+    assert!(
+        matches!(read_err, StorageError::Driver { .. }),
+        "expected Driver error on closed connection, got {read_err:?}"
+    );
+
+    // Every write path still returns the not-taken Conflict refusal without touching the closed
+    // connection or sending any statement to the server.
+    let err = stores
+        .upsert_entity(sample_entity("no-server-upsert"))
+        .await
+        .expect_err("upsert_entity must refuse locally");
+    assert_not_taken_error(err, "upsert_entity");
+
+    let err = stores
+        .write_unit()
+        .await
+        .expect_err("write_unit must refuse locally");
+    assert_not_taken_error(err, "write_unit");
+
+    let err = stores
+        .import_ndjson("")
+        .await
+        .expect_err("import_ndjson must refuse locally");
+    assert_not_taken_error(err, "import_ndjson");
+
+    drop(stores);
+    drop_schema(&mut admin).await;
 }

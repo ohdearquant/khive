@@ -156,11 +156,13 @@ impl PostgresStores {
     ///
     /// Takes the handle's per-handle write gate, checks out one connection from the pool, starts a
     /// `READ COMMITTED` read-write transaction, and runs `SET LOCAL search_path = pg_catalog`.
-    /// When this handle holds a writer claim, the transaction verifies the claim before returning
-    /// the unit: locking an unexpired own row `FOR KEY SHARE`, or renewing an expired own row in
-    /// place in the same transaction. If the claim row is missing or held by another holder, the
-    /// transaction is rolled back, the claim is marked lost, and this refuses. Once marked lost,
-    /// later calls refuse before waiting on the write gate or checking out a connection.
+    /// This handle must hold a writer claim: while its status is [`crate::WriterClaimStatus::None`]
+    /// or [`crate::WriterClaimStatus::Lost`], this refuses before waiting on the write gate,
+    /// checking out a connection, or sending `BEGIN`. With a held claim, the transaction verifies
+    /// the claim before returning the unit: locking an unexpired own row `FOR KEY SHARE`, or
+    /// renewing an expired own row in place in the same transaction. If the claim row is missing
+    /// or held by another holder, the transaction is rolled back, the claim is marked lost, and
+    /// this refuses.
     ///
     /// The write gate, checked-out connection, and transaction stay held until
     /// [`PgWriteUnit::commit`] completes; dropping the unit without committing rolls back the
@@ -178,7 +180,7 @@ impl PostgresStores {
         check_writable(self.mode(), WRITE_UNIT_BEGIN)?;
         let _ = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
         let write_gate = self.acquire_write_gate().await?;
-        let active_claim = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
+        let (project, holder, lease) = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
         let store = self.store().await?;
         let mut unit = PgWriteUnit {
             stores: self,
@@ -205,34 +207,32 @@ impl PostgresStores {
             rollback_unit(&mut unit).await;
             return Err(driver(WRITE_UNIT_BEGIN)(error));
         }
-        if let Some((project, holder, lease)) = active_claim {
-            let check_result = {
-                let held = unit
-                    .guard
-                    .get_mut()
-                    .as_ref()
-                    .expect("write unit guard initialized");
-                verify_writer_claim_in_tx(
-                    held.store.client(),
-                    self.quoted_schema(),
-                    &project,
-                    &holder,
-                    lease,
-                    WRITE_UNIT_BEGIN,
-                )
-                .await
-            };
-            match check_result {
-                Ok(true) => {}
-                Ok(false) => {
-                    rollback_unit(&mut unit).await;
-                    self.writer_claim().mark_lost(&project, &holder);
-                    return Err(writer_claim_lost_error(WRITE_UNIT_BEGIN, &project));
-                }
-                Err(error) => {
-                    rollback_unit(&mut unit).await;
-                    return Err(error);
-                }
+        let check_result = {
+            let held = unit
+                .guard
+                .get_mut()
+                .as_ref()
+                .expect("write unit guard initialized");
+            verify_writer_claim_in_tx(
+                held.store.client(),
+                self.quoted_schema(),
+                &project,
+                &holder,
+                lease,
+                WRITE_UNIT_BEGIN,
+            )
+            .await
+        };
+        match check_result {
+            Ok(true) => {}
+            Ok(false) => {
+                rollback_unit(&mut unit).await;
+                self.writer_claim().mark_lost(&project, &holder);
+                return Err(writer_claim_lost_error(WRITE_UNIT_BEGIN, &project));
+            }
+            Err(error) => {
+                rollback_unit(&mut unit).await;
+                return Err(error);
             }
         }
         Ok(unit)

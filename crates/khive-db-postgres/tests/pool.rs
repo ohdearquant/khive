@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{count, drop_schema, fresh_schema, live_url};
+use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
 use khive_db_postgres::{OpenMode, PoolStatus, PostgresStore, PostgresStores, WRITER_CLAIM_TABLE};
 use khive_storage::{
     Entity, EntityStore, PackPostgresMigration, PostgresUrl, SqlValue, StorageError,
@@ -75,6 +75,7 @@ async fn read_on_another_task_proceeds_while_write_unit_is_open_and_sees_row_aft
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "pool-rw-conc", "holder").await;
     assert_eq!(
         stores.pool_status(),
         PoolStatus {
@@ -158,6 +159,7 @@ async fn exhausted_pool_refuses_after_wait_and_succeeds_after_return() {
             .expect("open stores"),
         2,
     );
+    take_test_claim(&stores, "pool-exhaust", "holder").await;
     let probe = stores
         .register_owner_statements(
             "probe",
@@ -313,6 +315,7 @@ async fn cap_one_runs_write_read_and_write_unit_in_sequence() {
             .expect("open stores"),
         1,
     );
+    take_test_claim(&stores, "pool-cap1", "holder").await;
     assert_eq!(
         stores.pool_status(),
         PoolStatus {
@@ -485,6 +488,7 @@ async fn write_unit_dropped_without_runtime_heals_connection_while_other_connect
             .expect("open stores"),
         2,
     );
+    take_test_claim(&stores, "pool-drop-nort", "holder").await;
 
     let seeded = sample_entity("seeded-before-abandoned-unit");
     let seeded_id = seeded.id;
@@ -591,6 +595,7 @@ async fn killed_connection_is_discarded_and_next_call_succeeds_on_fresh_connecti
             .expect("open stores"),
         1,
     );
+    take_test_claim(&stores, "pool-kill", "holder").await;
     let probe = stores
         .register_owner_statements(
             "probe",
@@ -703,6 +708,7 @@ async fn sixteen_concurrent_tasks_mixed_reads_and_writes_respect_cap_four_and_ex
             .expect("open stores"),
         4,
     );
+    take_test_claim(&stores, "pool-16-tasks", "holder").await;
 
     const TASKS: usize = 16;
     const ROUNDS: usize = 4;
@@ -788,6 +794,7 @@ async fn read_only_store_pools_concurrent_reads_and_refuses_writes() {
             .await
             .expect("open writer"),
     );
+    take_test_claim(&writer, "pool-ro", "holder").await;
     let mut seeded_ids = Vec::new();
     for i in 0..4 {
         let entity = sample_entity(&format!("ro-seed-{i}"));
@@ -869,6 +876,7 @@ async fn per_call_write_waits_for_open_write_unit_and_lands_after_commit() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "pool-gate-wait", "holder").await;
 
     let unit_entity = sample_entity("from-open-unit");
     let unit_entity_id = unit_entity.id;
@@ -945,6 +953,7 @@ async fn two_concurrent_per_call_writes_from_two_tasks_both_succeed() {
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "pool-two-writes", "holder").await;
 
     let barrier = Arc::new(Barrier::new(2));
     let entity_a = sample_entity("per-call-a");
@@ -1003,6 +1012,7 @@ async fn write_gate_wait_times_out_with_named_error_and_handle_recovers_after_un
             .await
             .expect("open stores"),
     );
+    take_test_claim(&stores, "pool-gate-to", "holder").await;
     let short_wait = stores.with_checkout_timeout(Duration::from_millis(250));
 
     let unit = stores.write_unit().await.expect("open unit");

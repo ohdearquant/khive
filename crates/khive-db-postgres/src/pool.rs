@@ -175,14 +175,13 @@ pub(crate) fn pool_exhausted_error(cap: usize, wait: Duration) -> StorageError {
 
 impl PostgresPool {
     /// Build a pool seeded with one already-opened, migrated, and schema-verified `first`
-    /// connection. Caps below 1 are raised to 1.
-    pub(crate) fn new(first: PostgresStore, cap: usize) -> Self {
+    /// connection sharing `writer_claim`. Caps below 1 are raised to 1.
+    pub(crate) fn new(first: PostgresStore, cap: usize, writer_claim: WriterClaimCell) -> Self {
         let cap = cap.max(1);
         let settings = first.settings().clone();
         let schema = first.schema().to_owned();
         let mode = first.mode();
         let identity = first.identity().to_owned();
-        let writer_claim = first.writer_claim().clone();
         let mut idle = Vec::with_capacity(cap);
         idle.push(first);
         Self {

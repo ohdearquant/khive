@@ -177,7 +177,10 @@ pub struct PostgresStore {
     /// Set when a write unit was dropped with its transaction still open.
     abandoned_transaction: AtomicBool,
     /// Shared single-writer project claim state when managed through [`crate::PostgresStores`].
-    writer_claim: WriterClaimCell,
+    ///
+    /// `None` on a standalone [`PostgresStore`]; attached to a shared [`WriterClaimCell`] once
+    /// wrapped in [`crate::PostgresStores`] and on every connection opened by its pool.
+    writer_claim: Option<WriterClaimCell>,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -688,6 +691,12 @@ pub(crate) fn check_versions(held: &[(i64, String)]) -> Result<(), StorageError>
 impl PostgresStore {
     /// Open `schema` of the database `url` names. The schema name is checked first, and no
     /// error carries the URL's password or any of its query parameter values.
+    ///
+    /// On a [`OpenMode::ReadWrite`] open, pending core schema migrations run without holding a
+    /// writer claim: each migration is forward-only and idempotent, is serialized across
+    /// concurrent openers by the schema's transaction-scoped advisory lock
+    /// (`pg_advisory_xact_lock`), and runs before a handle can take a claim (migration 006 creates
+    /// the claim table itself).
     pub async fn open(
         url: &PostgresUrl,
         schema: &str,
@@ -707,7 +716,7 @@ impl PostgresStore {
             mode,
             identity: format!("postgres://{}#{schema}", url.server_identity()),
             abandoned_transaction: AtomicBool::new(false),
-            writer_claim: WriterClaimCell::new(),
+            writer_claim: None,
         };
         if mode == OpenMode::ReadWrite {
             for migration in MIGRATIONS {
@@ -737,7 +746,7 @@ impl PostgresStore {
             mode,
             identity,
             abandoned_transaction: AtomicBool::new(false),
-            writer_claim,
+            writer_claim: Some(writer_claim),
         };
         store.verify_schema().await?;
         Ok(store)
@@ -770,8 +779,8 @@ impl PostgresStore {
         self.client.is_closed()
     }
 
-    pub(crate) fn writer_claim(&self) -> &WriterClaimCell {
-        &self.writer_claim
+    pub(crate) fn attach_writer_claim(&mut self, writer_claim: WriterClaimCell) {
+        self.writer_claim = Some(writer_claim);
     }
 
     /// Record that a write unit was dropped with its transaction still open on this client.
@@ -808,7 +817,8 @@ impl PostgresStore {
     }
 
     /// A `READ COMMITTED` transaction that may write without checking the handle's writer claim.
-    /// Used by the claim lifecycle operations themselves (`take`, `renew`, `release`).
+    /// Used by the claim lifecycle operations (`take`, `renew`, `release`) and by pack migrations
+    /// (which serialize on the schema's transaction-scoped advisory lock).
     pub(crate) async fn write_transaction_unchecked(
         &mut self,
         operation: &'static str,
@@ -825,17 +835,22 @@ impl PostgresStore {
     /// A `READ COMMITTED` transaction that may write. A store opened read-only refuses it
     /// before anything reaches the database.
     ///
-    /// When this store has an active writer claim, the transaction verifies the claim as its first
-    /// step after `BEGIN`: locking an unexpired own row `FOR KEY SHARE`, or renewing an expired own
-    /// row in place in the same transaction. If the claim row is missing or held by another
-    /// holder, the transaction is rolled back, the claim is marked lost, and the call refuses.
-    /// Once marked lost, every later write refuses before touching the database.
+    /// When this store is managed by [`crate::PostgresStores`], the handle must hold an active
+    /// writer claim; writes refuse before touching the database while the claim is untaken or
+    /// lost. With a held claim, the transaction verifies the claim as its first step after
+    /// `BEGIN`: locking an unexpired own row `FOR KEY SHARE`, or renewing an expired own row in
+    /// place in the same transaction. If the claim row is missing or held by another holder, the
+    /// transaction is rolled back, the claim is marked lost, and the call refuses. Once marked
+    /// lost, every later write refuses before touching the database.
     pub async fn write_transaction(
         &mut self,
         operation: &'static str,
     ) -> Result<Transaction<'_>, StorageError> {
         check_writable(self.mode, operation)?;
-        let active_claim = self.writer_claim.prepare_write_check(operation)?;
+        let active_claim = match &self.writer_claim {
+            Some(claim) => Some(claim.prepare_write_check(operation)?),
+            None => None,
+        };
         let transaction = self
             .client
             .build_transaction()
@@ -858,7 +873,9 @@ impl PostgresStore {
                 Ok(true) => {}
                 Ok(false) => {
                     let _ = transaction.rollback().await;
-                    self.writer_claim.mark_lost(&project, &holder);
+                    if let Some(claim) = &self.writer_claim {
+                        claim.mark_lost(&project, &holder);
+                    }
                     return Err(writer_claim_lost_error(operation, &project));
                 }
                 Err(error) => {
@@ -914,6 +931,10 @@ impl PostgresStore {
     /// schema's advisory lock, so a second runner waits, then finds the row and applies
     /// nothing. The schema is created only when absent, so a role that may not create schemas
     /// can migrate one made for it.
+    ///
+    /// Exempt from the single-writer project claim: schema migrations are serialized by the
+    /// schema's transaction-scoped advisory lock (`pg_advisory_xact_lock`), are idempotent, and
+    /// run at open before any writer claim exists.
     async fn apply(&mut self, migration: &Migration) -> Result<(), StorageError> {
         let schema = self.schema.clone();
         let checksum = migration.checksum();

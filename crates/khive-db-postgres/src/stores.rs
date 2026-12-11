@@ -97,13 +97,14 @@ impl PostgresStores {
     /// Serve the storage traits over `store`, in the mode it was opened in, with a pool cap of
     /// `cap` connections opened lazily (minimum 1; values below 1 are raised to 1) and a
     /// 30-second checkout timeout.
-    pub fn with_pool_cap(store: PostgresStore, cap: usize) -> Self {
-        let writer_claim = store.writer_claim().clone();
+    pub fn with_pool_cap(mut store: PostgresStore, cap: usize) -> Self {
+        let writer_claim = WriterClaimCell::new();
+        store.attach_writer_claim(writer_claim.clone());
         let schema: Arc<str> = quote_ident(store.schema()).into();
         let schema_name: Arc<str> = store.schema().into();
         let mode = store.mode();
         let identity: Arc<str> = store.identity().into();
-        let pool = PostgresPool::new(store, cap);
+        let pool = PostgresPool::new(store, cap, writer_claim.clone());
         Self {
             pool,
             write_gate: Arc::new(AsyncMutex::new(())),
@@ -182,8 +183,12 @@ impl PostgresStores {
         }
     }
 
-    /// Check read-only mode and any lost writer claim, take this handle's write gate, and check
-    /// out a pooled connection for one per-call write operation.
+    /// Check read-only mode and that this handle holds an active writer claim, take this handle's
+    /// write gate, and check out a pooled connection for one per-call write operation.
+    ///
+    /// Refuses before waiting on the write gate, checking out a connection, or sending any
+    /// statement to the server when the store is read-only or when its writer claim is untaken or
+    /// lost.
     pub(crate) async fn store_for_write(
         &self,
         operation: &'static str,

@@ -1,13 +1,15 @@
 //! Single-writer project claim lease for Postgres stores (ADR-228).
 //!
 //! One Postgres project admits at most one read-write runtime at a time via a row in
-//! `{schema}.khive_writer_claim`. Once a [`PostgresStores`] handle acquires a claim, every write
-//! transaction it opens verifies the row as its first step after `BEGIN`: an unexpired row naming
-//! this holder is locked `FOR KEY SHARE` (allowing concurrent heartbeat renewal on another pooled
-//! connection), and an expired row that still names this holder is renewed in place in the same
-//! transaction (holding its row lock to commit). A concurrent contender attempting to take the
-//! claim (`FOR UPDATE`) blocks on that row lock until the in-flight transaction finishes, so writes
-//! never overlap across holders.
+//! `{schema}.khive_writer_claim`. Every data write on a read-write [`PostgresStores`] handle
+//! requires an active claim: while the handle's status is [`WriterClaimStatus::None`], data writes
+//! refuse before touching the database. Once a handle acquires a claim, every write transaction it
+//! opens verifies the row as its first step after `BEGIN`: an unexpired row naming this holder is
+//! locked `FOR KEY SHARE` (allowing concurrent heartbeat renewal on another pooled connection),
+//! and an expired row that still names this holder is renewed in place in the same transaction
+//! (holding its row lock to commit). A concurrent contender attempting to take the claim
+//! (`FOR UPDATE`) blocks on that row lock until the in-flight transaction finishes, so writes never
+//! overlap across holders.
 
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
@@ -30,7 +32,8 @@ pub(crate) const RELEASE_WRITER_CLAIM: &str = "release_writer_claim";
 /// all of its clones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriterClaimStatus {
-    /// No writer claim is associated with this handle; writes run without a claim check.
+    /// No writer claim is held by this handle; every data write on a read-write handle refuses
+    /// until [`PostgresStores::take_writer_claim`] succeeds.
     None,
     /// This handle holds the writer claim for `project` as `holder` with renewal lease `lease`.
     Held {
@@ -89,24 +92,23 @@ impl WriterClaimCell {
 
     /// Inspect the claim before opening a write transaction.
     ///
-    /// Returns `Ok(None)` when no claim is tracked, `Ok(Some((project, holder, lease)))` when
-    /// held, and `Err` immediately without touching the database when the claim is already marked
-    /// lost.
+    /// Returns `Ok((project, holder, lease))` when held, and `Err` immediately without touching
+    /// the database when no claim has been taken or when the claim is already marked lost.
     pub(crate) fn prepare_write_check(
         &self,
         operation: &'static str,
-    ) -> StorageResult<Option<(String, String, Duration)>> {
+    ) -> StorageResult<(String, String, Duration)> {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &*guard {
-            WriterClaimStatus::None => Ok(None),
+            WriterClaimStatus::None => Err(writer_claim_not_taken_error(operation)),
             WriterClaimStatus::Held {
                 project,
                 holder,
                 lease,
-            } => Ok(Some((project.clone(), holder.clone(), *lease))),
+            } => Ok((project.clone(), holder.clone(), *lease)),
             WriterClaimStatus::Lost { project, .. } => {
                 Err(writer_claim_lost_error(operation, project))
             }
@@ -168,21 +170,7 @@ impl WriterClaimCell {
         &self,
         operation: &'static str,
     ) -> StorageResult<(String, String, Duration)> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &*guard {
-            WriterClaimStatus::Held {
-                project,
-                holder,
-                lease,
-            } => Ok((project.clone(), holder.clone(), *lease)),
-            WriterClaimStatus::Lost { project, .. } => {
-                Err(writer_claim_lost_error(operation, project))
-            }
-            WriterClaimStatus::None => Err(no_writer_claim_error(operation)),
-        }
+        self.prepare_write_check(operation)
     }
 
     fn project_and_holder(&self) -> Option<(String, String)> {
@@ -210,11 +198,11 @@ pub(crate) fn writer_claim_lost_error(operation: &'static str, project: &str) ->
     }
 }
 
-fn no_writer_claim_error(operation: &'static str) -> StorageError {
+pub(crate) fn writer_claim_not_taken_error(operation: &'static str) -> StorageError {
     StorageError::Conflict {
         capability: StorageCapability::Sql,
         operation: operation.into(),
-        message: "no writer claim is held by this store".to_owned(),
+        message: "handle has not taken the writer claim for its project".to_owned(),
     }
 }
 
@@ -612,8 +600,8 @@ impl PostgresStores {
     /// and forget the claim locally.
     ///
     /// After release, another holder can claim the project immediately. With no claim remembered
-    /// (`WriterClaimStatus::None`), this handle behaves as a freshly opened handle without a claim
-    /// until it takes a new claim.
+    /// (`WriterClaimStatus::None`), every subsequent data write on this handle refuses until it
+    /// takes a new claim.
     pub async fn release_writer_claim(&self) -> StorageResult<()> {
         check_writable(self.mode(), RELEASE_WRITER_CLAIM)?;
         if self.writer_claim().project_and_holder().is_none() {
@@ -657,14 +645,26 @@ mod tests {
         let cell = WriterClaimCell::new();
         assert_eq!(cell.status(), WriterClaimStatus::None);
         assert!(cell.status().is_none());
-        assert_eq!(cell.prepare_write_check("upsert").unwrap(), None);
+        let err = cell
+            .prepare_write_check("upsert")
+            .expect_err("unclaimed handle must refuse");
+        match err {
+            StorageError::Conflict {
+                operation, message, ..
+            } => {
+                assert_eq!(operation, "upsert");
+                assert!(message.contains("has not taken"), "{message}");
+                assert!(!message.contains("lost"), "{message}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
 
         let lease = Duration::from_secs(2);
         cell.set_held("proj-a".to_owned(), "holder-1".to_owned(), lease);
         assert!(cell.status().is_held());
         assert_eq!(
             cell.prepare_write_check("upsert").unwrap(),
-            Some(("proj-a".to_owned(), "holder-1".to_owned(), lease))
+            ("proj-a".to_owned(), "holder-1".to_owned(), lease)
         );
 
         // Mismatched project/holder does not flip the state.
@@ -695,6 +695,18 @@ mod tests {
 
         cell.clear();
         assert_eq!(cell.status(), WriterClaimStatus::None);
+        let err = cell
+            .prepare_write_check("upsert")
+            .expect_err("cleared handle must refuse again");
+        match err {
+            StorageError::Conflict {
+                operation, message, ..
+            } => {
+                assert_eq!(operation, "upsert");
+                assert!(message.contains("has not taken"), "{message}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
     }
 
     #[test]

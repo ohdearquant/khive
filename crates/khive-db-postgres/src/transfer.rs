@@ -851,6 +851,9 @@ impl PostgresStores {
     }
 
     /// Import an NDJSON stream into the empty schema behind this handle.
+    ///
+    /// Refuses before touching the database if the handle is read-only or does not hold an active
+    /// writer claim.
     pub async fn import_ndjson(&self, ndjson: &str) -> StorageResult<TransferSummary> {
         let mut store = self.store_for_write(IMPORT_OP).await?;
         import_ndjson(&mut store, ndjson).await

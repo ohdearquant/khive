@@ -2,9 +2,9 @@
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use khive_db_postgres::PostgresStore;
+use khive_db_postgres::{PostgresStore, PostgresStores};
 use khive_storage::PostgresUrl;
 
 pub fn live_url() -> Option<PostgresUrl> {
@@ -55,4 +55,12 @@ pub async fn count(store: &mut PostgresStore, query: &str) -> i64 {
     let value: i64 = rows[0].get(0);
     transaction.commit().await.expect("commit the read");
     value
+}
+
+/// Take a writer claim on `stores` for `project` as `holder` with a generous test lease.
+pub async fn take_test_claim(stores: &PostgresStores, project: &str, holder: &str) {
+    stores
+        .take_writer_claim(project, holder, "test-host", Duration::from_secs(60))
+        .await
+        .expect("take test writer claim");
 }
