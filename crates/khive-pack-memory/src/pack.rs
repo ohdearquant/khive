@@ -10,6 +10,7 @@ use khive_runtime::pack::PackRuntime;
 use khive_runtime::{
     KhiveRuntime, KindHook, NamespaceToken, PackSchemaPlan, RuntimeError, VerbRegistry,
 };
+use khive_storage::{SqlAccess, SqlDialect};
 use khive_types::{HandlerDef, IdResolutionMode, Pack, ParamDef, VerbCategory, Visibility};
 
 use khive_brain_core::BalancedRecallState;
@@ -23,6 +24,10 @@ use crate::query_cache::QueryEmbeddingCache;
 /// Pack implementation providing `memory.remember` and `memory.recall` verbs.
 pub struct MemoryPack {
     pub(crate) runtime: KhiveRuntime,
+    pub(crate) sql: Arc<dyn SqlAccess>,
+    /// True when `sql` was constructed directly from `runtime.sql()` via `new` /
+    /// `new_with_index_role`, rather than supplied externally through `with_sql`.
+    sql_from_runtime: bool,
     /// Active recall config.
     pub(crate) config: Mutex<RecallConfig>,
     /// Per-`(namespace, model)` warm ANN indexes.
@@ -48,6 +53,12 @@ impl MemoryPack {
         Self::new_with_index_role(runtime, true)
     }
 
+    /// Construct a memory pack backed by an explicit [`SqlAccess`] handle for its SQL statements
+    /// while retaining `runtime` for cross-pack reads and writes.
+    pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
+        Self::with_sql_and_index_role(runtime, sql, true, false)
+    }
+
     /// As [`Self::new`], but states whether this process may build the memory
     /// index from the full corpus. The serving factory passes the daemon role:
     /// a corpus build is minutes of CPU and a segment rewrite every other reader
@@ -56,15 +67,58 @@ impl MemoryPack {
     /// admin reindex, benches, tests — build, because building is what they are
     /// for.
     pub fn new_with_index_role(runtime: KhiveRuntime, builds_corpus_indexes: bool) -> Self {
+        let sql = runtime.sql();
+        Self::with_sql_and_index_role(runtime, sql, builds_corpus_indexes, true)
+    }
+
+    fn with_sql_and_index_role(
+        runtime: KhiveRuntime,
+        sql: Arc<dyn SqlAccess>,
+        builds_corpus_indexes: bool,
+        sql_from_runtime: bool,
+    ) -> Self {
         let brain_profile = runtime.config().brain_profile.clone();
         let config = initial_recall_config(runtime.config().memory.fusion_strategy.as_deref());
         Self {
             runtime,
+            sql,
+            sql_from_runtime,
             config: Mutex::new(config),
             ann: new_shared_for_role(builds_corpus_indexes),
             query_cache: QueryEmbeddingCache::with_default_capacity(),
             recall_state: Mutex::new(BalancedRecallState::new(10_000)),
             brain_profile,
+        }
+    }
+
+    pub(crate) fn dialect(&self) -> SqlDialect {
+        self.sql.dialect()
+    }
+
+    /// True when `self.sql` is known to be `self.runtime`'s own SQL store.
+    ///
+    /// `new` / `new_with_index_role` always bind `self.sql` directly from `runtime.sql()`.
+    /// When `with_sql` supplies an external handle, the only identity `SqlAccess` exposes is
+    /// `dialect()` and `database_path()` (and `Arc::ptr_eq` catches a shared handle when a
+    /// runtime caches it). A handle supplied through `with_sql` therefore counts as the
+    /// runtime's store only when both name the same database file; every other pairing is
+    /// treated as a split, including two stores that have no path.
+    pub(crate) fn sql_matches_runtime(&self) -> bool {
+        if self.sql_from_runtime {
+            return true;
+        }
+        let runtime_sql = self.runtime.sql();
+        if Arc::ptr_eq(&self.sql, &runtime_sql) {
+            return true;
+        }
+        // Two handles with no path (in-memory SQLite, or any Postgres store) cannot be told
+        // apart from here, so they are treated as different stores: a split goes unproven
+        // only when both sides name the same database file.
+        match (self.sql.database_path(), runtime_sql.database_path()) {
+            (Some(pack_path), Some(runtime_path)) => {
+                self.sql.dialect() == runtime_sql.dialect() && pack_path == runtime_path
+            }
+            _ => false,
         }
     }
 
@@ -649,11 +703,14 @@ impl PackRuntime for MemoryPack {
         // registered as pending, and a cold/stale segment can checkpoint and
         // compact. Snapshot inspection must not enter that lifecycle. The FTS
         // population check below is genuinely load-only and remains useful.
-        if !self.runtime.is_read_only() {
+        if !self.runtime.is_read_only()
+            && self.dialect() == SqlDialect::Sqlite
+            && self.sql_matches_runtime()
+        {
             crate::ann::warm_existing_memory_indexes(&self.runtime, &self.ann).await;
             crate::ann::start_rotation_watcher(&self.runtime, &self.ann);
         }
-        fts_population_guard(&self.runtime).await;
+        fts_population_guard_on(self.sql.as_ref()).await;
     }
 
     /// Report registered models for remember's dispatch resource accounting.
@@ -850,23 +907,29 @@ pub(crate) fn recall_deadline_ms(runtime: &khive_runtime::KhiveRuntime) -> u64 {
 
 /// Warn when a nontrivial base table has less than half its rows represented in FTS.
 /// Never fail boot for an empty, fresh, or partially migrated database.
-async fn fts_population_guard(rt: &KhiveRuntime) {
+async fn fts_population_guard_on(sql: &dyn SqlAccess) {
     use khive_storage::types::{SqlStatement, SqlValue};
 
-    let sql = rt.sql();
+    use crate::queries::{self, Query};
+
+    let dialect = sql.dialect();
+    if dialect == SqlDialect::Postgres {
+        // Postgres stores do not carry SQLite FTS5 shadow tables (`fts_notes`, `fts_entities`);
+        // text search is served by the store's own search surface (ADR-228 R3).
+        return;
+    }
 
     let Ok(mut reader) = sql.reader().await else {
         tracing::warn!("fts_population_guard: could not open SQL reader — skipping check");
         return;
     };
 
-    for (base_table, fts_table) in [("notes", "fts_notes"), ("entities", "fts_entities")] {
+    for (base_table, base_query, fts_table) in [
+        ("notes", Query::FtsGuardLiveNotesCount, "fts_notes"),
+        ("entities", Query::FtsGuardLiveEntitiesCount, "fts_entities"),
+    ] {
         let base_row = reader
-            .query_row(SqlStatement {
-                sql: format!("SELECT COUNT(*) AS cnt FROM {base_table} WHERE deleted_at IS NULL"),
-                params: vec![],
-                label: None,
-            })
+            .query_row(queries::statement(base_query, dialect, vec![]))
             .await;
 
         let base_count: u64 = match base_row {

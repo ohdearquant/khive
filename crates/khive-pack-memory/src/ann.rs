@@ -20,7 +20,7 @@ use khive_runtime::{
     is_benign_shutdown_cancellation, KhiveRuntime, Namespace, NamespaceToken, RuntimeError,
 };
 use khive_storage::types::{SqlStatement, SqlValue};
-use khive_storage::StorageError;
+use khive_storage::{SqlDialect, StorageCapability, StorageError};
 use khive_vamana::bridge::AnnBridgeCore;
 use khive_vamana::distance::l2_normalize;
 use khive_vamana::{read_commit_info, segment_commit_digest, CorpusFingerprint};
@@ -68,7 +68,8 @@ use final_tail::fetch_final_tail_on;
 #[path = "ann/epoch.rs"]
 mod epoch;
 pub(crate) use epoch::{
-    bump_durable_epoch, durable_epoch, ensure_epoch_schema, maybe_check_durable_epoch,
+    bump_durable_epoch, bump_durable_epoch_on, durable_epoch, durable_epoch_on,
+    ensure_epoch_schema, ensure_epoch_schema_on, maybe_check_durable_epoch,
     MEMORY_POSTGRES_MIGRATIONS, MEMORY_SCHEMA_PLAN_STMTS,
 };
 #[path = "ann/scoring.rs"]
@@ -101,6 +102,18 @@ pub(crate) use watermark_log::*;
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 pub(crate) use khive_runtime::config::sanitize_key as sanitize_model_key;
+
+/// Named refusal for SQLite-only ANN write-log, watermark registry, and `sqlite-vec` statements
+/// that have no Postgres schema counterpart yet (ADR-228 R3).
+pub(super) fn unsupported_on_postgres(operation: &'static str) -> StorageError {
+    StorageError::Unsupported {
+        capability: StorageCapability::Sql,
+        operation: operation.into(),
+        message:
+            "the Postgres backend does not serve SQLite ANN write-log or sqlite-vec statements"
+                .to_owned(),
+    }
+}
 
 // Runtime owns the shared typed shutdown-cancellation classifier.
 
