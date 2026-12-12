@@ -116,6 +116,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document, so a trace whose acts name many documents no longer costs a comparison per pair of
   elements, and `operation.propose` finds an act between two acts on one document from each act's
   successors rather than by scanning every pair. What they return is unchanged.
+- **The published versions of a type are read together.** `operation.open`,
+  `operation.contract`, `operation.approve` and `operation.import_records` read every published
+  version of a type, and the step types those versions pin, in two queries, where they read each
+  version and each of its steps with a query of its own. What they return is unchanged (#7790).
 - **`operation.open` with no `version` opens the version in force.** `operation.define` and
   `operation.propose` take `effective_from`, the time from which a version may be in force; with
   none it is the time the version is published, and it is kept outside every digest. A version is
