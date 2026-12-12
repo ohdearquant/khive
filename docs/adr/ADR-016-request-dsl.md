@@ -943,7 +943,7 @@ verbs to a pack changes the index only by the width of its count.
 
 ## Amendment 5 (2026-12-12): `index` is the default catalog of `kkernel mcp`
 
-**Status: Proposed.** This changes only which catalog `kkernel mcp` serves when
+**Status: Accepted 2026-12-12 (#7845).** This changes only which catalog `kkernel mcp` serves when
 `--catalog-verbosity` is not given. Amendment 4's three renderings and their
 guarantees are unchanged.
 
