@@ -99,7 +99,8 @@ class Khive:
 
     ``namespace``, when given, is this client's default namespace for scoped
     helper ops; a per-call ``namespace=`` overrides it. ``None`` sends no op
-    namespace unless a call passes one.
+    namespace unless a call passes one. ``visible_namespaces`` sets the
+    session's visibility list for the local daemon connection.
     """
 
     def __init__(
@@ -109,11 +110,18 @@ class Khive:
         transport: Transport | None = None,
         namespace: str | None = None,
         actor_id: str | None = None,
+        visible_namespaces: list[str] | None = None,
         timeout: float = 30.0,
     ) -> None:
         if transport is None:
             transport = SocketTransport(socket_path)
-        self.session = Session(transport, namespace=namespace, actor_id=actor_id, timeout=timeout)
+        self.session = Session(
+            transport,
+            namespace=namespace,
+            actor_id=actor_id,
+            visible_namespaces=visible_namespaces,
+            timeout=timeout,
+        )
         self.daemon: DaemonHandle | None = None
         self.entities = _Entities(self)
         self.notes = _Notes(self)
@@ -131,6 +139,7 @@ class Khive:
         timeout: float = 30.0,
         namespace: str | None = None,
         actor_id: str | None = None,
+        visible_namespaces: list[str] | None = None,
     ) -> Self:
         """Connect to a local daemon, starting one if needed.
 
@@ -145,6 +154,7 @@ class Khive:
                 socket_path=str(daemon.socket_path),
                 namespace=namespace,
                 actor_id=actor_id,
+                visible_namespaces=visible_namespaces,
                 timeout=timeout,
             )
         except BaseException:

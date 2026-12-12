@@ -74,6 +74,11 @@ is sent on the op. `whoami()` reports the server's resolved default identity
 for the connection (`"local"` on the local daemon) unless given an explicit
 `namespace=`.
 
+Both constructors accept `visible_namespaces=["shared", "archive"]` for the
+local daemon connection. This list defaults to empty. It travels on the
+request frame and leaves each operation's `namespace` argument unchanged.
+`HttpTransport` omits the list and uses the API key for identity.
+
 ## KG search ranking
 
 `Khive.search` returns the server's hit dictionaries, including `rank_score`,
