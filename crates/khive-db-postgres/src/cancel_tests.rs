@@ -27,7 +27,7 @@ const TEST_PACK_MIGRATIONS: &[PackPostgresMigration] = &[PackPostgresMigration {
     text: "CREATE TABLE {schema}.cancel_items (id TEXT PRIMARY KEY, label TEXT NOT NULL);",
 }];
 
-fn live_url() -> Option<PostgresUrl> {
+pub(crate) fn live_url() -> Option<PostgresUrl> {
     match std::env::var("KHIVE_TEST_POSTGRES_URL") {
         Ok(text) if !text.is_empty() => {
             Some(PostgresUrl::parse(&text).expect("KHIVE_TEST_POSTGRES_URL is a Postgres URL"))
