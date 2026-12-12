@@ -759,6 +759,46 @@ async fn the_last_approval_publishes_the_proposal_and_a_second_proposal_is_then_
     assert_eq!(store.definitions().await, definitions);
 }
 
+// A version 1 proposed from traces declares the status words its operations recorded, so an
+// operation of the published type takes the word the traced operations ended on. A word none of
+// them recorded is still refused.
+#[tokio::test]
+async fn a_published_proposal_takes_the_status_words_its_operations_recorded() {
+    let (store, id) = proposed_store().await;
+    let held = store.call(proposer(), "get", json!({"id": id})).await;
+    let candidate = &held["changeset"]["note"]["properties"]["operation_proposal"]["candidate"];
+    assert_eq!(
+        candidate["operation_types"][0]["status_words"],
+        json!(["granted"]),
+        "{held}"
+    );
+    let published = approve_all(&store, &id).await;
+    assert_eq!(published["published"]["version"], 1, "{published}");
+
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            // The version is approved where it was published, not here, so this namespace
+            // opens it unapproved.
+            json!({"type": "permit-filing", "version": 1, "unapproved": true,
+                "bindings": {"applicant": {"kind": "person", "key": "a1"}}}),
+        )
+        .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let word = |key: &str, word: &str| {
+        json!({"operation": operation, "items": [{"kind": "observation", "key": key,
+            "word": word, "producer": "registry", "observed_at": "2030-01-09T00:00:00Z"}]})
+    };
+    store
+        .call(office(), "operation.record", word("o1", "granted"))
+        .await;
+    let refused = store
+        .refused(office(), "operation.record", word("o2", "withdrawn"))
+        .await;
+    assert!(refused.contains("unknown_status_word"), "{refused}");
+}
+
 // A23.8 step 5: a crash between the publishing unit and the settling review leaves the version
 // published and the kg proposal open; approve again settles it and writes no second version.
 #[tokio::test]

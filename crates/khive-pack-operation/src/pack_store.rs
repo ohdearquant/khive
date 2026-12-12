@@ -3,9 +3,9 @@
 use serde_json::json;
 
 use super::{
-    col_bytes, col_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text, ApproverList,
-    GoalList, KhiveRuntime, Prepared, Refusal, RuntimeError, SqlValue, SqlWriter, StorageResult,
-    Stored, Value, WordList,
+    col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, format_time, refuse,
+    stmt, text, ApproverList, GoalList, KhiveRuntime, Prepared, Refusal, RuntimeError, SqlValue,
+    SqlWriter, StorageResult, Stored, Value, WordList,
 };
 
 pub(super) async fn insert_source_order(
@@ -360,6 +360,49 @@ pub(super) async fn held_same(
         ));
     }
     Ok(true)
+}
+
+/// The time a held operation type version takes effect from, the time it was published when the
+/// store kept none (ADR-222 A44.6). A version keeps that time: the same version published again
+/// with another `effective_from` is refused, so a reply never names a time the store did not take.
+pub(super) async fn held_effective_from(
+    writer: &mut dyn SqlWriter,
+    verb: &str,
+    namespace: &str,
+    stored: &Stored,
+    asked_us: Option<i64>,
+) -> StorageResult<Value> {
+    let row = writer
+        .query_row(stmt(
+            include_str!("../sql/definition-get.sql"),
+            vec![
+                text(namespace),
+                text(&stored.id),
+                SqlValue::Integer(stored.version),
+            ],
+        ))
+        .await?
+        .ok_or_else(|| corrupt(format!("{} v{} is not held", stored.id, stored.version)))?;
+    let held_us = match col_opt_i64(&row, "effective_from_us")? {
+        Some(at) => at,
+        None => col_i64(&row, "created_at_us")?,
+    };
+    if let Some(asked_us) = asked_us.filter(|asked_us| *asked_us != held_us) {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "{} v{} is published to take effect from {}, and the same version is not published again from {}; publish a new version to take effect then",
+                    stored.id,
+                    stored.version,
+                    format_time(held_us),
+                    format_time(asked_us)
+                ),
+            ),
+        ));
+    }
+    Ok(format_time(held_us))
 }
 
 pub(super) fn source_names(kind: &str, source: &str) -> Vec<crate::graph::NameSpec> {

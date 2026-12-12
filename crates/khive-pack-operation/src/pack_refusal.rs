@@ -73,3 +73,7 @@ impl OperationPack {
             })
     }
 }
+
+#[cfg(test)]
+#[path = "pack_refusal_tests.rs"]
+mod tests;
