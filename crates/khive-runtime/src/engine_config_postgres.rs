@@ -59,11 +59,12 @@ impl<'de> Deserialize<'de> for DroppedValue {
     }
 }
 
-/// Check every Postgres backend and its settings, then refuse it by name.
+/// Check every Postgres backend and its settings.
 ///
 /// Runs before the SQLite-specific backend checks so a Postgres entry is
-/// never judged by SQLite rules. This build opens no Postgres store, so a
-/// declaration that passes every check is still refused, with its name.
+/// never judged by SQLite rules. A build without the `postgres` feature opens
+/// no Postgres store, so there a declaration that passes every check is still
+/// refused, with the name of the first Postgres backend.
 pub(super) fn validate_postgres_backends(
     backends: &[BackendConfig],
     settings: &BTreeMap<String, PostgresBackendSettings>,
@@ -79,14 +80,29 @@ pub(super) fn validate_postgres_backends(
                 .to_owned(),
         });
     }
-    // The first Postgres backend decides the outcome: every one is refused,
-    // so a later entry is never reached.
-    let Some(backend) = backends
+    let mut first = None;
+    for backend in backends
         .iter()
-        .find(|backend| backend.kind == BackendKind::Postgres)
-    else {
-        return Ok(());
-    };
+        .filter(|backend| backend.kind == BackendKind::Postgres)
+    {
+        validate_postgres_backend(backend, settings)?;
+        first.get_or_insert(backend);
+    }
+    match first {
+        Some(backend) if !cfg!(feature = "postgres") => {
+            Err(ConfigError::PostgresBackendNotServed {
+                name: backend.name.clone(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Check one Postgres backend and its `[postgres.<name>]` settings.
+fn validate_postgres_backend(
+    backend: &BackendConfig,
+    settings: &BTreeMap<String, PostgresBackendSettings>,
+) -> Result<(), ConfigError> {
     let invalid = |reason: String| ConfigError::InvalidPostgresConfig {
         name: backend.name.clone(),
         reason,
@@ -120,9 +136,46 @@ pub(super) fn validate_postgres_backends(
             return Err(invalid("root_cert_path is not empty".to_owned()));
         }
     }
-    Err(ConfigError::PostgresBackendNotServed {
-        name: backend.name.clone(),
-    })
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresBackendSettings {
+    /// The project `backend` names: the database URL read now from the variable
+    /// `url_env` names, the schema, and the access its `read_only` gives.
+    pub fn project(&self, backend: &BackendConfig) -> Result<crate::PostgresProject, ConfigError> {
+        self.project_from(backend, |name| std::env::var(name).ok())
+    }
+
+    /// [`Self::project`] with the environment read through `lookup`. A refusal
+    /// names the variable and never quotes its value.
+    pub(crate) fn project_from(
+        &self,
+        backend: &BackendConfig,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::PostgresProject, ConfigError> {
+        let invalid = |reason: String| ConfigError::InvalidPostgresConfig {
+            name: backend.name.clone(),
+            reason,
+        };
+        let text = lookup(&self.url_env).ok_or_else(|| {
+            invalid(format!(
+                "the environment variable {} that url_env names is not set",
+                self.url_env
+            ))
+        })?;
+        let url = khive_storage::PostgresUrl::parse(&text)
+            .map_err(|error| invalid(format!("the URL in {}: {error}", self.url_env)))?;
+        let access = if backend.read_only {
+            crate::PostgresOpenMode::ReadOnly
+        } else {
+            crate::PostgresOpenMode::ReadWrite
+        };
+        Ok(
+            crate::PostgresProject::new(url, self.schema.clone(), access)
+                .with_root_cert_path(self.root_cert_path.clone()),
+        )
+    }
 }
 
 /// The first `[[backends]]` field set on a Postgres backend that only a SQLite

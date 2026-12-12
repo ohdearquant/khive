@@ -280,6 +280,15 @@ impl khive_storage::SqlAccess for SqlBridge {
         self.pool.canonical_path().map(std::path::Path::to_path_buf)
     }
 
+    /// The pool's canonical database path, or for an in-memory pool the pool's address, which
+    /// every bridge over that pool shares and no other live pool has.
+    fn store_identity(&self) -> Option<String> {
+        Some(match self.pool.canonical_path() {
+            Some(path) => format!("sqlite:file:{path:?}"),
+            None => format!("sqlite:memory:{:p}", Arc::as_ptr(&self.pool)),
+        })
+    }
+
     async fn copy_database(
         &self,
         destination: &std::path::Path,

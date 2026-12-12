@@ -106,7 +106,10 @@ impl RuntimeError {
             | Self::ReservedEnvelopeParam { .. }
             | Self::AttachmentCutoverRequired { .. } => C::Configuration,
             Self::CanonicalUnsupportedOperation { .. }
-            | Self::CrossBackendMergeUnsupported { .. } => C::Unsupported,
+            | Self::CrossBackendMergeUnsupported { .. }
+            | Self::BackendUnserved { .. }
+            | Self::BackendTouched { .. }
+            | Self::ShapeUnserved { .. } => C::Unsupported,
             Self::PermissionDenied { .. }
             | Self::SecretDetected(_)
             | Self::CrossNamespaceWrite { .. }

@@ -3,13 +3,15 @@
 //! unresolved transaction.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeZone, Utc};
 use khive_storage::{
     Edge, EdgeRelation, Entity, EntityStore, Event, EventOutcome, EventStore, GraphStore, LinkId,
-    Note, NoteStore, PackPostgresMigration, PostgresUrl, SqlValue, SubstrateKind,
+    Note, NoteStore, PackPostgresMigration, PostgresUrl, SqlAccess, SqlStatement, SqlValue,
+    StorageCapability, StorageError, SubstrateKind,
 };
 use khive_types::EventKind;
 use serde_json::json;
@@ -186,6 +188,30 @@ async fn poll_once_and_drop<F: Future>(fut: F) {
     assert!(
         !completed,
         "future completed synchronously on first poll instead of suspending at the await"
+    );
+}
+
+/// Poll `fut` until `flag` becomes `true` and `fut` suspends at the next await, then drop it
+/// without letting it complete.
+async fn poll_until_flag_and_drop<F: Future>(fut: F, flag: &AtomicBool) {
+    let mut completed = false;
+    {
+        let mut fut = std::pin::pin!(fut);
+        std::future::poll_fn(|cx| {
+            if fut.as_mut().poll(cx).is_ready() {
+                completed = true;
+                return std::task::Poll::Ready(());
+            }
+            if flag.load(Ordering::Acquire) {
+                return std::task::Poll::Ready(());
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+    assert!(
+        !completed,
+        "future completed instead of suspending at the await after the flag was set"
     );
 }
 
@@ -486,7 +512,10 @@ async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_re
     // 1. GuardedTransaction::commit dropped mid-await.
     let commit_id = Uuid::new_v4();
     {
-        let mut store = stores.store().await.expect("checkout for commit test");
+        let mut store = stores
+            .store_for_write("test_commit_cancel")
+            .await
+            .expect("checkout for commit test");
         let tx = store
             .begin_write_transaction("test_commit_cancel")
             .await
@@ -524,7 +553,10 @@ async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_re
     // 2. GuardedTransaction::rollback dropped mid-await.
     let rollback_id = Uuid::new_v4();
     {
-        let mut store = stores.store().await.expect("checkout for rollback test");
+        let mut store = stores
+            .store_for_write("test_rollback_cancel")
+            .await
+            .expect("checkout for rollback test");
         let tx = store
             .begin_write_transaction("test_rollback_cancel")
             .await
@@ -556,7 +588,10 @@ async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_re
 
     // 3. begin_write_transaction dropped during START TRANSACTION.
     {
-        let mut store = stores.store().await.expect("checkout for begin test");
+        let mut store = stores
+            .store_for_write("test_begin_cancel")
+            .await
+            .expect("checkout for begin test");
         poll_once_and_drop(store.begin_write_transaction("test_begin_cancel")).await;
     }
     assert_eq!(
@@ -606,6 +641,73 @@ async fn guarded_read_tx_commit_dropped_after_one_poll_marks_connection_and_reco
     );
     assert_healed_with_no_leftover_xid(&stores).await;
     assert_fresh_write_succeeds(&stores, &mut admin, &schema, "after-read-commit").await;
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn a_pooled_read_transaction_reads_one_repeatable_read_snapshot() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("read_snapshot");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open read-only stores"),
+    );
+    let count_sql = format!("SELECT count(*) FROM \"{schema}\".entities");
+
+    {
+        let mut store = stores.store().await.expect("checkout for read");
+        let tx = store
+            .begin_read_transaction()
+            .await
+            .expect("begin guarded read tx");
+        let isolation: String = tx
+            .query_typed("SHOW transaction_isolation", &[])
+            .await
+            .expect("show isolation")[0]
+            .get(0);
+        assert_eq!(isolation, "repeatable read");
+        let read_only: String = tx
+            .query_typed("SHOW transaction_read_only", &[])
+            .await
+            .expect("show read only")[0]
+            .get(0);
+        assert_eq!(read_only, "on");
+        let before: i64 = tx.query_typed(&count_sql, &[]).await.expect("count before")[0].get(0);
+        {
+            let insert = admin
+                .write_transaction("test_insert")
+                .await
+                .expect("admin write");
+            insert
+                .batch_execute(&format!(
+                    "INSERT INTO \"{schema}\".entities \
+                     (id, namespace, kind, name, created_at, updated_at) \
+                     VALUES ('{}', 'local', 'concept', 'snapshot', 1, 1)",
+                    Uuid::new_v4()
+                ))
+                .await
+                .expect("insert");
+            insert.commit().await.expect("commit the insert");
+        }
+        let after: i64 = tx.query_typed(&count_sql, &[]).await.expect("count after")[0].get(0);
+        assert_eq!(
+            (before, after),
+            (0, 0),
+            "a commit between two statements of one read is not seen by the second"
+        );
+        tx.commit().await.expect("commit the read");
+    }
+    assert_eq!(
+        count_rows(&mut admin, &count_sql).await,
+        1,
+        "the next read sees the commit"
+    );
 
     drop(stores);
     drop_schema(&mut admin).await;
@@ -878,6 +980,333 @@ async fn store_trait_writes_and_reads_dropped_after_one_poll_mark_and_recover() 
     assert_healed_with_no_leftover_xid(&stores).await;
 
     assert_fresh_write_succeeds(&stores, &mut admin, &schema, "after-all-trait-cancels").await;
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn sql_access_reader_query_dropped_after_one_poll_marks_connection_and_recovers() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("cancel_sql_rd");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    admin
+        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
+        .await
+        .expect("apply pack migrations");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    stores
+        .take_writer_claim("cancel-sql-rd", "holder", Duration::from_secs(60))
+        .await
+        .expect("take claim");
+
+    {
+        let mut reader = stores.reader().await.expect("checkout sql reader");
+        poll_once_and_drop(reader.query_row(SqlStatement::new(
+            "SELECT id FROM {schema}.cancel_items",
+            vec![],
+        )))
+        .await;
+    }
+    assert_eq!(
+        stores.pool().idle_abandoned_count(),
+        1,
+        "dropping SqlReader::query_row mid-await must return the connection marked abandoned"
+    );
+
+    assert_healed_with_no_leftover_xid(&stores).await;
+    assert_fresh_write_succeeds(&stores, &mut admin, &schema, "after-sql-reader-cancel").await;
+
+    let mut reader = stores
+        .reader()
+        .await
+        .expect("checkout sql reader after heal");
+    let rows = reader
+        .query_all(SqlStatement::new(
+            "SELECT id FROM {schema}.cancel_items",
+            vec![],
+        ))
+        .await
+        .expect("query_all succeeds after recovery");
+    assert!(rows.is_empty());
+    drop(reader);
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn sql_access_writer_execute_dropped_after_one_poll_marks_connection_and_recovers() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("cancel_sql_wr");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    admin
+        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
+        .await
+        .expect("apply pack migrations");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    stores
+        .take_writer_claim("cancel-sql-wr", "holder", Duration::from_secs(60))
+        .await
+        .expect("take claim");
+
+    {
+        let mut writer = stores.writer().await.expect("checkout sql writer");
+        poll_once_and_drop(writer.execute(SqlStatement::new(
+            "INSERT INTO {schema}.cancel_items (id, label) VALUES (?1, ?2)",
+            vec![
+                SqlValue::Text("cancel-exec".to_owned()),
+                SqlValue::Text("dropped".to_owned()),
+            ],
+        )))
+        .await;
+    }
+    assert_eq!(
+        stores.pool().idle_abandoned_count(),
+        1,
+        "dropping SqlWriter::execute mid-await must return the connection marked abandoned"
+    );
+
+    assert_healed_with_no_leftover_xid(&stores).await;
+    assert_fresh_write_succeeds(&stores, &mut admin, &schema, "after-sql-writer-cancel").await;
+    assert_eq!(
+        count_rows(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".cancel_items WHERE id = 'cancel-exec'"),
+        )
+        .await,
+        0,
+        "cancelled SqlWriter::execute insert must not persist"
+    );
+
+    let mut writer = stores
+        .writer()
+        .await
+        .expect("checkout sql writer after heal");
+    let affected = writer
+        .execute(SqlStatement::new(
+            "INSERT INTO {schema}.cancel_items (id, label) VALUES (?1, ?2)",
+            vec![
+                SqlValue::Text("after-exec-heal".to_owned()),
+                SqlValue::Text("ok".to_owned()),
+            ],
+        ))
+        .await
+        .expect("execute succeeds after recovery");
+    assert_eq!(affected, 1);
+    drop(writer);
+    assert_eq!(
+        count_rows(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".cancel_items WHERE id = 'after-exec-heal'"),
+        )
+        .await,
+        1
+    );
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn sql_access_atomic_unit_commit_dropped_after_one_poll_marks_connection_and_recovers() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("cancel_sql_au_c");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    admin
+        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
+        .await
+        .expect("apply pack migrations");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    stores
+        .take_writer_claim("cancel-sql-au-c", "holder", Duration::from_secs(60))
+        .await
+        .expect("take claim");
+
+    let entered_commit = Arc::new(AtomicBool::new(false));
+    let entered_commit_op = Arc::clone(&entered_commit);
+    poll_until_flag_and_drop(
+        stores.atomic_unit(Box::new(move |writer| {
+            Box::pin(async move {
+                writer
+                    .execute(SqlStatement::new(
+                        "INSERT INTO {schema}.cancel_items (id, label) VALUES (?1, ?2)",
+                        vec![
+                            SqlValue::Text("au-commit-1".to_owned()),
+                            SqlValue::Text("first".to_owned()),
+                        ],
+                    ))
+                    .await?;
+                writer
+                    .execute(SqlStatement::new(
+                        "INSERT INTO {schema}.cancel_items (id, label) VALUES (?1, ?2)",
+                        vec![
+                            SqlValue::Text("au-commit-2".to_owned()),
+                            SqlValue::Text("second".to_owned()),
+                        ],
+                    ))
+                    .await?;
+                entered_commit_op.store(true, Ordering::Release);
+                Ok(Box::new(()) as Box<dyn std::any::Any + Send>)
+            })
+        })),
+        &entered_commit,
+    )
+    .await;
+
+    assert_eq!(
+        stores.pool().idle_abandoned_count(),
+        1,
+        "dropping SqlAccess::atomic_unit mid-COMMIT must return the connection marked abandoned"
+    );
+
+    assert_healed_with_no_leftover_xid(&stores).await;
+    assert_fresh_write_succeeds(&stores, &mut admin, &schema, "after-atomic-commit-cancel").await;
+
+    // Both rows from the dropped commit must be atomically all-present or all-absent and agree
+    // across independent connections.
+    let first_on_admin = count_rows(
+        &mut admin,
+        &format!("SELECT count(*) FROM \"{schema}\".cancel_items WHERE id = 'au-commit-1'"),
+    )
+    .await
+        == 1;
+    let second_on_admin = count_rows(
+        &mut admin,
+        &format!("SELECT count(*) FROM \"{schema}\".cancel_items WHERE id = 'au-commit-2'"),
+    )
+    .await
+        == 1;
+    let mut reader = stores.reader().await.expect("reader after atomic commit");
+    let count_on_stores = reader
+        .query_scalar(SqlStatement::new(
+            "SELECT count(*) FROM {schema}.cancel_items WHERE id IN (?1, ?2)",
+            vec![
+                SqlValue::Text("au-commit-1".to_owned()),
+                SqlValue::Text("au-commit-2".to_owned()),
+            ],
+        ))
+        .await
+        .expect("count atomic commit rows on stores");
+    drop(reader);
+    assert_eq!(
+        first_on_admin, second_on_admin,
+        "atomic_unit rows must be atomically all-present or all-absent"
+    );
+    let expected_count = if first_on_admin { 2 } else { 0 };
+    assert!(
+        matches!(count_on_stores, Some(SqlValue::Integer(n)) if n == expected_count),
+        "row visibility must match across independent connections, expected {expected_count}, got {count_on_stores:?}"
+    );
+
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn sql_access_atomic_unit_rollback_dropped_after_one_poll_marks_connection_and_recovers() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("cancel_sql_au_r");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    admin
+        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
+        .await
+        .expect("apply pack migrations");
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    stores
+        .take_writer_claim("cancel-sql-au-r", "holder", Duration::from_secs(60))
+        .await
+        .expect("take claim");
+
+    let entered_rollback = Arc::new(AtomicBool::new(false));
+    let entered_rollback_op = Arc::clone(&entered_rollback);
+    poll_until_flag_and_drop(
+        stores.atomic_unit(Box::new(move |writer| {
+            Box::pin(async move {
+                writer
+                    .execute(SqlStatement::new(
+                        "INSERT INTO {schema}.cancel_items (id, label) VALUES (?1, ?2)",
+                        vec![
+                            SqlValue::Text("au-rollback-1".to_owned()),
+                            SqlValue::Text("aborted".to_owned()),
+                        ],
+                    ))
+                    .await?;
+                entered_rollback_op.store(true, Ordering::Release);
+                Err(StorageError::InvalidInput {
+                    capability: StorageCapability::Sql,
+                    operation: "atomic_unit_abort".into(),
+                    message: "aborting atomic unit to exercise rollback".to_owned(),
+                })
+            })
+        })),
+        &entered_rollback,
+    )
+    .await;
+
+    assert_eq!(
+        stores.pool().idle_abandoned_count(),
+        1,
+        "dropping SqlAccess::atomic_unit mid-ROLLBACK must return the connection marked abandoned"
+    );
+
+    assert_healed_with_no_leftover_xid(&stores).await;
+    assert_fresh_write_succeeds(&stores, &mut admin, &schema, "after-atomic-rollback-cancel").await;
+
+    assert_eq!(
+        count_rows(
+            &mut admin,
+            &format!("SELECT count(*) FROM \"{schema}\".cancel_items WHERE id = 'au-rollback-1'"),
+        )
+        .await,
+        0,
+        "rolled-back atomic_unit row must not persist on admin"
+    );
+    let mut reader = stores.reader().await.expect("reader after atomic rollback");
+    let count_on_stores = reader
+        .query_scalar(SqlStatement::new(
+            "SELECT count(*) FROM {schema}.cancel_items WHERE id = ?1",
+            vec![SqlValue::Text("au-rollback-1".to_owned())],
+        ))
+        .await
+        .expect("count atomic rollback rows on stores");
+    drop(reader);
+    assert!(
+        matches!(count_on_stores, Some(SqlValue::Integer(0))),
+        "rolled-back atomic_unit row must not be visible on stores, got {count_on_stores:?}"
+    );
 
     drop(stores);
     drop_schema(&mut admin).await;

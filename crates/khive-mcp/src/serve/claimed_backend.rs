@@ -121,6 +121,11 @@ pub(super) fn open_backend(
     volume_lock_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<StorageBackend> {
     match cfg.kind {
+        // The runtime's own backend for a Postgres project is an in-memory store with no
+        // file; its core stores are bound to the project after the runtime is built
+        // (ADR-228 Amendment 2).
+        BackendKind::Postgres if cfg!(feature = "postgres") => StorageBackend::memory()
+            .map_err(|e| anyhow::anyhow!("backend {}: memory open: {e}", cfg.name)),
         BackendKind::Postgres => Err(anyhow::Error::new(
             khive_runtime::ConfigError::PostgresBackendNotServed {
                 name: cfg.name.clone(),

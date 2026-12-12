@@ -461,12 +461,12 @@ const POSTGRES_SRC: &str = "khive-db-postgres/src/";
 /// The only functions that may name `version` in an `INSERT INTO notes` column
 /// list: the two transfer imports declared as restore paths beside the route
 /// census's storage exclusion (SQLite's `import_ndjson` runs its statements in
-/// `import_in_tx`). Each restores rows an export read, under their recorded
+/// `import_in_tx`, Postgres's in `import_ndjson_claimed`). Each restores rows an export read, under their recorded
 /// versions, and refuses a store that already holds any row. Neither may
 /// assign `version` in an update.
 const RESTORE_IMPORTERS: &[(&str, &str)] = &[
     ("khive-db/src/transfer.rs", "import_in_tx"),
-    ("khive-db-postgres/src/transfer.rs", "import_ndjson"),
+    ("khive-db-postgres/src/transfer.rs", "import_ndjson_claimed"),
 ];
 
 /// Every Postgres note writer: an `UPDATE notes` or an `INSERT INTO notes ... DO
@@ -2512,9 +2512,9 @@ fn note_version_postgres_writers_are_held_to_the_same_rule() {
     assert!(scan("khive-db-postgres/src/entity.rs", entity).is_empty());
     // Only the listed import may initialize version, and only in an insert.
     let transfer = "khive-db-postgres/src/transfer.rs";
-    let import = r#"fn import_ndjson(s: &str) { let notes_tbl = table(s, "notes"); let _ = format!("INSERT INTO {notes_tbl} (id, version) VALUES ($1, $2)"); }"#;
+    let import = r#"fn import_ndjson_claimed(s: &str) { let notes_tbl = table(s, "notes"); let _ = format!("INSERT INTO {notes_tbl} (id, version) VALUES ($1, $2)"); }"#;
     assert!(scan(transfer, import).is_empty());
-    let renamed = import.replace("fn import_ndjson", "fn import_rows");
+    let renamed = import.replace("fn import_ndjson_claimed", "fn import_rows");
     assert!(std::panic::catch_unwind(|| scan(transfer, &renamed)).is_err());
     let updating = import.replace(
         "INSERT INTO {notes_tbl} (id, version) VALUES ($1, $2)",

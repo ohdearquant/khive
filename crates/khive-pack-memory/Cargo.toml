@@ -61,7 +61,7 @@ tempfile = { workspace = true }
 criterion = { workspace = true }
 serial_test = { workspace = true }
 rusqlite = { workspace = true }
-khive-db-postgres = { path = "../khive-db-postgres" }
+khive-db-postgres = { path = "../khive-db-postgres", features = ["test-support"] }
 
 [[test]]
 name = "integration"

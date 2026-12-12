@@ -17,6 +17,8 @@ blob-s3 = ["khive-db/blob-s3"]
 contract-faults = []
 fault-injection = []
 test-internals = ["khive-db/test-support"]
+# Bind a runtime to a Postgres project (ADR-228). Off by default.
+postgres = ["dep:khive-db-postgres", "khive-db-postgres/postgres"]
 
 # Disable libtest's bench target: it rejects Criterion flags passed with --benches.
 [lib]
@@ -32,6 +34,7 @@ khive-fusion = { version = "0.28.0", path = "../khive-fusion" }
 khive-fold = { version = "0.28.0", path = "../khive-fold" }
 khive-fs = { version = "0.28.0", path = "../khive-fs" }
 khive-db = { version = "0.28.0", path = "../khive-db", features = ["vectors"] }
+khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres", optional = true }
 khive-query = { version = "0.28.0", path = "../khive-query" }
 khive-gate = { version = "0.28.0", path = "../khive-gate" }
 khive-retrieval = { version = "0.28.0", path = "../khive-retrieval", features = ["ann"] }

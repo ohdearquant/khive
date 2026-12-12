@@ -977,6 +977,35 @@ pub enum RuntimeError {
         from_backend: String,
     },
 
+    /// The verb reaches storage the bound core backend does not serve (ADR-228, R1). Refused
+    /// before the verb's handler runs.
+    #[error("{verb} is not served on the {backend} backend")]
+    BackendUnserved { backend: String, verb: String },
+
+    /// The runtime's own SQLite backend was reached while a served verb ran on a bound core
+    /// store (ADR-228, R1), so its outcome is withheld. `attributed` counts the touches made on
+    /// the dispatch's own task; any others came from a task it spawned, a task left running by
+    /// an earlier dispatch, or a concurrent dispatch on the same binding.
+    #[error(
+        "{verb} was withheld: the SQLite backend was reached {touches} time(s) while the {backend} backend was bound, {attributed} on this dispatch's own task (any others came from a task it spawned, a task left running by an earlier dispatch, or a concurrent dispatch on the same binding)"
+    )]
+    BackendTouched {
+        backend: String,
+        verb: String,
+        touches: u64,
+        attributed: u64,
+    },
+
+    /// An argument shape of a served verb needs storage the bound core backend does not hold
+    /// (ADR-228, R1). Refused before that storage is reached.
+    #[error("{verb} with {shape} is not served on the {backend} backend, which has no {needs}")]
+    ShapeUnserved {
+        backend: String,
+        verb: &'static str,
+        shape: &'static str,
+        needs: &'static str,
+    },
+
     // ── Remote Resolution and Content-Hash Verification ──────────────────────
     /// A `kg://` ref names a remote not declared in `schema.yaml`.
     #[error("unknown remote: {name:?}")]
@@ -1376,6 +1405,9 @@ impl RuntimeError {
             Self::NamespaceMismatch { .. } => "NamespaceMismatch",
             Self::AmbiguousPrefix { .. } => "AmbiguousPrefix",
             Self::CrossBackendMergeUnsupported { .. } => "CrossBackendMergeUnsupported",
+            Self::BackendUnserved { .. } => "BackendUnserved",
+            Self::BackendTouched { .. } => "BackendTouched",
+            Self::ShapeUnserved { .. } => "ShapeUnserved",
             Self::UnknownRemote { .. } => "UnknownRemote",
             Self::RemoteCacheMissing { .. } => "RemoteCacheMissing",
             Self::AmbiguousId { .. } => "AmbiguousId",
