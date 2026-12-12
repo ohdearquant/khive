@@ -146,8 +146,8 @@ impl PostgresStores {
         }
     }
 
-    /// Return a handle sharing the same pool, write gate, and writer claim with a bounded wait of
-    /// `timeout`.
+    /// Share the pool, write gate and claim. Writers split one wait of `timeout` between
+    /// the gate and a pool permit. Reads can use the entire wait for the permit.
     pub fn with_checkout_timeout(&self, timeout: Duration) -> Self {
         let mut handle = self.clone();
         handle.checkout_timeout = timeout;
@@ -207,13 +207,12 @@ impl PostgresStores {
     /// Check out a pooled connection dressed in this handle's binding, waiting at most this
     /// handle's checkout timeout.
     pub(crate) async fn store(&self) -> StorageResult<PooledStore> {
+        self.checkout(self.checkout_timeout).await
+    }
+
+    async fn checkout(&self, wait: Duration) -> StorageResult<PooledStore> {
         self.pool
-            .checkout(
-                self.checkout_timeout,
-                &self.schema_name,
-                self.mode,
-                &self.identity,
-            )
+            .checkout(wait, &self.schema_name, self.mode, &self.identity)
             .await
     }
 
@@ -245,9 +244,11 @@ impl PostgresStores {
     ) -> StorageResult<PooledWriteStore> {
         check_writable(self.mode, operation)?;
         let _ = self.writer_claim.prepare_write_check(operation)?;
+        let start = tokio::time::Instant::now();
         let write_gate = self.acquire_write_gate().await?;
         let _ = self.writer_claim.prepare_write_check(operation)?;
-        let store = self.store().await?;
+        let wait = self.checkout_timeout.saturating_sub(start.elapsed());
+        let store = self.checkout(wait).await?;
         Ok(PooledWriteStore {
             store,
             _write_gate: write_gate,

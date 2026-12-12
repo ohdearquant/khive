@@ -15,7 +15,7 @@ use khive_storage::{StorageError, StorageResult};
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 use crate::pool::PooledStore;
-use crate::store::{check_writable, driver};
+use crate::store::driver;
 use crate::stores::{PgTx, PostgresStores};
 use crate::writer_claim::begin_claimed_write_transaction;
 
@@ -188,11 +188,7 @@ impl PostgresStores {
     /// Reads and writer-claim operations (including background renewal) never take the write gate
     /// and proceed concurrently on other connections from the pool.
     pub async fn write_unit(&self) -> StorageResult<PgWriteUnit<'_>> {
-        check_writable(self.mode(), WRITE_UNIT_BEGIN)?;
-        let _ = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
-        let write_gate = self.acquire_write_gate().await?;
-        let _ = self.writer_claim().prepare_write_check(WRITE_UNIT_BEGIN)?;
-        let store = self.store().await?;
+        let (store, write_gate) = self.store_for_write(WRITE_UNIT_BEGIN).await?.into_parts();
         let mut unit = PgWriteUnit {
             stores: self,
             guard: Mutex::new(Some(HeldUnit {
