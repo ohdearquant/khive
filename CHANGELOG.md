@@ -120,6 +120,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
 
+### Packaging
+
+- **Added: a standalone `kkernel` archive on each stable release.** Publishing a release now
+  attaches `kkernel-aarch64-apple-darwin.tar.gz` and `kkernel-x86_64-unknown-linux-gnu.tar.gz`,
+  each with a `.sha256` file, so installing without Python or a Rust toolchain is a download.
+  Each binary is built from the tagged commit with the same features as the binary in the Python
+  wheels, and checked to report that commit in `kkernel --version`. The Linux binary needs glibc
+  2.31 or newer (#6653).
+
 ### Upgrade notes
 
 - **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
