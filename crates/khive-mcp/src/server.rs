@@ -887,7 +887,7 @@ impl ServerHandler for KhiveMcpServer {
             .filter(|name| !loaded_names.contains(name))
             .collect::<Vec<_>>()
             .join(", ");
-        let instructions = build_instructions(&loaded, &unloaded);
+        let instructions = build_instructions(&loaded, &unloaded, self.catalog_verbosity);
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 env!("CARGO_PKG_NAME"),

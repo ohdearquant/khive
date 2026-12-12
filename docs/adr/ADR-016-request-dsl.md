@@ -841,7 +841,7 @@ parsed single- and multi-backend construction paths, and mounted refresh failure
 
 ## Amendment 4 (2026-12-02): optional pack index discovery catalog
 
-**Status: Proposed.** Refs #7130. Like Amendment 3, this qualifies only the
+**Status: Accepted 2026-12-12 (#7130).** Like Amendment 3, this qualifies only the
 request tool's discovery catalog presentation; it changes no callable verb,
 request argument, or help text. It serves row K21 of the user friction list
 (#7119), whose acceptance reads: "Initial discovery stays compact with several

@@ -21,6 +21,7 @@ use super::{
 };
 #[cfg(unix)]
 use super::{stdio_serve_mode_for, ForwardFuture, StdioServeMode};
+use crate::args::CatalogVerbosity;
 use crate::coordinator::{
     BackendSearchFailure, BackendSearchFailureKind, CoordSearchResult, CoordinatorService,
 };
@@ -4692,7 +4693,7 @@ fn duplicate_verb_concatenates_descriptions_with_pack_attribution() {
 
 #[test]
 fn instructions_carry_docs_address_and_guidance_pointers() {
-    let instructions = build_instructions("kg, gtd", "web");
+    let instructions = build_instructions("kg, gtd", "web", CatalogVerbosity::Full);
     assert!(instructions.contains("https://ohdearquant.github.io/khive/"));
     assert!(instructions.contains("docs/configuration.md"));
     assert!(instructions.contains("docs/guide/tips-and-tricks.md"));
@@ -4702,7 +4703,7 @@ fn instructions_carry_docs_address_and_guidance_pointers() {
 
 #[test]
 fn the_packs_loaded_and_the_packs_merely_linked_are_named_separately() {
-    let instructions = build_instructions("kg, gtd", "web, telemetry");
+    let instructions = build_instructions("kg, gtd", "web, telemetry", CatalogVerbosity::Full);
 
     let loaded = instructions
         .split_once("Loaded on this server: ")
@@ -4735,7 +4736,7 @@ fn the_packs_loaded_and_the_packs_merely_linked_are_named_separately() {
 
 #[test]
 fn a_fully_loaded_binary_gets_no_selectable_clause() {
-    let instructions = build_instructions("kg, gtd", "");
+    let instructions = build_instructions("kg, gtd", "", CatalogVerbosity::Full);
 
     assert!(instructions.contains("Loaded on this server: kg, gtd."));
     assert!(!instructions.contains("Also linked into this binary"));
@@ -4818,6 +4819,50 @@ async fn the_instructions_point_to_the_catalog_instead_of_repeating_it() {
     }
     assert!(instructions.contains("The `request` tool's description lists every verb"));
     assert!(instructions.contains("help=true"));
+}
+
+#[tokio::test]
+#[serial(config_ledger)]
+async fn the_instructions_describe_the_catalog_form_the_server_advertises() {
+    for (verbosity, lists_every_verb) in [
+        (CatalogVerbosity::Full, true),
+        (CatalogVerbosity::Compact, true),
+        (CatalogVerbosity::Index, false),
+    ] {
+        let mut config = RuntimeConfig::no_embeddings();
+        config.db_path = None;
+        config.packs = vec!["kg".into()];
+        let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
+        let server = KhiveMcpServer::new(runtime)
+            .expect("the kg factory is linked")
+            .with_catalog_verbosity(verbosity);
+
+        let instructions = rmcp::ServerHandler::get_info(&server)
+            .instructions
+            .expect("get_info always sets instructions");
+        let catalog = server.verb_catalog();
+        // The catalog itself shows which form is active, so the instruction
+        // sentence is checked against the form the description carries.
+        assert_eq!(
+            catalog.contains("verbs(pack=\"kg\")"),
+            !lists_every_verb,
+            "{verbosity:?} catalog: {catalog}"
+        );
+        assert_eq!(
+            instructions.contains("description lists every verb"),
+            lists_every_verb,
+            "{verbosity:?}: {instructions}"
+        );
+        assert_eq!(
+            instructions.contains(
+                "lists each loaded pack with its verb count; `verbs(pack=\"<pack>\")` lists \
+                 that pack's verbs"
+            ),
+            !lists_every_verb,
+            "{verbosity:?}: {instructions}"
+        );
+        assert!(instructions.contains("`verb(help=true)` returns"));
+    }
 }
 
 #[test]
