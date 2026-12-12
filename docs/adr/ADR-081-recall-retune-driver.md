@@ -606,12 +606,18 @@ ledger.
 The serve-time attribution becomes one four-state value, decided once where the recall resolves
 its profile, and that same value is written to the hit, the recall event and the ledger row:
 
-| Resolution at serve time                         | Marker                | `served_by_profile_id` | Automatic feedback route |
-| ------------------------------------------------ | --------------------- | ---------------------- | ------------------------ |
-| Explicit profile, or bound profile read          | `profile`             | the profile            | that profile             |
-| Binding lookup answered that none exists         | `configured_defaults` | absent                 | the default profile      |
-| Binding lookup failed or Brain is not loaded     | `unspecified`         | absent                 | the default profile      |
-| Bound profile selected but its record unreadable | `unattributed`        | absent                 | skipped                  |
+| Resolution at serve time                         | Marker                | `served_by_profile_id` | Automatic feedback route   |
+| ------------------------------------------------ | --------------------- | ---------------------- | -------------------------- |
+| Explicit profile, or bound profile read          | `profile`             | the profile            | that profile               |
+| Binding lookup answered that none exists         | `configured_defaults` | absent                 | the default profile        |
+| Binding lookup failed with Brain loaded          | `unspecified`         | absent                 | the default profile        |
+| Brain not loaded                                 | `unspecified`, no row | absent                 | default profile, on replay |
+| Bound profile selected but its record unreadable | `unattributed`        | absent                 | skipped                    |
+
+The last column covers automatic feedback only: the recall-hit signal that Brain's dispatch hook
+folds, and replay of stored recall events. When Brain is not loaded the recall writes no ledger
+row and nothing folds at serve time, but the recall event is still stored with `unspecified`, so
+a later replay with Brain loaded routes it to the default profile.
 
 An explicit profile that cannot be read still fails the recall and writes no row. The core
 attribution type gains the `configured_defaults` state, and the event decoder and the column
@@ -619,6 +625,22 @@ decoder both accept it. Automatic feedback routes `configured_defaults` exactly 
 `unspecified` today, so no learning route changes: the change makes the record more precise
 without moving any signal. A later binding never upgrades a stored marker, and stored nulls and
 stored `unspecified` values stay as they are.
+
+Direct feedback (`brain.feedback` on a recalled hit) is a separate route, and this section keeps
+its rules. When the feedback names a ledger row, the row decides: a row with an accounting
+profile credits that profile; a row without one permits the binding-then-default fallback only
+when it is marked `unspecified`; a row marked `configured_defaults` or `unattributed`, or one
+with no marker, records the feedback at zero weight, as a `configured_defaults` row does today.
+When the feedback names no ledger row and carries `configured_defaults`, it folds into the
+default profile and never resolves the caller's current binding, so a binding created after the
+serve does not receive it. Feedback that names no ledger row and carries `unspecified` keeps the
+binding-then-default fallback.
+
+[ADR-021](ADR-021-memory-pack.md) (section 8, Brain integration) and
+[ADR-032](ADR-032-brain-profile-orchestration.md) (Amendment 2, the serve-attribution tri-state)
+close the marker set at `profile`, `unattributed` and `unspecified`. When the source for this
+section lands, the set has the four values above. Those ADRs keep their status, and this section
+is where the fourth value is defined.
 
 For callers, the `serve_attribution` string on a hit gains one value. A recall with no binding
 returns `configured_defaults` where it returned `unspecified`. Callers should treat an
@@ -630,8 +652,13 @@ the drift this section removes.
 
 Acceptance checks the hit, the committed row, the recall event, the daily counts, automatic
 feedback and replay of a stored event together for each row of the table above, plus a legacy
-event that has no marker. A delayed ledger write and a failed one are exercised separately,
-because a returned hit does not prove a committed row.
+event that has no marker. The two `unspecified` rows are checked separately: a binding lookup
+that fails with Brain loaded commits one row marked `unspecified`, and a recall with Brain not
+loaded commits no row and returns hits marked `unspecified`. Direct feedback is checked against
+a `configured_defaults` row, where it records zero weight, and with no row, where it folds into
+the default profile, including when a binding is created between the serve and the feedback. A
+delayed ledger write and a failed one are exercised separately, because a returned hit does not
+prove a committed row.
 
 ### What `brain.record_serve` trusts
 
