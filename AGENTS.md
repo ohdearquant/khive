@@ -170,17 +170,20 @@ Full `gtd.transition` allowed transitions:
 `someday` → next | active | done | cancelled;
 `done` and `cancelled` are terminal.
 
-`gtd.transition` returns one of two shapes. On a real transition: `{transitioned: true, id, full_id,
-from, to, is_terminal, title, priority, assignee, due, audit_persisted}` — `is_terminal: true` when
-the task reaches `done` or `cancelled`; `audit_persisted: false` means the state change committed but
-its best-effort lifecycle-audit append failed. On an idempotent no-op (the task is already in the
-requested status): `{transitioned: false, id, full_id, from, to, note: "already in target status"}` —
-the task fields (`title`, `priority`, `assignee`, `due`, `is_terminal`) are omitted. Canonical
-dispatch with a caller-supplied transition note additionally returns `note_recorded` and, when that
-note write wins its guard, `audit_persisted`; atomic v1 treats every same-status transition as a
-mutation-free guarded assertion and does not persist that note. The assertion revalidates the exact
-prepare snapshot so an earlier op in the same atomic unit cannot make the no-op stale. Branch on
-`transitioned` before reading those fields.
+Check `transitioned` before reading task fields from a `gtd.transition` reply. A status change returns
+`transitioned: true`, `id`, `full_id`, `from`, `to`, `version`, `title`, `priority`, `assignee`, `due`,
+`due_timezone`, `is_terminal` and `audit_persisted`. The terminal statuses are `done` and `cancelled`.
+
+At the current status, a standalone call returns `transitioned: false`, `id`, `full_id`, `from`, `to`,
+`version`, `reason: "already in target status"` and `note_recorded`. An omitted, null, empty or
+whitespace-only `note` writes nothing and returns `note_recorded: false`. A nonblank note updates
+`properties.transition_note`, advances the version and returns `note_recorded: true` and
+`audit_persisted`. For either kind of write, `audit_persisted: false` means the write committed
+but the separate audit append failed.
+
+Atomic v1 refuses a nonblank same-status note during preparation. Without one, it rechecks the
+prepared task snapshot inside the transaction so an earlier operation cannot invalidate the assertion
+silently.
 
 ### Memory pack — 7 verbs (`memory.` prefix, [ADR-021](docs/adr/ADR-021-memory-pack.md))
 
