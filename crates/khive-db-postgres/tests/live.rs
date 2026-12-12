@@ -2192,39 +2192,6 @@ async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
     drop_schema(&mut witness).await;
 }
 
-fn url_for_role(
-    base: &khive_storage::PostgresUrl,
-    role: &str,
-    password: &str,
-) -> khive_storage::PostgresUrl {
-    let login_user = match base.user().and_then(|user| user.split_once('.')) {
-        Some((_, tenant)) => format!("{role}.{tenant}"),
-        None => role.to_owned(),
-    };
-    let host = if base.host().contains(':') {
-        format!("[{}]", base.host())
-    } else {
-        base.host().to_owned()
-    };
-    let mut text = format!("postgres://{login_user}:{password}@{host}:{}", base.port());
-    if let Some(db) = base.database() {
-        text.push('/');
-        text.push_str(db);
-    }
-    if !base.params().is_empty() {
-        text.push('?');
-        for (index, (name, value)) in base.params().iter().enumerate() {
-            if index > 0 {
-                text.push('&');
-            }
-            text.push_str(name);
-            text.push('=');
-            text.push_str(value);
-        }
-    }
-    khive_storage::PostgresUrl::parse(&text).expect("valid role Postgres URL")
-}
-
 #[tokio::test]
 async fn entities_version_guard_honours_import_versions_for_table_owner_only() {
     use khive_db_postgres::import_ndjson;
