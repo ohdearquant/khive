@@ -4,12 +4,15 @@ use khive_runtime::gtd_audit::{
 };
 use khive_runtime::{deser_params, NamespaceToken, RuntimeError};
 use khive_storage::note::{FilterOp, Note, PropertyFilter};
-use khive_storage::{AtomicUnitOp, SqlStatement, SqlValue, SqlWriter, StorageResult};
+use khive_storage::{AtomicUnitOp, SqlDialect, SqlStatement, SqlValue, SqlWriter, StorageResult};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
-use crate::handlers::{gtd_noop_assertion_statement, gtd_transition_statement, load_task};
-use crate::handlers::{next_lifecycle_updated_at, short_id};
+use crate::handlers::{
+    gtd_noop_assertion_statement_for_dialect, gtd_transition_statement_for_dialect, load_task,
+    next_lifecycle_updated_at, short_id,
+};
+use crate::queries::adapt_prepared_gtd_event;
 use crate::schema::normalize_status;
 use crate::GtdPack;
 
@@ -121,6 +124,7 @@ fn prepare_revisit(
     note: &Note,
     expected: &str,
     date: Option<DateTime<FixedOffset>>,
+    dialect: SqlDialect,
 ) -> Result<PreparedRevisit, RuntimeError> {
     let existing = note.properties.as_ref().and_then(|p| p.get(PROPERTY));
     let changed = !matches_date(existing, date);
@@ -130,17 +134,18 @@ fn prepare_revisit(
             RuntimeError::InvalidInput("task properties must be a JSON object".into())
         })?;
         set_date(map, date);
-        let mut statement = gtd_transition_statement(
+        let mut statement = gtd_transition_statement_for_dialect(
             note,
             expected,
             expected,
             &properties,
             next_lifecycle_updated_at(note.updated_at)?,
+            dialect,
         )?;
         statement.label = Some("gtd_revisit".into());
         statement
     } else {
-        gtd_noop_assertion_statement(note, expected)?
+        gtd_noop_assertion_statement_for_dialect(note, expected, dialect)?
     };
     Ok(PreparedRevisit { statement, changed })
 }
@@ -168,15 +173,19 @@ impl GtdPack {
                 short_id(note.id)
             )));
         }
-        let prepared = prepare_revisit(&note, expected, date)?;
+        let dialect = self.dialect();
+        let prepared = prepare_revisit(&note, expected, date, dialect)?;
         #[cfg(test)]
         if let Ok(barrier) = REVISIT_PREPARED.try_with(std::sync::Arc::clone) {
             barrier.wait().await;
         }
         let changed = prepared.changed;
-        let event = changed
+        let mut event = changed
             .then(|| prepare_gtd_write(token, &note.namespace, note.id, GtdWrite::Revisit, None))
             .transpose()?;
+        if let Some(event) = event.as_mut() {
+            adapt_prepared_gtd_event(event, dialect)?;
+        }
         let receipt = event.as_ref().map(|event| event.receipt());
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
@@ -188,7 +197,6 @@ impl GtdPack {
             })
         });
         let result = self
-            .runtime()
             .sql()
             .atomic_unit(op)
             .await
@@ -229,7 +237,7 @@ mod tests {
         let id = task["full_id"].as_str().unwrap();
         let (note, _) = load_task(&runtime, &token, id).await.unwrap();
         let date = Some(parse_date("2026-09-01T00:00:00Z").unwrap());
-        let stale = prepare_revisit(&note, "waiting", date).unwrap();
+        let stale = prepare_revisit(&note, "waiting", date, SqlDialect::Sqlite).unwrap();
         assert!(stale.statement.sql.trim_end().ends_with("AND version = ?7"));
         assert!(matches!(
             stale.statement.params.as_slice(),
@@ -259,7 +267,7 @@ mod tests {
             .unwrap()
             .get(PROPERTY)
             .is_none());
-        let fresh = prepare_revisit(&new_snapshot, &status, date).unwrap();
+        let fresh = prepare_revisit(&new_snapshot, &status, date, SqlDialect::Sqlite).unwrap();
         let mut writer = runtime.sql().writer().await.unwrap();
         assert!(apply_revisit(&mut *writer, fresh).await.unwrap());
     }
@@ -364,9 +372,16 @@ mod tests {
             &note,
             "waiting",
             Some(parse_date("2026-09-01T00:00:00Z").unwrap()),
+            SqlDialect::Sqlite,
         )
         .unwrap();
-        let noop = prepare_revisit(&note, "waiting", Some(parse_date(raw_date).unwrap())).unwrap();
+        let noop = prepare_revisit(
+            &note,
+            "waiting",
+            Some(parse_date(raw_date).unwrap()),
+            SqlDialect::Sqlite,
+        )
+        .unwrap();
         assert!(set.changed);
         assert!(!noop.changed);
 

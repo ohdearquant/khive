@@ -9,6 +9,7 @@ pub(crate) mod dependency;
 pub mod handlers;
 pub mod hook;
 mod pack;
+pub mod queries;
 mod repair;
 mod revisit;
 pub mod schema;
@@ -16,4 +17,3 @@ pub(crate) mod task_create;
 pub(crate) mod vocab;
 
 pub use pack::GtdPack;
-pub(crate) use vocab::GTD_SCHEMA_PLAN_STMTS;
