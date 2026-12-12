@@ -191,7 +191,7 @@ fn a_group_gives_its_asked_fields_as_requirements_and_the_rest_as_products() {
     let declared: Vec<&Value> = built
         .lines
         .iter()
-        .filter_map(|(_, declared)| declared.as_ref())
+        .filter_map(|(_, declared, _)| declared.as_ref())
         .collect();
     assert_eq!(declared.len(), 2, "{:?}", built.lines);
 }

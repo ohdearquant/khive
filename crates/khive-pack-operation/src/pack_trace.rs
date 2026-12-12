@@ -320,6 +320,8 @@ struct Group {
     reordered: usize,
     fields_before: Vec<BTreeMap<String, usize>>,
     fields_after: Vec<BTreeMap<String, usize>>,
+    /// The on-document pairs every operation counted so far gives (A44.5).
+    on_document: Option<BTreeSet<(Element, Element)>>,
 }
 
 impl Group {
@@ -332,7 +334,30 @@ impl Group {
             reordered: 0,
             fields_before: vec![BTreeMap::new(); traced.pairs.len()],
             fields_after: vec![BTreeMap::new(); traced.pairs.len()],
+            on_document: None,
         }
+    }
+
+    /// `on_document_order` (A44.5): the pairs (earlier, later) every operation of the group
+    /// gives, each with n of N as the group counts, and none for a group of one operation.
+    fn on_document_order(&self, of: usize) -> Value {
+        let pairs = match &self.on_document {
+            Some(pairs) if self.operations >= 2 => pairs.iter().collect(),
+            _ => Vec::new(),
+        };
+        Value::Array(
+            pairs
+                .into_iter()
+                .map(|(earlier, later)| {
+                    json!({
+                        "earlier": trace::element_view(earlier),
+                        "later": trace::element_view(later),
+                        "n": self.operations,
+                        "of": of,
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// Counts an operation of the group. Its pairs are the group's in the same order, since the
@@ -342,6 +367,11 @@ impl Group {
         self.sent_back += usize::from(!traced.read.sent_back.is_empty());
         self.left_out += traced.read.sent_back.len();
         self.reordered += usize::from(traced.read.reordered);
+        let on_document = trace::on_document_pairs(&traced.read.elements);
+        self.on_document = Some(match self.on_document.take() {
+            None => on_document,
+            Some(held) => held.intersection(&on_document).cloned().collect(),
+        });
         for (slot, (_, _, index)) in traced.pairs.iter().enumerate() {
             let element = &traced.read.elements[*index];
             for field in &element.fields_before {
@@ -492,16 +522,19 @@ impl OperationPack {
             .await?
             .map_err(|refusal| params.refused(refusal))?;
         let direct = trace::direct(&traced.before_rows);
+        let on_document = trace::on_document_before(&traced.read.elements);
         let elements: Vec<Value> = traced
             .read
             .elements
             .iter()
             .zip(&direct)
-            .map(|(element, direct)| {
+            .zip(&on_document)
+            .map(|((element, direct), on_document)| {
                 let mut view = trace::element_view(&element.element);
                 view["sequence"] = json!(element.sequence);
                 view["observed_at"] = format_time(element.observed_us);
                 view["directly_before"] = json!(direct);
+                view["on_document_before"] = json!(on_document);
                 view["fields_before"] = json!(element.fields_before);
                 view["fields_after"] = json!(element.fields_after);
                 view
@@ -673,6 +706,7 @@ impl OperationPack {
                     "n": group.operations,
                     "of": matched,
                     "elements": elements,
+                    "on_document_order": group.on_document_order(matched),
                     "reordered": group.reordered,
                 });
                 match voided {
@@ -789,6 +823,7 @@ mod batch_tests {
                     .collect();
                 json!({
                     "key": key, "n": group.operations, "of": ids.len(), "elements": elements,
+                    "on_document_order": group.on_document_order(ids.len()),
                     "reordered": group.reordered, "sent_back": group.sent_back,
                 })
             })

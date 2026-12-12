@@ -707,13 +707,17 @@ impl OperationPack {
         let sources: Vec<Value> = built
             .lines
             .iter()
-            .map(|(line, declared)| {
+            .map(|(line, declared, on_document)| {
                 let mut entry = json!({
                     "line": canonical_line(line.clone(), &fields),
                     "observed": observed,
                 });
                 if let Some(declared) = declared {
                     entry["declared"] = declared.clone();
+                }
+                // An after read from acts on one document names the pairs it read (A44.5).
+                if let Some(pairs) = on_document {
+                    entry["observed"]["on_document_order"] = pairs.clone();
                 }
                 entry
             })
