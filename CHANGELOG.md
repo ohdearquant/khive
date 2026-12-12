@@ -147,6 +147,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
 
+### Charter
+
+- **`charter.waiting` gives a cursor scoped to the caller.** The cursor is the highest commit
+  order among the waiting changes in the caller's policy domain and visible namespaces, so a write
+  the caller cannot read no longer moves it. It is written `cc2:<hex order>:<digest>`, the digest
+  naming the domain and namespaces it was issued for. A `changed_since` cursor issued for another
+  visible set, or an earlier `cc1` cursor, is refused with "changed_since was issued for another
+  visible set; read without it" (#7757).
+
 ### Storage
 
 - **Postgres serves the `kg` pack's reads (ADR-228).** A `kkernel` built with the `postgres`
@@ -175,7 +184,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statement unnamed inside its transaction, so the backend runs through a transaction-mode pooler
   such as PgBouncer (#7777).
 - The charter, comm, gtd, knowledge, memory and operation packs carry Postgres migrations for
-  their tables. Their verbs are not served from Postgres yet (#7750).
+  their tables (#7750). The charter, comm, gtd, knowledge and memory packs also carry a Postgres
+  form of each statement they run, chosen by the SQL store's dialect, and their tests run on
+  Postgres. None of these packs is served from a Postgres backend yet: routing one there still
+  fails at startup naming the pack (#7795).
+- When the comm pack's SQL store is not the runtime's (another dialect or another database), each
+  comm verb that reads or writes both refuses as unsupported, with an operation name ending in
+  `_split_store`, before anything is written (#7763).
+- The Postgres store holds attachments. Core migration 7 adds the `attachments` table with the
+  columns, key and checks of the SQLite table. The transfer stream that moves a graph between
+  SQLite and Postgres (`export_ndjson` and `import_ndjson` in khive-db and khive-db-postgres)
+  carries attachment rows as `attachment` records, and a stream written before this release still
+  imports (#7751).
 
 ### Server, configuration and CLI
 
@@ -244,6 +264,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read as effective from their publication time and as opened with `opened_unapproved` and `as_of`
   null. A records document that carries `opened_unapproved` or `opened_as_of_us` does not import
   into an earlier build.
+- **Read `charter.waiting` once without `changed_since`.** A saved `cc1` cursor, or a cursor kept
+  across a change in the caller's visible namespaces, is refused; a read with no cursor returns the
+  `cc2` cursor to continue from.
+- **A transfer stream holding attachments needs this release to import.** A build from before it
+  refuses the stream's `attachment` records as an unknown kind.
 - **Operation refusals are `invalid_input` with a `code`.** A caller that recognised an
   operation refusal by kind `runtime_error`, or by kind `storage` with code
   `writer_task_request_failed`, reads kind `invalid_input` and `code` instead.
