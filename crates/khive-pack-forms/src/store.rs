@@ -982,13 +982,12 @@ impl Graph {
     pub(crate) fn items_in(&self, container: Uuid) -> Vec<Uuid> {
         let mut items = Vec::new();
         let mut pending = vec![container];
-        let mut seen = vec![container];
+        let mut seen = HashSet::from([container]);
         while let Some(next) = pending.pop() {
             for child in self.out(next, EdgeRelation::Contains) {
-                if seen.contains(&child) {
+                if !seen.insert(child) {
                     continue;
                 }
-                seen.push(child);
                 if self.is(child, FORM_ITEM) {
                     items.push(child);
                 } else if self.is(child, FORM_SECTION) {

@@ -146,6 +146,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two or more operations now places a step after the step the group's `on_document_order` puts
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
+- `forms.check` settles computed lines in dependency order, looking each source up once, where it
+  rescanned the checked forms for every source on every pass; a long chain of computed lines no
+  longer costs time quadratic in its length. The reply is unchanged (#7705).
 
 ### Storage
 

@@ -1,7 +1,7 @@
 //! forms.check: a set of forms and answers against the forms' own rules, and
 //! the lines of those forms that no answer gives.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use khive_runtime::RuntimeError;
 use khive_storage::Entity;
@@ -927,32 +927,43 @@ struct Computing<'g> {
     sources: Vec<computed::Source>,
 }
 
-/// The computing lines of the checked forms. A line whose stored `computed_from` cannot be read
-/// refuses the check, naming it: its sources are unknown, so no call can say they are present.
+/// A source within one checked form, ignoring the answer's row and state.
+type SourceKey = (Uuid, String, Uuid);
+
+/// Collect stated sources in the same walk as computing lines. Refuse unreadable
+/// computations before reporting any findings.
 fn computing_of<'g>(
     graph: &'g Graph,
     set: &[&'g Entity],
-) -> Result<Vec<Computing<'g>>, RuntimeError> {
-    let mut out = Vec::new();
+) -> Result<(Vec<Computing<'g>>, HashSet<SourceKey>), RuntimeError> {
+    let mut lines = Vec::new();
+    let mut stated = HashSet::new();
     for form in set.iter().copied() {
         for item in graph
             .items_in(form.id)
             .into_iter()
             .filter_map(|i| graph.get(i))
         {
-            if line_relation(item) != computed::COMPUTES {
+            let relation = line_relation(item);
+            if relation != computed::COMPUTES && relation != "states" {
                 continue;
             }
-            out.push(Computing {
-                item,
-                form,
-                subject: prop_text(item, "about").map(|s| normalize(&s)),
-                field: computed::bound_field(graph, item),
-                sources: computed::computing_sources(graph, item)?,
-            });
+            let subject = prop_text(item, "about").map(|s| normalize(&s));
+            let field = computed::bound_field(graph, item);
+            if relation == computed::COMPUTES {
+                lines.push(Computing {
+                    item,
+                    form,
+                    subject,
+                    field,
+                    sources: computed::computing_sources(graph, item)?,
+                });
+            } else if let (Some(subject), Some(field)) = (subject, field) {
+                stated.insert((form.id, subject, field));
+            }
         }
     }
-    Ok(out)
+    Ok((lines, stated))
 }
 
 /// The premises of a rule that a computing line of the rule's form carries, as
@@ -1033,12 +1044,15 @@ fn end_computed(graph: &Graph, computing: &[Computing<'_>], form: Uuid, end: &Va
 /// when it is in force and its own sources all are. No value is computed.
 fn computed_lines(
     graph: &Graph,
-    set: &[&Entity],
+    mut available: HashSet<SourceKey>,
     computing: &[Computing<'_>],
     given: &Given,
     gates: &HashMap<Uuid, bool>,
     subjects: &HashMap<Uuid, HashMap<String, Uuid>>,
 ) -> Vec<Value> {
+    if computing.is_empty() {
+        return Vec::new();
+    }
     let in_force: Vec<bool> = computing
         .iter()
         .map(|c| {
@@ -1052,49 +1066,50 @@ fn computed_lines(
             )
         })
         .collect();
-    let carrier = |form: Uuid, source: &computed::Source| {
-        let subject = normalize(&source.subject);
-        computing.iter().position(|c| {
-            c.form.id == form
-                && c.subject.as_deref() == Some(subject.as_str())
-                && c.field == Some(source.field)
-        })
-    };
-    // Computing lines whose sources are all available, settled to a fixed
-    // point; load refuses a cycle, so each pass settles at least one more
-    // line or ends.
-    let mut complete = vec![false; computing.len()];
-    let available = |form: Uuid, source: &computed::Source, complete: &[bool]| -> bool {
-        if let Some(j) = carrier(form, source) {
-            return complete[j];
+    // A computing line takes precedence even when gated off. Preserve the first
+    // carrier if a damaged revision contains more than one.
+    let mut carriers = HashMap::new();
+    for (i, line) in computing.iter().enumerate() {
+        if let (Some(subject), Some(field)) = (&line.subject, line.field) {
+            carriers
+                .entry((line.form.id, subject.clone(), field))
+                .or_insert(i);
         }
-        let subject = normalize(&source.subject);
-        if stating_line(graph, set, Some(form), Some(subject.as_str()), source.field).is_some() {
-            return true;
+    }
+    for ((form, subject, field, _), _) in &given.rows {
+        if let (Some(form), Some(subject)) = (form, subject) {
+            available.insert((*form, subject.clone(), *field));
         }
-        given.rows.iter().any(|((owner, about, field, _), _)| {
-            *owner == Some(form)
-                && about.as_deref() == Some(subject.as_str())
-                && *field == source.field
-        })
-    };
-    loop {
-        let mut changed = false;
-        for (i, line) in computing.iter().enumerate() {
-            if complete[i] || !in_force[i] {
+    }
+    let key = |form, source: &computed::Source| (form, normalize(&source.subject), source.field);
+    let mut waiting = vec![0usize; computing.len()];
+    let mut dependents = vec![Vec::new(); computing.len()];
+    let mut ready = VecDeque::new();
+    for (i, line) in computing.iter().enumerate() {
+        if !in_force[i] {
+            continue;
+        }
+        for source in &line.sources {
+            let k = key(line.form.id, source);
+            if let Some(&j) = carriers.get(&k) {
+                dependents[j].push(i);
+            } else if available.contains(&k) {
                 continue;
             }
-            if line
-                .sources
-                .iter()
-                .all(|s| available(line.form.id, s, &complete))
-            {
-                complete[i] = true;
-                changed = true;
-            }
+            waiting[i] += 1;
         }
-        if !changed {
-            break;
+        if waiting[i] == 0 {
+            ready.push_back(i);
+        }
+    }
+    // Each completed carrier releases each dependent edge once. Missing inputs,
+    // disabled carriers and cycles leave their dependents waiting.
+    while let Some(j) = ready.pop_front() {
+        for &i in &dependents[j] {
+            waiting[i] -= 1;
+            if waiting[i] == 0 {
+                ready.push_back(i);
+            }
         }
     }
     computing
@@ -1105,7 +1120,13 @@ fn computed_lines(
             let missing: Vec<Value> = line
                 .sources
                 .iter()
-                .filter(|s| !available(line.form.id, s, &complete))
+                .filter(|s| {
+                    let k = key(line.form.id, s);
+                    match carriers.get(&k) {
+                        Some(&j) => !in_force[j] || waiting[j] != 0,
+                        None => !available.contains(&k),
+                    }
+                })
                 .map(|s| json!({"subject": s.subject, "field": s.field_name}))
                 .collect();
             json!({
@@ -1207,7 +1228,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }
 
     let (mut lines, unbound) = lines_of(&graph, &set);
-    let computing = computing_of(&graph, &set)?;
+    let (computing, stated) = computing_of(&graph, &set)?;
     // The subjects each checked form declares, by folded id.
     let subjects: HashMap<Uuid, HashMap<String, Uuid>> = set
         .iter()
@@ -1931,7 +1952,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
     }
 
-    let computed_lines = computed_lines(&graph, &set, &computing, &given, &gates, &subjects);
+    let computed_lines = computed_lines(&graph, stated, &computing, &given, &gates, &subjects);
     // A rule that waits only on the channel the call did not name leaves
     // consistent as it is (ADR-223 A13.5); every other unchecked rule counts.
     let only_channel = |entry: &Value| {
