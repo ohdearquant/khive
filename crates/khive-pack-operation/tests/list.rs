@@ -254,6 +254,8 @@ async fn get_gives_one_header_and_answers_an_operation_it_does_not_read_as_unkno
             "type": null,
             "parent": parent,
             "opened_at": "2030-01-01T00:00:00.000000Z",
+            "opened_unapproved": null,
+            "as_of": null,
             "goals": ["zoning permit", "renewal"],
             "latest": {"word": "granted", "means": "reached",
                 "observed_at": "2030-01-03T00:00:00.000000Z"},

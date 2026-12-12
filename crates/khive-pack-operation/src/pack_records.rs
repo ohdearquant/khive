@@ -30,6 +30,8 @@ const OPERATION_KEYS: &[&str] = &[
     "opened_by",
     "opened_at_us",
     "recorded_at_us",
+    "opened_unapproved",
+    "opened_as_of_us",
     "records",
 ];
 const DEFINITION_KEYS: &[&str] = &["namespace", "id", "version", "digest"];
@@ -80,6 +82,8 @@ struct ImportedOperation {
     opened_by: String,
     opened_at_us: i64,
     recorded_at_us: Option<i64>,
+    opened_unapproved: Option<bool>,
+    opened_as_of_us: Option<i64>,
     records: Vec<ImportedRecord>,
 }
 
@@ -494,8 +498,34 @@ fn parse_document(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let definition = parse_definition(params, &what, object.get("definition"))?;
+        let opened_unapproved = match object.get("opened_unapproved") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) if definition.is_some() => Some(*flag),
+            Some(Value::Bool(_)) => {
+                return Err(invalid_document(
+                    params,
+                    format!("{what}.opened_unapproved is given only on an operation of a type"),
+                ))
+            }
+            Some(_) => {
+                return Err(invalid_document(
+                    params,
+                    format!("{what}.opened_unapproved must be true, false or null"),
+                ))
+            }
+        };
+        let opened_as_of_us = opt_integer_of(params, &what, object, "opened_as_of_us")?;
+        if opened_as_of_us.is_some() && definition.is_none() {
+            return Err(invalid_document(
+                params,
+                format!("{what}.opened_as_of_us is given only on an operation of a type"),
+            ));
+        }
         operations.push(ImportedOperation {
-            definition: parse_definition(params, &what, object.get("definition"))?,
+            definition,
+            opened_unapproved,
+            opened_as_of_us,
             parent: opt_text_of(params, &what, object, "parent_operation_id")?,
             opened_by: text_of(params, &what, object, "opened_by")?,
             opened_at_us: integer_of(params, &what, object, "opened_at_us")?,
@@ -702,7 +732,7 @@ impl OperationPack {
                 .iter()
                 .map(|record| record_entry(operation_id, record))
                 .collect::<StorageResult<Vec<_>>>()?;
-            operations.push(json!({
+            let mut entry = json!({
                 "operation_id": operation_id,
                 "definition": definition,
                 "parent_operation_id": col_opt_text(row, "parent_operation_id")?,
@@ -710,7 +740,17 @@ impl OperationPack {
                 "opened_at_us": opened_at_us,
                 "recorded_at_us": col_opt_i64(row, "recorded_at_us")?,
                 "records": records,
-            }));
+            });
+            // Given only where the store holds it, so a document of operations opened with no
+            // type, or opened before it was kept, reads as it did and imports into an earlier
+            // build.
+            if let Some(flag) = col_opt_i64(row, "opened_unapproved")? {
+                entry["opened_unapproved"] = json!(flag != 0);
+            }
+            if let Some(at) = col_opt_i64(row, "opened_as_of_us")? {
+                entry["opened_as_of_us"] = json!(at);
+            }
+            operations.push(entry);
         }
         Ok(json!({"format": RECORDS_FORMAT, "operations": operations}))
     }
@@ -967,6 +1007,8 @@ impl OperationPack {
                                 text(&operation.opened_by),
                                 SqlValue::Integer(operation.opened_at_us),
                                 SqlValue::from_opt_i64(operation.recorded_at_us),
+                                SqlValue::from_opt_i64(operation.opened_unapproved.map(i64::from)),
+                                SqlValue::from_opt_i64(operation.opened_as_of_us),
                             ],
                         ))
                         .await?;
