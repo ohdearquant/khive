@@ -462,3 +462,27 @@ the train or the nightly.
 The CI infrastructure workflow opens one issue for each failed, cancelled or timed-out scheduled main attempt.
 Closed issues count for deduplication. Check the latest scheduled main CI result directly before merging.
 A missing, pending, cancelled or failed result does not establish a green nightly. Closing an issue cannot clear it.
+
+## Amendment 5 · Full Linux test order and retained coverage (2026-12-12)
+
+On a Python-only pull request under Amendment 4, the Python job may reuse the verified `kkernel` binary from the newest matching successful `main` push among the last 32 first-parent commits, 32 successful push runs and 20 artifacts with the same build fingerprint, falling back to a local build on a miss.
+
+For a full Linux matrix keep nextest count partitions 1/2 and 2/2 over the same workspace, features and tests. Install cargo-nextest 0.9.137 through the existing pinned action and set `nextest-version = { required = "0.9.91" }` in `crates/.config/nextest.toml`. Test both values. An older runner must refuse instead of silently ignoring priorities. A Linux full profile gives the hold-time regression binary priority 100 and reserves all test threads for it. Give the operation frontier boundary test and the two runtime source censuses priority 90. Other tests keep their default priority. Keep the sentinel, worker count, doctests, retries, failure policy and required contexts. No package move, new test selection filter or change to scoped or macOS scheduling.
+
+### Permanent identity check
+
+On every full Linux run, including the first hosted run, a step on each shard compares its fresh nextest JUnit results with an unpartitioned nextest JSON list from the same revision, workspace, features and profile under the same isolated home rule. Identify a test by the exact pair of binary ID and test name. The reference includes every runnable test. Count and report ignored tests separately. Refuse any other exclusion, duplicate, empty set, incomplete or malformed input, unexpected identity, skipped result or failed test. Do not infer coverage from exit status or counts alone.
+
+Each shard emits counts and SHA-256 digests of canonically sorted identities for the reference, its executed set and the reference minus that set under shard-specific job output names. A permanent step in the existing CI gate requires both references to match, both counts to sum to the reference count and each executed set to equal the other shard's complement. Fail on any missing or malformed output or mismatch. This checks that the union is the entire reference and the intersection is empty, without transferring full test reports or granting new permissions. The gate applies whenever the full Linux matrix runs. The existing classifier and gate still rule on a matrix skip.
+
+A validated dispatch replay of historical source is the one exception. If the checked-out tree contains neither the Linux full profile nor the identity checker, run the historical commands in full, print the historical test count and state explicitly that this revision has no A5 coverage proof. No input selects this exception. An ordinary dispatch, a replay with either component present and every other full Linux pair still require the complete proof.
+
+### Hosted acceptance
+
+Measure each job from runner start to completion, including the coverage check. Use the last successful unmodified full Linux pair on the base as the control. Compare the first successful candidate pair, record the revision, run ID, count and seconds for each shard here before acceptance, and explain every change from the control test list. Rerun with matched scope and cache conditions if the builds are not comparable. Withdraw this scheduling change if the slower shard does not improve or any identity or hold-time check fails. Timing projections alone cannot qualify a change.
+
+| Hosted full Linux run                                                                                    | Shard 1, tests and seconds | Shard 2, tests and seconds |
+| -------------------------------------------------------------------------------------------------------- | -------------------------- | -------------------------- |
+| Reference [48995158970](https://github.com/ohdearquant/khive/actions/runs/48995158970)                   | 11,802 in 3,029 s          | 11,425 in 2,311 s          |
+| Before, [49004495791](https://github.com/ohdearquant/khive/actions/runs/49004495791), tree of `945bb119` | 11,827 in 2,337 s          | 11,450 in 2,450 s          |
+| After, candidate pair                                                                                    | Pending                    | Pending                    |

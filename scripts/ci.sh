@@ -386,7 +386,16 @@ phase_tests() {
     if [ -n "${NEXTEST_PARTITION:-}" ]; then
         # --no-fail-fast: one red test must not cancel the rest of the shard, so a
         # head reports every failure it has.
-        run_with_store_sentinel cargo nextest run --workspace --features kkernel/full --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
+        set -- --workspace --features kkernel/full
+        if [ "${LINUX_FULL:-}" = true ]; then
+            set -- "$@" --profile linux-full
+            : > "$RUNNER_TEMP/linux-start"
+        fi
+        run_with_store_sentinel cargo nextest run "$@" --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
+        if [ "${LINUX_FULL:-}" = true ]; then
+            (unset NEXTEST_PARTITION
+             run_with_store_sentinel cargo nextest list "$@" --message-format json) > "$RUNNER_TEMP/linux-tests.json"
+        fi
     else
         run_with_store_sentinel cargo test --workspace --features kkernel/full
     fi

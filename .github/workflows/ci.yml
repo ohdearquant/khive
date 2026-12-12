@@ -488,6 +488,9 @@ jobs:
   ci:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}CI (${{ matrix.os }}, shard ${{ matrix.shard }}/2)
     needs: [resolve-revision, changed-paths]
+    outputs:
+      linux_1: ${{ steps.identities.outputs.linux_1 }}
+      linux_2: ${{ steps.identities.outputs.linux_2 }}
     if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     # 45 left a 4% margin over the macOS shard-1 healthy duration (~43 min),
@@ -698,7 +701,7 @@ jobs:
         if: env.CI_SUITE == 'full'
         uses: taiki-e/install-action@9e1e5806d4a4822de933115878265be9aaa786d9 # v2.82.2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.137
       # Sharded across both matrix.shard values via nextest's count-based
       # partitioning (cargo-nextest's default and simplest partition scheme;
       # hash-based partitioning was considered but count is deterministic
@@ -709,7 +712,44 @@ jobs:
         if: env.CI_SUITE == 'full'
         env:
           NEXTEST_PARTITION: ${{ matrix.shard }}/2
-        run: ../scripts/ci.sh tests
+          LINUX_FULL: ${{ runner.os == 'Linux' && env.TEST_SCOPE == 'full' }}
+          VALIDATED_REPLAY: ${{ needs.resolve-revision.outputs.checkout_sha }}
+        run: |
+          if [[ "$LINUX_FULL" == true && -n "$VALIDATED_REPLAY" ]]; then
+            set -o pipefail
+            ../scripts/ci.sh tests 2>&1 | tee "$RUNNER_TEMP/replay-tests.log"
+          else
+            ../scripts/ci.sh tests
+          fi
+      - name: Verify executed Linux test identities
+        id: identities
+        if: runner.os == 'Linux' && env.TEST_SCOPE == 'full'
+        env:
+          SHARD: ${{ matrix.shard }}
+          VALIDATED_REPLAY: ${{ needs.resolve-revision.outputs.checkout_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper=../scripts/ci/linux-shard.py
+          # A validated historical checkout supplies its own scripts and profile.
+          # Only a tree missing both A5 components can predate the protocol.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$VALIDATED_REPLAY" =~ ^[a-f0-9]{40}$ &&
+                ! -e "$helper" && ! -L "$helper" ]]; then
+            python3 - <<'PY'
+          import os, pathlib, re, tomllib
+          config = pathlib.Path(".config/nextest.toml")
+          if config.exists() and "linux-full" in tomllib.loads(config.read_text()).get("profile", {}):
+              raise SystemExit("A5 profile without the identity checker")
+          log = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "replay-tests.log").read_text()
+          plain = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", log)
+          count, = re.findall(r"Starting\s+([1-9][0-9]*) tests across", plain)
+          print(f"Historical count {count}. No A5 coverage proof exists for this revision.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"linux_{os.environ['SHARD']}=historical-{count}", file=out)
+          PY
+          else
+            python3 "$helper" "$SHARD"
+          fi
       - name: Workspace doctests
         if: env.CI_SUITE == 'full' && matrix.shard == 1
         run: ../scripts/ci.sh tests-doc
@@ -2743,6 +2783,34 @@ jobs:
         run: |
           echo "Gate failure: draft pull request. The full job set runs when it is marked ready for review."
           exit 1
+      - name: Require complete and disjoint Linux shards
+        if: needs.ci.result == 'success' && (needs.changed-paths.outputs.test_scope == 'full' || needs.changed-paths.outputs.test_scope == '')
+        env:
+          FIRST: ${{ needs.ci.outputs.linux_1 }}
+          SECOND: ${{ needs.ci.outputs.linux_2 }}
+          VALIDATED_REPLAY: ${{ needs.resolve-revision.outputs.checkout_sha }}
+        shell: python
+        run: |
+          import json, os, re
+          reports = [os.environ[k] for k in ("FIRST", "SECOND")]
+          if (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+                  and re.fullmatch("[a-f0-9]{40}", os.environ["VALIDATED_REPLAY"])
+                  and all(re.fullmatch("historical-[1-9][0-9]*", r) for r in reports)):
+              print("Historical counts", *reports, "No A5 coverage proof exists for this revision.")
+          else:
+              def read(report):
+                  full, ignored, ran, other = json.loads(report)
+                  for count, digest in (full, ignored, ran, other):
+                      if type(count) is not int or count < 0 or not re.fullmatch("[0-9a-f]{64}", digest):
+                          raise SystemExit("Malformed Linux identity result")
+                  if not ran[0] or not other[0] or ran[0] + other[0] != full[0]:
+                      raise SystemExit("Incomplete Linux test count")
+                  return full, ignored, ran, other
+
+              full, ignored, ran, other = read(reports[0])
+              if read(reports[1]) != (full, ignored, other, ran):
+                  raise SystemExit("Linux test references differ or the shards are not complements")
+              print(f"{ran[0]} + {other[0]} = {full[0]} distinct runnable tests, {ignored[0]} ignored")
       - name: Check aggregated job results
         env:
           CORE_TRAIN: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') }}
