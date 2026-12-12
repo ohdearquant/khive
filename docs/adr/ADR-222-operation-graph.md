@@ -6265,7 +6265,7 @@ digests are computed as before.
 
 ## Amendment 43 (2026-12-11): the facts in force, read as the frontier reads them
 
-**Status**: Accepted 2026-12-11. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-11 (#7772). It does not change the status of the base ADR.
 
 Serves #7758 point 8:
 
