@@ -40,6 +40,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recording actor, and `superseded_by`, the record that supersedes it. Fields are reported as
   recorded, so an alias is not folded into its field (#7758).
 
+### Storage
+
+- **Postgres serves the `kg` pack's reads (ADR-228).** A `kkernel` built with the `postgres`
+  feature serves a `[[backends]]` entry with `kind = "postgres"`; the feature is off by default,
+  and a default build pulls in no Postgres crate. The backend's `[postgres.<name>]` table names
+  `url_env`, the environment variable that holds the database URL, and `schema`, which qualifies
+  every table, index, sequence and trigger; `root_cert_path` optionally names the trusted roots
+  for `sslmode=verify-full`. The URL is never taken from the config file: a `url` key there is
+  refused without its value being printed, and the URL's password and query values print as
+  `***`. A pack routed there with `[packs.<pack>] backend = "<name>"` is served from that schema.
+  Only `kg` is served so far, and only `get`, `neighbors` and `context`: its other verbs refuse by
+  name, and routing any other pack to a Postgres backend fails at startup naming the pack (#7750,
+  #7777).
+- A read-write Postgres backend applies the migrations its schema lacks and takes the schema's
+  writer claim, labelled `hostname:pid` and renewed while the process runs. A second read-write
+  process waits up to one lease (60 seconds, plus a 5 second margin) and is then refused naming
+  the holder. `read_only = true` runs no DDL, takes no claim and runs every transaction read-only,
+  so it works under a database role with no write grant (#7750, #7777).
+- Connections are pooled per connection settings, keep no session state, and prepare each
+  statement unnamed inside its transaction, so the backend runs through a transaction-mode pooler
+  such as PgBouncer (#7777).
+- The charter, comm, gtd, knowledge, memory and operation packs carry Postgres migrations for
+  their tables. Their verbs are not served from Postgres yet (#7750).
+
 ### Server, configuration and CLI
 
 - **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
@@ -56,6 +80,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name
   `namespace="local"` on the operation. Configuration still never chooses where an operation
   writes: an `[actor]` in a config file leaves writes in `local` when the flag is absent.
+- **Pack schema plans have a `postgres` migration list.** `SchemaPlan` in khive-runtime and
+  `PackSchemaPlan` in khive-db gained a `postgres` field. A pack that writes either one field by
+  field adds `postgres: &[]`, or ends the literal with `..Default::default()` (#7750).
+- **A `kind = "postgres"` backend needs a `postgres` build.** A `kkernel` built without the
+  `postgres` feature refuses such a backend by name at startup, and `full` does not include it.
+  Build with `cargo install --path crates/kkernel --locked --features full,postgres` to serve one.
 
 ### Security
 
