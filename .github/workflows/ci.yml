@@ -1902,7 +1902,8 @@ jobs:
             --address 127.0.0.1:9000 > "$RUNNER_TEMP/minio.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/minio.pid"
           for _ in $(seq 1 30); do
-            if curl -sf --connect-timeout 5 --max-time 10 http://127.0.0.1:9000/minio/health/live >/dev/null; then
+            if status=$(curl -s --connect-timeout 5 --max-time 10 -o /dev/null \
+                -w '%{http_code}' http://127.0.0.1:9000/minio/health/cluster) && [[ "$status" == 200 ]]; then
               pid="$(cat "$RUNNER_TEMP/minio.pid")"
               kill -0 "$pid"
               ss -Hltnp 'sport = :9000' | grep -F "pid=$pid,"
