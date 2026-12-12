@@ -1428,6 +1428,7 @@ class MakefileGateContractTests(unittest.TestCase):
         )
         step = re.search(
             r"- name: Probe a kkernel built with the operator feature set\n"
+            r"        if: env\.CORE_FULL == 'true'\n"
             r"        run: \|\n"
             r"          (cargo build [^\n]+)\n"
             r"          (make [^\n]+)\n",
