@@ -12,6 +12,12 @@ for f in /etc/apt/sources.list.d/google-chrome.list \
          /etc/apt/sources.list.d/google-chrome.sources; do
   if [ -e "$f" ]; then sudo mv "$f" "$f.disabled"; fi
 done
+# The runner image also lists Microsoft's package repository, which at times answers 403 and fails
+# the same `apt-get update`. Nothing installed here comes from it, so its lists are set aside too.
+for f in /etc/apt/sources.list.d/*; do
+  case "$f" in *.list|*.sources) ;; *) continue ;; esac
+  if grep -q 'packages\.microsoft\.com' "$f"; then sudo mv "$f" "$f.disabled"; fi
+done
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
 sudo apt-get install --yes --no-install-recommends postgresql-17 pgbouncer
 # The package starts a PgBouncer of its own on the default port; the job runs one with its settings.
