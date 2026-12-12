@@ -1,28 +1,13 @@
--- Dense vector storage metadata and pgvector extension setup (ADR-228).
+-- Dense vector storage metadata (ADR-228).
 --
 -- Per-(model_key, dimensions) vector tables are created lazily inside a write
 -- transaction on first use so each table carries a fixed vector(N) column and
 -- an HNSW cosine index without fixing model dimensions at migration time.
-
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector') THEN
-        PERFORM pg_catalog.pg_advisory_xact_lock(7283910451234567890);
-        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector') THEN
-            BEGIN
-                CREATE EXTENSION IF NOT EXISTS vector;
-            EXCEPTION
-                WHEN insufficient_privilege THEN
-                    RAISE EXCEPTION 'the pgvector extension ("vector") is absent and role "%" lacks privilege to create it; have a database administrator run CREATE EXTENSION vector', current_user
-                        USING ERRCODE = '42501';
-                WHEN undefined_file OR feature_not_supported THEN
-                    RAISE EXCEPTION 'the pgvector extension ("vector") is not installed on this Postgres server; install pgvector before opening a store'
-                        USING ERRCODE = '58P01';
-            END;
-        END IF;
-    END IF;
-END
-$$;
+--
+-- Nothing here needs the pgvector extension: a store opens, migrates and serves
+-- the graph and text search without it. The first vector write creates the
+-- extension inside its own write transaction (src/vector.rs), and vector reads
+-- with no registered table return no hits.
 
 -- Embedding model registry, matching the SQLite backend's _embedding_models table.
 CREATE TABLE IF NOT EXISTS {schema}._embedding_models (

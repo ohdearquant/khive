@@ -391,6 +391,41 @@ fn prepare_entity_filter(
     ))
 }
 
+/// Create the pgvector extension when this database lacks it, inside the caller's write
+/// transaction and under a transaction-scoped advisory lock so concurrent first writers do not
+/// race. A role without the privilege, or a server without pgvector installed, refuses the
+/// write with a message naming the extension and what an administrator must do. Read paths
+/// never call this: a read with no registered vector table returns no hits instead.
+const ENSURE_VECTOR_EXTENSION_SQL: &str = r#"DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector') THEN
+        PERFORM pg_catalog.pg_advisory_xact_lock(7283910451234567890);
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector') THEN
+            BEGIN
+                CREATE EXTENSION IF NOT EXISTS vector;
+            EXCEPTION
+                WHEN insufficient_privilege THEN
+                    RAISE EXCEPTION 'the pgvector extension ("vector") is absent and role "%" lacks privilege to create it; have a database administrator run CREATE EXTENSION vector', current_user
+                        USING ERRCODE = '42501';
+                WHEN undefined_file OR feature_not_supported THEN
+                    RAISE EXCEPTION 'the pgvector extension ("vector") is not installed on this Postgres server; install pgvector before writing vectors'
+                        USING ERRCODE = '58P01';
+            END;
+        END IF;
+    END IF;
+END
+$$"#;
+
+async fn ensure_vector_extension(
+    transaction: &Transaction<'_>,
+    operation: &'static str,
+) -> StorageResult<()> {
+    transaction
+        .batch_execute(ENSURE_VECTOR_EXTENSION_SQL)
+        .await
+        .map_err(failed(operation))
+}
+
 async fn vector_extension_schema(
     transaction: &Transaction<'_>,
     operation: &'static str,
@@ -577,18 +612,20 @@ impl PostgresVectorStore {
     }
 
     /// Ensure the per-`(model_key, dimensions)` table and its indexes exist inside the active
-    /// write transaction, returning the quoted schema where pgvector is installed.
+    /// write transaction, returning the quoted schema where pgvector is installed. The first
+    /// write for a binding also creates the pgvector extension when the database lacks it.
     async fn ensure_table_in_tx(
         &self,
         transaction: &Transaction<'_>,
         schema: &str,
         operation: &'static str,
     ) -> StorageResult<String> {
-        let vec_schema = vector_extension_schema(transaction, operation).await?;
         let qualified = self.qualified_table();
         if table_exists(transaction, &qualified, operation).await? {
-            return Ok(vec_schema);
+            return vector_extension_schema(transaction, operation).await;
         }
+        ensure_vector_extension(transaction, operation).await?;
+        let vec_schema = vector_extension_schema(transaction, operation).await?;
 
         let lock_key = vector_table_advisory_key(schema, &self.table_name);
         transaction

@@ -1,3 +1,4 @@
+mod no_vector;
 mod ranking;
 
 use chrono::{TimeZone, Utc};
@@ -187,6 +188,7 @@ async fn upsert_get_update_and_delete_document_roundtrip_and_nfc_fold() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-1", "holder").await;
 
     let id = Uuid::new_v4();
     let ts = Utc.timestamp_micros(1_712_345_678_901_234).unwrap();
@@ -273,6 +275,7 @@ async fn upsert_documents_batch_handles_empty_updates_and_partial_failure() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-2", "holder").await;
 
     let empty = stores.upsert_documents(Vec::new()).await.expect("empty");
     assert_eq!((empty.attempted, empty.affected, empty.failed), (0, 0, 0));
@@ -317,6 +320,7 @@ async fn search_modes_filters_snippets_punctuation_and_nfc_queries() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-3", "holder").await;
 
     let fox_phrase = Uuid::new_v4();
     let fox_split = Uuid::new_v4();
@@ -540,6 +544,7 @@ async fn search_with_options_and_search_report_serve_all_gather_modes() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-4", "holder").await;
 
     let docs: Vec<TextDocument> = (0..8u32)
         .map(|i| {
@@ -636,6 +641,7 @@ async fn count_stats_rebuild_and_term_stats_match_index_state() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-5", "holder").await;
 
     let mut docs = Vec::new();
     let mut first_id = Uuid::nil();
@@ -764,6 +770,7 @@ async fn read_only_store_serves_text_reads_and_refuses_text_writes() {
         .await
         .expect("open rw");
     let rw_stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&rw_stores, "text-live-6", "holder").await;
     let doc_id = Uuid::new_v4();
     rw_stores
         .upsert_document(make_doc(
@@ -927,6 +934,7 @@ async fn pg_trgm_multibyte_cjk_behavior_under_server_collation() {
     // Contrast: PostgresStores::search over search_ngram_tsv matches 1-, 2-,
     // and 3-character substrings inside the same unspaced CJK run.
     let stores = PostgresStores::new(store);
+    crate::common::take_test_claim(&stores, "text-live-7", "holder").await;
     let doc_id = Uuid::new_v4();
     stores
         .upsert_document(make_doc(
@@ -967,6 +975,7 @@ async fn cjk_unspaced_substrings_match_in_chinese_japanese_and_korean() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-8", "holder").await;
 
     let zh_title = Uuid::new_v4();
     let zh_body = Uuid::new_v4();
@@ -1167,6 +1176,7 @@ async fn cjk_and_mixed_latin_search_across_plain_phrase_and_any_term_modes() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-9", "holder").await;
 
     let ja_pg_adj = Uuid::new_v4();
     let ja_pg_split = Uuid::new_v4();
@@ -1427,6 +1437,7 @@ async fn non_english_alphabetic_scripts_search_without_english_stopword_loss() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-10", "holder").await;
 
     let fr_an = Uuid::new_v4();
     let fr_jour = Uuid::new_v4();
@@ -1588,6 +1599,7 @@ async fn snippet_respects_character_bounds_on_latin_and_cjk_text() {
         .await
         .expect("open");
     let stores = PostgresStores::new(writer);
+    crate::common::take_test_claim(&stores, "text-live-11", "holder").await;
 
     let latin_id = Uuid::new_v4();
     let cjk_id = Uuid::new_v4();
@@ -1858,7 +1870,8 @@ async fn migration_applies_002_on_schema_already_at_version_3() {
         "migration 002 indexes must exist"
     );
 
-    // Ledger history records versions 1, 3, and 2, with 2 arriving strictly after 3.
+    // Ledger history records versions 1 and 3, then 2 and the later migrations applied by the
+    // read-write open, with 2 arriving strictly after 3.
     {
         let tx = witness.read_transaction().await.expect("read ledger");
         let rows = tx
@@ -1875,8 +1888,8 @@ async fn migration_applies_002_on_schema_already_at_version_3() {
         let versions: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
         assert_eq!(
             versions,
-            vec![1, 3, 2],
-            "recorded version history must show migration 2 arriving after 3"
+            vec![1, 3, 2, 4, 5, 6, 7],
+            "recorded version history must show migration 2 and the later migrations arriving after 3"
         );
         let v2_name: String = rows[2].get(1);
         let v2_checksum: String = rows[2].get(2);

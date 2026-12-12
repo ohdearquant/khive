@@ -5333,9 +5333,9 @@ async fn schema_at_migration_006_upgrades_to_007_and_read_only_refuses_while_pen
         }
         tx.commit().await.expect("commit bootstrap");
     }
-    assert_eq!(applied_versions, vec![1, 5, 6]);
+    assert_eq!(applied_versions, vec![1, 2, 4, 5, 6]);
 
-    // Read-only open refuses a schema at versions 1, 5, 6 while migration 7 is pending.
+    // Read-only open refuses a schema at versions 1, 2, 4, 5, 6 while migration 7 is pending.
     match PostgresStore::open(&url, &target_schema, OpenMode::ReadOnly).await {
         Err(StorageError::Conflict {
             operation, message, ..
@@ -6498,6 +6498,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-1", "holder").await;
         let vec_store = VectorStoreFactory::open(&stores, "demo_3d", "model-a", 3, "ns_a")
             .expect("open vector store");
 
@@ -6709,6 +6710,7 @@ mod vector_live {
             .await
             .expect("open worker");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-2", "holder").await;
         let vec_store = stores
             .vector_store("filter_model", "embed-v1", 3, "ns_a")
             .expect("vector store");
@@ -6874,6 +6876,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-3", "holder").await;
         let vec_store = stores
             .vector_store("replace_m", "embed-replace", 3, "local")
             .expect("vector store");
@@ -6971,6 +6974,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-4", "holder").await;
         let vec_store = stores
             .vector_store("crud_m", "embed-crud", 3, "ns_1")
             .expect("vector store");
@@ -7191,6 +7195,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let writer_stores = PostgresStores::new(writer);
+        crate::common::take_test_claim(&writer_stores, "vector-live-5", "holder").await;
 
         let store_3d = writer_stores
             .vector_store("shared_key", "model-3d", 3, "ns")
@@ -7356,6 +7361,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-6", "holder").await;
         let vec_store = stores
             .vector_store("corpus_8d", "embed-8d", 8, "ns_bulk")
             .expect("vector store");
@@ -7509,6 +7515,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-7", "holder").await;
         let dims = 64_usize;
         let vec_store = stores
             .vector_store("btree_64d", "embed-64d", dims, "ns_small")
@@ -7619,6 +7626,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-8", "holder").await;
         let vec_store = stores
             .vector_store("ties_3d", "embed-ties", 3, "local")
             .expect("vector store");
@@ -7718,6 +7726,7 @@ mod vector_live {
             .await
             .expect("open read-write");
         let stores = PostgresStores::new(store);
+        crate::common::take_test_claim(&stores, "vector-live-9", "holder").await;
 
         for requested in [2001_usize, 3072] {
             match stores.vector_store("oversized_model", "embed-large", requested, "ns") {

@@ -447,6 +447,7 @@ async fn ranking_comparison_corpus_against_sqlite() {
         .await
         .expect("open postgres");
     let pg = PostgresStores::new(writer);
+    crate::common::take_test_claim(&pg, "text-ranking-1", "holder").await;
 
     let sqlite_backend = StorageBackend::memory().expect("open in-memory sqlite");
     let sqlite_trigram = TextSearchFactory::open(&sqlite_backend, "ranking_trigram", "trigram")
@@ -876,6 +877,7 @@ async fn cjk_ranking_comparison_corpus_against_sqlite() {
         .await
         .expect("open postgres");
     let pg = PostgresStores::new(writer);
+    crate::common::take_test_claim(&pg, "text-ranking-2", "holder").await;
 
     let sqlite_backend = StorageBackend::memory().expect("open in-memory sqlite");
     let sqlite_trigram = TextSearchFactory::open(&sqlite_backend, "cjk_trigram", "trigram")
