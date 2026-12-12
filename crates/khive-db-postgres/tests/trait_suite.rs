@@ -20,7 +20,7 @@
 mod suite;
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use khive_db::StorageBackend;
 use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores};
@@ -230,6 +230,15 @@ async fn run_postgres_case(
     }
 
     let stores = PostgresStores::new(store);
+    // A handle writes through the store traits only while it holds the writer claim for its
+    // project, so each case takes the claim for its own schema before it runs.
+    if let Err(error) = stores
+        .take_writer_claim(&schema, "trait-suite", Duration::from_secs(60))
+        .await
+    {
+        drop_schema_named(admin, &schema).await;
+        panic!("take the writer claim for the case project: {error}");
+    }
     let seed_owned = seed.clone();
     let future = match case.kind {
         CaseKind::Entity(f) => f(Box::new(stores) as Box<dyn EntityStore>),
