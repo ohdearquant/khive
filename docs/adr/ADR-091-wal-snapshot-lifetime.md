@@ -2148,11 +2148,10 @@ call is dispatched only after the unit commits, so no target work is inside the 
 
 ### 2026-12-06 amendment (Amendment 29): a bounded live-name check inside Tool restore
 
-**Status: Accepted (2026-12-06).** This amendment addresses #7160. It must land after
+**Status: Accepted (2026-12-11).** This amendment addresses #7160. It must land after
 Amendment 28 and the restore unit check in #7423/#7424; those changes are not present in the main
 revision on which this document is drafted. Amendment 28's grant cutoff, refusal and rollback
-behavior remain required. This acceptance does not permit source implementation against the
-previous unsigned text.
+behavior remain required.
 
 **Context.** A registry row with a legacy random id can lose a name race between the current
 preparation read and its restore write. The preparation read may remain useful to the caller, but
@@ -2204,6 +2203,19 @@ temporary sort, OFFSET, full-table scan fallback or further candidate scan is pe
 index is a statement failure that rolls back the unit; it must not be caught and retried with an
 unindexed query.
 
+**The Postgres form.** The statement above is the SQLite form of one named query. Its Postgres
+form has the same contract: equality on `namespace` and `lower(name)` through
+`idx_entities_name_ci`, live rows only, the restored id excluded, at most 17 rows materialized
+before kind or tag is read, tag membership tested per element of the stored tags, and the same
+boolean. That index is not partial, so a tombstoned row with the same folded name is passed over by
+the live-row filter and never counts toward the 17. Postgres has no forced-index clause, so the
+check fails closed another way: inside the same transaction it reads the catalog for
+`idx_entities_name_ci` on the bound schema's `entities` and refuses the restore when the index is
+absent, rolling back the unit. The plan is read from `EXPLAIN` on that backend. The Postgres form
+is written when the tool pack's statements are ported, and that port is not done until the
+acceptance cases below pass on both backends, with the dropped-index case answered by the catalog
+refusal.
+
 The materialized result contains at most 17 rows. The first 16 are the maximum candidate population
 whose kind and registry-tag membership may be evaluated. A 17th row is an overflow sentinel: it
 makes the name unavailable without inspecting kind or registry-tag membership, even when every row
@@ -2230,7 +2242,9 @@ passes and the new boolean is true, whether from a matching registry holder or t
 sentinel, the Tool check returns the existing
 `RuntimeError::Khive(KhiveError::conflict(...))` error class with the same name-unavailable
 explanation. It must not disclose the competing row's identity or contents or distinguish overflow
-from a matching holder in that explanation. Both refusals roll back the restored row, every
+from a matching holder in that explanation. The server-side event or log line for the refusal
+records which branch fired, holder or overflow, and nothing about the rows, so an operator can tell
+seventeen unrelated same-name rows from a live holder. Both refusals roll back the restored row, every
 companion and the required event together. A false boolean admits no extra write. A tombstoned
 competitor is not a live holder. Derived-id registration, grants, authorization and the generic
 entity restore contract are unchanged. The cutoff is a grant-decision timestamp, not an execution
