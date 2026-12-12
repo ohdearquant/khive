@@ -23,6 +23,8 @@ use uuid::Uuid;
 const REVIEWER: &str = "seat:reviewer";
 const RESTORER: &str = "agent:restorer";
 const VERB: &str = "tool.restore";
+// The restore cutoff statement, read here because the clock tests import this module by glob.
+const RESTORE_CUTOFF_SQL: &str = include_str!("../sql/restore-grant-cutoff.sql");
 
 #[derive(Debug, Default)]
 struct ReadOnlyGate {
@@ -812,3 +814,6 @@ async fn both_verbs_agree_in_catalog_dispatch_and_classification() {
         true
     );
 }
+
+#[path = "restore/clock.rs"]
+mod clock;
