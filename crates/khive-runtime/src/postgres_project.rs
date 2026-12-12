@@ -297,8 +297,8 @@ impl CoreStores for PostgresCoreStores {
 
 /// One corpus of a Postgres project's text index: the documents of one substrate. The project
 /// keeps every corpus in one table, so each read here is narrowed to the corpus's substrate, as
-/// the local store's separate table per corpus is. A write passes through: the document names
-/// its own substrate, and a subject id belongs to one record of one substrate.
+/// the local store's separate table per corpus is. An upsert passes through, since the document
+/// names its own substrate; a delete removes a document only when it is of this corpus's substrate.
 struct CorpusText {
     stores: PostgresStores,
     kind: SubstrateKind,
@@ -335,6 +335,11 @@ impl TextSearch for CorpusText {
     }
 
     async fn delete_document(&self, namespace: &str, subject_id: Uuid) -> StorageResult<bool> {
+        // The table holds one document per (namespace, subject_id), so the document read here is
+        // the one the delete would remove; a document of another substrate is left in place.
+        if self.get_document(namespace, subject_id).await?.is_none() {
+            return Ok(false);
+        }
         self.stores.delete_document(namespace, subject_id).await
     }
 

@@ -754,6 +754,26 @@ async fn read_only_binding_serves_search_from_the_project_text_index() {
             .expect("search with no match");
         assert_eq!(none, json!([]));
 
+        // Each corpus reads and deletes only its own substrate's documents: through the note
+        // corpus the entity's document is absent and deleting it removes nothing.
+        let token = bound.authorize(Namespace::local()).expect("local token");
+        let entity_text = bound.text(&token).expect("entity corpus");
+        let note_text = bound.text_for_notes(&token).expect("note corpus");
+        assert!(note_text
+            .get_document("local", seeded.entity_a)
+            .await
+            .expect("note corpus get")
+            .is_none());
+        assert!(!note_text
+            .delete_document("local", seeded.entity_a)
+            .await
+            .expect("note corpus delete"));
+        assert!(entity_text
+            .get_document("local", seeded.entity_a)
+            .await
+            .expect("entity corpus get")
+            .is_some());
+
         assert_eq!(
             own.pool().reader_acquisition_snapshot(),
             readers_before,
