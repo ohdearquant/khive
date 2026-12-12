@@ -108,9 +108,7 @@ pub(crate) async fn restore(
         )));
     }
 
-    let restored_at = now_micros().max(entity.updated_at.checked_add(1).ok_or_else(|| {
-        RuntimeError::InvalidInput("registry restore timestamp is exhausted".into())
-    })?);
+    let restored_at = policy::restore_cutoff::timestamp(rt, &entity, now_micros()).await?;
     let invalidated = policy::restore_invalidated_grants(rt, ns, &entity.name).await?;
     let invalidated_ids: Vec<String> = invalidated.iter().map(|row| row.id.clone()).collect();
     let companions = policy::restore_invalidation_statements(
@@ -122,12 +120,13 @@ pub(crate) async fn restore(
     )?;
     let event = restored_event(token, &entity, retired_at, restored_at)?;
     let (restored, report) = rt
-        .restore_tool_registry_entity_with_unit_writes(
+        .restore_tool_registry_entity_with_unit_check(
             token,
             &entity,
             restored_at,
             vec![event],
             companions,
+            Some(policy::restore_cutoff::check(id, restored_at)),
         )
         .await?;
 

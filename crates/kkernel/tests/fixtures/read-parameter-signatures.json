@@ -746,6 +746,12 @@
     ["namespace", "string", false],
     ["policy_id", "string", false]
   ],
+  "tool.read": [
+    ["end_line", "integer", false],
+    ["namespace", "string", false],
+    ["start_line", "integer", false],
+    ["tool", "string", true]
+  ],
   "tool.requests": [
     ["actor", "string", false],
     ["limit", "integer", false],

@@ -90,7 +90,10 @@ pub(crate) struct RegistrationSnapshot {
 }
 
 impl RegistrationSnapshot {
-    pub(crate) fn pin(&self) -> Result<RegistryPin, RuntimeError> {
+    pub(crate) fn pin_and_decision_timestamp(
+        &self,
+        now: i64,
+    ) -> Result<(RegistryPin, i64), RuntimeError> {
         let properties = self
             .properties
             .as_deref()
@@ -98,7 +101,23 @@ impl RegistrationSnapshot {
             .transpose()
             .map_err(|error| RuntimeError::InvalidInput(format!("tool definition: {error}")))?
             .unwrap_or(Value::Null);
-        RegistryPin::from_inputs(self.id, &policy_inputs(&properties))
+        let decided_at = match properties.get("restored_at") {
+            None | Some(Value::Null) => now,
+            Some(value) => {
+                let restored_at = value.as_i64().ok_or_else(|| {
+                    RuntimeError::InvalidInput(
+                        "registry restored_at must be an integer timestamp".into(),
+                    )
+                })?;
+                now.max(restored_at.checked_add(1).ok_or_else(|| {
+                    RuntimeError::InvalidInput("registry restore timestamp is exhausted".into())
+                })?)
+            }
+        };
+        Ok((
+            RegistryPin::from_inputs(self.id, &policy_inputs(&properties))?,
+            decided_at,
+        ))
     }
 }
 

@@ -155,6 +155,10 @@ Parameters were then added to read handlers:
 `blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
 from verified bytes after hydration. These parameters do not write an object.
 
+`tool.read` (`tool`, `start_line`, `end_line`) resolves the registry row, evaluates its decision
+without a receipt, reads the body rendition and returns the selected lines of the hydrated text.
+The line bounds do not write.
+
 ## Validation
 
 Run the existing census target both with default features and with the linked

@@ -259,6 +259,9 @@ through the read-only code map registry, and write nothing.
 Revision `domain-effects-v61` classifies `operation.facts` as `Read`: it reads
 one operation's records and the type it pins and writes nothing.
 
+Revision `domain-effects-v62` classifies `tool.read` as `Read`: it evaluates
+the caller's decision and reads the stored body without writing a receipt.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -522,6 +525,7 @@ one operation's records and the type it pins and writes nothing.
 | `tool.policies`                   | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.policy`                     | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.policy_delete`              | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
+| `tool.read`                       | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.register`                   | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.request`                    | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.requests`                   | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
