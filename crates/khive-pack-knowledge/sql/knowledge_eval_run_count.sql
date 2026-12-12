@@ -1,1 +1,1 @@
-SELECT COUNT(*) FROM knowledge_eval_runs WHERE namespace = ?1
+SELECT COUNT(*) FROM {schema}.knowledge_eval_runs WHERE namespace = ?1

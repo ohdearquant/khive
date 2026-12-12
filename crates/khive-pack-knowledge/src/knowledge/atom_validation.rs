@@ -1,32 +1,37 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
-use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
-use khive_storage::{SqlReader, SqlStatement, SqlValue};
+use khive_runtime::{NamespaceToken, RuntimeError};
+use khive_storage::{SqlAccess, SqlDialect, SqlReader, SqlValue};
 use serde_json::{json, Value};
 
 use super::schema::AtomWrite;
 use super::util::{has_domain_mirror_tag, row_i64, row_str, sql_err};
+use crate::queries::{self, Query};
 
 /// Existing atom ID, or no row for a new slug. Reads never allocate a new identity.
 pub(super) async fn target(
     reader: &mut dyn SqlReader,
+    dialect: SqlDialect,
     namespace: &str,
     atom: &AtomWrite,
 ) -> Result<Option<String>, RuntimeError> {
-    target_inner(reader, namespace, atom, false).await
+    target_inner(reader, dialect, namespace, atom, false).await
 }
 
 pub(super) async fn target_for_admission(
     reader: &mut dyn SqlReader,
+    dialect: SqlDialect,
     namespace: &str,
     atom: &AtomWrite,
 ) -> Result<Option<String>, RuntimeError> {
-    target_inner(reader, namespace, atom, true).await
+    target_inner(reader, dialect, namespace, atom, true).await
 }
 
 async fn target_inner(
     reader: &mut dyn SqlReader,
+    dialect: SqlDialect,
     namespace: &str,
     atom: &AtomWrite,
     typed_storage: bool,
@@ -43,11 +48,11 @@ async fn target_inner(
         AtomWrite::PropertiesOnly(input) => {
             let id = input.id.to_string();
             let domain = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_target_domain_probe").into(),
-                    params: vec![SqlValue::Text(id.clone())],
-                    label: None,
-                })
+                .query_row(queries::statement(
+                    Query::TargetDomainProbe,
+                    dialect,
+                    vec![SqlValue::Text(id.clone())],
+                ))
                 .await
                 .map_err(|error| storage_error("upsert_atoms domain lookup", error))?;
             if domain.is_some() {
@@ -56,11 +61,11 @@ async fn target_inner(
                 ));
             }
             let row = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_target_atom_tags").into(),
-                    params: vec![SqlValue::Text(id.clone())],
-                    label: None,
-                })
+                .query_row(queries::statement(
+                    Query::TargetAtomTags,
+                    dialect,
+                    vec![SqlValue::Text(id.clone())],
+                ))
                 .await
                 .map_err(|error| storage_error("upsert_atoms id lookup", error))?
                 .ok_or_else(|| RuntimeError::NotFound(format!("atom not found: {id}")))?;
@@ -75,14 +80,14 @@ async fn target_inner(
     let slug = input.slug.trim();
     // Tombstones and domain mirrors still own the unique namespace/slug entry.
     let existing = reader
-        .query_row(SqlStatement {
-            sql: khive_runtime::sql!("knowledge_target_atom_slug_probe").into(),
-            params: vec![
+        .query_row(queries::statement(
+            Query::TargetAtomSlugProbe,
+            dialect,
+            vec![
                 SqlValue::Text(namespace.to_owned()),
                 SqlValue::Text(slug.to_owned()),
             ],
-            label: None,
-        })
+        ))
         .await
         .map_err(|error| storage_error("upsert_atoms lookup", error))?;
     let Some(row) = existing else {
@@ -104,11 +109,12 @@ async fn target_inner(
 }
 
 pub(super) async fn dry_run(
-    runtime: &KhiveRuntime,
+    sql: &Arc<dyn SqlAccess>,
     token: &NamespaceToken,
     atoms: &[AtomWrite],
     preserve_content_whitespace: bool,
 ) -> Result<Value, RuntimeError> {
+    let dialect = sql.dialect();
     let mut failures: Vec<_> = atoms
         .iter()
         .enumerate()
@@ -117,7 +123,6 @@ pub(super) async fn dry_run(
         })
         .collect();
     if failures.iter().any(Option::is_none) {
-        let sql = runtime.sql();
         let mut reader = sql
             .reader()
             .await
@@ -132,7 +137,7 @@ pub(super) async fn dry_run(
                     continue;
                 }
             }
-            match target(reader.as_mut(), token.namespace().as_str(), atom).await {
+            match target(reader.as_mut(), dialect, token.namespace().as_str(), atom).await {
                 Ok(_) => {
                     if let AtomWrite::Upsert(input) = atom {
                         slugs.insert(input.slug.trim().to_owned());
