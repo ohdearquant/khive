@@ -509,7 +509,7 @@ pub(crate) async fn handle_get(
 
 fn select_text_range<'a>(
     text: &'a str,
-    lengths: impl Iterator<Item = usize>,
+    mut lengths: impl Iterator<Item = usize>,
     range: RangeParams,
     name: &str,
 ) -> Result<(&'a str, Value), RuntimeError> {
@@ -517,18 +517,15 @@ fn select_text_range<'a>(
         .length
         .map(|length| range.offset.saturating_add(length));
     let mut count = 0u64;
-    let mut byte_offset = 0usize;
-    let mut start = None;
-    let mut end = None;
-    for length in lengths {
-        if count == range.offset {
-            start = Some(byte_offset);
-        }
-        if Some(count) == end_index {
-            end = Some(byte_offset);
-        }
-        byte_offset += length;
+    let mut start = 0;
+    let mut end = 0;
+    while Some(count) != end_index {
+        let Some(length) = lengths.next() else { break };
+        end += length;
         count += 1;
+        if count <= range.offset {
+            start = end;
+        }
     }
     if range.offset > count {
         return Err(RuntimeError::InvalidInput(format!(
@@ -536,12 +533,9 @@ fn select_text_range<'a>(
             range.offset
         )));
     }
-    let start = start.unwrap_or(byte_offset);
-    let end = end.unwrap_or(byte_offset);
-    let actual_length = end_index.unwrap_or(count).min(count) - range.offset;
     Ok((
         &text[start..end],
-        json!({ "offset": range.offset, "length": actual_length }),
+        json!({ "offset": range.offset, "length": count - range.offset }),
     ))
 }
 
@@ -566,5 +560,31 @@ pub(crate) async fn handle_stat(
             "exists": true,
             "size": size,
         })),
+    }
+}
+
+#[test]
+fn text_selection_consumes_only_the_requested_prefix() {
+    let text = "é🦊z";
+    for (offset, length, expected, remaining) in [
+        (0, 0, "", 3),
+        (1, 0, "", 2),
+        (1, 1, "🦊", 1),
+        (1, u64::MAX, "🦊z", 0),
+        (3, 0, "", 0),
+    ] {
+        let mut lengths = text.chars().map(char::len_utf8);
+        let range = RangeParams {
+            offset,
+            length: Some(length),
+        };
+        let (selected, actual) =
+            select_text_range(text, &mut lengths, range, "char_range").unwrap();
+        assert_eq!(lengths.count(), remaining);
+        assert_eq!(selected, expected);
+        assert_eq!(
+            actual,
+            json!({ "offset": offset, "length": expected.chars().count() })
+        );
     }
 }
