@@ -146,6 +146,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two or more operations now places a step after the step the group's `on_document_order` puts
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
+- A stored `computed_from` source whose field id names no field is now refused as malformed:
+  `forms.check` refuses the check with `computed_source_malformed`, naming the item, where it
+  listed the source as missing under its bare id, and `forms.lint` reports the same code where it
+  reported `computed_source_missing`. A read of the item still shows the stored entry, so the
+  damaged source can be repaired (#7704).
 
 ### Storage
 

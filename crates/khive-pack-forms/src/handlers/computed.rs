@@ -12,9 +12,9 @@ use uuid::Uuid;
 
 use super::lines::Declared;
 use super::params::Args;
-use crate::store::{invalid, label, line_relation, prop, prop_text, Graph};
+use crate::store::{invalid, label, line_relation, prop, prop_text, type_of, Graph};
 use crate::text::normalize;
-use crate::vocab::{FIELD_VALUE, FORM_ITEM};
+use crate::vocab::{FIELD, FIELD_VALUE, FORM_ITEM};
 
 /// The relation of a line that computes its field.
 pub(crate) const COMPUTES: &str = "computes";
@@ -281,7 +281,7 @@ pub(crate) fn bound_field(graph: &Graph, item: &Entity) -> Option<Uuid> {
 /// The sources a stored item keeps, with each field's name read from the graph: none when it
 /// keeps no `computed_from`. `None` when the stored member is malformed: not a list of 1 to
 /// [`MAX_SOURCES`] entries, an entry other than `{subject, field}` with a field id, or one
-/// (subject, field) named twice.
+/// (subject, field) named twice. Keep unresolved ids visible on item reads.
 pub(crate) fn stored_sources(graph: &Graph, item: &Entity) -> Option<Vec<Source>> {
     let Some(value) = prop(item, "computed_from").filter(|value| !value.is_null()) else {
         return Some(Vec::new());
@@ -299,6 +299,7 @@ pub(crate) fn stored_sources(graph: &Graph, item: &Entity) -> Option<Vec<Source>
         let field = Uuid::parse_str(entry.get("field")?.as_str()?).ok()?;
         let field_name = graph
             .get(field)
+            .filter(|f| type_of(f) == FIELD)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| field.to_string());
         let source = Source {
@@ -315,13 +316,13 @@ pub(crate) fn stored_sources(graph: &Graph, item: &Entity) -> Option<Vec<Source>
 }
 
 /// The sources a stored computing item follows from, refused, naming the item, when its stored
-/// member is malformed or names no source.
+/// member is malformed, names no source or points outside the stored fields.
 pub(crate) fn computing_sources(graph: &Graph, item: &Entity) -> Result<Vec<Source>, RuntimeError> {
     stored_sources(graph, item)
-        .filter(|sources| !sources.is_empty())
+        .filter(|sources| !sources.is_empty() && sources.iter().all(|s| graph.is(s.field, FIELD)))
         .ok_or_else(|| {
             invalid(format!(
-                "computed_source_malformed: item \"{}\" keeps a computed_from that is not a list of 1 to {MAX_SOURCES} distinct {{subject, field}}",
+                "computed_source_malformed: item \"{}\" needs 1 to {MAX_SOURCES} distinct {{subject, field}} entries in computed_from, each naming an existing field",
                 label(item)
             ))
         })

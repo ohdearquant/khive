@@ -570,7 +570,7 @@ async fn lint_reads_the_revision_clean_and_flags_a_missing_source_field() {
         problems[0]["problem"]
             .as_str()
             .expect("problem")
-            .contains("computed_source_missing"),
+            .contains("computed_source_malformed"),
         "{flagged}"
     );
     assert_eq!(flagged["clean"], false, "{flagged}");
@@ -888,6 +888,44 @@ async fn check_refuses_a_computing_line_whose_stored_sources_cannot_be_read() {
         assert!(
             message.contains("computed_source_malformed") && message.contains("Age band"),
             "{case}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stored_source_must_name_a_field_but_its_id_remains_readable() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    load(
+        &ctx,
+        json!({"document": document(json!([dob(), age_band()]))}),
+    )
+    .await
+    .expect("load");
+    let form = graph(&ctx).await.of_type(FORM)[0].id;
+    for id in [Uuid::nil(), form] {
+        let stored = json!([{"subject": "applicant", "field": id.to_string()}]);
+        store_member(&ctx, "Age band", "computed_from", stored.clone()).await;
+        let message = refused(check(&ctx, json!({"forms": ["CL-1"]})).await);
+        let report = lint(&ctx, json!({})).await.expect("lint");
+        let problems = report["computed_lines"].as_array().expect("computed_lines");
+        assert_eq!(problems.len(), 1, "{report}");
+        for problem in [
+            message.as_str(),
+            problems[0]["problem"].as_str().expect("problem"),
+        ] {
+            assert!(
+                problem.contains("computed_source_malformed") && problem.contains("Age band"),
+                "{problem}"
+            );
+        }
+        let read = neighbourhood(&ctx, json!({"node": "CL-1"}))
+            .await
+            .expect("read");
+        assert_eq!(
+            item_labelled(&read, "Age band").expect("item")["computed_from"],
+            stored
         );
     }
 }
