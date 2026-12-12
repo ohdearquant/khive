@@ -325,6 +325,10 @@ async fn project_entities(runtime: &KhiveRuntime) -> Vec<(String, Value)> {
 
 #[tokio::test]
 async fn boot_records_the_installs_once_and_anchors_each_store() {
+    // A concurrent boot can change the process-wide forwarding role before this store opens.
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
     let fixture = fixture_with_packs(MAINTAINER, PACKS);
     // A main-store project entity that already exists is found, not doubled.
     let main_server = crate::server::KhiveMcpServer::new(fixture.main.clone()).unwrap();
@@ -472,6 +476,10 @@ async fn a_deleted_anchor_stays_deleted_and_the_boot_goes_on() {
 
 #[tokio::test]
 async fn two_project_entities_of_one_name_in_a_project_store_leave_it_served() {
+    // A concurrent boot can change the process-wide forwarding role before this store opens.
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
     let fixture = fixture_with_packs(MAINTAINER, PACKS);
     let root = fixture.root.to_str().unwrap().to_string();
     // Before the boot, alpha's store holds two live project entities whose
