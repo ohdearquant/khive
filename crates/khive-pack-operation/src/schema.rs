@@ -46,7 +46,11 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
 /// the proposal's proposer, with the proposal in `proposal_id` (ADR-222 A21.3, A23.1). A definition
 /// an earlier build published holds null in both. A proposal keeps the version it changes in
 /// `base_version` and that version's digest in `base_digest`, both null for a version 1 (ADR-222
-/// A37.3).
+/// A37.3). A definition keeps the time it takes effect from in `effective_from_us`, and an
+/// operation keeps in `opened_unapproved` whether no approval stood behind the version it was
+/// opened under and in `opened_as_of_us` the time at which `open` read the version in force, null
+/// when the call named the version (ADR-222 A44.6); rows an earlier build wrote hold null in each,
+/// and such a definition takes effect from its publication.
 pub(crate) const OPERATION_COLUMN_ADDITIONS: &[khive_types::PackColumnAddition] = &[
     khive_types::PackColumnAddition {
         table: "operations",
@@ -72,6 +76,21 @@ pub(crate) const OPERATION_COLUMN_ADDITIONS: &[khive_types::PackColumnAddition] 
         table: "operation_proposals",
         column: "base_digest",
         affinity: khive_types::PackColumnAffinity::Text,
+    },
+    khive_types::PackColumnAddition {
+        table: "operation_definitions",
+        column: "effective_from_us",
+        affinity: khive_types::PackColumnAffinity::Integer,
+    },
+    khive_types::PackColumnAddition {
+        table: "operations",
+        column: "opened_unapproved",
+        affinity: khive_types::PackColumnAffinity::Integer,
+    },
+    khive_types::PackColumnAddition {
+        table: "operations",
+        column: "opened_as_of_us",
+        affinity: khive_types::PackColumnAffinity::Integer,
     },
 ];
 
@@ -153,5 +172,10 @@ pub(crate) const OPERATION_POSTGRES_MIGRATIONS: &[khive_types::PackPostgresMigra
         version: 5,
         name: "proposal_later_versions",
         text: include_str!("../sql/postgres/005-proposal-later-versions.pgsql"),
+    },
+    khive_types::PackPostgresMigration {
+        version: 6,
+        name: "version_in_force",
+        text: include_str!("../sql/postgres/006-version-in-force.pgsql"),
     },
 ];

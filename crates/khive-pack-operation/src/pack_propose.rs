@@ -752,6 +752,7 @@ impl OperationPack {
             "order_not_observed": order_not_observed,
             "measure": measure,
             "counted": counted,
+            "effective_from_us": params.time("effective_from")?,
         });
 
         let proposal_id = self

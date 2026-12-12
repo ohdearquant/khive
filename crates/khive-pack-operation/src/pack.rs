@@ -75,7 +75,7 @@ const VOIDED: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), type-level requirements, and rules that activate, skip, hold or require a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. Exactly one step of a type must set outcome to true. It defaults to false. Its completion is the type's outcome. act names the act type, such as sign. On an inline step it defaults to the step name, and on a standalone step type to its name (or id when name is omitted). The steps array lists declarations. Explicit after and value-flow dependencies determine their order. A rule's status is proposed, active (default) or retired. Only active rules are evaluated. owner is an opaque reference to the person responsible, required for hold and optional for other actions. A hold rule has {step, action: hold, owner, when, unless?}; its frontier item names the owner in held_by, and an observation that meets unless lifts the hold. A held act is still recorded when written and conformance measurement lists it as done_while_held: a hold is not a refusal. An observation term in when or unless may give by, a declared slot: it holds only for an observation whose by identity, asserted by the caller recording it and not derived from the recording actor, has the same reference as an identity bound to that slot when the frontier is read. A later binding can therefore satisfy the term. An unbound slot or an observation with no by cannot meet it. Without by the term does not restrict the producing identity. An undeclared by slot is refused as unknown_slot. A require rule has {step, action: require, requirement, when?, unless?}; requirement names a type-level requirement, and omitting when makes it apply whenever unless does not hold. Each entry of the type's requirements gives name, level hard|soft|advisory, resolved_by slot, optional repeating per slot, holds as one conjunction, and optional max_age mapping fact fields to durations such as P30D. A requirement only reports unmet, unknown or stale findings; a firing require rule naming it holds a step back when it has such findings. For a conditional input, given loaded fields expedited and approval, an office slot and an issue step, use requirements: [{name: \"approval present\", level: hard, resolved_by: office, holds: [{fact: {field: approval, equals: true}}]}] and rules: [{step: issue, action: require, requirement: \"approval present\", when: [[{fact: {field: expedited, equals: true}}]]}]. With office bound, when expedited is true and approval is absent, the frontier shows act_blocked with required_by, not input_missing. A step that requires a value another step produces comes after it. Step requirements and products take fields. A step input, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A field a type names that the namespace's forms pack does not hold is refused as unknown_field. A field is declared in one of two ways: forms.load a document that lists it under fields and has an item stating it (document_type {id, name, system: true} for a record a system keeps) or asking for it (a document type with an origin for a line a person fills in), or forms.add_item an item proposing it on a form already loaded, then forms.same with new_field when the reply is no_match. For example, forms.load {document: {form_id: \"permit-register\", revision: \"1\", title: \"Permit register\", source: {url, sha256}, document_type: {id: \"permit-register\", name: \"Permit register\", system: true}, fields: [{name: \"permits issued\", definition: \"How many permits the office has issued\", value_type: \"amount\"}], items: [{label: \"Permits issued\", page: 1, order: 1, item_kind: \"text\", relation: \"states\", field: \"permits issued\"}]}} declares the field, and then operation.define {document: {operation_types: [{id: \"permit-count\", version: 1, slots: [{name: \"office\"}], steps: [{name: \"count\", by: \"office\", produces: [{field: \"permits issued\", class: \"read\"}], outcome: true}]}]}} publishes, where before the load it is refused as unknown_field. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. It may also publish the namespace's approver list, the roles each actor holds there for operation.approve, versioned the same way; a list that names one actor twice is refused as invalid_document. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. Other documents a step needs before it acts are declared as requires items on a form of the step's document_type rather than in step requires or produces, which take fields only; a form may declare several required document types, and documents_required: true holds the step back until each is met. To order a document produced earlier, declare an earlier step with that document_type and order the consuming step after it with after. A pinned step gives neither (pinned_step_shape). A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class. A step type or inline step may give gap_codes, each {code, field, slot?, party}, whose field and optional slot select one of its requires entries, and an operation type may give gap_codes, each {code, requirement, state, party}, with state unknown, unmet or stale, to code its requirements' gaps. A selector that names no requires entry is refused as unknown_input, an undeclared requirement as unknown_requirement, and another state as unsupported_gap_state. The party names a slot of the type, and one the type does not declare is refused as unknown_slot. A code may cover several selectors when every occurrence names the same party; two codes on one selector, or one code with two parties, are refused as duplicate_gap_code. A pinned step inherits its step type's codes and gives none of its own (pinned_step_shape). operation.frontier marks each gap it reports with the matching code (gap and uncoded in its description).",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), type-level requirements, and rules that activate, skip, hold or require a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. Exactly one step of a type must set outcome to true. It defaults to false. Its completion is the type's outcome. act names the act type, such as sign. On an inline step it defaults to the step name, and on a standalone step type to its name (or id when name is omitted). The steps array lists declarations. Explicit after and value-flow dependencies determine their order. A rule's status is proposed, active (default) or retired. Only active rules are evaluated. owner is an opaque reference to the person responsible, required for hold and optional for other actions. A hold rule has {step, action: hold, owner, when, unless?}; its frontier item names the owner in held_by, and an observation that meets unless lifts the hold. A held act is still recorded when written and conformance measurement lists it as done_while_held: a hold is not a refusal. An observation term in when or unless may give by, a declared slot: it holds only for an observation whose by identity, asserted by the caller recording it and not derived from the recording actor, has the same reference as an identity bound to that slot when the frontier is read. A later binding can therefore satisfy the term. An unbound slot or an observation with no by cannot meet it. Without by the term does not restrict the producing identity. An undeclared by slot is refused as unknown_slot. A require rule has {step, action: require, requirement, when?, unless?}; requirement names a type-level requirement, and omitting when makes it apply whenever unless does not hold. Each entry of the type's requirements gives name, level hard|soft|advisory, resolved_by slot, optional repeating per slot, holds as one conjunction, and optional max_age mapping fact fields to durations such as P30D. A requirement only reports unmet, unknown or stale findings; a firing require rule naming it holds a step back when it has such findings. For a conditional input, given loaded fields expedited and approval, an office slot and an issue step, use requirements: [{name: \"approval present\", level: hard, resolved_by: office, holds: [{fact: {field: approval, equals: true}}]}] and rules: [{step: issue, action: require, requirement: \"approval present\", when: [[{fact: {field: expedited, equals: true}}]]}]. With office bound, when expedited is true and approval is absent, the frontier shows act_blocked with required_by, not input_missing. A step that requires a value another step produces comes after it. Step requirements and products take fields. A step input, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A field a type names that the namespace's forms pack does not hold is refused as unknown_field. A field is declared in one of two ways: forms.load a document that lists it under fields and has an item stating it (document_type {id, name, system: true} for a record a system keeps) or asking for it (a document type with an origin for a line a person fills in), or forms.add_item an item proposing it on a form already loaded, then forms.same with new_field when the reply is no_match. For example, forms.load {document: {form_id: \"permit-register\", revision: \"1\", title: \"Permit register\", source: {url, sha256}, document_type: {id: \"permit-register\", name: \"Permit register\", system: true}, fields: [{name: \"permits issued\", definition: \"How many permits the office has issued\", value_type: \"amount\"}], items: [{label: \"Permits issued\", page: 1, order: 1, item_kind: \"text\", relation: \"states\", field: \"permits issued\"}]}} declares the field, and then operation.define {document: {operation_types: [{id: \"permit-count\", version: 1, slots: [{name: \"office\"}], steps: [{name: \"count\", by: \"office\", produces: [{field: \"permits issued\", class: \"read\"}], outcome: true}]}]}} publishes, where before the load it is refused as unknown_field. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. It may also publish the namespace's approver list, the roles each actor holds there for operation.approve, versioned the same way; a list that names one actor twice is refused as invalid_document. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. Other documents a step needs before it acts are declared as requires items on a form of the step's document_type rather than in step requires or produces, which take fields only; a form may declare several required document types, and documents_required: true holds the step back until each is met. To order a document produced earlier, declare an earlier step with that document_type and order the consuming step after it with after. A pinned step gives neither (pinned_step_shape). A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class. A step type or inline step may give gap_codes, each {code, field, slot?, party}, whose field and optional slot select one of its requires entries, and an operation type may give gap_codes, each {code, requirement, state, party}, with state unknown, unmet or stale, to code its requirements' gaps. A selector that names no requires entry is refused as unknown_input, an undeclared requirement as unknown_requirement, and another state as unsupported_gap_state. The party names a slot of the type, and one the type does not declare is refused as unknown_slot. A code may cover several selectors when every occurrence names the same party; two codes on one selector, or one code with two parties, are refused as duplicate_gap_code. A pinned step inherits its step type's codes and gives none of its own (pinned_step_shape). operation.frontier marks each gap it reports with the matching code (gap and uncoded in its description). effective_from gives each operation type version the call publishes the time from which it may be in force (operation.open); with none it is the time of the call, and a version published before the store kept it is effective from its publication. It is kept outside every digest, so the approvers do not approve it. A version defined after an approved version of the type is in force nowhere until its parts are approved, an approval counting for a part only when its role is allowed by the version and, for a part the newest approved earlier version has, by that version; until then open takes it only by name with unapproved, and it gives no roles to the next proposal.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
@@ -83,16 +83,18 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
             "object",
             true,
             "{step_types?: [{id, version, by, via?, name?, act?, quantifier?, requires?, gap_codes?, produces?, document_type?, documents_required?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, via?, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, gap_codes?, produces?, supplies?, document_type?, documents_required?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip|hold|require, requirement?, when?, unless?, status? proposed|active|retired, owner?, citation?}], status_words?: [word, ...], checks?: [{name, results: [word, ...]}], variants?: [{name, when, steps: [step, ...]}], requirements?: [{name, level hard|soft|advisory, resolved_by, per?, holds, max_age?: {field: duration}}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}], gap_codes?: [{code, requirement, state unknown|unmet|stale, party}]}], source_order?: {version, places: [document_type_or_system, ...]}, goal_list?: {version, goals: [{term, known_as?}]}, word_list?: {version, words: [{word, means reached|abandoned|sent_back|none}]}, approver_list?: {version, approvers: [{actor, roles: [role, ...]}]}}, with at least one of the six. Exactly one step of each type must set outcome: true; its completion is the type's outcome. A type's status_words declare the words its observations may carry. Each check declares a name and its possible results, all listed in status_words; a check result is a recorded observation. Each variant declares a name, when as one conjunction of terms, and the steps of the type it includes; steps no variant names are common to all variants. For operations opened without a type, word_list gives the status words and what each means: reached, abandoned, sent_back or none. A step input in requires is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A step's gap_codes entry is {code, field, slot?, party}, its field and slot those of one of its requires entries; a type's is {code, requirement, state, party}. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}}, {step: {name, done}}, {observation: {word, slot?, by?}}, {check: {name, slot?, result|one_of}}, {slot: {name, bound}} or {condition: {name}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none. A member that does not fit is refused as invalid_document naming its path, such as operation_types[0].steps: invalid type: map, expected a sequence. Example: {\"operation_types\": [{\"id\": \"permit\", \"version\": 1, \"slots\": [{\"name\": \"applicant\"}, {\"name\": \"clerk\"}], \"steps\": [{\"name\": \"apply\", \"by\": \"applicant\"}, {\"name\": \"approve\", \"by\": \"clerk\", \"after\": [\"apply\"], \"outcome\": true}]}]}",
-        )],
+        ), param("effective_from", "string", false, "RFC 3339 time from which each operation type version the call publishes may be in force; default the time of the call.")],
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings here (kind_not_available): operation.record binds them, each naming its role. operation.frontier reads its recorded and named forms; operation.check reports facts on fields Forms has not loaded, without assessing type checks. operation.bind still requires a published type. operation.trace and operation.traces can read its records. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The reply gives opened_at, that time or else the time of the call, and recorded_at, the time the store wrote the operation. The type must be published in another namespace, one the call reads, and no operation, typed or not, is opened in a namespace that publishes any operation definition; either is refused as instance_in_type_namespace and nothing is written. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
+        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings here (kind_not_available): operation.record binds them, each naming its role. operation.frontier reads its recorded and named forms; operation.check reports facts on fields Forms has not loaded, without assessing type checks. operation.bind still requires a published type. operation.trace and operation.traces can read its records. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The reply gives opened_at, that time or else the time of the call, and recorded_at, the time the store wrote the operation. The type must be published in another namespace, one the call reads, and no operation, typed or not, is opened in a namespace that publishes any operation definition; either is refused as instance_in_type_namespace and nothing is written. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched. With no version, open takes the version in force at as_of, the time of the call unless as_of is given; observed_at never picks the version, so an operation back-dated to its own day names as_of to open the version in force then. A version is in force at a time when its effective_from is at or before it and it is approved (operation.contract, read against the approvals of the namespace the call writes), or when it names no approvers and no earlier version of the type names approvers. Of those it takes the one with the latest effective_from, the greater version on a tie; with none, the call is refused as no_version_in_force, naming the newest published version and whether it is approved, and nothing is written. This changes open for a type whose versions name approvers: with no version it took the latest published version and now takes the newest version in force. Naming a version that is approved opens it whatever its effective_from; naming one that names no approvers where no earlier version does opens it too; naming any other version is refused as version_unapproved unless unapproved is true. The reply and the operation's header (operation.get, operation.list) give opened_unapproved, true when no approval stood behind the version opened, null for an operation opened with no type; with no version named the reply and the header also give as_of, the time the version in force was read at. Every later read of the operation uses the version it was opened under.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
             param("type", "string", false, "Operation type id; with none the operation is opened with no type."),
-            param("version", "integer", false, "Type version; default the latest published. Given only with type."),
+            param("version", "integer", false, "Type version; default the version in force at as_of. Given only with type."),
+            param("as_of", "string", false, "RFC 3339 time at which the version in force is read; default the time of the call, whatever observed_at says. Given only with type and no version."),
+            param("unapproved", "boolean", false, "With version: true opens a version no approval stands behind, which is otherwise refused as version_unapproved. Default false."),
             param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); naming it narrows the search and does not widen what the call reads. Given only with type."),
             param("bindings", "object", false, "Slot name to an identity {kind, key, label?, entity_id?}, or to a list of them for a repeating slot. Not taken yet on an operation opened with no type (kind_not_available)."),
             param("parent", "string", false, "An operation in the caller's namespace this one is part of."),
@@ -236,14 +238,14 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
     },
     HandlerDef {
         name: "operation.get",
-        description: "One operation's header: {operation_id, namespace, type ({namespace, id, version, digest}, with typed_by, the sequence of the typing record, on an operation opened with no type and typed by one; null for an operation of no type), parent, opened_at (the time open stated, else the time it was recorded), goals (the terms of its goal records in sequence, each once), latest}. latest is the latest observation in observed time, then sequence, that no record supersedes, whatever it is about, as {word, means, observed_at, by?}, with the producing identity in by when stated, or null when the operation holds none. means is what the newest word list of the operation's namespace says the word means when the call is made (reached, abandoned, sent_back or none), null where that list does not hold the word, and null on a typed operation, whose status words carry no meaning. An operation in a namespace the call does not read is not found. Records are read with operation.trace or operation.export_records. Writes nothing.",
+        description: "One operation's header: {operation_id, namespace, type ({namespace, id, version, digest}, with typed_by, the sequence of the typing record, on an operation opened with no type and typed by one; null for an operation of no type), parent, opened_at (the time open stated, else the time it was recorded), opened_unapproved (true when no approval stood behind the version open took, false when one did, null for an operation of no type or one opened before the store kept it), as_of (the time open read the version in force at, null when open named the version), goals (the terms of its goal records in sequence, each once), latest}. latest is the latest observation in observed time, then sequence, that no record supersedes, whatever it is about, as {word, means, observed_at, by?}, with the producing identity in by when stated, or null when the operation holds none. means is what the newest word list of the operation's namespace says the word means when the call is made (reached, abandoned, sent_back or none), null where that list does not hold the word, and null on a typed operation, whose status words carry no meaning. An operation in a namespace the call does not read is not found. Records are read with operation.trace or operation.export_records. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[param("id", "string", true, "The operation id that operation.open returned.")],
     },
     HandlerDef {
         name: "operation.propose",
-        description: "Propose version 1 of an operation type, read from one trace group, for a type the namespace the call writes does not publish. goal is a goal term; trace is a key operation.traces gave under that goal and voided (keep, the default, or drop). The version holds one slot per role and qualifier among the group's bindings whose role an element carries, named role or role:qualifier, of the kind those bindings share (slot_kind_mixed otherwise), repeating where an operation binds two identities there and required where every operation binds it; one step per element with an act type, named by its act type, then @ and its document type where two steps would share a name, then @ and its role, and # with its place where its element appears more than once, done by the slot its acts take in every operation (slot_unresolved otherwise), after the steps the trace places directly before it; as requirements, the facts in its act's change group whose fields an asking line of its document type's current form asks, each with the field's value type, and as products the other facts of that change, read when a document of the same change is of a type whose current form states the field and stated otherwise; and the outcome, the step of each operation's last act before its first observation whose word means reached in the newest word list of its namespace (no_outcome, outcome_mixed). A line only some operations give is left out of the version and listed in partial with its count; a fact about an identity no slot holds is listed in unbound; a product whose edge to a step requiring it the trace does not show is left out and listed in order_not_observed. approvers names the roles that may approve each part: slot:<name> for each slot that performs a step, and outcome; without it the call is refused as approver_part_missing. The candidate passes define's checks and is published nowhere. Its measure reads every operation the goal matches against the candidate, an act on an operation opened with no type by the role and qualifier of the binding its by names. The call submits a kg proposal whose change set adds one note holding the candidate, its digest, the sources of every line (the traces read that counted it, and the form line that states it where one does), the lines left out, the measure and what was counted, and returns that note's content with proposal, the kg proposal's id. Refused, writing nothing: type_published, trace_unknown (no group under the goal and mode has the key), proposal_repeated (a proposal of the same candidate from the same goal, trace and mode is open, or was rejected when the same operations were counted), and each refusal define gives the candidate. Given change in place of goal, trace, voided and approvers (a call mixing the two sets is invalid input), it proposes version base_version + 1 of a type the namespace the call writes publishes: change is the whole type, and a part the base version has is approved by the roles the base version allows for it. It reads the base version and the proposed one over the population and stores, besides the candidate and its digest, base_version, base_digest, diff (each part of either version unchanged, changed, added or removed by its part digest, with what changed under it named) and measure: for each version the operations that conform (no departure and, with variants, a variant selected) and those that depart, conform's counts, per variant the operations selecting it and those of them conforming, and with label replay's counts; and the operations conforming to both, the proposed one only, the base one only and neither, with those conforming to neither counted by trace key, and not_measured, those either version could not measure, which are in none of the other four. Each operation is read once and both versions are measured on that read. No operation id or value is in the measure. Refused, writing nothing: type_not_published, base_version_stale (base_version is not the newest published version), invalid_version, no_change (the change differs from the base version in its version alone), population_empty, label_in_predicate, and proposal_repeated (a proposal of the same candidate against the same base version is open, or was rejected when the same operations, at the same records, were counted). It reads operations in the namespaces the call reads and writes only the namespace the call writes.",
+        description: "Propose version 1 of an operation type, read from one trace group, for a type the namespace the call writes does not publish. goal is a goal term; trace is a key operation.traces gave under that goal and voided (keep, the default, or drop). The version holds one slot per role and qualifier among the group's bindings whose role an element carries, named role or role:qualifier, of the kind those bindings share (slot_kind_mixed otherwise), repeating where an operation binds two identities there and required where every operation binds it; one step per element with an act type, named by its act type, then @ and its document type where two steps would share a name, then @ and its role, and # with its place where its element appears more than once, done by the slot its acts take in every operation (slot_unresolved otherwise), after the steps the trace places directly before it; as requirements, the facts in its act's change group whose fields an asking line of its document type's current form asks, each with the field's value type, and as products the other facts of that change, read when a document of the same change is of a type whose current form states the field and stated otherwise; and the outcome, the step of each operation's last act before its first observation whose word means reached in the newest word list of its namespace (no_outcome, outcome_mixed). A line only some operations give is left out of the version and listed in partial with its count; a fact about an identity no slot holds is listed in unbound; a product whose edge to a step requiring it the trace does not show is left out and listed in order_not_observed. approvers names the roles that may approve each part: slot:<name> for each slot that performs a step, and outcome; without it the call is refused as approver_part_missing. The candidate passes define's checks and is published nowhere. Its measure reads every operation the goal matches against the candidate, an act on an operation opened with no type by the role and qualifier of the binding its by names. The call submits a kg proposal whose change set adds one note holding the candidate, its digest, the sources of every line (the traces read that counted it, and the form line that states it where one does), the lines left out, the measure and what was counted, and returns that note's content with proposal, the kg proposal's id. Refused, writing nothing: type_published, trace_unknown (no group under the goal and mode has the key), proposal_repeated (a proposal of the same candidate from the same goal, trace and mode is open, or was rejected when the same operations were counted), and each refusal define gives the candidate. Given change in place of goal, trace, voided and approvers (a call mixing the two sets is invalid input), it proposes version base_version + 1 of a type the namespace the call writes publishes: change is the whole type, and a part the base version has is approved by the roles allowed for it by the newest version at or before the base version that is approved or was published by an approval, or by the base version where there is none; a part that version does not have is approved by the roles the change gives it. It reads the base version and the proposed one over the population and stores, besides the candidate and its digest, base_version, base_digest, diff (each part of either version unchanged, changed, added or removed by its part digest, with what changed under it named) and measure: for each version the operations that conform (no departure and, with variants, a variant selected) and those that depart, conform's counts, per variant the operations selecting it and those of them conforming, and with label replay's counts; and the operations conforming to both, the proposed one only, the base one only and neither, with those conforming to neither counted by trace key, and not_measured, those either version could not measure, which are in none of the other four. Each operation is read once and both versions are measured on that read. No operation id or value is in the measure. Refused, writing nothing: type_not_published, base_version_stale (base_version is not the newest published version), invalid_version, no_change (the change differs from the base version in its version alone), population_empty, label_in_predicate, and proposal_repeated (a proposal of the same candidate against the same base version is open, or was rejected when the same operations, at the same records, were counted). It reads operations in the namespaces the call reads and writes only the namespace the call writes. effective_from, for either form, is kept with the proposal and becomes the effective_from of the version operation.approve publishes from it; with none, that version is effective from its publication (operation.open reads the version in force).",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -256,11 +258,12 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
             param("base_version", "integer", false, "With change: the version changed, the newest the namespace the call writes publishes (the default)."),
             param("population", "array", false, "With change: the operation ids measured, in the namespaces the call reads; default every one typed to type."),
             param("label", "string", false, "With change: a check of both versions whose result is compared at each moment, as operation.replay compares it."),
+            param("effective_from", "string", false, "RFC 3339 time from which the version published from this proposal may be in force; default the time it is published."),
         ],
     },
     HandlerDef {
         name: "operation.contract",
-        description: "The parts of an operation type version and the approvals that count for each. Given type and version, the published version, looked up in the namespaces the call reads as operation.open looks a type up (type_namespace narrows the search); given proposal, the candidate of a version 1 proposal operation.propose returned, read from the kg change set and never from a note record, or, once a version has been published from it, that version's published bytes. Each part gives part, content, digest and approvers (the roles that may approve it), approvals (the rows of the namespace the call writes whose part digest is the part's, whose role the version allows for the part and whose actor is not the version's author) and approvals_not_allowed (the other rows with that digest, each with reason role or author). Each approval gives actor, role, version (the version it was made under), proposal and approved_at. author is the actor that published the version by operation.define, the proposer of a proposal, or null for a version published before the store kept it. approved is true when every part has an approval that counts. Given proposal, proposal gives its id, its kg status, closed (withdrawn, rejected or no longer listed), proposer and candidate_digest, and the approvals are those of the namespace the proposal is kept in. A proposal that is not an operation proposal in a namespace the call reads, a kg proposal without the row operation.propose writes included, is refused as proposal_unknown, and a type or version given beside it that is not the one it proposes as proposal_type_mismatch. Called with a namespace named, it reads the caller's default read set beside that namespace and, for a type, lists the approvals of the namespace named; approvals_namespace names the namespace listed. Writes nothing.",
+        description: "The parts of an operation type version and the approvals that count for each. Given type and version, the published version, looked up in the namespaces the call reads as operation.open looks a type up (type_namespace narrows the search); given proposal, the candidate of a version 1 proposal operation.propose returned, read from the kg change set and never from a note record, or, once a version has been published from it, that version's published bytes. Each part gives part, content, digest and approvers (the roles that may approve it), approvals (the rows of the namespace the call writes whose part digest is the part's, whose role the version allows for the part and whose actor is not the version's author) and approvals_not_allowed (the other rows with that digest, each with reason role or author). Each approval gives actor, role, version (the version it was made under), proposal and approved_at. author is the actor that published the version by operation.define, the proposer of a proposal, or null for a version published before the store kept it. approved is true when every part has an approval that counts. Given proposal, proposal gives its id, its kg status, closed (withdrawn, rejected or no longer listed), proposer and candidate_digest, and the approvals are those of the namespace the proposal is kept in. A proposal that is not an operation proposal in a namespace the call reads, a kg proposal without the row operation.propose writes included, is refused as proposal_unknown, and a type or version given beside it that is not the one it proposes as proposal_type_mismatch. Called with a namespace named, it reads the caller's default read set beside that namespace and, for a type, lists the approvals of the namespace named; approvals_namespace names the namespace listed. For a type, effective_from is the time from which the version may be in force and in_force whether it is in force at as_of, given with the as_of read: in force when effective_from is at or before as_of and the version is approved, or when it names no approvers and no earlier version of the type does. A version defined after an approved one counts an approval for a part only when the role is also allowed for that part by the newest approved earlier version that has it. A proposal gives the effective_from it was proposed with, or null. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -268,6 +271,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
             param("version", "integer", false, "Type version; required with type."),
             param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. Given only with type."),
             param("proposal", "string", false, "The proposal id operation.propose returned, in place of type and version."),
+            param("as_of", "string", false, "With type: RFC 3339 time at which in_force is read; default the time of the call."),
         ],
     },
     HandlerDef {
@@ -890,6 +894,10 @@ mod proposing;
 #[path = "pack_approval.rs"]
 mod approving;
 
+#[path = "pack_in_force.rs"]
+mod in_force;
+use in_force::Pick;
+
 #[path = "pack_conform.rs"]
 mod conforming;
 
@@ -919,6 +927,9 @@ impl OperationPack {
             .await?;
         let targets = crate::graph_write::targets(&document);
         let now = now_us();
+        // The time each operation type this call publishes takes effect from (ADR-222 A44.6).
+        let effective_from_us = params.time("effective_from")?;
+        let effective_from = format_time(effective_from_us.unwrap_or(now));
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
         // The actor whose call publishes a version is its author (ADR-222 A21.3).
@@ -928,6 +939,7 @@ impl OperationPack {
                 let publisher = Publisher {
                     by: &published_by,
                     proposal: None,
+                    effective_from_us,
                 };
                 let mut step_types_published = Vec::new();
                 let mut step_types_already = Vec::new();
@@ -961,7 +973,9 @@ impl OperationPack {
                         insert_definition(&mut *writer, &namespace, stored, now, &publisher)
                             .await?;
                     }
-                    published.push(summary(type_));
+                    let mut entry = summary(type_);
+                    entry["effective_from"] = effective_from.clone();
+                    published.push(entry);
                 }
                 let mut order_published = Value::Null;
                 let mut order_already = Value::Null;
@@ -1082,19 +1096,73 @@ impl OperationPack {
         let parent = params.opt_str("parent")?;
         let observed_at_us = params.time("observed_at")?;
         let goals = read_goals(&params)?;
+        // The version in force (ADR-222 A44.6): with no version named, as_of picks the version in
+        // force then; a named version no approval stands behind opens only with unapproved.
+        let as_of_us = params.time("as_of")?;
+        let unapproved = match params.opt_value("unapproved") {
+            None => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => return Err(params.invalid("unapproved must be true or false")),
+        };
+        if type_id.is_none() && (as_of_us.is_some() || unapproved.is_some()) {
+            return Err(params.invalid("as_of and unapproved are given only with type"));
+        }
+        if version.is_some() && as_of_us.is_some() {
+            return Err(params.invalid(
+                "as_of is given only with no version; a named version opens whatever its effective_from",
+            ));
+        }
+        if version.is_none() && unapproved.is_some() {
+            return Err(params.invalid("unapproved is given only with version"));
+        }
         let namespace = token.namespace().as_str().to_owned();
+        let mut read_as_of = None;
+        let mut opened_unapproved = None;
         let pinned = match &type_id {
-            Some(type_id) => Some(
-                self.pin_type(
-                    &params,
-                    token,
-                    type_id,
-                    version,
-                    type_namespace.as_deref(),
-                    &namespace,
-                )
-                .await?,
-            ),
+            Some(type_id) => {
+                let found = self
+                    .pin_type(
+                        &params,
+                        token,
+                        type_id,
+                        version,
+                        type_namespace.as_deref(),
+                        &namespace,
+                    )
+                    .await?;
+                let pick = match version {
+                    Some(version) => Pick::Named {
+                        version,
+                        unapproved: unapproved.unwrap_or(false),
+                    },
+                    None => {
+                        // observed_at is the caller's account of when the work happened and
+                        // never picks the version.
+                        let at = as_of_us.unwrap_or_else(now_us);
+                        read_as_of = Some(at);
+                        Pick::InForceAt(at)
+                    }
+                };
+                let chosen = self
+                    .choose_version(&params, token, type_id, &found.namespace, pick)
+                    .await?;
+                opened_unapproved = Some(chosen.unapproved);
+                if chosen.version == found.definition.version {
+                    Some(found)
+                } else {
+                    Some(
+                        self.pin_type(
+                            &params,
+                            token,
+                            type_id,
+                            Some(chosen.version),
+                            Some(&found.namespace),
+                            &namespace,
+                        )
+                        .await?,
+                    )
+                }
+            }
             None => None,
         };
         let mut reader = self.runtime.sql().reader().await?;
@@ -1273,6 +1341,8 @@ impl OperationPack {
                             text(&unit_opened_by),
                             SqlValue::Integer(opened_at_us),
                             SqlValue::Integer(now),
+                            SqlValue::from_opt_i64(opened_unapproved.map(i64::from)),
+                            SqlValue::from_opt_i64(read_as_of),
                         ],
                     ))
                     .await?;
@@ -1319,7 +1389,7 @@ impl OperationPack {
                 "digest": pinned.digest,
             })
         });
-        Ok(json!({
+        let mut reply = json!({
             "operation_id": operation_id,
             "namespace": namespace,
             "type": type_view,
@@ -1327,10 +1397,15 @@ impl OperationPack {
             "opened_by": opened_by,
             "opened_at": format_time(opened_at_us),
             "recorded_at": format_time(now),
+            "opened_unapproved": opened_unapproved,
             "slots": slots,
             "goals": goals,
             "goal_list": goal_list,
-        }))
+        });
+        if let Some(at) = read_as_of {
+            reply["as_of"] = format_time(at);
+        }
+        Ok(reply)
     }
 
     /// The operation type `open` pins: found in the namespaces the call reads, or in
@@ -2849,114 +2924,6 @@ impl OperationPack {
             .records_for_id(operation_id, as_of, by_recorded, false)
             .await?;
         Ok(records.into_iter().map(|(record, _)| record).collect())
-    }
-
-    /// One `forms.check` per form of the document types the frontier reads (ADR-222 A12.1): the
-    /// current revision of each form, checked alone with the answers of A12.2, in the
-    /// namespace that publishes the type. Returns what the frontier reads of each reply, with
-    /// the slot each subject of the revision resolves to by A1.3 and its printed items, and the
-    /// revisions checked.
-    async fn check_forms(
-        &self,
-        loaded: &Loaded,
-        applied: &[Applied],
-        forms_of: &BTreeMap<String, BTreeSet<String>>,
-        registry: &VerbRegistry,
-        token: &NamespaceToken,
-    ) -> Result<(Vec<FormCheck>, BTreeSet<(String, String)>), RuntimeError> {
-        let mut types_of: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-        for (document_type, forms) in forms_of {
-            for form in forms {
-                types_of
-                    .entry(form.as_str())
-                    .or_default()
-                    .insert(document_type.clone());
-            }
-        }
-        let mut checks = Vec::new();
-        let mut read = BTreeSet::new();
-        if types_of.is_empty() {
-            return Ok((checks, read));
-        }
-        let namespace = loaded.type_namespace.as_str();
-        let terms = Terms::from_reply(
-            &forms_read(
-                registry,
-                token,
-                "forms.terms",
-                json!({ "namespace": namespace }),
-            )
-            .await?,
-        );
-        for (form_id, document_types) in types_of {
-            let declared = forms_read(
-                registry,
-                token,
-                "forms.subjects",
-                json!({ "form": form_id, "namespace": namespace }),
-            )
-            .await?;
-            let (id, revision) =
-                subjects_revision(form_id, &declared).map_err(RuntimeError::Internal)?;
-            let views: Vec<Value> = declared["subjects"].as_array().cloned().unwrap_or_default();
-            let subjects: Vec<Subject> = views.iter().filter_map(Subject::from_view).collect();
-            let decisions = self
-                .decisions_for(namespace, &loaded.definition.id, form_id)
-                .await?;
-            let resolution = resolve(&loaded.definition, &terms, &subjects, &decisions);
-            let node = forms_read(
-                registry,
-                token,
-                "forms.neighbourhood",
-                json!({ "node": id, "namespace": namespace }),
-            )
-            .await?;
-            let mut items = HashMap::new();
-            let mut printed = HashMap::new();
-            outline_items(&node["outline"], &mut items, &mut printed);
-            let mut check = FormCheck {
-                form: form_id.to_owned(),
-                revision: revision.to_owned(),
-                document_types,
-                slots: resolution
-                    .subjects
-                    .iter()
-                    .filter_map(|view| {
-                        Some((
-                            view["subject"].as_str()?.to_owned(),
-                            view["slot"].as_str().map(str::to_owned),
-                        ))
-                    })
-                    .collect(),
-                not_this_type: resolution
-                    .subjects
-                    .iter()
-                    .filter(|view| view["not_this_type"] == true)
-                    .filter_map(|view| Some(view["subject"].as_str()?.to_owned()))
-                    .collect(),
-                repeats: views
-                    .iter()
-                    .filter_map(|view| {
-                        Some((view["id"].as_str()?.to_owned(), view["repeats"].as_u64()?))
-                    })
-                    .collect(),
-                items,
-                printed,
-                ..FormCheck::default()
-            };
-            let answers = form_answers(&loaded.definition, applied, &check, id);
-            let reply = forms_read(
-                registry,
-                token,
-                "forms.check",
-                json!({ "forms": [id], "answers": answers, "namespace": namespace }),
-            )
-            .await?;
-            read_check_reply(&mut check, &reply).map_err(RuntimeError::Internal)?;
-            read.insert((form_id.to_owned(), revision.to_owned()));
-            checks.push(check);
-        }
-        Ok((checks, read))
     }
 }
 

@@ -1432,13 +1432,15 @@ async fn a_contract_of_a_type_in_two_namespaces_of_the_read_set_is_ambiguous() {
 // counts no row; arms (vi) and (ix) have no subject, as it appends to no operation and writes
 // nothing, and (vii) has none, as it dispatches no verb. Arm (iv) is covered by the scoped test modules above.
 
-/// The office's operation of the sign-off type, opened naming the office.
+/// The office's operation of the sign-off type, opened naming the office. The office has approved
+/// no version, so the open names version 1 and `unapproved`.
 async fn sign_off_operation(store: &Store) -> String {
     let opened = store
         .call(
             &office(),
             "operation.open",
-            json!({"type": SIGN_OFF, "bindings": {"clerk": {"kind": "person", "key": PREPARER}}}),
+            json!({"type": SIGN_OFF, "version": 1, "unapproved": true,
+                "bindings": {"clerk": {"kind": "person", "key": PREPARER}}}),
         )
         .await;
     let operation = opened["operation_id"]

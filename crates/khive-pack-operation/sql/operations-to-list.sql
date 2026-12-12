@@ -1,5 +1,6 @@
 SELECT o.operation_id, o.namespace, o.definition_namespace, o.definition_id,
-    o.definition_version, o.definition_digest, o.parent_operation_id, o.opened_at_us
+    o.definition_version, o.definition_digest, o.parent_operation_id, o.opened_at_us,
+    o.opened_unapproved, o.opened_as_of_us
 FROM operations AS o
 WHERE o.namespace = ?1
     AND (?2 IS NULL OR o.opened_at_us >= ?2)
