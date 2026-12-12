@@ -688,6 +688,7 @@ impl VerbRegistry {
         ("operation", "operation.get"),
         ("operation", "operation.contract"),
         ("operation", "operation.conform"),
+        ("operation", "operation.facts"),
         // projects (reads of the server's project directory and counts over
         // each project store; no writes)
         ("projects", "projects.list"),

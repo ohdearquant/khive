@@ -252,6 +252,9 @@ a published version of a type, the records of the operations it names and the
 forms pack's lines, and appends one scoreboard row in the namespace the call
 writes.
 
+Revision `domain-effects-v60` classifies `operation.facts` as `Read`: it reads
+one operation's records and the type it pins and writes nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -458,6 +461,7 @@ writes.
 | `operation.decide`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.define`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.export_records`        | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.facts`                 | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.frontier`              | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.get`                   | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.import_records`        | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |

@@ -72,7 +72,7 @@ const VOIDED: ParamDef = param(
     "keep (default): the act and document records an observation sent back stay in the trace; drop: they are left out before the order is read. A trace key taken under one mode selects nothing under the other.",
 );
 
-pub(crate) static OPERATION_HANDLERS: [HandlerDef; 19] = [
+pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
     HandlerDef {
         name: "operation.define",
         description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), type-level requirements, and rules that activate, skip, hold or require a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. Exactly one step of a type must set outcome to true. It defaults to false. Its completion is the type's outcome. act names the act type, such as sign. On an inline step it defaults to the step name, and on a standalone step type to its name (or id when name is omitted). The steps array lists declarations. Explicit after and value-flow dependencies determine their order. A rule's status is proposed, active (default) or retired. Only active rules are evaluated. owner is an opaque reference to the person responsible, required for hold and optional for other actions. A hold rule has {step, action: hold, owner, when, unless?}; its frontier item names the owner in held_by, and an observation that meets unless lifts the hold. A held act is still recorded when written and conformance measurement lists it as done_while_held: a hold is not a refusal. An observation term in when or unless may give by, a declared slot: it holds only for an observation whose by identity, asserted by the caller recording it and not derived from the recording actor, has the same reference as an identity bound to that slot when the frontier is read. A later binding can therefore satisfy the term. An unbound slot or an observation with no by cannot meet it. Without by the term does not restrict the producing identity. An undeclared by slot is refused as unknown_slot. A require rule has {step, action: require, requirement, when?, unless?}; requirement names a type-level requirement, and omitting when makes it apply whenever unless does not hold. Each entry of the type's requirements gives name, level hard|soft|advisory, resolved_by slot, optional repeating per slot, holds as one conjunction, and optional max_age mapping fact fields to durations such as P30D. A requirement only reports unmet, unknown or stale findings; a firing require rule naming it holds a step back when it has such findings. For a conditional input, given loaded fields expedited and approval, an office slot and an issue step, use requirements: [{name: \"approval present\", level: hard, resolved_by: office, holds: [{fact: {field: approval, equals: true}}]}] and rules: [{step: issue, action: require, requirement: \"approval present\", when: [[{fact: {field: expedited, equals: true}}]]}]. With office bound, when expedited is true and approval is absent, the frontier shows act_blocked with required_by, not input_missing. A step that requires a value another step produces comes after it. Step requirements and products take fields. A step input, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A field a type names that the namespace's forms pack does not hold is refused as unknown_field. A field is declared in one of two ways: forms.load a document that lists it under fields and has an item stating it (document_type {id, name, system: true} for a record a system keeps) or asking for it (a document type with an origin for a line a person fills in), or forms.add_item an item proposing it on a form already loaded, then forms.same with new_field when the reply is no_match. For example, forms.load {document: {form_id: \"permit-register\", revision: \"1\", title: \"Permit register\", source: {url, sha256}, document_type: {id: \"permit-register\", name: \"Permit register\", system: true}, fields: [{name: \"permits issued\", definition: \"How many permits the office has issued\", value_type: \"amount\"}], items: [{label: \"Permits issued\", page: 1, order: 1, item_kind: \"text\", relation: \"states\", field: \"permits issued\"}]}} declares the field, and then operation.define {document: {operation_types: [{id: \"permit-count\", version: 1, slots: [{name: \"office\"}], steps: [{name: \"count\", by: \"office\", produces: [{field: \"permits issued\", class: \"read\"}], outcome: true}]}]}} publishes, where before the load it is refused as unknown_field. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. It may also publish the namespace's approver list, the roles each actor holds there for operation.approve, versioned the same way; a list that names one actor twice is refused as invalid_document. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. Other documents a step needs before it acts are declared as requires items on a form of the step's document_type rather than in step requires or produces, which take fields only; a form may declare several required document types, and documents_required: true holds the step back until each is met. To order a document produced earlier, declare an earlier step with that document_type and order the consuming step after it with after. A pinned step gives neither (pinned_step_shape). A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class. A step type or inline step may give gap_codes, each {code, field, slot?, party}, whose field and optional slot select one of its requires entries, and an operation type may give gap_codes, each {code, requirement, state, party}, with state unknown, unmet or stale, to code its requirements' gaps. A selector that names no requires entry is refused as unknown_input, an undeclared requirement as unknown_requirement, and another state as unsupported_gap_state. The party names a slot of the type, and one the type does not declare is refused as unknown_slot. A code may cover several selectors when every occurrence names the same party; two codes on one selector, or one code with two parties, are refused as duplicate_gap_code. A pinned step inherits its step type's codes and gives none of its own (pinned_step_shape). operation.frontier marks each gap it reports with the matching code (gap and uncoded in its description).",
@@ -311,6 +311,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 19] = [
             param("label", "string", true, "A check the version declares, each of whose results is a slot of the version or none."),
         ],
     },
+    facts::HANDLER,
 ];
 
 /// Operation graphs: published operation types, operations recorded against them, and the
@@ -429,6 +430,7 @@ impl PackRuntime for OperationPack {
             "operation.approve" => self.approve(params, registry, token).await,
             "operation.conform" => self.conform(params, registry, token).await,
             "operation.replay" => self.replay(params, registry, token).await,
+            "operation.facts" => self.facts(params, token).await,
             _ => Err(RuntimeError::InvalidInput(format!(
                 "operation pack does not handle verb {verb:?}"
             ))),
@@ -899,6 +901,8 @@ mod changing;
 #[path = "pack_typing.rs"]
 mod typing;
 use typing::{retried_typing, typed_view, EarlierBindings};
+#[path = "pack_facts.rs"]
+mod facts;
 
 impl OperationPack {
     async fn define(
@@ -2840,47 +2844,10 @@ impl OperationPack {
         as_of: i64,
         by_recorded: bool,
     ) -> Result<Vec<Applied>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
-        #[cfg(test)]
-        crate::placement_work_tests::record_list_read();
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/records-for-operation.sql"),
-                vec![text(operation_id)],
-            ))
+        let records = self
+            .records_for_id(operation_id, as_of, by_recorded, false)
             .await?;
-        drop(reader);
-        let mut records: Vec<(i64, Applied)> = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let observed = col_i64(row, "observed_at_us")?;
-            let recorded = col_i64(row, "recorded_at_us")?;
-            let time = if by_recorded { recorded } else { observed };
-            if time > as_of {
-                continue;
-            }
-            let payload: Payload = serde_json::from_slice(&col_bytes(row, "payload_bytes")?)
-                .map_err(|e| {
-                    RuntimeError::Internal(format!("operation {operation_id}: record payload: {e}"))
-                })?;
-            records.push((
-                time,
-                Applied {
-                    sequence: col_i64(row, "sequence")?,
-                    observed_us: observed,
-                    key: col_text(row, "caller_key")?,
-                    recorded_by: col_opt_text(row, "recorded_by")?,
-                    payload,
-                },
-            ));
-        }
-        records.sort_by_key(|(time, record)| {
-            if by_recorded {
-                (record.sequence, 0)
-            } else {
-                (*time, record.sequence)
-            }
-        });
-        Ok(records.into_iter().map(|(_, record)| record).collect())
+        Ok(records.into_iter().map(|(record, _)| record).collect())
     }
 
     /// One `forms.check` per form of the document types the frontier reads (ADR-222 A12.1): the

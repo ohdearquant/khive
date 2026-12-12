@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version not approved there, a typing item beside other items, and a second typing record are
   refused. The header `operation.get` and `operation.list` give names the bound version as `type`,
   with `typed_by`, the sequence of the typing record (#7237).
+- **`operation.facts` reads the facts an operation holds.** For each field and identity, or the
+  operation, it gives the last fact record in the order the frontier applies records, as of
+  `as_of` under `basis`, with the record's sequence, caller key, change key, observed time,
+  recording actor, and `superseded_by`, the record that supersedes it. Fields are reported as
+  recorded, so an alias is not folded into its field (#7758).
 
 ### Security
 

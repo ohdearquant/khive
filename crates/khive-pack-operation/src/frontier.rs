@@ -446,6 +446,29 @@ struct DocumentHeld {
     recorded_by: Option<String>,
 }
 
+/// The fact in force for each field and subject after `records`, read in the order they apply:
+/// the last fact record of that field, as recorded, about that identity, or about the operation
+/// when it names none (ADR-222 A43). Two names of one field are not folded together. The
+/// frontier of an operation of a type reads facts through this fold alone, and so does
+/// `operation.facts`.
+pub(crate) fn facts_in_force(
+    records: &[Applied],
+) -> HashMap<(String, Option<IdentityKey>), &Applied> {
+    let mut held = HashMap::new();
+    for record in records {
+        if let Payload::Fact {
+            field, identity, ..
+        } = &record.payload
+        {
+            held.insert(
+                (field.clone(), identity.as_ref().map(Identity::identity_key)),
+                record,
+            );
+        }
+    }
+    held
+}
+
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<String, Vec<Identity>>,
@@ -487,7 +510,6 @@ impl State {
         let mut state = Self::default();
         for Applied {
             sequence,
-            observed_us,
             recorded_by,
             payload: record,
             ..
@@ -504,20 +526,8 @@ impl State {
                         bound.push(identity.clone());
                     }
                 }
-                Payload::Fact {
-                    field,
-                    value,
-                    identity,
-                } => {
-                    state.facts.insert(
-                        (field.clone(), identity.as_ref().map(Identity::identity_key)),
-                        FactHeld {
-                            value: value.clone(),
-                            observed_us: *observed_us,
-                            sequence: *sequence,
-                        },
-                    );
-                }
+                // Facts are read once, after the loop, through `facts_in_force`.
+                Payload::Fact { .. } => {}
                 // An act placed on several steps is an act of each (A3.6).
                 Payload::Act { identity, .. } => {
                     for step in record.act_steps() {
@@ -574,6 +584,20 @@ impl State {
                 }
             }
         }
+        state.facts = facts_in_force(records)
+            .into_iter()
+            .filter_map(|(about, record)| match &record.payload {
+                Payload::Fact { value, .. } => Some((
+                    about,
+                    FactHeld {
+                        value: value.clone(),
+                        observed_us: record.observed_us,
+                        sequence: record.sequence,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
         state
     }
 

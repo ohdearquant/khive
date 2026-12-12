@@ -6262,3 +6262,77 @@ digests are computed as before.
   confidence not in the list, a `supersedes` naming no held observed entry, an entry with two kinds
   or none, a version neither published nor held, a threshold outside 0 to 1, and a call with both
   `operation` and `type`.
+
+## Amendment 43 (2026-12-11): the facts in force, read as the frontier reads them
+
+**Status**: Accepted 2026-12-11. It does not change the status of the base ADR.
+
+Serves #7758 point 8:
+
+> **No read gives an operation's current facts** (read A24.1: the header `get` returns holds none;
+> tried: `operation.get`). A caller reads `operation.export_records` and keeps the latest per
+> identity and field itself, which repeats the order section 9 defines. Ask:
+> `operation.facts(operation, as_of?)`, or a member of `get`, giving for each identity and field
+> the fact in force with its record and change key.
+
+### A43.1 The verb
+
+`operation.facts(operation, as_of?, basis?)` reads one operation the call reads and writes nothing.
+It is a verb of its own; the header `get` gives (A24.1) is unchanged.
+
+The facts it gives are the facts the frontier reads. For each field and subject (an identity, or the
+operation when a fact names none) the fact in force is the last fact record of that field and
+subject in the order records apply as of `as_of` under `basis` (section 9). The frontier of an
+operation of a type reads facts through this one fold, for its steps, its rules and the answers it
+gives a form, and `operation.facts` reads them through the same fold, so the two cannot name
+different records in force. On an operation typed by a typing record the records are read as A15.9
+reads them, which keeps facts as recorded.
+
+A field is reported as recorded. Two names of one field, an alias and its canonical name, are not
+folded together: each gives a fact of its own. On an operation opened with no type the frontier
+answers a form with the names of one field read as that field, a read of the forms pack that
+`operation.facts` does not make; there the two can differ, and only where a field was recorded
+under two of its names.
+
+### A43.2 What a fact gives
+
+- `field`, `identity` (null for a fact about the operation) and `value`.
+- `sequence`: the record's identity within the operation. With the operation id it names the
+  record.
+- `key`: the caller key the record was written under.
+- `change`: the change key the record carries (A15.3), or null when it carries none.
+- `observed_at` and `recorded_by`.
+- `superseded_by`: the sequence of the first record applied as of the read whose
+  `supersedes_sequence` names this fact's record, or null when none does.
+
+Facts are ordered by field, then the fact about the operation before facts about identities, then
+by identity kind and key. The reply also gives `operation_id`, `namespace`, `type`, `as_of`,
+`basis` and `records_applied`, as `check` does.
+
+### A43.3 A superseded record
+
+Only `operation.import_records` writes `supersedes_sequence`. The frontier's fold does not read it:
+a fact whose record a later record supersedes is still the fact in force. `operation.facts` keeps
+that fold exactly and shows the supersession in `superseded_by`, so what a caller reads never
+departs from what the frontier applies. Whether the frontier, `check` and `conform` should leave a
+superseded record out is #7770.
+
+### A43.4 Declaration and access
+
+`operation.facts` is not a declared verb under ADR-007; declaring it is a change of its own, with
+the ADR-007 arms run. The gate classifies it `Read` (`domain-effects-v60`). It reads the records
+through the statement the frontier reads them through, and the change key from the stored bytes as
+`operation.trace` does.
+
+### A43.5 Acceptance
+
+- The last fact of a field and subject is in force; a fact about an identity is a fact apart from
+  the operation's fact of the same field.
+- `as_of` before the second fact of a field gives the first.
+- `basis: recorded` reads a back-dated record in stored order, where `observed` reads it in
+  observed order.
+- On an operation opened with no type, `type` is null and only fact records give facts, in field
+  order.
+- An operation the call does not read is not found.
+- A superseded record's fact is still in force and gives the sequence of the record that
+  supersedes it; with no superseding record it gives null.
