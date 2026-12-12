@@ -132,6 +132,33 @@ pub(crate) const RUNTIME_TABLE_WRITE_INVENTORY: &[RuntimeTableWriteInventoryEntr
         expected_writes: 1,
         properties_route: None,
     },
+    // Each pack's statements for both stores, its tables named through `{schema}`. They
+    // write the pack's own tables and no entity or note properties column.
+    RuntimeTableWriteInventoryEntry {
+        site: "khive-pack-charter/src/queries.rs::source",
+        expected_writes: 15,
+        properties_route: None,
+    },
+    RuntimeTableWriteInventoryEntry {
+        site: "khive-pack-comm/src/queries.rs::source",
+        expected_writes: 8,
+        properties_route: None,
+    },
+    RuntimeTableWriteInventoryEntry {
+        site: "khive-pack-gtd/src/queries.rs::source",
+        expected_writes: 1,
+        properties_route: None,
+    },
+    RuntimeTableWriteInventoryEntry {
+        site: "khive-pack-knowledge/src/queries.rs::source",
+        expected_writes: 14,
+        properties_route: None,
+    },
+    RuntimeTableWriteInventoryEntry {
+        site: "khive-pack-memory/src/queries.rs::source",
+        expected_writes: 1,
+        properties_route: None,
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,7 +485,7 @@ pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
     },
     RouteInventoryEntry {
         id: "comm.reply.read",
-        site: "khive-pack-comm/src/handlers/reply.rs::handle_reply",
+        site: "khive-pack-comm/src/handlers/reply.rs::handle_reply_with_sql",
         expected_writes: 1,
         target: Substrate::Note,
         write_class: WriteClass::SingleKey { key_path: "$.read" },
