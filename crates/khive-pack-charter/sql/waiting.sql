@@ -22,6 +22,8 @@ selected AS MATERIALIZED (
 cursor AS (
     SELECT coalesce(max(commit_order), 0) AS commit_order
     FROM charter_waiting_changes
+    WHERE policy_domain = ?1
+        AND namespace IN (SELECT value FROM json_each(?2))
 )
 SELECT 0 AS cursor_only, selected.view_bytes, cursor.commit_order AS cursor_order
 FROM selected CROSS JOIN cursor

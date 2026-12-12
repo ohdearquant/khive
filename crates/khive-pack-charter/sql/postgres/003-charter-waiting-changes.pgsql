@@ -68,6 +68,22 @@ LEFT JOIN {schema}.charter_phases AS p
     AND p.run_id = r.run_id
     AND p.phase_id = r.current_phase_id;
 
+CREATE OR REPLACE FUNCTION {schema}.charter_waiting_changes_lock_insert() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtext('khive-pack-charter/waiting-changes/1/{schema}.charter_waiting_changes'),
+        pg_catalog.hashtext('khive-pack-charter/waiting-changes/2/{schema}.charter_waiting_changes')
+    );
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER charter_waiting_changes_serialize_insert
+BEFORE INSERT ON {schema}.charter_waiting_changes
+FOR EACH STATEMENT
+EXECUTE FUNCTION {schema}.charter_waiting_changes_lock_insert();
+
 CREATE OR REPLACE FUNCTION {schema}.charter_waiting_changes_on_run_update() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
