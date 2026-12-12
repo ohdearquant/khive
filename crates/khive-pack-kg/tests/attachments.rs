@@ -214,6 +214,24 @@ async fn entity_and_note_round_trip_metadata_selected_bytes_and_role_replacement
         assert_eq!(roles["markdown"]["content_ref"], first["content_ref"]);
         assert_eq!(roles["markdown"]["media_type"], "text/markdown");
         assert!(roles.values().all(|entry| entry.get("bytes").is_none()));
+        let selected = f
+            .registry
+            .dispatch("get", json!({"id": id, "fields": ["attachments"]}))
+            .await
+            .expect("metadata projection");
+        assert_eq!(
+            selected,
+            json!({"id": id, "kind": metadata["kind"], "attachments": roles})
+        );
+        let refused = f
+            .registry
+            .dispatch(
+                "get",
+                json!({"id": id, "hydrate": ["markdown"], "fields": ["id"]}),
+            )
+            .await
+            .expect_err("hydrate must not silently fetch bytes");
+        assert!(refused.to_string().contains("hydrate"));
         assert_eq!(
             f.blobs.reads.load(Ordering::SeqCst),
             0,
