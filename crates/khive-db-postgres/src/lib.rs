@@ -54,7 +54,11 @@ mod store;
 #[cfg(feature = "postgres")]
 mod stores;
 #[cfg(feature = "postgres")]
+mod text;
+#[cfg(feature = "postgres")]
 mod transfer;
+#[cfg(feature = "postgres")]
+mod vector;
 #[cfg(feature = "postgres")]
 mod write_unit;
 #[cfg(feature = "postgres")]
@@ -93,6 +97,8 @@ pub use stores::PostgresStores;
 pub use transfer::parity_report;
 #[cfg(feature = "postgres")]
 pub use transfer::{export_ndjson, import_ndjson, TransferSummary};
+#[cfg(feature = "postgres")]
+pub use vector::PostgresVectorStore;
 #[cfg(feature = "postgres")]
 pub use write_unit::PgWriteUnit;
 #[cfg(feature = "postgres")]

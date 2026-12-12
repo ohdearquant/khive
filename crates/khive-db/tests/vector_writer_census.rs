@@ -126,7 +126,8 @@ const EXPECTED: &[(&str, &str, &str, &str, usize)] = &[
 const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
     // The Postgres store names each table through a schema-qualified
     // placeholder, so every one of its statements is dynamic-table DML here.
-    // It has no vector table.
+    // Its vector tables are pgvector tables, one per model and dimension, not
+    // vec0 virtual tables.
     (
         "khive-db-postgres/src/attachment.rs",
         "insert_attachment_fields_in_tx",
@@ -310,6 +311,27 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
         1,
     ),
     (
+        "khive-db-postgres/src/text.rs",
+        "delete_document",
+        "DELETE",
+        "{}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/text.rs",
+        "rebuild",
+        "UPDATE",
+        "{table}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/text.rs",
+        "upsert_sql",
+        "INSERT",
+        "{table}",
+        1,
+    ),
+    (
         "khive-db-postgres/src/transfer.rs",
         "import_ndjson_claimed",
         "INSERT",
@@ -356,6 +378,55 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
         "import_ndjson_claimed",
         "INSERT",
         "{obs_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/vector.rs",
+        "delete",
+        "DELETE",
+        "{provenance_table}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/vector.rs",
+        "delete",
+        "DELETE",
+        "{qualified}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/vector.rs",
+        "delete_subjects",
+        "DELETE",
+        "{provenance_table}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/vector.rs",
+        "delete_subjects",
+        "DELETE",
+        "{qualified}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/vector.rs",
+        "ensure_table_in_tx",
+        "INSERT",
+        "{registry}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/vector.rs",
+        "upsert_row_in_tx",
+        "INSERT",
+        "{provenance_table}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/vector.rs",
+        "upsert_row_in_tx",
+        "INSERT",
+        "{qualified}",
         1,
     ),
     (

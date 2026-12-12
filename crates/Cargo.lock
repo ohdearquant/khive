@@ -2264,10 +2264,13 @@ name = "khive-db-postgres"
 version = "0.28.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "chrono",
  "futures",
+ "icu_normalizer",
  "khive-db",
  "khive-db-postgres",
+ "khive-score",
  "khive-storage",
  "khive-types",
  "postgres-types",

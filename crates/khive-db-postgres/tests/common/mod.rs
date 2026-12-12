@@ -22,6 +22,24 @@ pub fn live_url() -> Option<PostgresUrl> {
     }
 }
 
+/// A database on the server of [`live_url`] that does not have the pgvector extension, opened by a
+/// role that cannot create it. Unset means the tests that need it are skipped, unless
+/// `KHIVE_TEST_POSTGRES_REQUIRED=1` asks for every live test to run.
+pub fn live_url_without_vector() -> Option<PostgresUrl> {
+    match std::env::var("KHIVE_TEST_POSTGRES_NO_VECTOR_URL") {
+        Ok(text) if !text.is_empty() => Some(
+            PostgresUrl::parse(&text).expect("KHIVE_TEST_POSTGRES_NO_VECTOR_URL is a Postgres URL"),
+        ),
+        _ => {
+            assert!(
+                std::env::var("KHIVE_TEST_POSTGRES_REQUIRED").as_deref() != Ok("1"),
+                "KHIVE_TEST_POSTGRES_REQUIRED=1 is set and KHIVE_TEST_POSTGRES_NO_VECTOR_URL is not"
+            );
+            None
+        }
+    }
+}
+
 /// A schema name no other test or run uses.
 pub fn fresh_schema(label: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
