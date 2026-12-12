@@ -71,7 +71,9 @@ pub(super) fn role_issuer_classes(
 
 /// The terms of a document's `terms` object, list by list, and the relations
 /// it names under `carrying_relations`.
-pub(super) fn term_specs(doc: &Args) -> Result<(Vec<TermSpec>, Vec<String>), RuntimeError> {
+pub(super) fn term_specs(
+    doc: &params::LoadDocument<'_>,
+) -> Result<(Vec<TermSpec>, Vec<String>), RuntimeError> {
     let Some(terms) = params::object(doc, "terms")? else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -174,7 +176,9 @@ fn repeats(obj: &Args, what: &str) -> Result<Option<u64>, RuntimeError> {
 }
 
 /// The subjects of a document, in the order it declares them.
-pub(super) fn subject_specs(doc: &Args) -> Result<Vec<SubjectSpec>, RuntimeError> {
+pub(super) fn subject_specs(
+    doc: &params::LoadDocument<'_>,
+) -> Result<Vec<SubjectSpec>, RuntimeError> {
     let mut out: Vec<SubjectSpec> = Vec::new();
     for subject in params::list(doc, "subjects")? {
         let obj = params::entry(subject, "subject")?;
@@ -610,7 +614,9 @@ pub(super) struct ConstraintSpec {
 }
 
 /// The constraints of a document, each `{must, lines: [two ends], text?}`.
-pub(super) fn constraint_specs(doc: &Args) -> Result<Vec<ConstraintSpec>, RuntimeError> {
+pub(super) fn constraint_specs(
+    doc: &params::LoadDocument<'_>,
+) -> Result<Vec<ConstraintSpec>, RuntimeError> {
     let mut out = Vec::new();
     for constraint in params::list(doc, "constraints")? {
         let obj = params::entry(constraint, "constraint")?;
