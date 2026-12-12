@@ -2006,6 +2006,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             obj,
             &text,
             &fields,
+            &value_types,
             &graph,
             &blocked,
             &declared,
@@ -2339,6 +2340,7 @@ async fn bind_same(
 /// An item that waited on a wording is decided: the rules of its form that
 /// waited on the same wording take their premise on the field it now means.
 /// Returns the rules left with no premise waiting.
+#[allow(clippy::too_many_arguments)]
 fn settle_pending(
     graph: &Graph,
     writes: &mut Writes,
@@ -2346,6 +2348,7 @@ fn settle_pending(
     verb: &str,
     field: Uuid,
     values: &HashMap<String, Uuid>,
+    value_type: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, RuntimeError> {
     let waiting = prop_text(item, "field_pending");
@@ -2368,9 +2371,9 @@ fn settle_pending(
             continue;
         }
         if prop(rule, "premise_groups").is_some() {
-            if let Some(text) =
-                rule_premises::settle(graph, writes, rule, &folded, field, values, warnings)?
-            {
+            if let Some(text) = rule_premises::settle(
+                graph, writes, rule, &folded, field, values, value_type, warnings,
+            )? {
                 settled.push(text);
             }
             continue;
@@ -2745,6 +2748,7 @@ async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             "forms.same",
             field.id,
             &graph_values(&graph, field.id),
+            prop_text(field, "value_type").as_deref(),
             &mut warnings,
         )?;
         let (added, more) = bind_same(
@@ -2791,6 +2795,7 @@ async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             "forms.same",
             id,
             &values,
+            Some(proposed.value_type.as_str()),
             &mut warnings,
         )?;
         decision_note(
