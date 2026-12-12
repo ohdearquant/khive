@@ -15,7 +15,7 @@ BEGIN
                 WHEN insufficient_privilege THEN
                     RAISE EXCEPTION 'the pgvector extension ("vector") is absent and role "%" lacks privilege to create it; have a database administrator run CREATE EXTENSION vector', current_user
                         USING ERRCODE = '42501';
-                WHEN undefined_file THEN
+                WHEN undefined_file OR feature_not_supported THEN
                     RAISE EXCEPTION 'the pgvector extension ("vector") is not installed on this Postgres server; install pgvector before opening a store'
                         USING ERRCODE = '58P01';
             END;
