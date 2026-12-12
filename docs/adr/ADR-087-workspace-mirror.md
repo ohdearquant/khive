@@ -444,7 +444,7 @@ repositories) are backfilled by ONE canonical, idempotent ingest script:
 
 ## Amendment 2 (2026-12-12) — Persistent poller ownership
 
-**Status**: Proposed (amendment).
+**Status**: Accepted 2026-12-12 (#7874).
 
 Pack warming can run before a daemon has bound its listener and on hosts that
 will never serve persistently. Starting a writer there could leave a failed or
