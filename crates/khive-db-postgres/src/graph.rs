@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
-use khive_storage::types::EdgeEndpointBaseCounts;
+use khive_storage::types::{
+    EdgeEndpointBaseCounts, EdgeUpsertDisposition, EdgeUpsertRefusal, EdgeUpsertRequest,
+    EdgeUpsertResult, GuardedEdgeUpsertOutcome, GuardedWriteOutcome, MissingEndpoints,
+};
 use khive_storage::usage::{count as count_usage, UsageUnit};
 use khive_storage::{
     BatchWriteSummary, DeleteMode, DirectedNeighborHit, Direction, Edge, EdgeFilter, EdgeRelation,
@@ -566,6 +569,229 @@ async fn insert_edge_if_absent_in_tx(
     Ok(!rows.is_empty())
 }
 
+/// Whether `id` names a live edge endpoint: an undeleted entity or note, an event, or an
+/// undeleted edge, the same substrates the SQLite store's endpoint guard accepts. The row found
+/// is held `FOR SHARE` until the transaction ends, so a concurrent delete of the endpoint waits
+/// for this write rather than leaving the new edge dangling.
+async fn endpoint_is_live_in_tx(
+    tx: &PgTx<'_>,
+    quoted_schema: &str,
+    operation: &'static str,
+    id: Uuid,
+) -> StorageResult<bool> {
+    let id = id.to_string();
+    for (table, live_only) in [
+        ("entities", true),
+        ("notes", true),
+        ("events", false),
+        ("graph_edges", true),
+    ] {
+        let table = PostgresStores::table_for(quoted_schema, table);
+        let live = if live_only {
+            " AND deleted_at IS NULL"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT 1 FROM {table} WHERE id = $1{live} FOR SHARE");
+        let rows = tx
+            .query_typed(&sql, &[(&id, Type::TEXT)])
+            .await
+            .map_err(failed(operation))?;
+        if !rows.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The edge row with `edge`'s natural key (`id_only` false) or with its id (`id_only` true) in
+/// `edge`'s namespace, deleted or not, locked `FOR UPDATE`. `edge`'s endpoints must already be
+/// canonical.
+async fn edge_for_update_in_tx(
+    tx: &PgTx<'_>,
+    quoted_schema: &str,
+    operation: &'static str,
+    edge: &Edge,
+    id_only: bool,
+) -> StorageResult<Option<Edge>> {
+    let edges = PostgresStores::table_for(quoted_schema, "graph_edges");
+    let rows = if id_only {
+        let id = Uuid::from(edge.id).to_string();
+        let sql = format!(
+            "SELECT {EDGE_COLUMNS} FROM {edges} ge \
+             WHERE ge.namespace = $1 AND ge.id = $2 FOR UPDATE"
+        );
+        tx.query_typed(&sql, &[(&edge.namespace, Type::TEXT), (&id, Type::TEXT)])
+            .await
+    } else {
+        let source_id = edge.source_id.to_string();
+        let target_id = edge.target_id.to_string();
+        let relation = edge.relation.to_string();
+        let sql = format!(
+            "SELECT {EDGE_COLUMNS} FROM {edges} ge \
+             WHERE ge.namespace = $1 AND ge.source_id = $2 AND ge.target_id = $3 \
+               AND ge.relation = $4 FOR UPDATE"
+        );
+        tx.query_typed(
+            &sql,
+            &[
+                (&edge.namespace, Type::TEXT),
+                (&source_id, Type::TEXT),
+                (&target_id, Type::TEXT),
+                (&relation, Type::TEXT),
+            ],
+        )
+        .await
+    }
+    .map_err(failed(operation))?;
+    rows.first()
+        .map(|row| read_edge(row, operation))
+        .transpose()
+}
+
+/// Apply `edge`'s payload to the locked row `previous` that holds its natural key, keeping that
+/// row's id and creation time. A tombstone is restored only when `resurrect` is set.
+async fn replace_observed_edge_in_tx(
+    tx: &PgTx<'_>,
+    quoted_schema: &str,
+    operation: &'static str,
+    edge: &Edge,
+    previous: Edge,
+    resurrect: bool,
+) -> StorageResult<GuardedEdgeUpsertOutcome> {
+    if previous.deleted_at.is_some() && !resurrect {
+        return Ok(GuardedEdgeUpsertOutcome::Refused(
+            EdgeUpsertRefusal::ResurrectionRequired { edge: previous },
+        ));
+    }
+    let edges = PostgresStores::table_for(quoted_schema, "graph_edges");
+    let sql = format!(
+        "UPDATE {edges} AS ge SET \
+           weight = $3, updated_at = $4, deleted_at = NULL, metadata = $5, target_backend = $6 \
+         WHERE ge.namespace = $1 AND ge.id = $2 \
+         RETURNING {EDGE_COLUMNS}"
+    );
+    let id = Uuid::from(previous.id).to_string();
+    let updated_at = edge.updated_at.timestamp_micros();
+    let metadata = edge
+        .metadata
+        .as_ref()
+        .map(|value| serde_json::to_string(value).unwrap_or_default());
+    let rows = tx
+        .query_typed(
+            &sql,
+            &[
+                (&previous.namespace, Type::TEXT),
+                (&id, Type::TEXT),
+                (&edge.weight, Type::FLOAT8),
+                (&updated_at, Type::INT8),
+                (&metadata, Type::TEXT),
+                (&edge.target_backend, Type::TEXT),
+            ],
+        )
+        .await
+        .map_err(failed(operation))?;
+    let row = rows.first().ok_or_else(|| StorageError::Conflict {
+        capability: CAPABILITY,
+        operation: operation.into(),
+        message: format!("edge {id} left its locked row before the update"),
+    })?;
+    let disposition = if previous.deleted_at.is_some() {
+        EdgeUpsertDisposition::Resurrected
+    } else {
+        EdgeUpsertDisposition::Updated
+    };
+    Ok(GuardedEdgeUpsertOutcome::Written(EdgeUpsertResult {
+        edge: read_edge(row, operation)?,
+        disposition,
+        previous: Some(previous),
+    }))
+}
+
+/// One observed edge upsert inside the caller's write transaction, with the outcome the SQLite
+/// store reports: an endpoint refusal (when `guard_endpoints`), a refusal to restore a tombstone
+/// without `resurrect`, or the written row with its disposition and preimage.
+///
+/// A natural-key row is replaced in place. With none, the edge is inserted; an insert that loses
+/// a race to a concurrent insert of the same natural key reads that row on the next pass and
+/// replaces it. An edge id that already names a different edge is refused, where the SQLite
+/// store would move that edge onto the new endpoints.
+async fn observed_edge_upsert_in_tx(
+    tx: &mut PgTx<'_>,
+    quoted_schema: &str,
+    operation: &'static str,
+    request: &EdgeUpsertRequest,
+    guard_endpoints: bool,
+) -> StorageResult<GuardedEdgeUpsertOutcome> {
+    let mut edge = request.edge.clone();
+    let (source_id, target_id) = edge
+        .relation
+        .canonical_endpoints(edge.source_id, edge.target_id);
+    edge.source_id = source_id;
+    edge.target_id = target_id;
+
+    if guard_endpoints {
+        let missing = MissingEndpoints {
+            source: !endpoint_is_live_in_tx(tx, quoted_schema, operation, source_id).await?,
+            target: !endpoint_is_live_in_tx(tx, quoted_schema, operation, target_id).await?,
+        };
+        if missing.any() {
+            return Ok(GuardedEdgeUpsertOutcome::Refused(
+                EdgeUpsertRefusal::MissingEndpoints(missing),
+            ));
+        }
+    }
+
+    for _ in 0..4 {
+        if let Some(previous) =
+            edge_for_update_in_tx(tx, quoted_schema, operation, &edge, false).await?
+        {
+            return replace_observed_edge_in_tx(
+                tx,
+                quoted_schema,
+                operation,
+                &edge,
+                previous,
+                request.resurrect,
+            )
+            .await;
+        }
+        if insert_edge_if_absent_in_tx(tx, quoted_schema, &edge).await? {
+            let written = edge_for_update_in_tx(tx, quoted_schema, operation, &edge, false)
+                .await?
+                .ok_or_else(|| StorageError::Conflict {
+                    capability: CAPABILITY,
+                    operation: operation.into(),
+                    message: format!("edge {} was inserted but cannot be read back", edge.id),
+                })?;
+            return Ok(GuardedEdgeUpsertOutcome::Written(EdgeUpsertResult {
+                edge: written,
+                disposition: EdgeUpsertDisposition::Created,
+                previous: None,
+            }));
+        }
+        if edge_for_update_in_tx(tx, quoted_schema, operation, &edge, true)
+            .await?
+            .is_some()
+        {
+            return Err(StorageError::Conflict {
+                capability: CAPABILITY,
+                operation: operation.into(),
+                message: format!("edge id {} already names a different edge", edge.id),
+            });
+        }
+    }
+    Err(StorageError::Conflict {
+        capability: CAPABILITY,
+        operation: operation.into(),
+        message: format!(
+            "edge {} conflicted with another edge on every attempt; its id may be in use in \
+             another namespace",
+            edge.id
+        ),
+    })
+}
+
 async fn replace_edge_if_unchanged_in_tx(
     tx: &mut PgTx<'_>,
     quoted_schema: &str,
@@ -1122,6 +1348,43 @@ impl GraphStore for PostgresStores {
         let summary = upsert_edges_in_tx(&mut tx, self.quoted_schema(), &edges).await?;
         transaction.commit().await.map_err(failed(OP))?;
         Ok(summary)
+    }
+
+    async fn upsert_edge_guarded(&self, edge: Edge) -> StorageResult<GuardedWriteOutcome> {
+        const OP: &str = "upsert_edge_guarded";
+        match self
+            .upsert_edge_guarded_observed(EdgeUpsertRequest {
+                edge,
+                resurrect: false,
+            })
+            .await?
+        {
+            GuardedEdgeUpsertOutcome::Written(_) => Ok(GuardedWriteOutcome::Written),
+            GuardedEdgeUpsertOutcome::Refused(EdgeUpsertRefusal::MissingEndpoints(missing)) => {
+                Ok(GuardedWriteOutcome::Refused(missing))
+            }
+            GuardedEdgeUpsertOutcome::Refused(EdgeUpsertRefusal::ResurrectionRequired {
+                edge: existing,
+            }) => {
+                let existing_id = Uuid::from(existing.id).to_string();
+                Err(resurrection_required_error(OP, &existing_id))
+            }
+        }
+    }
+
+    async fn upsert_edge_guarded_observed(
+        &self,
+        request: EdgeUpsertRequest,
+    ) -> StorageResult<GuardedEdgeUpsertOutcome> {
+        const OP: &str = "upsert_edge_guarded_observed";
+        let mut store = self.store_for_write(OP).await?;
+        let transaction = store.begin_write_transaction(OP).await?;
+        let mut tx = PgTx::new(transaction.client());
+        let outcome =
+            observed_edge_upsert_in_tx(&mut tx, self.quoted_schema(), OP, &request, true).await?;
+        // A refusal wrote nothing; committing it only releases the locks its checks took.
+        transaction.commit().await.map_err(failed(OP))?;
+        Ok(outcome)
     }
 
     async fn get_edge(&self, id: LinkId) -> StorageResult<Option<Edge>> {

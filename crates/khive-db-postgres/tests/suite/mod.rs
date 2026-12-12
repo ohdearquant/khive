@@ -382,6 +382,12 @@ pub fn all_cases() -> Vec<SuiteCase> {
                 Box::pin(graph::seeded_reads_and_neighbors(s, seed))
             }),
         },
+        SuiteCase {
+            name: "graph::seeded_guarded_observed_upsert",
+            kind: CaseKind::SeededGraph(|s, seed| {
+                Box::pin(graph::seeded_guarded_observed_upsert(s, seed))
+            }),
+        },
         // EventStore
         SuiteCase {
             name: "event::append_and_get",

@@ -39,7 +39,20 @@ const WRITER_CLAIM_LEASE: Duration = Duration::from_secs(60);
 const WRITER_CLAIM_WAIT_MARGIN: Duration = Duration::from_secs(5);
 
 /// The verbs each pack serves from a Postgres project. A pack not listed is not served there.
-const SERVED_VERBS: &[(&str, &[&str])] = &[("kg", &["get", "neighbors", "context", "search"])];
+const SERVED_VERBS: &[(&str, &[&str])] = &[(
+    "kg",
+    &[
+        "get",
+        "neighbors",
+        "context",
+        "search",
+        "create",
+        "update",
+        "delete",
+        "link",
+        "apply_changeset",
+    ],
+)];
 
 /// One Postgres project: the database `url` names, the `schema` that holds the project,
 /// whether this runtime may write it, and the options the connection opens with.
@@ -449,10 +462,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kg_serves_its_reads_and_search() {
+    fn kg_serves_its_reads_search_and_writes() {
         assert_eq!(
             served_verbs(&["kg"]).expect("kg is served"),
-            ["get", "neighbors", "context", "search"]
+            [
+                "get",
+                "neighbors",
+                "context",
+                "search",
+                "create",
+                "update",
+                "delete",
+                "link",
+                "apply_changeset"
+            ]
         );
     }
 

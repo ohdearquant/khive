@@ -115,12 +115,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `sslmode=verify-full`. The URL is never taken from the config file: a `url` key there is
   refused without its value being printed, and the URL's password and query values print as
   `***`. A pack routed there with `[packs.<pack>] backend = "<name>"` is served from that schema.
-  Only `kg` is served so far, and only `get`, `neighbors`, `context` and `search`: its other verbs
-  refuse by name, and routing any other pack to a Postgres backend fails at startup naming the pack
+  Only `kg` is served so far, and only `get`, `neighbors`, `context`, `search`, `create`, `update`,
+  `delete`, `link` and `apply_changeset`: its other verbs refuse by name, and routing any other pack to a Postgres backend fails at startup naming the pack
   (#7750, #7777).
 - `search` on a Postgres backend reads the text index and vectors in the backend's schema. An
   entity search reads only entity documents and a note search only note documents, and the
   project's local SQLite files are not opened (#7697).
+- `create`, `update`, `delete`, `link` and `apply_changeset` on a Postgres backend write to the
+  backend's schema and record their events in its event log, without opening the project's local
+  SQLite files. `link` checks both endpoints and any deleted edge with the same endpoints and
+  relation inside the transaction that writes the edge, so an endpoint deleted at the same moment
+  cannot leave the new edge pointing at nothing (#7697).
 - A read-write Postgres backend applies the migrations its schema lacks and takes the schema's
   writer claim, labelled `hostname:pid` and renewed while the process runs. A second read-write
   process waits up to one lease (60 seconds, plus a 5 second margin) and is then refused naming

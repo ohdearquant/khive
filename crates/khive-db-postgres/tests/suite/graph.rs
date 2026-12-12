@@ -1,6 +1,9 @@
 //! Behaviour cases for [`GraphStore`].
 
 use chrono::{DateTime, Utc};
+use khive_storage::types::{
+    EdgeUpsertDisposition, EdgeUpsertRefusal, EdgeUpsertRequest, GuardedEdgeUpsertOutcome,
+};
 use khive_storage::{
     DeleteMode, Direction, Edge, EdgeFilter, EdgeRelation, EdgeSortField, GraphStore, LinkId,
     NeighborQuery, PageRequest, SortDirection, SortOrder, StorageResult, TraversalExecutionBudget,
@@ -511,6 +514,116 @@ pub async fn seeded_reads_and_neighbors(
         .iter()
         .flat_map(|p| p.nodes.iter())
         .any(|n| n.depth == 2 && n.node_id == seed.node_e));
+
+    Ok(())
+}
+
+/// The observed guarded upsert behind `link`: a missing or deleted endpoint is refused with the
+/// side named, a new natural key is created under the requested id, a live natural key is
+/// replaced in place keeping its id, and a tombstone is refused until `resurrect` is set.
+pub async fn seeded_guarded_observed_upsert(
+    store: Box<dyn GraphStore>,
+    seed: SeedData,
+) -> StorageResult<()> {
+    let request =
+        |id: Uuid, target: Uuid, weight: f64, micros: i64, resurrect: bool| EdgeUpsertRequest {
+            edge: make_edge(
+                LinkId(id),
+                seed.entity_alpha,
+                target,
+                EdgeRelation::Extends,
+                weight,
+                micros,
+            ),
+            resurrect,
+        };
+
+    // An endpoint with no row, and one whose entity is deleted, are both missing.
+    for target in [Uuid::new_v4(), seed.entity_deleted] {
+        match store
+            .upsert_edge_guarded_observed(request(Uuid::new_v4(), target, 0.5, 10_000, false))
+            .await?
+        {
+            GuardedEdgeUpsertOutcome::Refused(EdgeUpsertRefusal::MissingEndpoints(missing)) => {
+                assert!(!missing.source && missing.target, "{missing:?}");
+            }
+            other => panic!("expected a missing-target refusal, got {other:?}"),
+        }
+    }
+
+    let first = Uuid::new_v4();
+    let created = match store
+        .upsert_edge_guarded_observed(request(first, seed.entity_beta, 0.5, 10_000, false))
+        .await?
+    {
+        GuardedEdgeUpsertOutcome::Written(result) => result,
+        other => panic!("expected a written edge, got {other:?}"),
+    };
+    assert_eq!(created.disposition, EdgeUpsertDisposition::Created);
+    assert!(created.previous.is_none());
+    assert_eq!(created.edge.id, LinkId(first));
+    assert_eq!(created.edge.weight, 0.5);
+
+    // The same natural key under another id replaces the live row and keeps its id.
+    let replaced = match store
+        .upsert_edge_guarded_observed(request(
+            Uuid::new_v4(),
+            seed.entity_beta,
+            0.8,
+            11_000,
+            false,
+        ))
+        .await?
+    {
+        GuardedEdgeUpsertOutcome::Written(result) => result,
+        other => panic!("expected a replaced edge, got {other:?}"),
+    };
+    assert_eq!(replaced.disposition, EdgeUpsertDisposition::Updated);
+    assert_eq!(replaced.edge.id, LinkId(first));
+    assert_eq!(replaced.edge.weight, 0.8);
+    assert_eq!(replaced.edge.created_at, ts(10_000));
+    assert_eq!(replaced.edge.updated_at, ts(11_000));
+    assert_eq!(
+        replaced.previous.as_ref().map(|edge| edge.weight),
+        Some(0.5)
+    );
+
+    // A tombstone is refused without `resurrect` and left as it was.
+    assert!(store.delete_edge(LinkId(first), DeleteMode::Soft).await?);
+    match store
+        .upsert_edge_guarded_observed(request(
+            Uuid::new_v4(),
+            seed.entity_beta,
+            0.3,
+            12_000,
+            false,
+        ))
+        .await?
+    {
+        GuardedEdgeUpsertOutcome::Refused(EdgeUpsertRefusal::ResurrectionRequired { edge }) => {
+            assert_eq!(edge.id, LinkId(first));
+            assert!(edge.deleted_at.is_some());
+        }
+        other => panic!("expected a resurrection refusal, got {other:?}"),
+    }
+    assert!(store.get_edge(LinkId(first)).await?.is_none());
+
+    let restored = match store
+        .upsert_edge_guarded_observed(request(Uuid::new_v4(), seed.entity_beta, 0.3, 13_000, true))
+        .await?
+    {
+        GuardedEdgeUpsertOutcome::Written(result) => result,
+        other => panic!("expected a resurrected edge, got {other:?}"),
+    };
+    assert_eq!(restored.disposition, EdgeUpsertDisposition::Resurrected);
+    assert_eq!(restored.edge.id, LinkId(first));
+    assert!(restored.edge.deleted_at.is_none());
+    assert_eq!(restored.edge.weight, 0.3);
+    assert!(restored
+        .previous
+        .as_ref()
+        .is_some_and(|edge| edge.deleted_at.is_some()));
+    assert!(store.get_edge(LinkId(first)).await?.is_some());
 
     Ok(())
 }

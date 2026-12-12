@@ -1,12 +1,12 @@
-//! End-to-end knowledge-graph reads through a runtime bound to a live Postgres project (ADR-228).
+//! End-to-end knowledge-graph reads and writes through a runtime bound to a live Postgres project
+//! (ADR-228).
 //!
 //! Each test reads the database URL from `KHIVE_TEST_POSTGRES_URL`. When unset, the test prints a
 //! skip line and returns, unless `KHIVE_TEST_POSTGRES_REQUIRED=1` is set, which fails the test.
 //! Each test runs in its own uniquely named schema and drops it even when an assertion fails.
 //!
-//! At this commit, `PostgresStores` serves reads only (`upsert_entity`, `upsert_note`, and
-//! `upsert_edge` all refuse as unserved), so fixtures are seeded via plain SQL through a
-//! read-write `PostgresStore` transaction.
+//! The read tests seed their fixtures with plain SQL through a read-write `PostgresStore`
+//! transaction; the write test writes through the bound runtime's kg verbs.
 
 #![cfg(feature = "postgres")]
 
@@ -568,17 +568,29 @@ async fn read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids() {
             "expected NotFound for unknown id, got {unknown:?}"
         );
 
-        // create -> BackendUnserved naming the verb and backend.
+        // merge -> BackendUnserved naming the verb and backend.
+        let refused_merge = registry
+            .dispatch(
+                "merge",
+                json!({"source_id": seeded.entity_b, "target_id": seeded.entity_a}),
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused_merge,
+                Err(RuntimeError::BackendUnserved { backend, verb, .. })
+                if backend == "postgres" && verb == "merge"
+            ),
+            "expected BackendUnserved for merge, got {refused_merge:?}"
+        );
+
+        // create is served, and a read-only binding refuses the write.
         let refused_create = registry
             .dispatch("create", json!({"kind": "concept", "name": "Gamma"}))
             .await;
         assert!(
-            matches!(
-                &refused_create,
-                Err(RuntimeError::BackendUnserved { backend, verb, .. })
-                if backend == "postgres" && verb == "create"
-            ),
-            "expected BackendUnserved for create, got {refused_create:?}"
+            refused_create.is_err(),
+            "a read-only binding wrote an entity: {refused_create:?}"
         );
 
         // context shapes that need text search -> ShapeUnserved naming `query`.
@@ -933,6 +945,166 @@ async fn read_write_binding_migrates_fresh_schema_and_serves_reads() {
         assert_eq!(by_prefix["id"], json!(seeded.entity_a));
         assert_eq!(by_prefix["name"], "Alpha");
 
+        assert!(
+            entries_under(data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(data.path())
+        );
+    })
+    .await;
+}
+
+/// The kg write verbs on a read-write binding land in the project and open no local file:
+/// `create`, `update`, `link`, `delete` and `apply_changeset`, each read back from Postgres,
+/// with the link's event in the project's event log and the entity findable by `search`.
+#[tokio::test]
+async fn read_write_binding_serves_kg_writes_without_local_files() {
+    let Some(url) = live_url("read_write_binding_serves_kg_writes_without_local_files") else {
+        return;
+    };
+
+    run_in_schema(url, "rw_writes", false, |url, schema| async move {
+        let data = tempfile::tempdir().expect("data directory");
+        let base = runtime_under(data.path());
+        let own = base.backend();
+        let bound = base
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadWrite),
+            )
+            .await
+            .expect("bind read-write Postgres project");
+        let registry = registry_over(&bound);
+        let readers_before = own.pool().reader_acquisition_snapshot();
+        let writers_before = own.pool().writer_acquisition_snapshot();
+
+        let create = |args: Value| {
+            let registry = &registry;
+            async move {
+                registry
+                    .dispatch("create", args)
+                    .await
+                    .expect("create on rw binding")["id"]
+                    .clone()
+            }
+        };
+        let alpha =
+            create(json!({"kind": "concept", "name": "Alpha", "description": "first"})).await;
+        let beta = create(json!({"kind": "concept", "name": "Beta"})).await;
+        let note = create(json!({"kind": "observation", "content": "Alpha was seen"})).await;
+
+        registry
+            .dispatch("update", json!({"id": alpha, "description": "renamed"}))
+            .await
+            .expect("update entity");
+        registry
+            .dispatch(
+                "update",
+                json!({"id": note, "content": "Alpha was seen twice"}),
+            )
+            .await
+            .expect("update note");
+
+        let edge = registry
+            .dispatch(
+                "link",
+                json!({"source_id": alpha, "target_id": beta, "relation": "extends"}),
+            )
+            .await
+            .expect("link");
+        let edge_id = edge["id"].clone();
+        let fetched = registry
+            .dispatch("get", json!({"id": edge_id}))
+            .await
+            .expect("get the new edge");
+        assert_eq!(fetched["relation"], "extends");
+        assert_eq!(fetched["source_id"], alpha);
+        assert_eq!(fetched["target_id"], beta);
+
+        let hits = registry
+            .dispatch("search", json!({"query": "Alpha", "kind": "entity"}))
+            .await
+            .expect("search after write");
+        assert!(
+            hits.as_array()
+                .expect("search returns an array")
+                .iter()
+                .any(|hit| hit["id"] == alpha),
+            "{hits}"
+        );
+
+        registry
+            .dispatch("delete", json!({"id": edge_id}))
+            .await
+            .expect("delete edge");
+        registry
+            .dispatch("delete", json!({"id": note}))
+            .await
+            .expect("delete note");
+
+        let created = Uuid::new_v4();
+        let mut delta = serde_json::to_string(&khive_changeset::Envelope::new(
+            "producer",
+            "family",
+            khive_types::Timestamp::from_secs(1),
+        ))
+        .expect("envelope");
+        delta.push('\n');
+        delta.push_str(
+            &json!({"op": "create", "id": created, "namespace": "local",
+                "target": {"kind": "entity", "entity_kind": "concept", "name": "Changeset"}})
+            .to_string(),
+        );
+        delta.push('\n');
+        registry
+            .dispatch("apply_changeset", json!({"delta": delta}))
+            .await
+            .expect("apply_changeset");
+
+        // Every write is in the project.
+        let token = bound.authorize(Namespace::local()).expect("local token");
+        let entities = bound.entities(&token).expect("bound entities");
+        let alpha_id: Uuid = serde_json::from_value(alpha).expect("alpha id");
+        let stored = entities
+            .get_entity(alpha_id)
+            .await
+            .expect("read alpha")
+            .expect("alpha in the project");
+        assert_eq!(stored.description.as_deref(), Some("renamed"));
+        assert!(entities
+            .get_entity(created)
+            .await
+            .expect("read the changeset entity")
+            .is_some());
+        let edge_uuid: Uuid = serde_json::from_value(edge_id).expect("edge id");
+        let link_events = bound
+            .events(&token)
+            .expect("bound events")
+            .query_events(
+                khive_storage::EventFilter {
+                    target_id: Some(edge_uuid),
+                    kinds: vec![khive_types::EventKind::LinkCreated],
+                    ..khive_storage::EventFilter::default()
+                },
+                khive_storage::PageRequest {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await
+            .expect("read link events");
+        assert_eq!(link_events.items.len(), 1, "one link event in the project");
+
+        assert_eq!(
+            own.pool().reader_acquisition_snapshot(),
+            readers_before,
+            "bound writes must not touch the own SQLite reader pool"
+        );
+        assert_eq!(
+            own.pool().writer_acquisition_snapshot(),
+            writers_before,
+            "bound writes must not touch the own SQLite writer pool"
+        );
         assert!(
             entries_under(data.path()).is_empty(),
             "bound runtime created files: {:?}",
