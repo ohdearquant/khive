@@ -125,7 +125,8 @@ without a corresponding actual member and row in the other file fails the check.
 3. The runtime ceiling is its measured value at `945bb119aa26adaa32d6f6dbeb041455134ad0f3`:
    127,610 non-test lines, 13 direct workspace dependencies and 27 external ones.
    `khive-db-postgres` has its own ceiling from the same commit: 22,716 lines, 3 workspace
-   dependencies and 15 external ones, including `khive-score`, `blake3` and `icu_normalizer`.
+   dependencies (one of them `khive-score`) and 15 external ones (among them `blake3` and
+   `icu_normalizer`).
    Thereafter no value of either package can exceed its ceiling or its value on the base of
    the change. Never transfer a budget into the runtime. Name the destination owner of new
    work. Record reductions as the new ceiling. A raise names its ADR or issue on the budget line.
