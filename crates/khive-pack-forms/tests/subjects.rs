@@ -1803,6 +1803,112 @@ async fn subjects_reads_one_revision_and_refuses_what_is_not_loaded() {
     assert!(message.contains("name the revision once"), "{message}");
 }
 
+/// forms.neighbourhood by a form ID answers while one revision is loaded. Once several are, it is
+/// refused naming them, alone and in a `nodes` list, never read as a field or a term, and each
+/// revision still answers when named as form_id@revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn neighbourhood_by_a_form_id_loaded_at_several_revisions_names_them() {
+    let store = Store::new();
+    store.load(form_a()).await;
+    let by_id = store.call("forms.neighbourhood", json!({"node": A})).await;
+    let by_revision = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": format!("{A}@2026-01")}),
+        )
+        .await;
+    assert_eq!(by_id["node"], by_revision["node"], "{by_id}");
+
+    let mut later = form_a();
+    later["revision"] = json!("2026-03");
+    later["source"] = source(5);
+    store.load(later).await;
+
+    let message = store
+        .refused("forms.neighbourhood", json!({"node": A}))
+        .await;
+    assert!(
+        message.contains("several revisions")
+            && message.contains("2026-01")
+            && message.contains("2026-03"),
+        "{message}"
+    );
+    for revision in ["2026-01", "2026-03"] {
+        let named = store
+            .call(
+                "forms.neighbourhood",
+                json!({"node": format!("{A}@{revision}")}),
+            )
+            .await;
+        assert!(named["node"].to_string().contains(revision), "{named}");
+    }
+
+    let listed = store
+        .call(
+            "forms.neighbourhood",
+            json!({"nodes": [A, format!("{A}@2026-03")]}),
+        )
+        .await;
+    assert!(
+        listed["replies"][0]["refused"]
+            .as_str()
+            .is_some_and(|message| message.contains("several revisions")),
+        "{listed}"
+    );
+    assert!(listed["replies"][1]["reply"].is_object(), "{listed}");
+}
+
+/// forms.load refuses a document member the format does not name, by name, and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_refuses_an_unknown_document_member_by_name() {
+    let store = Store::new();
+    let mut document = form_a();
+    document["subject"] = json!([]);
+    let message = store
+        .refused("forms.load", json!({"document": document}))
+        .await;
+    assert!(
+        message.contains("unknown member subject") && message.contains("subjects"),
+        "{message}"
+    );
+    let message = store.refused("forms.subjects", json!({"form": A})).await;
+    assert!(
+        message.contains(A),
+        "the refused load wrote nothing: {message}"
+    );
+
+    store.load(form_a()).await;
+}
+
+/// forms.load refuses a source.sha256 that is not 64 hex digits, and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_refuses_a_source_digest_that_is_not_sha256_hex() {
+    let store = Store::new();
+    for digest in [
+        "abc".to_string(),
+        "g".repeat(64),
+        "1".repeat(65),
+        format!("sha256:{}", "1".repeat(64)),
+    ] {
+        let mut document = form_a();
+        document["source"]["sha256"] = json!(digest);
+        let message = store
+            .refused("forms.load", json!({"document": document}))
+            .await;
+        assert!(
+            message.contains("is not a SHA-256 digest") && message.contains(&digest),
+            "{digest}: {message}"
+        );
+    }
+    let message = store.refused("forms.subjects", json!({"form": A})).await;
+    assert!(
+        message.contains(A),
+        "the refused loads wrote nothing: {message}"
+    );
+
+    store.load(form_a()).await;
+}
+
 /// forms.terms lists every term list, each term with its definition, its
 /// aliases and whether it is a carrying relation.
 #[tokio::test(flavor = "multi_thread")]

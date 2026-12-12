@@ -1107,6 +1107,27 @@ fn document_reads(params: &Value) -> DocumentReads {
     DocumentReads::new(document, document_types)
 }
 
+/// The top-level members of a form document, as forms.load's help lists them.
+const DOCUMENT_MEMBERS: &[&str] = &[
+    "form_id",
+    "revision",
+    "title",
+    "printed_number",
+    "printed_edition",
+    "source",
+    "document_type",
+    "issuer",
+    "terms",
+    "purposes",
+    "subjects",
+    "fields",
+    "sections",
+    "items",
+    "rules",
+    "relations",
+    "constraints",
+];
+
 /// forms.load against `graph`, what the load reads of the namespace before the write. A
 /// concurrent load may commit after that read; the revision claim then
 /// decides which load wrote.
@@ -1114,6 +1135,17 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     let reads = document_reads(&params);
     let args = params::args(params)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
+    // A member the document format does not name is refused by name, before anything is read
+    // from the document, so a misspelt member is never dropped unread.
+    if let Some(member) = doc
+        .keys()
+        .find(|member| !DOCUMENT_MEMBERS.contains(&member.as_str()))
+    {
+        return Err(invalid(format!(
+            "document has unknown member {member}; a form document takes {}",
+            DOCUMENT_MEMBERS.join(", ")
+        )));
+    }
     let form_id = params::text(doc, "form_id")?;
     let revision = params::text(doc, "revision")?;
     let title = params::text(doc, "title")?;
@@ -1122,6 +1154,13 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
     let source_sha256 = params::text(source, "sha256")?;
+    // Hex letters in either case are the same digest: a document given again with its digest in
+    // capitals answers as the one loaded.
+    if source_sha256.len() != 64 || !source_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid(format!(
+            "source.sha256 \"{source_sha256}\" is not a SHA-256 digest: it takes 64 hex digits"
+        )));
+    }
     // The separator joins a form id to its revision in a form key and in every
     // `form_id@revision` a caller writes, so an id or a revision holding one would read as
     // another pair.
