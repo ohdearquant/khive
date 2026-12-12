@@ -4372,6 +4372,128 @@ def lockfile(*packages, version=4):
     return "\n".join(blocks)
 
 
+class PythonBuildReuseTests(ScopeFixture):
+    """Exercise the workflow helper with a real first-parent chain and no network."""
+
+    SCRIPT = "scripts/ci/python-kkernel.py"
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "scripts/ci").mkdir()
+        shutil.copyfile(REPO_ROOT / self.SCRIPT, self.repo / self.SCRIPT)
+        self.write("crates/Cargo.lock", "version = 4\n")
+        self.write(".cargo/config.toml", "[env]\n")
+        self.main = self.commit("integration build")
+        self.git("init", "-q", "--bare", str(self.root / "origin.git"))
+        self.git("remote", "add", "origin", str(self.root / "origin.git"))
+        self.git("push", "-q", "origin", "main")
+        self.output = self.root / "output"
+        self.artifact = self.root / "python-kkernel"
+        self.env.update(PATH=f"{self.fake}:{os.environ['PATH']}", RUNNER_TEMP=str(self.root),
+                        GITHUB_OUTPUT=str(self.output), GITHUB_REPOSITORY="o/r", GITHUB_SHA=self.main,
+                        RUNNER_OS="Linux", RUNNER_ARCH="X64", CARGO_PROFILE_DEV_DEBUG="line-tables-only",
+                        KKERNEL=str(self.fake / "kkernel"))
+        fingerprint = self.helper("publish").removeprefix("fingerprint=")
+        self.assertRegex(fingerprint, "^[0-9a-f]{64}$")
+        self.run_info = dict(id=7, head_sha=self.main, event="push", head_branch="main",
+                        conclusion="success", head_repository={"full_name": "o/r"})
+        self.env["ARTIFACT"] = json.dumps({"name": f"python-kkernel-{fingerprint}", "expired": False,
+                                           "workflow_run": {"id": 7}})
+        gh = self.fake / "gh"
+        gh.write_text("""#!/bin/bash
+case "$1 $2" in
+  "api "*"/artifacts?"*) echo "{\\"artifacts\\":[$ARTIFACT]}" ;;
+  "api "*"/ci.yml/runs?"*) echo "{\\"workflow_runs\\":[$RUN]}" ;;
+  "run download")
+    [[ "$3" == 7 ]] || exit 1
+    cp -P "$RUNNER_TEMP/python-kkernel/"* "${@: -1}/" ;;
+  *) exit 1 ;;
+esac
+""")
+        gh.chmod(0o755)
+
+    def helper(self, command="restore", **env):
+        self.output.write_text("")
+        result = subprocess.run(
+            [sys.executable, "-I", self.SCRIPT, command], cwd=self.repo, text=True,
+            env={**self.env, "RUN": json.dumps(getattr(self, "run_info", {})), **env},
+            capture_output=True, timeout=20, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.output.read_text().strip()
+
+    def test_hit_uses_a_private_copy_of_the_exact_program(self):
+        self.write("python/client.py", "pass\n")
+        self.commit("client only")
+        result = self.helper()
+        self.assertTrue(result.startswith("binary="), result)
+        binary = pathlib.Path(result.split("=", 1)[1])
+        self.assertTrue(binary.is_relative_to(self.root))
+        self.assertFalse(binary.is_relative_to(self.repo))
+        self.assertEqual(binary.read_bytes(), (self.fake / "kkernel").read_bytes())
+        self.assertEqual(self.calls(), [], "admission must not execute the artifact")
+
+    def test_build_inputs_must_match(self):
+        for path in ("crates/Cargo.lock", "crates/k/src/lib.rs", ".cargo/config.toml",
+                     ".github/workflows/ci.yml", "rust-toolchain.toml"):
+            with self.subTest(path=path):
+                self.git("checkout", "-q", "--detach", self.main)
+                self.write(path, "changed\n")
+                self.commit(path)
+                self.assertEqual(self.helper(), "")
+        self.git("checkout", "-q", "main")
+        self.assertEqual(self.helper(RUNNER_ARCH="ARM64"), "")
+
+    def test_miss_or_tampering_takes_the_source_build(self):
+        for run in ({"event": "pull_request"}, {"head_branch": "other"}, {"conclusion": "failure"},
+                    {"head_repository": {"full_name": "fork/r"}}, {"id": 9}):
+            with self.subTest(run=run):
+                self.assertEqual(self.helper(RUN=json.dumps({**self.run_info, **run})), "")
+        self.assertEqual(self.helper(ARTIFACT=""), "")
+        self.assertEqual(self.helper(ARTIFACT="broken"), "")
+        expired = {**json.loads(self.env["ARTIFACT"]), "expired": True}
+        self.assertEqual(self.helper(ARTIFACT=json.dumps(expired)), "")
+        (self.artifact / "kkernel").write_bytes(b"changed")
+        self.assertEqual(self.helper(), "")
+
+    def test_artifact_receipt_and_regular_files_are_required(self):
+        receipt = self.artifact / "receipt.json"
+        original = receipt.read_text()
+        for field in ("inputs", "source", "sha256"):
+            with self.subTest(field=field):
+                receipt.write_text(json.dumps({**json.loads(original), field: "0" * 64}))
+                self.assertEqual(self.helper(), "")
+        receipt.write_text(original)
+        binary = self.artifact / "kkernel"
+        binary.unlink()
+        self.assertEqual(self.helper(), "")
+        binary.symlink_to(self.fake / "kkernel")
+        self.assertEqual(self.helper(), "")
+
+    def test_even_a_merged_side_commit_is_ineligible(self):
+        self.git("checkout", "-q", "-b", "other", self.main)
+        self.write("python/other.py", "pass\n")
+        side = self.commit("other")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "other", "-m", "merge side")
+        self.git("push", "-q", "origin", "main")
+        receipt = self.artifact / "receipt.json"
+        receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "source": side}))
+        self.assertEqual(self.helper(RUN=json.dumps({**self.run_info, "head_sha": side})), "")
+
+    def test_workflow_keeps_the_suite_and_source_fallback(self):
+        job = indented_block(workflow_text("ci.yml"), "khive-py", 2)
+        self.assertIn("github.event_name == 'pull_request' && needs.changed-paths.outputs.python_only == 'true'", job)
+        self.assertEqual(job.count("github.event_name == 'push' && github.ref == 'refs/heads/main'"), 2)
+        self.assertIn("if: steps.python-kernel.outputs.binary == ''\n        run: cargo build --manifest-path "
+                      "crates/Cargo.toml --locked -p kkernel --bin kkernel --features full", job)
+        suite = job.split("- name: Install dependencies and run Python tests", 1)[1].split("- name:", 1)[0]
+        self.assertNotIn("if:", suite)
+        self.assertIn("steps.python-kernel.outputs.binary || env.KKERNEL", suite)
+        self.assertIn("pytest -rs python/tests", suite)
+        self.assertIn("python3 scripts/ci/python-skip-guard.py", suite)
+
+
 class ManifestAndLockfileScopeTests(ScopeFixture):
     """ADR-205 Amendment 1, D2 and D3: a crate's own manifest and crates/Cargo.lock are read as data."""
 
