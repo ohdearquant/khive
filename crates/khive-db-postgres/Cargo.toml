@@ -31,6 +31,9 @@ async-trait = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
+icu_normalizer = { workspace = true, optional = true }
+khive-score = { version = "0.28.0", path = "../khive-score", optional = true }
+blake3 = { workspace = true, optional = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
@@ -63,4 +66,7 @@ postgres = [
     "dep:futures",
     "dep:serde_json",
     "dep:uuid",
+    "dep:icu_normalizer",
+    "dep:khive-score",
+    "dep:blake3",
 ]
