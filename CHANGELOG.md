@@ -163,6 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search` on a Postgres backend reads the text index and vectors in the backend's schema. An
   entity search reads only entity documents and a note search only note documents, and the
   project's local SQLite files are not opened (#7697).
+- A `search` on a Postgres backend sends each returned hit's body over the connection only as a
+  window of at most `2 * snippet_chars + 2` characters around the match, and sends no body when
+  `snippet_chars` is 0. The body is read only for the hits returned, after ranking and `top_k`.
+  The snippet text is the same as before (#7826).
 - A read-write Postgres backend applies the migrations its schema lacks and takes the schema's
   writer claim, labelled `hostname:pid` and renewed while the process runs. A second read-write
   process waits up to one lease (60 seconds, plus a 5 second margin) and is then refused naming

@@ -539,87 +539,84 @@ fn find_stemmed_english_span(body_chars: &[char], lexemes: &[String]) -> Option<
     None
 }
 
-/// Locate the best matching character span `(start, end)` in `body_chars` to
-/// keep visible inside a snippet of at most `snippet_chars` characters.
+/// Shared by the database window and the final character-level match. Keep
+/// phrase alternatives in preference order, then punctuation and CJK runs,
+/// then words that may be subject to English stop words and stemming.
+#[derive(Default)]
+struct SnippetTerms {
+    phrases: Vec<String>,
+    literals: Vec<String>,
+    words: Vec<String>,
+}
+
+impl SnippetTerms {
+    fn new(query: &str, mode: &TextQueryMode) -> Self {
+        let mut terms = Self::default();
+        let mut joined = String::new();
+        for segment in tokenize_segments(query) {
+            match segment {
+                Segment::Cjk(chars) => {
+                    let text: String = chars.into_iter().collect();
+                    joined.push_str(&text);
+                    terms.literals.push(text);
+                }
+                Segment::Word(word) => {
+                    joined.push_str(&word);
+                    terms.words.push(word);
+                }
+            }
+        }
+        if *mode == TextQueryMode::Phrase {
+            let trimmed = query.trim();
+            let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            for text in [trimmed.to_owned(), collapsed, joined] {
+                if !text.is_empty() && !terms.phrases.contains(&text) {
+                    terms.phrases.push(text);
+                }
+            }
+        }
+        let punctuation = |c: char| !c.is_alphanumeric() && !is_cjk_char(c);
+        for token in query.split_whitespace() {
+            let trimmed = token.trim_matches(punctuation);
+            if trimmed.chars().any(punctuation) {
+                terms.literals.push(trimmed.to_owned());
+            }
+        }
+        terms
+    }
+}
+
+/// Locate the best matching character span in the bounded body window.
 fn find_match_span(
     body_chars: &[char],
-    query: &str,
-    mode: &TextQueryMode,
+    terms: &SnippetTerms,
     english_lexemes: &[String],
     snippet_chars: usize,
 ) -> (usize, usize) {
-    // 1. Phrase mode: match the literal phrase first (or contiguous segments
-    // for spaced CJK phrases against unspaced runs).
-    if *mode == TextQueryMode::Phrase {
-        let trimmed = query.trim();
-        let phrase_chars: Vec<char> = trimmed.chars().collect();
-        if let Some(span) = find_chars_ci(body_chars, &phrase_chars, false) {
+    let find = |text: &str, whole| {
+        let needle: Vec<char> = text.chars().collect();
+        find_chars_ci(body_chars, &needle, whole)
+    };
+    for phrase in &terms.phrases {
+        if let Some(span) = find(phrase, false) {
             return span;
         }
-        let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed != trimmed {
-            let collapsed_chars: Vec<char> = collapsed.chars().collect();
-            if let Some(span) = find_chars_ci(body_chars, &collapsed_chars, false) {
-                return span;
-            }
-        }
-        let joined: Vec<char> = tokenize_segments(trimmed)
-            .into_iter()
-            .flat_map(|seg| match seg {
-                Segment::Cjk(chars) => chars,
-                Segment::Word(word) => word.chars().collect(),
-            })
-            .collect();
-        if !joined.is_empty() {
-            if let Some(span) = find_chars_ci(body_chars, &joined, false) {
-                return span;
-            }
-        }
     }
-
-    // 2. Collect candidate match spans from raw query tokens and tokenized
-    // segments, skipping dropped English stop words when `english_lexemes` is
-    // provided.
-    let mut candidates: Vec<(usize, usize)> = Vec::new();
-
-    for raw in query.split_whitespace() {
-        let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && !is_cjk_char(c));
-        if trimmed.is_empty() {
+    let mut candidates: Vec<_> = terms
+        .literals
+        .iter()
+        .filter_map(|s| find(s, false))
+        .collect();
+    for word in &terms.words {
+        if !english_lexemes.is_empty()
+            && !english_lexemes
+                .iter()
+                .any(|lex| matches_english_lexeme(word, lex))
+        {
             continue;
         }
-        let has_punct = trimmed
-            .chars()
-            .any(|c| !c.is_alphanumeric() && !is_cjk_char(c));
-        if has_punct {
-            let needle: Vec<char> = trimmed.chars().collect();
-            if let Some(span) = find_chars_ci(body_chars, &needle, false) {
-                candidates.push(span);
-            }
-        }
-    }
-
-    for segment in tokenize_segments(query) {
-        match segment {
-            Segment::Cjk(chars) => {
-                if let Some(span) = find_chars_ci(body_chars, &chars, false) {
-                    candidates.push(span);
-                }
-            }
-            Segment::Word(word) => {
-                if !english_lexemes.is_empty()
-                    && !english_lexemes
-                        .iter()
-                        .any(|lex| matches_english_lexeme(&word, lex))
-                {
-                    continue;
-                }
-                let needle: Vec<char> = word.chars().collect();
-                if let Some(span) = find_chars_ci(body_chars, &needle, true)
-                    .or_else(|| find_chars_ci(body_chars, &needle, false))
-                {
-                    candidates.push(span);
-                }
-            }
+        if let Some(span) = find(word, true).or_else(|| find(word, false)) {
+            candidates.push(span);
         }
     }
 
@@ -723,7 +720,8 @@ fn extract_snippet(
     const ELLIPSIS: &str = "...";
     const ELLIPSIS_LEN: usize = 3;
 
-    let (m_start, m_end) = find_match_span(&chars, query, mode, english_lexemes, snippet_chars);
+    let terms = SnippetTerms::new(query, mode);
+    let (m_start, m_end) = find_match_span(&chars, &terms, english_lexemes, snippet_chars);
     let m_len = m_end.saturating_sub(m_start);
 
     // Case 1: match fits near the start of body with trailing "..." only.
@@ -916,6 +914,14 @@ impl FilterParams {
     }
 }
 
+/// The largest useful budget already covers any Postgres text datum.
+/// Keep the two margins and the full window length representable as INT4.
+fn snippet_budget(chars: usize) -> i32 {
+    i32::try_from(chars)
+        .unwrap_or(i32::MAX)
+        .min(i32::MAX / 2 - 1)
+}
+
 /// Target column and snippet context selected for one search request.
 enum SearchTarget {
     /// Pure ASCII queries use `search_tsv` (`english` stemming/stop words).
@@ -932,18 +938,96 @@ impl SearchTarget {
         }
     }
 
-    fn snippet_select_sql(&self, snippet_chars: usize) -> &'static str {
-        if snippet_chars == 0 {
-            return "NULL::text AS snippet, NULL::text AS tsq_text";
+    fn snippet_terms(&self, budget: usize) -> SnippetTerms {
+        if budget == 0 {
+            return SnippetTerms::default();
         }
         match self {
-            Self::English { .. } => {
-                "CASE WHEN d.body = '' THEN NULL ELSE d.body END AS snippet, q.tsq::text AS tsq_text"
-            }
-            Self::Multilingual { .. } => {
-                "CASE WHEN d.body = '' THEN NULL ELSE d.body END AS snippet, NULL::text AS tsq_text"
+            Self::English { query, mode } | Self::Multilingual { query, mode } => {
+                SnippetTerms::new(query, mode)
             }
         }
+    }
+
+    /// Bind needles separately from the tsquery (which may contain ngrams or
+    /// stems). Only parameter numbers and fixed SQL fragments enter the text.
+    /// The extra character on either side preserves the word-boundary and
+    /// ellipsis decisions even when the output consumes its entire budget.
+    fn snippet_select_sql<'a>(
+        &self,
+        terms: &'a SnippetTerms,
+        budget: &'a i32,
+        params: &mut Vec<(&'a (dyn ToSql + Sync), Type)>,
+    ) -> String {
+        if *budget == 0 {
+            return "NULL::text AS snippet, NULL::text AS tsq_text".into();
+        }
+        let b = params.len() + 1;
+        params.push((budget, Type::INT4));
+        params.push((&terms.phrases, Type::TEXT_ARRAY));
+        params.push((&terms.literals, Type::TEXT_ARRAY));
+        params.push((&terms.words, Type::TEXT_ARRAY));
+        let (stems, tsq) = match self {
+            Self::English { .. } => (
+                "tsvector_to_array(to_tsvector('english', word))",
+                "q.tsq::text",
+            ),
+            Self::Multilingual { .. } => ("NULL::text[]", "NULL::text"),
+        };
+
+        // The DB still inspects a hit's text. Only the bounded original
+        // characters cross the connection. Work in character coordinates:
+        // a byte slice could bisect a CJK character. The title-only fallback
+        // is position one. A literal longer than the whole budget can only
+        // contribute its first budget characters (extract_snippet case 4).
+        // Avoid normalizing every separator when the first occurrence is
+        // already a word. Only an embedded match needs a second pass.
+        // Stem fallback uses the common prefix from matches_english_lexeme.
+        format!(
+            r#"CASE WHEN d.body = '' THEN NULL
+               WHEN octet_length(d.body) <= 2 * ${b} + 2 THEN d.body
+               ELSE (
+                 WITH hay AS MATERIALIZED (
+                     SELECT lower(d.body COLLATE "default") COLLATE "C" AS folded
+                 ), spaced AS MATERIALIZED (
+                     SELECT ' ' || regexp_replace(folded, '[^[:alnum:]]', ' ', 'g') || ' ' AS text
+                     FROM hay
+                 ), words AS MATERIALIZED (
+                     SELECT word, {stems} AS stems
+                     FROM unnest(${words}::text[]) AS items(word)
+                 ), needles AS (
+                     SELECT 0 AS tier, ord, phrase AS term, false AS whole
+                     FROM unnest(${phrases}::text[]) WITH ORDINALITY AS items(phrase, ord)
+                     UNION ALL SELECT 1, 0, literal, false FROM unnest(${literals}::text[]) AS items(literal)
+                     UNION ALL SELECT 1, 0, word, true FROM words
+                         WHERE stems IS NULL OR cardinality(stems) > 0
+                     UNION ALL SELECT 2, 0, left(stem, greatest(3, char_length(stem) - 1)), true
+                         FROM words CROSS JOIN LATERAL unnest(stems) AS entries(stem)
+                 ), hits AS MATERIALIZED (
+                     SELECT tier, ord, term, whole, char_length(term) AS span,
+                            strpos(folded, lower(term COLLATE "default") COLLATE "C") AS first_pos
+                     FROM hay, needles
+                 ), positions AS (
+                     SELECT tier, ord, span,
+                         CASE WHEN whole AND first_pos > 0 AND (
+                                  substr(folded, first_pos - 1, 1) ~ '[[:alnum:]]'
+                                  OR (tier = 1 AND substr(folded, first_pos + span, 1) ~ '[[:alnum:]]'))
+                              THEN COALESCE(NULLIF(strpos((SELECT text FROM spaced),
+                                  ' ' || term || CASE WHEN tier = 1 THEN ' ' ELSE '' END), 0), first_pos)
+                              ELSE first_pos END AS pos
+                     FROM hay, hits
+                     UNION ALL SELECT 3, 0, 0, 1
+                 )
+                 SELECT CASE WHEN span > ${b} THEN substr(d.body, pos, ${b})
+                             ELSE substr(d.body, greatest(1, pos - ${b} - 1), 2 * ${b} + 2) END
+                 FROM positions WHERE pos > 0
+                 ORDER BY tier, ord, (span > ${b}), pos, span DESC
+                 LIMIT 1
+               ) END AS snippet, {tsq} AS tsq_text"#,
+            phrases = b + 1,
+            literals = b + 2,
+            words = b + 3,
+        )
     }
 
     fn finalize_snippet(
@@ -1157,8 +1241,11 @@ fn upsert_sql(table: &str) -> String {
 }
 
 impl PostgresStores {
-    async fn search_ranked(&self, request: TextSearchRequest) -> StorageResult<Vec<TextSearchHit>> {
-        const OP: &str = "search";
+    async fn search_ranked(
+        &self,
+        request: TextSearchRequest,
+        gather_limit: Option<u32>,
+    ) -> StorageResult<Vec<TextSearchHit>> {
         if request.top_k == 0 {
             return Ok(Vec::new());
         }
@@ -1169,29 +1256,49 @@ impl PostgresStores {
         };
         let table = self.table(TABLE);
         let tsv_col = target.tsv_column();
-        let snippet_expr = target.snippet_select_sql(request.snippet_chars);
-        let limit = i64::from(request.top_k);
+        let top_k = i64::from(request.top_k);
+        let gather = gather_limit.map(i64::from);
         let filter_params = request.filter.as_ref().map(FilterParams::from_filter);
-
-        let mut params: Vec<(&(dyn ToSql + Sync), Type)> =
-            vec![query_binding.as_param(), (&limit, Type::INT8)];
+        let mut params = vec![query_binding.as_param()];
+        let (op, materialized, cap) = if let Some(value) = &gather {
+            params.push((value, Type::INT8));
+            ("search_rank_within_cap", "MATERIALIZED", "LIMIT $2")
+        } else {
+            ("search", "", "")
+        };
+        params.push((&top_k, Type::INT8));
+        let limit = params.len();
         let filter_clause = filter_params
             .as_ref()
-            .map(|fp| fp.append_sql("d.", 3, &mut params))
+            .map(|fp| fp.append_sql("d.", limit + 1, &mut params))
             .unwrap_or_default();
 
+        // Keep the candidate cap before ranking. Carry the complete primary
+        // key through both limits, and touch the body only for returned hits.
+        let terms = target.snippet_terms(request.snippet_chars);
+        let budget = snippet_budget(request.snippet_chars);
+        let projection = target.snippet_select_sql(&terms, &budget, &mut params);
+        let body_join = if budget == 0 {
+            String::new()
+        } else {
+            format!("JOIN {table} d USING (namespace, subject_id) CROSS JOIN q")
+        };
         let sql = format!(
-            "WITH q AS ({query_cte}) \
-             SELECT d.subject_id, \
-                    ts_rank_cd(d.{tsv_col}, q.tsq, 1)::double precision AS raw_rank, \
-                    d.title, \
-                    {snippet_expr} \
-             FROM {table} d, q \
-             WHERE q.tsq IS NOT NULL \
-               AND numnode(q.tsq) > 0 \
-               AND d.{tsv_col} @@ q.tsq{filter_clause} \
-             ORDER BY raw_rank DESC, d.subject_id ASC \
-             LIMIT $2"
+            "WITH q AS ({query_cte}), \
+             gathered AS {materialized} (\
+                 SELECT d.namespace, d.subject_id, d.title, \
+                        ts_rank_cd(d.{tsv_col}, q.tsq, 1)::double precision AS raw_rank \
+                 FROM {table} d, q \
+                 WHERE q.tsq IS NOT NULL \
+                   AND numnode(q.tsq) > 0 \
+                   AND d.{tsv_col} @@ q.tsq{filter_clause} \
+                 {cap}\
+             ), ranked AS MATERIALIZED (\
+                 SELECT * FROM gathered ORDER BY raw_rank DESC, subject_id ASC LIMIT ${limit}\
+             ) \
+             SELECT r.subject_id, r.raw_rank, r.title, {projection} \
+             FROM ranked r {body_join} \
+             ORDER BY r.raw_rank DESC, r.subject_id ASC"
         );
 
         let mut store = self.store().await?;
@@ -1199,9 +1306,9 @@ impl PostgresStores {
         let rows = transaction
             .query_typed(&sql, &params)
             .await
-            .map_err(failed(OP))?;
-        let hits = read_ranked_rows(&rows, OP, &target, request.snippet_chars)?;
-        transaction.commit().await.map_err(failed(OP))?;
+            .map_err(failed(op))?;
+        let hits = read_ranked_rows(&rows, op, &target, request.snippet_chars)?;
+        transaction.commit().await.map_err(failed(op))?;
         Ok(hits)
     }
 
@@ -1259,67 +1366,6 @@ impl PostgresStores {
                 snippet: None,
             });
         }
-        transaction.commit().await.map_err(failed(OP))?;
-        Ok(hits)
-    }
-
-    async fn search_rank_within_cap(
-        &self,
-        request: TextSearchRequest,
-        gather_limit: u32,
-    ) -> StorageResult<Vec<TextSearchHit>> {
-        const OP: &str = "search_rank_within_cap";
-        if request.top_k == 0 {
-            return Ok(Vec::new());
-        }
-        let Some((query_binding, query_cte, target)) =
-            QueryBinding::for_request(&request.query, &request.mode)
-        else {
-            return Ok(Vec::new());
-        };
-        let table = self.table(TABLE);
-        let tsv_col = target.tsv_column();
-        let snippet_expr = target.snippet_select_sql(request.snippet_chars);
-        let gather = i64::from(gather_limit.max(request.top_k));
-        let top_k = i64::from(request.top_k);
-        let filter_params = request.filter.as_ref().map(FilterParams::from_filter);
-
-        let mut params: Vec<(&(dyn ToSql + Sync), Type)> = vec![
-            query_binding.as_param(),
-            (&gather, Type::INT8),
-            (&top_k, Type::INT8),
-        ];
-        let filter_clause = filter_params
-            .as_ref()
-            .map(|fp| fp.append_sql("d.", 4, &mut params))
-            .unwrap_or_default();
-
-        let sql = format!(
-            "WITH q AS ({query_cte}), \
-             gathered AS MATERIALIZED (\
-                 SELECT d.subject_id, \
-                        ts_rank_cd(d.{tsv_col}, q.tsq, 1)::double precision AS raw_rank, \
-                        d.title, \
-                        {snippet_expr} \
-                 FROM {table} d, q \
-                 WHERE q.tsq IS NOT NULL \
-                   AND numnode(q.tsq) > 0 \
-                   AND d.{tsv_col} @@ q.tsq{filter_clause} \
-                 LIMIT $2\
-             ) \
-             SELECT subject_id, raw_rank, title, snippet, tsq_text \
-             FROM gathered \
-             ORDER BY raw_rank DESC, subject_id ASC \
-             LIMIT $3"
-        );
-
-        let mut store = self.store().await?;
-        let transaction = store.begin_read_transaction().await?;
-        let rows = transaction
-            .query_typed(&sql, &params)
-            .await
-            .map_err(failed(OP))?;
-        let hits = read_ranked_rows(&rows, OP, &target, request.snippet_chars)?;
         transaction.commit().await.map_err(failed(OP))?;
         Ok(hits)
     }
@@ -1600,14 +1646,14 @@ impl TextSearch for PostgresStores {
         _short_term_scan_rows: u32,
     ) -> StorageResult<TextSearchReport> {
         let hits = match options.gather_mode {
-            TextGatherMode::Ranked => self.search_ranked(request).await?,
+            TextGatherMode::Ranked => self.search_ranked(request, None).await?,
             TextGatherMode::Unranked => self.search_unranked(request).await?,
             TextGatherMode::RankWithinCap => {
                 let gather_limit = options
                     .gather_limit
                     .unwrap_or(request.top_k)
                     .max(request.top_k);
-                self.search_rank_within_cap(request, gather_limit).await?
+                self.search_ranked(request, Some(gather_limit)).await?
             }
         };
         // Postgres `tsvector` indexes short tokens directly without a trigram
@@ -1835,12 +1881,185 @@ mod tests {
     }
 
     #[test]
-    fn extract_snippet_respects_character_bounds_on_latin_and_cjk() {
-        let latin = format!(
+    fn snippet_projection_binds_terms_and_bounds_the_window_without_overflow() {
+        let (_, _, target) = QueryBinding::for_request("can't $1", &TextQueryMode::Phrase).unwrap();
+        let mut params = Vec::new();
+        let terms = target.snippet_terms(0);
+        let empty = target.snippet_select_sql(&terms, &0, &mut params);
+        assert!(params.is_empty() && !empty.contains("d.body"));
+        let max = snippet_budget(usize::MAX);
+        assert!(max > 0 && max.checked_mul(2).unwrap().checked_add(2).is_some());
+        let terms = target.snippet_terms(16);
+        let mut params: Vec<(&(dyn ToSql + Sync), Type)> = vec![(&"filter", Type::TEXT)];
+        let projection = target.snippet_select_sql(&terms, &16, &mut params);
+        assert_eq!(params.len(), 5);
+        assert!(projection.contains("$2") && projection.contains("$5"));
+        assert!(!projection.contains("can't") && !projection.contains("$1"));
+    }
+
+    const CENTER: &str = "前置背景说明文字非常长用来测试摘要窗口是否正确定位中国北京城市规划方案的核心内容以及后续执行细节";
+
+    fn latin_fixture() -> String {
+        format!(
             "{} Postgres connection pooler {}",
             "alpha bravo charlie delta ".repeat(25),
             "echo foxtrot golf hotel ".repeat(25)
+        )
+    }
+
+    fn stemmed_fixture() -> String {
+        format!(
+            "The opening preface {} forward-only schema migration runs cleanly {}",
+            "filler text here ".repeat(20),
+            "trailing notes ".repeat(20)
+        )
+    }
+
+    fn cjk_fixture() -> String {
+        format!(
+            "{}中国北京城市规划方案{}",
+            "前置背景说明文字非常长用来测试摘要窗口是否正确定位".repeat(30),
+            "后续执行细节以及跨区域轨道交通规划内容".repeat(30)
+        )
+    }
+
+    // Run the production projection against a bound body so we can inspect
+    // the bytes returned by Postgres *before* the final Rust formatting.
+    // A title-only hit and an absent match both have no body anchor.
+    #[tokio::test]
+    async fn postgres_snippet_windows_match_whole_bodies_and_bound_wire_bytes() {
+        use khive_storage::PostgresUrl;
+        use TextQueryMode::{AnyTerm, Phrase, Plain};
+
+        let Some(url) = std::env::var("KHIVE_TEST_POSTGRES_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+        else {
+            assert_ne!(
+                std::env::var("KHIVE_TEST_POSTGRES_REQUIRED").as_deref(),
+                Ok("1")
+            );
+            return;
+        };
+        let settings = crate::connect::settings(&PostgresUrl::parse(&url).unwrap()).unwrap();
+        let client = crate::connect::connect(&settings).await.unwrap();
+        let latin = latin_fixture();
+        let stemmed = stemmed_fixture();
+        let cjk = cjk_fixture();
+        let live_latin = format!(
+            "{} Postgres connection pooler runs stateless transactions {} end of document.",
+            "alpha bravo charlie delta echo foxtrot ".repeat(20),
+            "golf hotel india juliet kilo lima ".repeat(25)
         );
+        let live_cjk = format!(
+            "{}東京タワーの全文検索エンジンと日本語の索引構築手順{}末尾の補足説明。",
+            "前置背景説明テキストを十分に長く並べて文字数上限の動作を検証する文章です。".repeat(20),
+            "後続の運用記録と検索遅延に関する詳細な検証データを整理した内容です。".repeat(25)
+        );
+        let far = format!(
+            "{} needle {}",
+            "leading text ".repeat(10_000),
+            "tail ".repeat(200)
+        );
+        let suffix = format!("{}終点", "前置🙂".repeat(40_000));
+        let whole = format!("unpoolable {} POOL here", "filler ".repeat(80));
+        let variant = format!("{} study tips", "preface ".repeat(80));
+        type Case<'a> = (&'a str, &'a str, TextQueryMode, &'a [usize]);
+        let entries: Vec<_> = (0..8)
+            .map(|i| {
+                let extra = " KV cache ".repeat(i % 3 + 1);
+                format!("Rust KV systems guide {extra} document {i}")
+            })
+            .collect();
+        let mut cases: Vec<Case<'_>> = vec![
+            (&latin, "Postgres", Plain, &[1, 8, 16, 200, 1000]),
+            (&whole, "pool", Plain, &[4, 20]),
+            (&variant, "studies", Plain, &[20]),
+            (&stemmed, "the migrations", Plain, &[32]),
+            (&cjk, "北京", Plain, &[0, 1, 2, 16, 200, 1000]),
+            (CENTER, "北京", Plain, &[16, 18]),
+            (
+                "长期基础设施建设与轨道交通方案说明",
+                "北京",
+                Plain,
+                &[16, 18],
+            ),
+            (&live_latin, "Postgres", Plain, &[1, 16, 200, 1000]),
+            (&live_cjk, "全文検索", Plain, &[1, 16, 200, 1000]),
+            (&live_cjk, "全", Plain, &[1]),
+            (
+                "The quick brown fox jumps over the lazy dog.",
+                "quick brown fox",
+                Phrase,
+                &[24],
+            ),
+            (
+                "The quick brown fox jumps over the lazy dog.",
+                "quick brown fox",
+                Plain,
+                &[24],
+            ),
+            (
+                "The brown paint was quick to dry, unlike the fox.",
+                "quick brown fox",
+                Plain,
+                &[24],
+            ),
+            (
+                "Postgres text search works in read-only mode.",
+                "read-only",
+                Plain,
+                &[16],
+            ),
+            (&far, "needle", Plain, &[0, 1, 6, 17, 101]),
+            (&far, "title-only", Plain, &[16]),
+            (&far, "absent", Plain, &[8]),
+            (&far, "unrelated needle", AnyTerm, &[24]),
+            (&suffix, "終 点", Phrase, &[1, 2, 15]),
+            ("", "missing", Plain, &[16]),
+        ];
+        for entry in &entries {
+            cases.push((entry, "KV", Plain, &[16]));
+        }
+        for (body, query, mode, budgets) in cases {
+            let (binding, cte, target) = QueryBinding::for_request(query, &mode).unwrap();
+            for &chars in budgets {
+                let terms = target.snippet_terms(chars);
+                let budget = snippet_budget(chars);
+                let mut params: Vec<(&(dyn ToSql + Sync), Type)> =
+                    vec![binding.as_param(), (&body, Type::TEXT)];
+                let projection = target.snippet_select_sql(&terms, &budget, &mut params);
+                let sql = format!(
+                    "WITH q AS ({cte}) SELECT {projection}, \
+                     to_tsvector('english', 'Title-only') @@ q.tsq FROM q, \
+                     (VALUES ($2::text COLLATE \"C\")) AS d(body)"
+                );
+                let rows = client.query_typed(&sql, &params).await.unwrap();
+                assert_eq!(rows.len(), 1);
+                let raw: Option<String> = rows[0].get(0);
+                let tsq: Option<String> = rows[0].get(1);
+                let window = raw.as_deref().unwrap_or_default();
+                if matches!(query, "title-only" | "absent") {
+                    assert_eq!(rows[0].get::<_, bool>(2), query == "title-only");
+                    assert!(body.starts_with(window));
+                }
+                assert!(window.chars().count() <= 2 * chars + 2, "{query} {chars}");
+                assert!(window.len() <= 4 * (2 * chars + 2), "{query} {chars}");
+                if chars == 0 {
+                    assert!(raw.is_none());
+                }
+                assert_eq!(
+                    target.finalize_snippet(raw, tsq.as_deref(), chars),
+                    target.finalize_snippet(Some(body.to_owned()), tsq.as_deref(), chars),
+                    "window differs from whole body for {query:?}, budget {chars}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_snippet_respects_character_bounds_on_latin_and_cjk() {
+        let latin = latin_fixture();
         for bound in [1usize, 8, 16, 200, 1000] {
             let snippet = extract_snippet(
                 &latin,
@@ -1879,11 +2098,7 @@ mod tests {
         );
 
         // Stemmed match fallback keeps matched stem visible and ignores stop words.
-        let stemmed_body = format!(
-            "The opening preface {} forward-only schema migration runs cleanly {}",
-            "filler text here ".repeat(20),
-            "trailing notes ".repeat(20)
-        );
+        let stemmed_body = stemmed_fixture();
         let stemmed_snip = extract_snippet(
             &stemmed_body,
             "the migrations",
@@ -1895,11 +2110,7 @@ mod tests {
         assert!(stemmed_snip.chars().count() <= 32, "{stemmed_snip:?}");
         assert!(stemmed_snip.contains("migration"), "{stemmed_snip:?}");
 
-        let cjk = format!(
-            "{}中国北京城市规划方案{}",
-            "前置背景说明文字非常长用来测试摘要窗口是否正确定位".repeat(30),
-            "后续执行细节以及跨区域轨道交通规划内容".repeat(30)
-        );
+        let cjk = cjk_fixture();
         for bound in [1usize, 2, 16, 200, 1000] {
             let snippet =
                 extract_snippet(&cjk, "北京", &TextQueryMode::Plain, &[], bound).expect("cjk");
@@ -2006,7 +2217,7 @@ mod tests {
 
     #[test]
     fn extract_snippet_centers_on_cjk_match_with_ellipses_inside_bound() {
-        let body = "前置背景说明文字非常长用来测试摘要窗口是否正确定位中国北京城市规划方案的核心内容以及后续执行细节";
+        let body = CENTER;
         let snippet =
             extract_snippet(body, "北京", &TextQueryMode::Plain, &[], 16).expect("snippet");
         assert!(snippet.chars().count() <= 16, "{snippet}");
