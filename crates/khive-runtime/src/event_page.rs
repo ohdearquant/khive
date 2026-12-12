@@ -259,9 +259,9 @@ fn decode_cursor(raw: &str) -> RuntimeResult<Cursor> {
     {
         return Err(invalid_cursor());
     }
-    let id_bytes = fields[3]
-        .as_bytes()
-        .chunks_exact(2)
+    let (pairs, _) = fields[3].as_bytes().as_chunks::<2>();
+    let id_bytes = pairs
+        .iter()
         .map(|pair| {
             let pair = std::str::from_utf8(pair).map_err(|_| invalid_cursor())?;
             u8::from_str_radix(pair, 16).map_err(|_| invalid_cursor())

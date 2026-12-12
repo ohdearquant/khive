@@ -662,25 +662,17 @@ fn parse_external_senders(raw: &str) -> Result<Vec<String>, String> {
 /// echoed in the error.
 fn parse_hex_key(name: &str, raw: &str) -> Result<Vec<u8>, String> {
     let value = raw.trim().to_ascii_lowercase();
-    if !value.len().is_multiple_of(2) || !khive_types::is_lowercase_hex(&value) {
+    let (pairs, tail) = value.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() || pairs.len() < MIN_KEY_BYTES || !khive_types::is_lowercase_hex(&value) {
         return Err(format!(
             "{name} must be hex-encoded key material of at least {MIN_KEY_BYTES} bytes"
         ));
     }
-    let mut bytes = Vec::with_capacity(value.len() / 2);
-    for pair in value.as_bytes().chunks_exact(2) {
-        let high = (pair[0] as char)
-            .to_digit(16)
-            .expect("validated lowercase hex");
-        let low = (pair[1] as char)
-            .to_digit(16)
-            .expect("validated lowercase hex");
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        let high = char::from(high).to_digit(16).expect("validated hex");
+        let low = char::from(low).to_digit(16).expect("validated hex");
         bytes.push((high * 16 + low) as u8);
-    }
-    if bytes.len() < MIN_KEY_BYTES {
-        return Err(format!(
-            "{name} must be hex-encoded key material of at least {MIN_KEY_BYTES} bytes"
-        ));
     }
     Ok(bytes)
 }
@@ -1032,14 +1024,20 @@ mod tests {
     }
 
     fn unhex(hex: &str) -> Vec<u8> {
-        hex.as_bytes()
-            .chunks_exact(2)
-            .map(|pair| {
-                let high = (pair[0] as char).to_digit(16).unwrap();
-                let low = (pair[1] as char).to_digit(16).unwrap();
-                (high * 16 + low) as u8
-            })
+        let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+        assert!(tail.is_empty());
+        pairs
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn hex_keys_require_complete_pairs_and_accept_mixed_case() {
+        let mixed = "aB".repeat(MIN_KEY_BYTES);
+        assert_eq!(parse_hex_key("key", &mixed).unwrap(), [0xab; MIN_KEY_BYTES]);
+        assert!(parse_hex_key("key", "").is_err());
+        assert!(parse_hex_key("key", &format!("{mixed}0")).is_err());
     }
 
     #[test]
