@@ -2004,6 +2004,11 @@ jobs:
             ':(top)crates/khive-storage/' \
             ':(top)crates/khive-runtime/' \
             ':(top)crates/khive-pack-kg/' \
+            ':(top)crates/khive-pack-charter/' \
+            ':(top)crates/khive-pack-comm/' \
+            ':(top)crates/khive-pack-gtd/' \
+            ':(top)crates/khive-pack-knowledge/' \
+            ':(top)crates/khive-pack-memory/' \
             ':(top,glob)docs/adr/ADR-228*' \
             ':(top).github/workflows/ci.yml' \
             ':(top)scripts/ci-install-postgres.sh' \
@@ -2085,6 +2090,9 @@ jobs:
           export KHIVE_TEST_POSTGRES_NO_VECTOR_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}_novector?sslmode=disable"
           cargo test --locked -p khive-db-postgres --features postgres --tests
           cargo test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads
+          # each pack's Postgres statements against the live server
+          cargo test --locked -p khive-pack-charter -p khive-pack-comm -p khive-pack-gtd \
+            -p khive-pack-knowledge -p khive-pack-memory --features postgres --test postgres_statements
       - name: Store integration tests through the transaction pooler
         if: steps.changed.outputs.run == 'true'
         env:
