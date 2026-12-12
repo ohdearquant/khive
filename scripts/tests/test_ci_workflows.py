@@ -433,6 +433,52 @@ class MinioStorageChangeWorkflowTests(unittest.TestCase):
         self._assert_base_fetched(checkout, base, env)
 
 
+class MinioReadinessTests(unittest.TestCase):
+    def test_waits_for_writes_on_the_started_server(self):
+        job = indented_block(workflow_text("ci.yml"), "minio-blob-compat", 2)
+        step = step_block(job, "Build and start MinIO")
+        loop = step[step.index("          for _ in "):].split("\n      #", 1)[0]
+        commands = r"""
+attempt=1
+sleep() { [[ "$1" == 1 ]] || exit 92; attempt=$((attempt + 1)); }
+curl() {
+    echo "$*" >> "$RUNNER_TEMP/probes"
+    case "$mode:$attempt" in
+        offline:1) echo 200; return 7 ;;
+        starting:1|unavailable:*) echo 503 ;;
+        redirect:*) echo 302 ;;
+        *) echo 200 ;;
+    esac
+}
+kill() { [[ "$*" == "-0 123" && "$mode" != dead ]]; }
+ss() {
+    if [[ "$mode" == other ]]; then echo pid=1234,; else echo pid=123,; fi
+}
+"""
+        for mode, count, code in (
+            ("ready", 1, 0), ("offline", 2, 0), ("starting", 2, 0),
+            ("unavailable", 30, 1), ("redirect", 30, 1), ("dead", 1, 1), ("other", 1, 1),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "minio.pid").write_text("123\n")
+                (root / "minio.log").touch()
+                result = subprocess.run(
+                    ["bash", "-ec", commands + textwrap.dedent(loop)], cwd=tmp,
+                    env={"RUNNER_TEMP": tmp, "mode": mode, "PATH": os.environ["PATH"]},
+                    text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                probes = (root / "probes").read_text().splitlines()
+                self.assertEqual(len(probes), count)
+                for probe in probes:
+                    self.assertIn("http://127.0.0.1:9000/minio/health/cluster", probe.split())
+                    self.assertIn("%{http_code}", probe.split())
+                    self.assertIn("--connect-timeout 5 --max-time 10", probe)
+                if mode == "unavailable":
+                    self.assertEqual(result.stderr.splitlines()[-1], "MinIO did not become healthy in time")
+
+
 class CoverageRatchetWorkflowTests(unittest.TestCase):
     def test_measurement_job_reports_compute_unavailability(self):
         workflow = workflow_text("ci.yml")
