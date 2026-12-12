@@ -485,6 +485,7 @@ pub(crate) fn form_answers(
 enum LeftOutBy {
     Rule,
     OptionalSlotUnbound,
+    NotThisType,
     Optional,
     NoNecessity,
     SlotUnbound,
@@ -533,6 +534,7 @@ impl LeftOut {
         let key = match by {
             LeftOutBy::Rule => "rule",
             LeftOutBy::OptionalSlotUnbound => "optional_slot_unbound",
+            LeftOutBy::NotThisType => "not_this_type",
             LeftOutBy::Optional => "optional",
             LeftOutBy::NoNecessity => "no_necessity",
             LeftOutBy::SlotUnbound => "slot_unbound",
@@ -558,8 +560,8 @@ impl LeftOut {
 }
 
 /// The slot a line's subject resolves to and the identities bound there, none for a line about
-/// no subject, or why the line gives no item (A12.4): the subject resolves to no slot or is
-/// undecided, or its slot is unbound.
+/// no subject, or why the line gives no item (A12.4): the subject was decided `not_this_type`
+/// (A42), resolves to no slot or is undecided, or its slot is unbound.
 fn line_slot<'a>(
     definition: &'a OperationType,
     state: &'a State,
@@ -570,6 +572,9 @@ fn line_slot<'a>(
         return Ok(None);
     };
     let Some(Some(name)) = check.slot_of(subject) else {
+        if check.decided_not_this_type(subject) {
+            return Err(LeftOutBy::NotThisType);
+        }
         return Err(LeftOutBy::SubjectUnresolved);
     };
     let Some(slot) = definition.slots.iter().find(|slot| slot.name == *name) else {
@@ -672,7 +677,8 @@ struct GroupWaits {
 }
 
 /// The requiring lines that A12.4 does not leave out (A12.5): a line the form's rules do not
-/// ask, or whose subject's slot is unbound or unresolved, gives no `document_missing`, holds no
+/// ask, whose subject is decided `not_this_type` (A42), or whose subject's slot is unbound or
+/// unresolved, gives no `document_missing`, holds no
 /// unit back, and is no member of its `one_of` group. Each line left out is counted, except
 /// that a `one_of` group whose every asked member waits is counted once, under the reason of
 /// its first printed member (A13.2). An asked requiring line that owes no document, `optional`
@@ -718,8 +724,10 @@ pub(super) fn asked_requiring(
                 Some(LeftOutBy::Rule)
             } else {
                 match (line_slot(definition, state, check, about).err(), not_owed) {
-                    (Some(LeftOutBy::OptionalSlotUnbound), _) => {
-                        Some(LeftOutBy::OptionalSlotUnbound)
+                    // A subject outside the type owes nothing, whatever the line's necessity
+                    // (A42).
+                    (Some(by @ (LeftOutBy::OptionalSlotUnbound | LeftOutBy::NotThisType)), _) => {
+                        Some(by)
                     }
                     // Binding a slot would not make the line owed (A13.1).
                     (_, Some(by)) => {

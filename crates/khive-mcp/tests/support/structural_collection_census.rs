@@ -78,6 +78,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ),
     ("operation.contract", &["parts"]),
     ("operation.export_records", &["operations"]),
+    ("operation.facts", &["facts"]),
     (
         "operation.frontier",
         &[
@@ -121,7 +122,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
 pub(super) fn assert_registered_collections(handlers: &[(&str, &'static HandlerDef)]) {
     assert_eq!(
         COLLECTIONS.len(),
-        55 + usize::from(cfg!(feature = "pack-moodboard"))
+        56 + usize::from(cfg!(feature = "pack-moodboard"))
             + 2 * usize::from(cfg!(feature = "pack-telemetry"))
             + usize::from(cfg!(feature = "pack-web"))
     );

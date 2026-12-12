@@ -27,6 +27,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version not approved there, a typing item beside other items, and a second typing record are
   refused. The header `operation.get` and `operation.list` give names the bound version as `type`,
   with `typed_by`, the sequence of the typing record (#7237).
+- **A form subject decided `not_this_type` no longer leaves its lines waiting.** After
+  `operation.decide` records `not_this_type` for a subject, the typed frontier counts that
+  subject's lines in a new `lines_not_asked.not_this_type` count instead of
+  `lines_waiting.subject_unresolved`. They give no item and no `document_missing`, and a `one_of`
+  group is owed through its other members only. A later decision naming the subject with a slot
+  makes its lines owed again. `lines_not_asked` now always carries the `not_this_type` key, on an
+  untyped frontier as 0 (#7758).
+- **`operation.facts` reads the facts an operation holds.** For each field and identity, or the
+  operation, it gives the last fact record in the order the frontier applies records, as of
+  `as_of` under `basis`, with the record's sequence, caller key, change key, observed time,
+  recording actor, and `superseded_by`, the record that supersedes it. Fields are reported as
+  recorded, so an alias is not folded into its field (#7758).
+
+### Server, configuration and CLI
+
+- **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
+  flag set only the namespace the gate saw, and an operation that named no namespace still read
+  and wrote `local`. Now every operation that names no `namespace` is sent with `namespace=<ns>`
+  and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
+  default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
+  than storage, such as the brain binding verbs, receives it too.
+
+### Upgrade notes
+
+- **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
+  than `local` and relies on its operations writing to `local` now writes to `<ns>`, including
+  each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name
+  `namespace="local"` on the operation. Configuration still never chooses where an operation
+  writes: an `[actor]` in a config file leaves writes in `local` when the flag is absent.
 
 ### Security
 

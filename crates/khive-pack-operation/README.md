@@ -274,6 +274,7 @@ ids remain globally unique, and import never replaces a held operation.
 | `operation.approve`        | one approval; the last of a proposal publishes it |
 | `operation.conform`        | nothing                                           |
 | `operation.replay`         | one scoreboard row                                |
+| `operation.facts`          | nothing                                           |
 
 ## Rust history measure
 

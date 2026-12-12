@@ -359,6 +359,7 @@ async fn ledger_rows(url: &PostgresUrl, schema: &str) -> Vec<(i64, String, Strin
 }
 
 #[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn read_only_binding_serves_kg_reads_without_ddl_or_local_files() {
     let Some(url) = live_url("read_only_binding_serves_kg_reads_without_ddl_or_local_files") else {
         return;
@@ -538,6 +539,7 @@ async fn read_only_binding_serves_kg_reads_without_ddl_or_local_files() {
 }
 
 #[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids() {
     let Some(url) = live_url("read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids")
     else {

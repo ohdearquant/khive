@@ -49,6 +49,31 @@ not supported.
 - A `batch()` is one request, not a transaction: ops succeed or fail
   individually and the per-op results say which.
 
+## Helpers and namespaces
+
+`Khive` groups its verb helpers by plane:
+
+- Top-level reads: `stats`, `diagnostics`, `metrics`, `whoami`, `get`, `query`,
+  `search` (plus `raw` and `batch` for pre-built ops)
+- `db.entities`: `create`, `get`, `list`, `update`, `delete`, `merge`
+- `db.notes`: `create`, `get`, `list`
+- `db.graph`: `link`, `hyperlink`, `neighbors`, `traverse`, `edges`, `incident`,
+  `co_members`
+- `db.blobs`: `put`, `get`, `stat`, `attach`, `attachment`
+- `db.forms`: `load`, `add_item`, `same`, `split`, `fields`, `resolve`,
+  `neighbourhood`, `terms`, `subjects`, `check`, `lint`, `export`, `replay`
+- `db.operation`: `define`, `open`, `bind`, `record`, `frontier`, `check`,
+  `resolve`, `decide`, `export_records`, `import_records`, `trace`, `traces`,
+  `list`, `get`, `propose`
+
+Passing `namespace="work"` to `Khive(...)` or `Khive.local(...)` sets a
+client-side default namespace attached to every scoped helper op. Every helper
+also accepts an optional `namespace=` keyword argument that overrides the
+session default for that call; when neither is given, no `namespace` argument
+is sent on the op. `whoami()` reports the server's resolved default identity
+for the connection (`"local"` on the local daemon) unless given an explicit
+`namespace=`.
+
 ## KG search ranking
 
 `Khive.search` returns the server's hit dictionaries, including `rank_score`,

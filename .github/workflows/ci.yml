@@ -2034,7 +2034,7 @@ jobs:
           auth_file = $RUNNER_TEMP/pgbouncer/users.txt
           pool_mode = transaction
           max_prepared_statements = 0
-          default_pool_size = 4
+          default_pool_size = 20
           logfile = $RUNNER_TEMP/pgbouncer/pgbouncer.log
           pidfile = $RUNNER_TEMP/pgbouncer/pgbouncer.pid
           EOF

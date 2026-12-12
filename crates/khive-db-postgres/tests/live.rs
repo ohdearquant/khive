@@ -2934,11 +2934,31 @@ async fn run_drop_schema_checked_concurrent_view_race(commit: bool) {
                      {early:?}"
                 ));
             }
-            if !is_drop_waiting_on_table_lock(&mut observer, &target_schema, "entities").await? {
-                return Err(
-                    "drop_schema_checked was no longer waiting on the entities AccessExclusiveLock"
-                        .to_owned(),
-                );
+            // The drop issues its LOCK TABLE once and never retries it, so it stays queued on
+            // entities until session A ends. A single read of pg_stat_activity can still miss the
+            // backend's wait for an instant, so the property is one waiting observation inside a
+            // bounded window, and a finished drop is the failure.
+            let recheck_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if drop_handle.is_finished() {
+                    let early = (&mut drop_handle)
+                        .await
+                        .map_err(|error| format!("session B join error: {error}"))?;
+                    return Err(format!(
+                        "drop_schema_checked completed while session A held the view transaction: \
+                         {early:?}"
+                    ));
+                }
+                if is_drop_waiting_on_table_lock(&mut observer, &target_schema, "entities").await? {
+                    break;
+                }
+                if Instant::now() >= recheck_deadline {
+                    return Err(
+                        "drop_schema_checked was no longer waiting on the entities AccessExclusiveLock"
+                            .to_owned(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
             Ok(())
         }
