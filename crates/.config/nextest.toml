@@ -1,28 +1,6 @@
-nextest-version = { required = "0.9.91" }
-
 # These release gates intentionally measure wall-clock writer-hold proxies.
 # Reserve the full nextest worker pool so unrelated workspace tests cannot add
 # scheduler delay; keep the calibrated median and p95 limits unchanged.
 [[profile.default.overrides]]
 filter = 'binary_id(khive-pack-comm::hold_time_regression)'
 threads-required = "num-test-threads"
-
-[profile.linux-full.junit]
-path = "junit.xml"
-
-# ADR-205 A5. Change order only. The hold-time gate still owns the worker pool.
-[[profile.linux-full.overrides]]
-filter = 'binary_id(khive-pack-comm::hold_time_regression)'
-threads-required = "num-test-threads"
-priority = 100
-
-[[profile.linux-full.overrides]]
-filter = 'binary_id(khive-pack-operation::goals) & test(=untyped_frontier_limits_answer_at_the_boundary_and_refuse_over_it)'
-priority = 90
-
-[[profile.linux-full.overrides]]
-filter = '''binary_id(khive-runtime) & (
-    test(=secret_gate_finalizer::route_census::finalization_tests::source_census_matches_closed_route_inventory)
-    | test(=pack::tests::event_store_test_fixtures_are_config_ledger_serialized)
-)'''
-priority = 90
