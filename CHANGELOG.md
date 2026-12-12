@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version not approved there, a typing item beside other items, and a second typing record are
   refused. The header `operation.get` and `operation.list` give names the bound version as `type`,
   with `typed_by`, the sequence of the typing record (#7237).
+- **A form subject decided `not_this_type` no longer leaves its lines waiting.** After
+  `operation.decide` records `not_this_type` for a subject, the typed frontier counts that
+  subject's lines in a new `lines_not_asked.not_this_type` count instead of
+  `lines_waiting.subject_unresolved`. They give no item and no `document_missing`, and a `one_of`
+  group is owed through its other members only. A later decision naming the subject with a slot
+  makes its lines owed again. `lines_not_asked` now always carries the `not_this_type` key, on an
+  untyped frontier as 0 (#7758).
 
 ### Security
 

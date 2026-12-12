@@ -337,6 +337,8 @@ pub(crate) struct FormCheck {
     pub revision: String,
     pub document_types: BTreeSet<String>,
     pub slots: Vec<(String, Option<String>)>,
+    /// The subjects that a `not_this_type` decision in force leaves out of the type (A42).
+    pub not_this_type: BTreeSet<String>,
     pub repeats: HashMap<String, u64>,
     pub items: HashMap<String, Value>,
     /// Each printed item's place in the revision's outline, by id.
@@ -357,6 +359,14 @@ impl FormCheck {
             .iter()
             .find(|(held, _)| crate::definition::fold(held) == folded)
             .map(|(_, slot)| slot)
+    }
+
+    /// Whether a `not_this_type` decision in force names the subject (A42).
+    fn decided_not_this_type(&self, subject: &str) -> bool {
+        let folded = crate::definition::fold(subject);
+        self.not_this_type
+            .iter()
+            .any(|held| crate::definition::fold(held) == folded)
     }
 
     /// How many rows the revision prints for `field` of `subject` in the current state: the
@@ -1850,7 +1860,7 @@ pub(crate) fn evaluate(
             .map(|(supplier, items)| json!({"supplier": supplier, "items": items}))
             .collect::<Vec<_>>(),
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
-        "lines_not_asked": left_out.view(&["rule", "optional_slot_unbound"]),
+        "lines_not_asked": left_out.view(&["rule", "optional_slot_unbound", "not_this_type"]),
         "lines_not_owed": left_out.view(&["optional", "no_necessity"]),
         "lines_waiting": left_out.view(&[
             "slot_unbound",

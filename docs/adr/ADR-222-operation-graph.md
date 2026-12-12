@@ -6262,3 +6262,56 @@ digests are computed as before.
   confidence not in the list, a `supersedes` naming no held observed entry, an entry with two kinds
   or none, a version neither published nor held, a threshold outside 0 to 1, and a call with both
   `operation` and `type`.
+
+## Amendment 42 (2026-12-11): the lines of a subject decided `not_this_type`
+
+**Status**: Accepted 2026-12-11. It does not change the status of the base ADR.
+
+Serves #7758 point 6:
+
+> `operation.decide(..., not_this_type)` leaves the subject's lines waiting. On one form, after
+> every subject without a slot was decided `not_this_type`, the frontier's
+> `lines_waiting.subject_unresolved` kept its count. A12.4 counts a line there when "its subject
+> resolves to no slot, or is undecided", and does not say what a `not_this_type` decision does to
+> that subject's lines. Ask: say it in A12.4. The reading a caller expects is that those lines are
+> not asked, under a reason of their own.
+
+### A42.1 A third reason a line is not asked
+
+A12.4 gains a case, read after `optional_slot_unbound` and before the cases of `lines_waiting`:
+
+- `not_this_type`: its subject was decided `not_this_type` for the type by `operation.decide`,
+  and the decision is in force. A decision is in force while `operation.resolve` reads it for the
+  subject; a later decision naming the subject with a slot replaces it (the newest decision for a
+  subject governs).
+
+The subject has no part in an operation of the type, so its lines are not asked. They give no item
+and no `document_missing`, hold no unit back, and are no member of their `one_of` group. They are
+counted in `lines_not_asked.not_this_type`, whatever the line's necessity. A `one_of` group whose
+every member is left out this way neither waits nor is owed; a group with another member is owed
+through that member as A13.2 states.
+
+`subject_unresolved` now reads: its subject resolves to no slot and is not decided
+`not_this_type`, or is undecided.
+
+Untyped work reads no decisions, since decisions are kept beside a type (A15.3), so the case never
+applies there. The untyped frontier gives `not_this_type` as 0, so both replies carry the same
+keys.
+
+### A42.2 What changes in earlier text
+
+- A12.4: "gives no item in five cases", which A13.3 made "seven cases", now reads "eight cases".
+- The frontier's `lines_not_asked` holds three counts: `rule`, `optional_slot_unbound` and
+  `not_this_type`.
+
+### A42.3 Acceptance
+
+- After `decide` with `not_this_type` on a subject that resolves to no slot, its lines leave
+  `lines_waiting.subject_unresolved` and are counted in `lines_not_asked.not_this_type`, and a
+  line of another subject that shares their label is still owed.
+- A later `decide` naming the same subject with a slot moves its lines out of
+  `lines_not_asked.not_this_type`, and they are owed again.
+- A `one_of` member whose subject is decided `not_this_type` does not make its group wait; the
+  group is owed through its other member.
+- A `one_of` group whose every member's subject is decided `not_this_type` does not wait and gives
+  no `document_missing`.
