@@ -4,6 +4,7 @@
 //! (`insert_attachment` and `list_all_attachments`), plus transaction-scoped
 //! helpers shared with [`crate::transfer`].
 
+use std::io::{Error, ErrorKind};
 use std::str::FromStr;
 
 use khive_storage::attachment::validate_attachment_role;
@@ -29,14 +30,9 @@ fn undecodable(
     column: &str,
     error: impl std::fmt::Display,
 ) -> StorageError {
-    StorageError::driver(
-        CAPABILITY,
-        operation,
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("attachments.{column}: {error}"),
-        ),
-    )
+    let message = format!("attachments.{column}: {error}");
+    let source = Error::new(ErrorKind::InvalidData, message);
+    StorageError::driver(CAPABILITY, operation, source)
 }
 
 fn read_attachment(row: &Row, operation: &'static str) -> StorageResult<Attachment> {
@@ -59,11 +55,8 @@ fn read_attachment(row: &Row, operation: &'static str) -> StorageResult<Attachme
     let size_bytes = size_bytes_raw
         .map(|size| {
             u64::try_from(size).map_err(|_| {
-                undecodable(
-                    operation,
-                    "size_bytes",
-                    format!("must not be negative, got {size}"),
-                )
+                let message = format!("must not be negative, got {size}");
+                undecodable(operation, "size_bytes", message)
             })
         })
         .transpose()?;
@@ -211,28 +204,29 @@ pub(crate) async fn count_attachments_in_tx(
                 count(*) FILTER (WHERE substrate = 'note')::bigint \
          FROM {attachments_table}"
     );
-    let rows = transaction
-        .query_typed(&sql, &[])
-        .await
-        .map_err(|error| StorageError::driver(StorageCapability::Sql, operation, error))?;
+    let driver = crate::store::driver(operation);
+    let rows = transaction.query_typed(&sql, &[]).await.map_err(&driver)?;
     let row = rows.first().ok_or_else(|| {
-        StorageError::driver(
-            StorageCapability::Sql,
-            operation,
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "attachment count query returned no row",
-            ),
-        )
+        let message = "attachment count query returned no row";
+        let error = Error::new(ErrorKind::UnexpectedEof, message);
+        StorageError::driver(StorageCapability::Sql, operation, error)
     })?;
-    let get = |error| StorageError::driver(StorageCapability::Sql, operation, error);
-    let total: i64 = row.try_get(0).map_err(get)?;
-    let entity: i64 = row.try_get(1).map_err(get)?;
-    let note: i64 = row.try_get(2).map_err(get)?;
+    let get = |index: usize| row.try_get(index).map_err(&driver);
+    checked_counts(operation, [get(0)?, get(1)?, get(2)?])
+}
+
+fn checked_counts(operation: &'static str, row: [i64; 3]) -> StorageResult<AttachmentCounts> {
+    let count = |column: &str, value: i64| {
+        u64::try_from(value).map_err(|_| {
+            let message = format!("negative attachment count in {column}: {value}");
+            let error = Error::new(ErrorKind::InvalidData, message);
+            StorageError::driver(StorageCapability::Sql, operation, error)
+        })
+    };
     Ok(AttachmentCounts {
-        total: u64::try_from(total).unwrap_or(0),
-        entity: u64::try_from(entity).unwrap_or(0),
-        note: u64::try_from(note).unwrap_or(0),
+        total: count("total", row[0])?,
+        entity: count("entity", row[1])?,
+        note: count("note", row[2])?,
     })
 }
 
@@ -302,3 +296,7 @@ impl PostgresStores {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[path = "attachment_tests.rs"]
+mod tests;
