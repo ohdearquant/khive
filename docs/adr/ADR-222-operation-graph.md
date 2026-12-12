@@ -6487,7 +6487,7 @@ through the statement the frontier reads them through, and the change key from t
 
 ## Amendment 44 (2026-12-12): the form revisions a version reads, acts on one document, and the version in force
 
-**Status**: Proposed 2026-12-12. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-12 (#7794). It does not change the status of the base ADR.
 
 Serves #7758 points 1, 4 and 5. Point 1:
 
@@ -6605,7 +6605,8 @@ version pins and whose `revision` is not that pin, with the line it is a source 
 ### A44.5 Acts on one document
 
 Two acts are on one document when both name the same document record by `document`. An act that
-names only a `document_type` is on no document for this purpose.
+names only a `document_type` is on no document for this purpose. Whether an act on a typed
+operation should name its document is a separate question (#7780).
 
 A15.4's order and trace key are unchanged, so every trace key taken before this amendment selects
 the same group. `operation.trace` gives beside each element `on_document_before`: the elements
@@ -6643,7 +6644,10 @@ A version is in force at a time T when it is approved (A21.3, read at the call) 
 `effective_from` is at or before T, or when it names no approvers and is in force without approval
 as said below. `open(type, as_of?)` with no `version` opens the version in
 force at `as_of` with the latest `effective_from`, the greater version on a tie. `as_of` defaults to
-the call's `observed_at` (A15.1), else the call's time. With no version in force at `as_of`, `open`
+the time of the call. `observed_at` stays the operation's own time (A15.1) and never picks the
+version: an `open` that states a past `observed_at` and no `as_of` takes the version in force now.
+`open` records the `as_of` it read beside the version it took, and every later read and replay of
+the operation uses that version. With no version in force at `as_of`, `open`
 is refused, writing nothing (`no_version_in_force`, naming the newest published version and whether
 it is approved).
 
@@ -6731,6 +6735,12 @@ Point 5:
 - Version 1 approved, effective from T1; version 2 approved, effective from T2 later than T1.
   `open` with `as_of` between them opens version 1, and at or after T2 opens version 2.
 - An operation opened under version 1 stays on version 1 after T2.
+- `open` with no `version` and no `as_of` takes version 1; version 2 is then published and approved
+  with an `effective_from` before the call that reads it: `replay` of the operation still gives
+  version 1, and the operation's header gives the `as_of` the open read.
+- A type defined now naming no approvers, opened with `observed_at` in 2001 and no `as_of`, opens
+  with `opened_unapproved: true`; the same `open` with `as_of` in 2001 is refused
+  `no_version_in_force`, writing nothing.
 - `as_of` before T1 is refused `no_version_in_force`, writing nothing.
 - `open` naming an unapproved version is refused `version_unapproved`, writing nothing; with
   `unapproved: true` it opens, and `get` gives `opened_unapproved: true`.
