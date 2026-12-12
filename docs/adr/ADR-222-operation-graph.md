@@ -6676,12 +6676,18 @@ version.
 A `define` of a later version is no longer a way around approval. It still publishes the version, so
 a bundle defined into a store (A10) and exported again gives the same bytes. Such a version counts
 an approval for a part only when the approval's role is allowed by its own `approvers` (A21.3) and,
-for a part the newest approved earlier version has, by that version, as a proposal for it would
-need (A21.1). An approval carries to a later version only from the version it follows: a part of
-version N counts an approval held for an earlier version, with no `approve` call on N, only when
-the newest approved version below N has a part with the same digest. A digest last held by an older
-version and changed since is asked again, so a version that brings back an older version's bytes
-after a later version changed a part is not approved until that part is approved again. A21.2's
+for a part the newest approved earlier version has, by that version, as a proposal for it would need
+(A21.1). An approval held for an earlier version counts for a part of version N, with no `approve`
+call on N, along two paths only. The first is the version N follows: for a part with the same
+digest, N counts the approvals that version counted, whether or not that version is approved. The
+second is the newest approved version below N, read the same way. So a part N keeps unchanged from
+the version it follows keeps that version's approvals even when that version is not approved, as
+A21.4 and A37.9 need, and an unapproved version between N and the newest approved version below it
+does not cut the second path. A digest last held by an older version and changed since is asked
+again: neither path reaches it, so a version that brings back an older version's bytes after an
+approved version changed that part is not approved until that part is approved again. A version that
+brings back the bytes of the newest approved version below it after an unapproved version changed
+them asks nothing new, since the unapproved version never became the approved state. A21.2's
 version-only republish still keeps every approval, since the version it follows has the same
 digests. Until it is approved it is in force nowhere, `open` takes it only by name with
 `unapproved: true`, and it gives no roles to the next proposal: A21.1's roles for a later proposal
@@ -6869,9 +6875,9 @@ departure (an act now placed, a requirement met).
 `counts` gives, for each kind and step, `count` as today and four more members: `accepted` and
 `not_accepted`, the departures whose settlement in force gives that result; `settled`, their sum;
 and `open`, the departures with no settlement. `settled` and `open` sum to `count`. A departure
-reviewed and not accepted is counted apart, since it is the one a reader looks for. `conform` over a list of operations (A38.5) does the same in its
-counts and gives no operation id, identity or value, as A38.7 requires. A settlement is a record, so
-it moves the population digest.
+reviewed and not accepted is counted apart, since it is the one a reader looks for. `conform` over a
+list of operations (A38.5) does the same in its counts and gives no operation id, identity or value,
+as A38.7 requires. A settlement is a record, so it moves the population digest.
 
 `operation.export_records` and `operation.import_records` carry a settlement as they carry every
 record kind.
@@ -6902,15 +6908,17 @@ one field apart, as A43.1 reads it. The finding is:
   Exactly one entry has `in_force: true`: the fact `operation.facts` gives (A43.1).
 - `superseded_by` is as A43.2 gives it.
 - `documents` lists the act records that carry the same change key as the fact, each with the act's
-  key, its step on an operation of a type, the document the act names on an operation opened with no
-  type (A15.3), and the document type, the act's own or its step's. A fact with no change key, or
-  whose change has no act, gives an empty list.
+  key, its step on an operation of a type, the document record the act names (A15.3 on an operation
+  opened with no type, A46.5 on an operation of a type) or null when it names none, and the document
+  type, the act's own or its step's. A fact with no change key, or whose change has no act, gives an
+  empty list.
 - A fact with the `placeholder` flag (A18.1) is not compared and is not listed.
 
-On an operation of a type the finding gives each act's step and document type and never a document
-record, because an act on a typed operation names none (A15.3). Two values recorded from two
-documents of one document type are told apart there only by their change and their act. This is a
-limit against the ask, which names the document each value came from (#7780).
+On an operation of a type the finding gives the document record an act names when it names one
+(A46.5), and the act's step and document type alone when it names none. This closes most of the
+limit against point 3 of #7758, which asks for the document each value came from: what remains is
+two values recorded from two documents of one document type by acts that name no document record,
+which are told apart only by their change and their act (#7780).
 
 The value in force is the last fact in the order records apply (section 9), and only that order
 decides it. `source_order` (A2.6) orders the places a missing input may be found in and decides no
@@ -6933,8 +6941,8 @@ not to be had inside the operation. A step is still to be done when it is asked 
 step outside the selected variant is not asked (A5.2) and needs nothing; while the variant is
 undecided the steps of every variant are read, and each item names the variants whose steps need
 it. An input is not to be had inside the operation when no fact holds it, read through the fold
-`operation.facts` reads (A43.1), and no step that is still to be done produces it. A producer that is
-done and left no fact does not count, as A2.4 says.
+`operation.facts` reads (A43.1), and no step that is still to be done produces it. A producer that
+is done and left no fact does not count, as A2.4 says.
 
 ```
 {field, json_type, slot, identity, bound, by, supplier, places, stated_in_part, produced_by,
@@ -6982,8 +6990,8 @@ gate classifies it `Read`.
   moves it to `not_accepted`.
 - A settlement naming an act of no departure is listed under `unmatched_settlements`.
 - `conform` over a list of operations counts settled and open departures and gives no operation id.
-- A settlement on an untyped operation is refused with `settlement_untyped`; one naming a step, slot,
-  act or rule the version does not give is refused with its code, and nothing is written.
+- A settlement on an untyped operation is refused with `settlement_untyped`; one naming a step,
+  slot, act or rule the version does not give is refused with its code, and nothing is written.
 - The frontier of an operation is the same before and after a settlement.
 - A settlement written on each store survives export and import, and on SQLite and Postgres a store
   opened at the earlier version takes a settlement after upgrade.
@@ -7006,8 +7014,8 @@ gate classifies it `Read`.
   fact answers it, it is not listed.
 - A line a rule asks only when a yes/no answer is no is not listed while that answer is not
   recorded, and is listed once it is recorded as no.
-- On an operation of a type, a `values_differ` entry gives each act's step and document type and
-  no document record.
+- On an operation of a type, a `values_differ` entry gives the document record an act names when it
+  names one (A46.5), and the act's step and document type alone when it names none.
 
 ## Amendment 46 (2026-12-12): a type named by a name it is known as, a step asked per a second slot, the members no part covers, a replaced occupant, the document an act is on, and comparing a fact
 
