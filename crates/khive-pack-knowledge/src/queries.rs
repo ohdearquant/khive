@@ -9,6 +9,7 @@
 //! `sql/postgres/queries/<name>.pgsql`.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use khive_storage::{
     render_sql, SqlDialect, SqlStatement, SqlValue, StorageCapability, StorageError,
@@ -388,10 +389,15 @@ const fn source(query: Query) -> SqlSource {
 /// Postgres `SqlAccess` layer to render against the store's schema.
 pub fn select(query: Query, dialect: SqlDialect) -> Cow<'static, str> {
     match (source(query), dialect) {
-        (SqlSource::Shared(template), SqlDialect::Sqlite) => Cow::Owned(
-            render_sql(template.trim_ascii_end(), SqlDialect::Sqlite, None)
-                .expect("shared knowledge SQL must render for SQLite"),
-        ),
+        (SqlSource::Shared(template), SqlDialect::Sqlite) => {
+            // Only SQLite renders without a store-specific schema. Bound the cache by the catalog.
+            static SQLITE: [OnceLock<String>; Query::ALL.len()] =
+                [const { OnceLock::new() }; Query::ALL.len()];
+            Cow::Borrowed(SQLITE[query as usize].get_or_init(|| {
+                render_sql(template.trim_ascii_end(), SqlDialect::Sqlite, None)
+                    .expect("shared knowledge SQL must render for SQLite")
+            }))
+        }
         (SqlSource::Shared(template), SqlDialect::Postgres) => {
             Cow::Borrowed(template.trim_ascii_end())
         }
@@ -1002,6 +1008,18 @@ mod tests {
             assert_eq!(Query::from_name(query.name()), Some(query));
 
             let sqlite = select(query, SqlDialect::Sqlite);
+            if let SqlSource::Shared(template) = source(query) {
+                let expected =
+                    render_sql(template.trim_ascii_end(), SqlDialect::Sqlite, None).unwrap();
+                assert_eq!(sqlite, expected, "{query:?}");
+                let again = select_by_name(query.name(), SqlDialect::Sqlite).unwrap();
+                assert!(matches!(sqlite, Cow::Borrowed(_)), "{query:?}");
+                assert!(std::ptr::eq(&*sqlite, &*again), "{query:?}");
+                assert_eq!(
+                    select(query, SqlDialect::Postgres),
+                    template.trim_ascii_end()
+                );
+            }
             assert!(
                 !sqlite.contains("{schema}"),
                 "SQLite text for {} still contains {{schema}}",
