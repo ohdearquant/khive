@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import functools
 import json
 import os
@@ -2310,6 +2311,8 @@ class LockfilePhaseTests(unittest.TestCase):
 
 
 class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
+    CORE_PROBES = {"optional_pack_features", "gate_operation_census", "descriptions_are_written_for_callers"}
+
     def run_feature_checks(self, failing_feature):
         job = indented_block(workflow_text("ci.yml"), "core-only", 2)
         step = step_block(job, "Check each optional pack independently")
@@ -2381,13 +2384,18 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
             step = step_block(job, name)
             command = step.split("        run: ", 1)[1].splitlines()[0]
             self.assertEqual(shlex.split(command), argv, name)
-        for test in ("optional_pack_features", "gate_operation_census",
-                     "descriptions_are_written_for_callers"):
+        for test in self.CORE_PROBES:
             self.assertTrue((REPO_ROOT / "crates/kkernel/tests" / f"{test}.rs").is_file(), test)
 
     @staticmethod
     def selected_target_feature_errors(job, manifest, inferred_targets):
-        """Check kkernel targets explicitly selected by each core-only cargo test command."""
+        """Check each core-only cargo test command against the integration targets it requests."""
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("-p", "--package", action="append", default=[])
+        parser.add_argument("-F", "--features", action="append", default=[])
+        parser.add_argument("--test", action="append", default=[])
+        for flag in ("locked", "workspace", "lib", "tests", "all-targets", "all-features", "no-default-features"):
+            parser.add_argument("--" + flag, action="store_true")
         features = manifest.get("features", {})
         targets = {target["name"]: set(target.get("required-features", []))
                    for target in manifest.get("test", [])}
@@ -2397,52 +2405,37 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
         checked = 0
         job = re.sub(r"\\\n\s*", " ", job)
         for line in job.splitlines():
-            match = re.search(r"\bcargo\s+test\b", line)
-            if not match:
+            match = re.search(r"\bcargo\s+(?:\+\S+\s+)?test\b", line)
+            if not match or line.lstrip().startswith("#"):
                 continue
-            args = shlex.split(line[match.start():])
+            args = shlex.split(line[match.end():], comments=True)
             if any(arg in {";", "&&", "||", "|"} for arg in args):
                 raise AssertionError(f"unsupported shell cargo test command: {line.strip()}")
-            packages, requested, selected = set(), set(), set()
-            all_features = False
-            no_defaults = False
-            i = 2
-            while i < len(args) and args[i] != "--":
-                arg = args[i]
-                value = None
-                if arg in {"-p", "--package", "-F", "--features", "--test"}:
-                    i += 1
-                    value = args[i]
-                elif arg.startswith(("--package=", "--features=", "--test=")):
-                    arg, value = arg.split("=", 1)
-                elif arg.startswith("-p") and len(arg) > 2:
-                    arg, value = "-p", arg[2:].removeprefix("=")
-                elif arg.startswith("-F") and len(arg) > 2:
-                    arg, value = "-F", arg[2:].removeprefix("=")
-                if arg in {"-p", "--package"}:
-                    packages.add(value.split("@", 1)[0])
-                elif arg in {"-F", "--features"}:
-                    requested.update(re.split(r"[,\s]+", value))
-                elif arg == "--test":
-                    selected.add(value)
-                elif arg == "--no-default-features":
-                    no_defaults = True
-                elif arg == "--all-features":
-                    all_features = True
-                i += 1
-            if not selected:
+            if "--" in args:
+                args = args[:args.index("--")]
+            try:
+                opts, unknown = parser.parse_known_args(args)
+            except argparse.ArgumentError as error:
+                raise AssertionError(f"invalid cargo test arguments: {line.strip()}: {error}") from error
+            if unknown:
+                raise AssertionError(f"unsupported cargo test arguments {unknown}: {line.strip()}")
+            if any(not re.fullmatch(r"[\w-]+(?:@[\w.+-]+)?", spec) for spec in opts.package):
+                raise AssertionError(f"unsupported cargo test package: {line.strip()}")
+            packages = {spec.split("@", 1)[0] for spec in opts.package}
+            if not packages and not opts.workspace:
+                raise AssertionError(f"cargo test has no explicit package: {line.strip()}")
+            if "kkernel" not in packages and not opts.workspace:
                 continue
-            if not packages and "--workspace" not in args:
-                raise AssertionError(f"cargo test with --test has no explicit package: {line.strip()}")
-            if "kkernel" not in packages and "--workspace" not in args:
-                continue
-            enabled = set(features) if all_features else set()
-            if all_features:
+            selected = set(opts.test)
+            if opts.tests or opts.all_targets or not (selected or opts.lib):
+                selected.update(targets)
+            enabled = set(features) if opts.all_features else set()
+            if opts.all_features:
                 enabled.update(name for name, dep in manifest.get("dependencies", {}).items()
                                if isinstance(dep, dict) and dep.get("optional"))
-            if not no_defaults:
+            if not opts.no_default_features:
                 enabled.add("default")
-            for feature in requested:
+            for feature in re.findall(r"[^,\s]+", " ".join(opts.features)):
                 if "/" not in feature:
                     enabled.add(feature)
                 elif feature.startswith("kkernel/"):
@@ -2455,7 +2448,7 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
                     if "/" not in dependency and not dependency.startswith("dep:") and dependency not in enabled:
                         enabled.add(dependency)
                         pending.append(dependency)
-            for target in selected:
+            for target in sorted(selected):
                 if target not in targets:
                     if packages == {"kkernel"}:
                         errors.append(f"unknown kkernel test target {target}: {line.strip()}")
@@ -2476,8 +2469,16 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
         inferred = {path.stem for path in tests_dir.glob("*.rs")}
         inferred.update(path.parent.name for path in tests_dir.glob("*/main.rs"))
         errors, checked = self.selected_target_feature_errors(job, manifest, inferred)
-        self.assertGreater(checked, 0, "the workflow's kkernel test selections were read")
-        self.assertEqual(errors, [])
+        # This one step deliberately runs only the targets Cargo can build with no packs.
+        # Account for every omission, including the command that caused it.
+        core = "run: cargo test -p kkernel --no-default-features --locked"
+        self.assertIn(core, step_block(job, "Run all available kkernel tests without the optional packs"))
+        gated = {t["name"]: sorted(t["required-features"]) for t in manifest["test"] if t.get("required-features")}
+        self.assertTrue(gated)
+        self.assertFalse(self.CORE_PROBES.intersection(gated))
+        all_targets = inferred | {target["name"] for target in manifest["test"]}
+        self.assertGreater(checked, len(all_targets), "named selections were also checked")
+        self.assertCountEqual(errors, [f"{name} requires {required}: {core}" for name, required in gated.items()])
 
     def test_core_only_target_contract_expands_features_for_multiple_packages(self):
         manifest = {"features": {"default": [], "full": ["inner"], "inner": ["pack-agent"],
@@ -2491,6 +2492,29 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
         self.assertTrue(any("mounts requires ['pack-agent']" in error for error in errors), errors)
         errors, checked = self.selected_target_feature_errors(command + " --all-features", manifest, set())
         self.assertEqual((errors, checked), ([], 1))
+
+    def test_broad_command_checks_every_target_even_beside_a_named_selection(self):
+        manifest = {"features": {"full": ["agent"], "agent": []},
+                    "test": [{"name": "mounts", "required-features": ["agent"]}]}
+        named = "cargo test -p kkernel --test core"
+        broad = "cargo test -pkkernel --no-default-features"
+        for suffix in ("", " --tests", " --all-targets", " -- --ignored"):
+            with self.subTest(suffix=suffix):
+                command = broad + suffix
+                errors, checked = self.selected_target_feature_errors(
+                    named + "\n" + command, manifest, {"core"}
+                )
+                self.assertEqual((errors, checked), ([f"mounts requires ['agent']: {command}"], 3))
+        for suffix, count in ((" -Ffull", 2), (" --lib", 0), (" --lib --test core", 1)):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.selected_target_feature_errors(
+                    broad + suffix, manifest, {"core"}
+                ), ([], count))
+
+    def test_unrecognized_cargo_test_arguments_fail_closed(self):
+        for suffix in ("--unknown", "--feat full", "--features", "--test core --future-option", "-p kker*"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(AssertionError, "cargo test"):
+                self.selected_target_feature_errors(f"cargo test -p kkernel {suffix}", {}, {"core"})
 
     def test_core_only_job_is_required_by_the_gate(self):
         workflow = workflow_text("ci.yml")
