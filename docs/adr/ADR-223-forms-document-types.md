@@ -1378,7 +1378,11 @@ A premise leaf on a field whose `value_type` is `boolean` may give `value` as a 
 `depends_on` and in `when.any[].all[]` alike, with or without `subject`:
 
 ```json
-{ "when": { "any": [{ "all": [{ "field": "Has a co-applicant", "value": false, "subject": "applicant" }] }] } }
+{
+  "when": {
+    "any": [{ "all": [{ "field": "Has a co-applicant", "value": false, "subject": "applicant" }] }]
+  }
+}
 ```
 
 - The leaf holds when an accepted answer for that field in the leaf's scope (A2.4) is the JSON
