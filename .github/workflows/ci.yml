@@ -1984,6 +1984,8 @@ jobs:
           if git diff --quiet --no-renames "$base" HEAD -- \
             ':(top)crates/khive-db-postgres/' \
             ':(top)crates/khive-storage/' \
+            ':(top)crates/khive-runtime/' \
+            ':(top)crates/khive-pack-kg/' \
             ':(top,glob)docs/adr/ADR-228*' \
             ':(top).github/workflows/ci.yml' \
             ':(top)scripts/ci-install-postgres.sh' \
@@ -2057,14 +2059,20 @@ jobs:
           KHIVE_TEST_POSTGRES_REQUIRED: "1"
         run: |
           export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}?sslmode=disable"
-          cargo test --locked -p khive-db-postgres --features postgres --test live
+          cargo test --locked -p khive-db-postgres --features postgres --tests
+          cargo test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads
       - name: Store integration tests through the transaction pooler
         if: steps.changed.outputs.run == 'true'
         env:
           KHIVE_TEST_POSTGRES_REQUIRED: "1"
         run: |
           export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:6432/${PG_DATABASE}?sslmode=disable"
-          cargo test --locked -p khive-db-postgres --features postgres --test live
+          # roles and writers log in as roles they create; the pooler's auth file lists only
+          # the test user, so those two run on the server's port alone.
+          cargo test --locked -p khive-db-postgres --features postgres \
+            --test live --test pack_schema --test pool --test pools --test reads \
+            --test sql_access --test write_unit --test writer_claim
+          cargo test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads
       - name: A default build pulls in no Postgres crate
         if: steps.changed.outputs.run == 'true'
         run: |
