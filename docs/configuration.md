@@ -374,12 +374,15 @@ file is authoritative for backend paths.
 ### Verb catalog verbosity
 
 MCP clients discover khive's verbs in the `request` tool description. The default
-`full` mode includes the complete catalog descriptions. To request shorter
-summaries for one client, add the option to that client's command arguments:
+`index` mode lists one row per pack with its verb count and the
+`verbs(pack="<pack>")` call that lists that pack's verbs. To advertise every verb
+for one client, add the option to that client's command arguments:
 
 ```sh
-kkernel mcp --catalog-verbosity compact
+kkernel mcp --catalog-verbosity full
 ```
+
+`--catalog-verbosity compact` gives one shortened row per verb.
 
 Compact mode keeps every enabled callable verb, including mounted verbs, in
 sorted order. Each row retains its contributing packs and a `verb(help=true)`
@@ -389,8 +392,8 @@ A header identifies these summaries and explains how to obtain full help.
 `verb(help=true)` returns complete help, including argument definitions; `verbs`
 keeps its complete descriptions.
 
-Omit the option or pass `--catalog-verbosity full` to retain the original full
-request-tool description. This is a choice for the individual MCP server
+Pass `--catalog-verbosity full` to retain the original full request-tool
+description. This is a choice for the individual MCP server
 instance; it does not change the loaded packs, dispatch, daemon identity or
 forwarding. There is no corresponding environment variable or TOML setting.
 Rust callers can use

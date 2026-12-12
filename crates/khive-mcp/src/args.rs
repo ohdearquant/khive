@@ -12,12 +12,12 @@ use khive_runtime::Namespace;
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CatalogVerbosity {
     /// Include every verb's complete description.
-    #[default]
     Full,
     /// Include a bounded first-line summary and full-help pointer per verb.
     Compact,
     /// Include one row per pack with its verb count and the call that lists
-    /// its verbs.
+    /// its verbs. The default of `kkernel mcp`.
+    #[default]
     Index,
 }
 
@@ -110,8 +110,9 @@ pub struct Args {
     #[arg(long = "pack")]
     pub pack: Vec<String>,
 
-    /// Detail in the advertised verb catalog; full help remains available in every mode.
-    #[arg(long, value_enum, default_value = "full")]
+    /// Detail in the advertised verb catalog, `index` unless set; `full` lists every
+    /// verb's description, and full help remains available in every mode.
+    #[arg(long, value_enum, default_value = "index")]
     pub catalog_verbosity: CatalogVerbosity,
 
     /// Path to a khive TOML config file.
@@ -275,11 +276,11 @@ mod catalog_verbosity_tests {
     use super::*;
 
     #[test]
-    fn catalog_verbosity_defaults_to_full_and_accepts_only_declared_values() {
-        assert_eq!(CatalogVerbosity::default(), CatalogVerbosity::Full);
+    fn catalog_verbosity_defaults_to_index_and_accepts_only_declared_values() {
+        assert_eq!(CatalogVerbosity::default(), CatalogVerbosity::Index);
         assert_eq!(
             Args::try_parse_from(["mcp"]).unwrap().catalog_verbosity,
-            CatalogVerbosity::Full
+            CatalogVerbosity::Index
         );
         for (value, expected) in [
             ("full", CatalogVerbosity::Full),

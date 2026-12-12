@@ -1088,7 +1088,8 @@ async fn parsed_host_case(multi: bool) {
     let default = tool(&observations[0].1[0]);
     let full = tool(&observations[1].1[0]);
     let compact = tool(&observations[2].1[0]);
-    assert_eq!(default, full);
+    assert_eq!(default, tool(&observations[3].1[0]));
+    assert_ne!(default, full);
     assert_eq!(
         descriptor_without_description(full),
         descriptor_without_description(compact)
