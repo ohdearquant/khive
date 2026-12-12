@@ -1486,3 +1486,74 @@ writing nothing. The format's members are `form_id`, `revision`, `title`, `print
 - With one revision of F loaded, `neighbourhood(node="F")` answers; with three, it is refused
   naming revisions 1, 2 and 3 and is not read as a field named F, and `F@2` answers.
 - A document with a top-level member `notes` is refused, naming `notes`, with nothing written.
+
+## Amendment 16 (2026-12-12): comparing two revisions of one form
+
+**Status**: Proposed. It does not change the status of the base ADR or of any accepted amendment.
+
+Serves #7784 item 19 (b) and #7842.
+
+`forms.compare(form, from_revision, to_revision, groups?)` is a read. The first three inputs are
+required nonblank strings. `form` is the form id. Each revision is its exact stored revision string,
+including when both are the same. The call reads the forms graph once in the caller's scope. Each
+pair (form id, revision) must name exactly one visible form and both must be in the same namespace.
+Refuse a missing or ambiguous match or a pair in different namespaces. An unreadable revision is
+indistinguishable from a missing one. Never list alternatives or infer a latest revision.
+
+Omitting `groups` requests every group this version compares. When supplied, `groups` must be a
+nonempty list of distinct names drawn from the four supported groups below. Refuse an unknown,
+unavailable or repeated group by name and refuse a malformed list. Do not compute an unrequested
+group's differences, charge them to a requested group, or use them to refuse an otherwise bounded
+result. All selected groups still use the same graph.
+
+The reply gives the form id and both revision strings, `compared`, and `not_compared`. Each group
+occurs once, either as a member of `compared` with arrays `added`, `removed`, `changed` and
+`ambiguous`, or by name in `not_compared`. That list includes every supported group the caller
+omitted as well as every unavailable group. An empty difference describes only the compared groups.
+The first version compares four groups.
+
+- `fields` records the canonical fields and choices used on the revision's items. Compare membership
+  by field key and, for a choice, its field and value key. These are uses of shared definitions. Two
+  revisions read today cannot recover earlier edits to a shared definition.
+- `printed_requirements` records items that require a document, stated necessity and groups on
+  items, and printed rules with their text, page, necessity, premises and conclusions. Keep the
+  grouping of alternatives and the direction of every reference. A rule stored before origins were
+  named is printed under the existing compatibility rule.
+- `selectors` records every printed item by order and folded label with its exact label, page,
+  section membership, and the effective order and parentage of sections. Preserve distinct
+  occurrences. Include item selection and the targets selected by printed rules. A changed target or
+  section order must be visible.
+- `asking_lines` records items whose relation is `asks`, including its default. Retain the printed
+  wording and kind, the bound field or choice, about, state, filled_by, known_to and its relation,
+  repetitions, necessity, group and proposed field when present.
+
+The first version lists `form_metadata` (title, printed identifiers, issuer, source and document
+type), `field_definitions` (definitions, aliases, types, roles, vocabulary names and narrowing),
+`subjects` (including relations and issuer classes), `terms`, `stating_lines`, `computed_lines`,
+`learned_rules` (including evidence), `document_types`, and `provenance` (load and edit history) in
+`not_compared`. Listing a reference to one of these objects does not compare that object.
+
+Use the content keys of the forms export with the owning revision prefix removed from local keys and
+references to the root represented by the same root symbol. Preserve typed values. Disregard storage
+ids, insertion order and export bookkeeping. Sort groups, keys and unordered collections
+deterministically, retaining multiplicity. A key on one side gives a row with the key and its value.
+A key on both sides with different values gives the key, `before` and `after`. A changed key is a
+removal and an addition. Never guess a pairing by similar wording. Nonunique keys retain every
+candidate from each side in one ambiguous row. A missing required reference or malformed stored
+value refuses the comparison.
+
+Each selected group has the same limit of 1,000 difference rows and 1,048,576 bytes of compact JSON
+for its four arrays together as one object. A row is one entry in any of the four arrays. If a group
+exceeds either limit, refuse the whole call, naming the group, its total difference row count, the
+exceeded limit and the measured size in that unit. When several exceed a limit, report the first by
+group name, checking the row limit first. Never truncate a group or return other groups on failure.
+Apply the existing graph read limits. The call writes no forms, operations or approvals.
+
+Acceptance uses a fresh-store export and replay producing the same comparison and an identical
+revision producing no differences. Swapping the order of sections changes selectors. Two lines
+labelled Name at orders 7 and 8 survive independently when only one target changes. A hidden second
+revision produces precisely the missing-revision refusal. Check a changed necessity, a changed
+printed premise, both sides of each size limit, an unknown argument and the complete list of
+excluded groups. When selectors exceed the limit, the default call refuses with their name and count
+and no partial result. A call for fields alone succeeds with selectors in `not_compared`. Reversing
+the requested group order leaves the reply unchanged.
