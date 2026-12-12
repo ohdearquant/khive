@@ -75,7 +75,7 @@ fn frame(config_id: &str, ops: String) -> DaemonRequestFrame {
 }
 
 async fn entity_read(config_id: &str, id: &str) {
-    let request = frame(config_id, format!("get(id=\"{id}\")"));
+    let request = frame(config_id, format!(r#"get(id="{id}", namespace="test")"#));
     let response = tokio::time::timeout(RESPONSIVE, try_forward_inner(&request))
         .await
         .expect("entity read must answer outside the held-lock interval");
@@ -108,7 +108,8 @@ async fn identity_read(config_id: &str) {
     let body: Value = serde_json::from_str(response.result.as_deref().unwrap()).unwrap();
     assert_eq!(body["results"][0]["ok"], true, "{body}");
     let identity = &body["results"][0]["result"];
-    assert_eq!(identity["namespace"], "test", "{body}");
+    assert_eq!(identity["namespace"], "local", "{body}");
+    assert_eq!(identity["visible_namespaces"], json!(["local"]), "{body}");
     assert_eq!(identity["actor_id"], "local", "{body}");
     assert_eq!(identity["unattributed"], true, "{body}");
 }
