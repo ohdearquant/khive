@@ -544,7 +544,7 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 name: "ordered_targets",
                 param_type: "boolean",
                 required: false,
-                description: "True when target_ids follow final returned order. Otherwise the ledger rank is null.",
+                description: "Set true when target_ids follow final returned order. New rows use the zero-based position in target_ids as rank when true, otherwise null. A skipped duplicate keeps its original rank, even if null. Later positions do not shift.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
