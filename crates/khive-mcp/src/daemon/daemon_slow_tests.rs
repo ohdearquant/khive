@@ -158,7 +158,9 @@ async fn a_daemon_busy_on_a_held_write_lock_answers_daemon_slow_after_write() {
     assert_eq!(data["domain_disposition"], "unknown", "{data}");
     let elapsed_ms = data["elapsed_ms"].as_u64().expect("elapsed_ms");
     assert!(
-        (1_500..=u64::try_from(waited.as_millis()).unwrap()).contains(&elapsed_ms),
+        (1_500..=3_000).contains(&elapsed_ms)
+            && u128::from(elapsed_ms) <= waited.as_millis()
+            && waited < std::time::Duration::from_secs(4),
         "elapsed_ms {elapsed_ms} must be the response wait (deadline 2 s, call took {waited:?})"
     );
     let snapshot = diagnostics();
