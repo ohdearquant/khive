@@ -456,6 +456,46 @@ async fn missing_sources_name_direct_sources_through_a_chain() {
 }
 
 #[tokio::test]
+async fn check_settles_a_reverse_chain_with_linear_source_lookups() {
+    use crate::text::NORMALIZATIONS;
+
+    const N: u32 = 128;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    // Graph items are visited by name. Only the last depends on an answer.
+    let name = |i| format!("Line {i:03}");
+    let mut items: Vec<_> = (0..N)
+        .map(|i| computes(&name(i), i + 1, &name(i), &[&name(i + 1)]))
+        .collect();
+    items.push(asks("Input", N + 1, &name(N)));
+    let mut doc = document(json!(items));
+    doc["fields"] = Value::Array((0..=N).map(|i| field(&name(i))).collect());
+    load(&ctx, json!({"document": doc})).await.expect("load");
+
+    // Each source lookup folds its subject. The old fixed-point loop alone
+    // needs at least N*(N+1)/2 folds. Allow room for the rest of the check.
+    NORMALIZATIONS.set(0);
+    let reply = check(
+        &ctx,
+        json!({"forms": ["CL-1"],
+        "answers": [{"subject":"applicant", "field":name(N), "value":"a"}]}),
+    )
+    .await
+    .expect("check");
+    let folds = NORMALIZATIONS.get();
+    let lines = reply["computed_lines"].as_array().expect("computed lines");
+    assert_eq!(lines.len(), N as usize);
+    for (line, i) in lines.iter().zip(0..N) {
+        assert_eq!(line["label"], name(i));
+        assert_eq!(line["missing_sources"], json!([]));
+        assert_eq!(line["computed_from"][0]["field"], name(i + 1));
+        assert_eq!(line["evaluated"], false);
+    }
+    assert!(folds > 0 && folds <= 24 * lines.len(), "{folds} folds");
+}
+
+#[tokio::test]
 async fn a_rule_on_a_computed_line_is_unchecked_and_an_answer_to_it_holds_no_premise() {
     let harness = Harness::new();
     let token = harness.token();

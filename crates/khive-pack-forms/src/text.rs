@@ -2,8 +2,15 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static NORMALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Lowercase alphanumeric words joined by single spaces.
 pub(crate) fn normalize(text: &str) -> String {
+    #[cfg(test)]
+    NORMALIZATIONS.set(NORMALIZATIONS.get() + 1);
     let mut out = String::new();
     for word in text
         .split(|c: char| !c.is_alphanumeric())
