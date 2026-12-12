@@ -1018,6 +1018,7 @@ pub async fn atomic_gtd_transition_with_sql(
     duplicate_of: Option<Uuid>,
 ) -> Result<u64, RuntimeError> {
     let dialect = sql.dialect();
+    let unchanged;
     let (from, to) = match &write {
         GtdWrite::Transition {
             from_status,
@@ -1027,6 +1028,15 @@ pub async fn atomic_gtd_transition_with_sql(
             from_status,
             to_status,
         } => (from_status, to_status),
+        GtdWrite::Annotation => {
+            unchanged = task_status(snapshot.properties.as_ref());
+            if task_status(Some(new_props)) != unchanged {
+                return Err(RuntimeError::Internal(
+                    "annotation would change status".into(),
+                ));
+            }
+            (&unchanged, &unchanged)
+        }
         _ => {
             return Err(RuntimeError::Internal(
                 "expected a GTD lifecycle change".into(),
@@ -1218,14 +1228,52 @@ pub struct TransitionEdit<'a> {
     pub revisit_at: Option<&'a Value>,
 }
 
-/// Decide step of `gtd.transition` (ADR-099 B3 r6 second pass): normalizes
-/// and validates the target status, secret-gates the caller-supplied
-/// transition note, loads the task, and either returns the idempotent no-op
-/// case or the fully computed patch — all WITHOUT writing. `GtdPack::
-/// handle_transition` and the ADR-099 `--atomic` `gtd.transition` prepare
-/// function in `kkernel` both call this ONE function; only the apply
-/// mechanism differs.
+/// Prepare a transition for an atomic v1 plan. Its read assertion cannot
+/// persist a note, so refuse a nonblank annotation before executing any member.
 pub async fn prepare_transition(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    raw_id: &str,
+    raw_status: &str,
+    edit: TransitionEdit<'_>,
+    options: DependencyOptions,
+) -> Result<TransitionDecision, RuntimeError> {
+    let annotation = edit.note.is_some_and(|text| !text.trim().is_empty());
+    let decision = decide_transition(runtime, token, raw_id, raw_status, edit, options).await?;
+    if let TransitionDecision::NoOp { note, target, .. } = &decision {
+        if annotation {
+            return Err(RuntimeError::InvalidInput(format!(
+                "task {} is already in status {target:?}. An atomic same-status assertion would discard the note. Omit the note or send the annotation outside the atomic batch.",
+                short_id(note.id)
+            )));
+        }
+    }
+    Ok(decision)
+}
+
+fn same_status_receipt(
+    note: &khive_storage::note::Note,
+    status: &str,
+    audit: Option<bool>,
+) -> Value {
+    let mut result = json!({
+        "transitioned": false,
+        "note_recorded": audit.is_some(),
+        "id": short_id(note.id),
+        "full_id": note.id.as_hyphenated().to_string(),
+        "from": status,
+        "to": status,
+        "version": note.version,
+        "reason": "already in target status",
+    });
+    if let Some(persisted) = audit {
+        result["audit_persisted"] = json!(persisted);
+    }
+    result
+}
+
+/// Validate the edit and load the exact snapshot once for either execution path.
+async fn decide_transition(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     raw_id: &str,
@@ -1257,29 +1305,9 @@ pub async fn prepare_transition(
     if current == target {
         if revisit_at.is_some() {
             return Err(RuntimeError::InvalidInput(
-                "same-status transition is a read assertion; use gtd.revisit to edit revisit_at"
+                "same-status transition cannot change revisit_at; use gtd.revisit to edit revisit_at"
                     .into(),
             ));
-        }
-        // A same-status transition is a read assertion: ADR-099's mutation-free
-        // amendment says it never advances a version, appends an audit row, or
-        // records a transition note. A caller that supplies a note is therefore
-        // asking for something this path cannot do, and returning success would
-        // report the note as delivered. Refuse instead of discarding it. The
-        // bare form stays idempotent and silent, which is what the assertion is
-        // for.
-        // An empty or whitespace-only note carries nothing to discard, and
-        // `empty_string_noop_note_is_ignored` pins it as accepted, so the
-        // refusal keys on a note with content rather than on the field's
-        // presence.
-        if note_arg.is_some_and(|n| !n.trim().is_empty()) {
-            return Err(RuntimeError::InvalidInput(format!(
-                "task {} is already in status {target:?}; a same-status transition asserts the \
-                 status and persists nothing, so the supplied note would be discarded. Omit the \
-                 note to assert the status, or record the annotation with \
-                 update(id, properties={{\"transition_note\": ...}}).",
-                short_id(note.id)
-            )));
         }
         return Ok(TransitionDecision::NoOp {
             note,
@@ -2148,12 +2176,7 @@ impl GtdPack {
         fold_alias(&mut params, "status", "to")?;
         let p: TransitionParams = deser(params)?;
 
-        // Decide step (ADR-099 B3 r6 second pass): normalizes/validates the
-        // target status, secret-gates the transition note, loads the task,
-        // and either returns the idempotent no-op case or the fully computed
-        // patch — the SAME function the ADR-099 `--atomic` `gtd.transition`
-        // prepare path in `kkernel` calls.
-        let (decision, duplicate_of) = duplicate::prepare_transition(
+        let decision = decide_transition(
             self.runtime(),
             token,
             &p.id,
@@ -2165,105 +2188,111 @@ impl GtdPack {
             DependencyOptions {
                 ignore_dependencies: p.ignore_dependencies,
             },
+        )
+        .await
+        .inspect_err(|_| note_gtd_no_change(GtdNoChange::RefusedAfterHandler))?;
+        let (decision, duplicate_of) = duplicate::guard_transition(
+            self.runtime(),
+            token,
+            decision,
             p.duplicate_of.as_deref(),
             p.expected_version,
         )
         .await
         .inspect_err(|_| note_gtd_no_change(GtdNoChange::RefusedAfterHandler))?;
 
-        let (note, current, target, audit_persisted) = match decision {
+        let (mut note, current, target, props, updated_at, transition_note) = match decision {
             TransitionDecision::NoOp {
                 note,
                 current,
                 target,
             } => {
-                duplicate::assert_noop(self.sql(), &note, &current, duplicate_of).await?;
-                note_gtd_no_change(GtdNoChange::SameStatusNoop);
-                // Same-status is a read assertion, not a lifecycle event, so
-                // nothing is persisted. The explanation is returned under
-                // `reason`: it is not the caller's note, and returning it under
-                // `note` handed back a different value under the caller's own
-                // key. `note_recorded` is unconditional, so a caller reads one
-                // field rather than inferring from a key's presence; a note
-                // supplied here is refused in `prepare_transition`, so the only
-                // value this path can report is false.
-                return Ok(json!({
-                    "transitioned": false,
-                    "note_recorded": false,
-                    "id": short_id(note.id),
-                    "full_id": note.id.as_hyphenated().to_string(),
-                    "from": current,
-                    "to": target,
-                    "version": note.version,
-                    "reason": "already in target status",
-                }));
+                let Some(text) = p.note.filter(|text| !text.trim().is_empty()) else {
+                    duplicate::assert_noop(self.sql(), &note, &current, duplicate_of).await?;
+                    note_gtd_no_change(GtdNoChange::SameStatusNoop);
+                    return Ok(same_status_receipt(&note, &current, None));
+                };
+                // The guard above validated any recorded duplicate judgment. Keep
+                // every lifecycle field, including the transition history, intact.
+                let updated_at = next_lifecycle_updated_at(note.updated_at)?;
+                let mut props = note.properties.clone().unwrap_or_else(|| json!({}));
+                props
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidInput("task properties must be a JSON object".into())
+                    })?
+                    .insert("transition_note".into(), json!(text));
+                (note, current, target, props, updated_at, Some(text))
             }
             TransitionDecision::Write {
-                mut note,
+                note,
                 current,
                 target,
                 props,
                 updated_at,
                 transition_note,
-            } => {
-                // The shared conditional write guards the exact snapshot
-                // revision/deletion marker as well as semantic status, so a
-                // concurrent generic update cannot be replaced by stale
-                // lifecycle properties.
-                let rows_affected = atomic_gtd_transition_with_sql(
-                    self.sql(),
-                    token,
-                    &note,
-                    GtdWrite::Transition {
-                        from_status: current.clone(),
-                        to_status: target.clone(),
-                    },
-                    &props,
-                    updated_at,
-                    duplicate_of,
-                )
-                .await?;
+            } => (note, current, target, props, updated_at, transition_note),
+        };
 
-                if rows_affected == 0 {
-                    let (actual, actual_now) = load_task(self.runtime(), token, &p.id).await?;
-                    if let Some(expected) = p.expected_version {
-                        if actual.version != expected {
-                            return Err(version_conflict(expected, actual.version));
-                        }
-                    }
-                    return Err(lifecycle_write_conflict(
-                        "transition",
-                        note.id,
-                        &current,
-                        &actual_now,
-                        duplicate_of,
-                    ));
-                }
-
-                note.properties = Some(props);
-                // notes.status is row-visibility (always "active" for live
-                // rows); GTD status lives in properties.status and W1-G's
-                // remap surfaces it at data.status in the response.
-                note.updated_at = updated_at;
-                // The guarded write leaves `version` to the note-version
-                // trigger, which advances it by one from the fenced snapshot.
-                note.version += 1;
-
-                // Write lifecycle audit record (best-effort, explicitly reported).
-                ensure_audit_schema_with_sql(self.sql().as_ref()).await;
-                let audit_persisted = write_audit_record_with_sql(
-                    self.sql().as_ref(),
-                    note.id,
-                    &current,
-                    &target,
-                    transition_note.as_deref(),
-                    token.namespace().as_str(),
-                )
-                .await;
-
-                (note, current, target, audit_persisted)
+        let write = if current == target {
+            GtdWrite::Annotation
+        } else {
+            GtdWrite::Transition {
+                from_status: current.clone(),
+                to_status: target.clone(),
             }
         };
+        let rows_affected = atomic_gtd_transition_with_sql(
+            self.sql(),
+            token,
+            &note,
+            write,
+            &props,
+            updated_at,
+            duplicate_of,
+        )
+        .await?;
+
+        if rows_affected == 0 {
+            let (actual, actual_now) = load_task(self.runtime(), token, &p.id).await?;
+            if let Some(expected) = p.expected_version {
+                if actual.version != expected {
+                    return Err(version_conflict(expected, actual.version));
+                }
+            }
+            return Err(lifecycle_write_conflict(
+                "transition",
+                note.id,
+                &current,
+                &actual_now,
+                duplicate_of,
+            ));
+        }
+
+        note.properties = Some(props);
+        // notes.status is row-visibility (always "active" for live
+        // rows); GTD status lives in properties.status and W1-G's
+        // remap surfaces it at data.status in the response.
+        note.updated_at = updated_at;
+        // The guarded write leaves `version` to the note-version
+        // trigger, which advances it by one from the fenced snapshot.
+        note.version += 1;
+
+        // Write lifecycle audit record (best-effort, explicitly reported).
+        ensure_audit_schema_with_sql(self.sql().as_ref()).await;
+        let audit_persisted = write_audit_record_with_sql(
+            self.sql().as_ref(),
+            note.id,
+            &current,
+            &target,
+            transition_note.as_deref(),
+            token.namespace().as_str(),
+        )
+        .await;
+
+        if current == target {
+            return Ok(same_status_receipt(&note, &current, Some(audit_persisted)));
+        }
 
         let task = render_task(&note);
         Ok(json!({

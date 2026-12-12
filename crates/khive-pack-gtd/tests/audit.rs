@@ -226,10 +226,22 @@ async fn lifecycle_success_reports_audit_degradation_when_insert_fails() {
             }),
         )
         .await
-        .expect_err("a note on a same-status request is refused, degraded audit or not");
-    assert!(
-        noop.to_string().contains("already in status"),
-        "the refusal must name the condition: {noop}"
+        .expect("annotation survives an auxiliary audit failure");
+    assert_eq!(noop["transitioned"], false);
+    assert_eq!(noop["note_recorded"], true);
+    assert_eq!(noop["audit_persisted"], false);
+    let token = rt.authorize(khive_runtime::Namespace::local()).unwrap();
+    let id = noop_task["full_id"].as_str().unwrap().parse().unwrap();
+    let row = rt
+        .notes(&token)
+        .unwrap()
+        .get_note(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.properties.unwrap()["transition_note"],
+        "persist note despite degraded audit"
     );
 
     let mut reader = rt.sql().reader().await.expect("sql reader");
@@ -513,7 +525,7 @@ async fn cc1_complete_cancelled_writes_audit_record() {
 }
 
 #[tokio::test]
-async fn noop_transition_with_note_is_audit_free() {
+async fn same_status_annotation_appends_one_auxiliary_audit_row() {
     let rt = rt();
     let fixture = pack(rt.clone());
 
@@ -529,22 +541,16 @@ async fn noop_transition_with_note_is_audit_free() {
         .await
         .expect("real transition should succeed");
 
-    // A same-status request is not a lifecycle event, so there is nothing for a
-    // caller note to annotate. Reporting success while dropping it made the
-    // envelope a fabricated positive, so the call is refused instead.
-    let err = fixture
+    let result = fixture
         .dispatch(
             "gtd.transition",
             json!({"id": task_id, "status": "next", "note": "still working on it"}),
         )
         .await
-        .expect_err("a note on a same-status request must be refused");
-    assert!(
-        err.to_string().contains("already in status"),
-        "the refusal must name the condition: {err}"
-    );
-
-    // The refusal is what keeps the audit table clean below: nothing ran.
+        .expect("annotation is recorded");
+    assert_eq!(result["transitioned"], false);
+    assert_eq!(result["note_recorded"], true);
+    assert_eq!(result["audit_persisted"], true);
 
     let sql = rt.sql();
     let mut reader = sql.reader().await.expect("sql reader");
@@ -559,9 +565,8 @@ async fn noop_transition_with_note_is_audit_free() {
         .await
         .expect("audit query");
 
-    assert_eq!(
-        rows.len(),
-        0,
-        "a same-status transition must not write an audit row; got {rows:?}"
+    assert_eq!(rows.len(), 1);
+    assert!(
+        matches!(rows[0].get("note"), Some(SqlValue::Text(text)) if text == "still working on it")
     );
 }

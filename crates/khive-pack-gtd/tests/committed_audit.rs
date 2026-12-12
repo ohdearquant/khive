@@ -550,6 +550,101 @@ async fn revisit_records_date_edit_evidence_and_keeps_assertions_and_foreign_ids
 }
 
 #[tokio::test]
+async fn annotation_has_one_note_event_without_a_transition_or_missing_evidence() {
+    let runtime = runtime(Some("writer"));
+    let registry = registry(&runtime, "local", true);
+    let task = assign(&registry, json!({"title":"annotation", "status":"next"})).await;
+    let result = registry
+        .dispatch(
+            "gtd.transition",
+            json!({
+                "id":task, "status":"next", "note":"review complete",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["note_recorded"], true);
+    let rows = events(&runtime, "local").await;
+    assert!(rows
+        .iter()
+        .all(|row| row.kind != EventKind::TaskTransitioned));
+    let updates: Vec<_> = rows
+        .iter()
+        .filter(|row| row.kind == EventKind::NoteUpdated)
+        .collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].target_id, Some(task));
+    assert_eq!(updates[0].verb, "gtd.transition");
+    assert_eq!(
+        updates[0].payload["gtd_write"],
+        json!({
+            "kind":"annotation", "actor":"actor:writer", "task_id":task,
+        })
+    );
+    assert!(!updates[0].payload.to_string().contains("review complete"));
+
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let counts = runtime
+        .read_event_counts(
+            &token,
+            json!({
+                "since":"2020-01-01T00:00:00Z","group_by":["from_status","to_status","actor"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        counts["counts_by_transition_and_actor"],
+        json!([
+            {"from_status":null,"to_status":"next","actor":"actor:writer","count":1},
+        ]),
+        "only assignment supplies a status"
+    );
+    assert_eq!(counts["missing_transition_evidence"]["count"], 0);
+}
+
+#[tokio::test]
+async fn annotation_event_failure_rolls_back_the_exact_task_snapshot() {
+    let runtime = runtime(Some("writer"));
+    let registry = registry(&runtime, "local", true);
+    let task = assign(&registry, json!({"title":"annotation", "status":"next"})).await;
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let store = runtime.notes(&token).unwrap();
+    let before = store.get_note(task).await.unwrap().unwrap();
+    runtime
+        .sql()
+        .writer()
+        .await
+        .unwrap()
+        .execute_script(
+            "CREATE TRIGGER reject_annotation BEFORE INSERT ON events
+         WHEN NEW.kind = 'note_updated' AND NEW.verb = 'gtd.transition'
+         BEGIN SELECT RAISE(ABORT, 'annotation event refused'); END;"
+                .into(),
+        )
+        .await
+        .unwrap();
+    registry
+        .dispatch(
+            "gtd.transition",
+            json!({
+                "id":task, "status":"next", "note":"must roll back",
+            }),
+        )
+        .await
+        .expect_err("event insert failed");
+    let after = store.get_note(task).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+    assert!(events(&runtime, "local")
+        .await
+        .iter()
+        .all(|row| row.payload["gtd_write"]["kind"] != "annotation"));
+}
+
+#[tokio::test]
 async fn revisit_event_failure_preserves_the_exact_task_snapshot() {
     let runtime = runtime(Some("revisit-actor"));
     let registry = registry(&runtime, "local", true);

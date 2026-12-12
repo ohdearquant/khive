@@ -221,6 +221,13 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
     ),
     (
         "khive-db-postgres/src/graph.rs",
+        "move_observed_edge_in_tx",
+        "UPDATE",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
         "purge_incident_edges_in_tx",
         "DELETE",
         "{edges}",
@@ -229,6 +236,13 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
     (
         "khive-db-postgres/src/graph.rs",
         "replace_edge_if_unchanged_in_tx",
+        "UPDATE",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "replace_observed_edge_in_tx",
         "UPDATE",
         "{edges}",
         1,
@@ -305,7 +319,7 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
     ),
     (
         "khive-db-postgres/src/store.rs",
-        "apply",
+        "apply_migration",
         "INSERT",
         "{ledger}",
         1,

@@ -119,6 +119,7 @@ jobs:
   #
   # A pull request that is not documentation-only also gets a test scope (ADR-205): `full`, or the crates
   # it changed plus every crate that depends on them. scripts/ci-test-scope.py states the rules.
+  # An isolated Python client pull request keeps Python integration and general checks.
   changed-paths:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Classify changed paths
     needs: resolve-revision
@@ -132,6 +133,7 @@ jobs:
       actions: read
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      python_only: ${{ steps.scope.outputs.python_only }}
       macos_required: ${{ steps.macos.outputs.macos_required }}
       test_scope: ${{ steps.scope.outputs.test_scope }}
     steps:
@@ -273,7 +275,7 @@ jobs:
             docs_only=false
           fi
           echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
-      # After the classifier guard, the path rules use changed paths alone (--paths-only prints `full` or `map`).
+      # After the classifier guard, the path rules use changed paths alone (--paths-only prints `full`, `python` or `map`).
       # Only a change to crate source and Markdown reaches the binary: the kkernel debug build that the newest
       # successful push run on main published, which ingests this checkout's map and resolves the changed
       # crates' dependents. This step always writes test_scope and never fails: every error, every timeout
@@ -336,6 +338,9 @@ jobs:
           fi
           if [[ -n "$base" ]]; then
             mode=$(timeout 60 python3 -P scripts/ci-test-scope.py "$base" "$HEAD_SHA" --paths-only) || mode=full
+            if [[ "$mode" == "python" && "$EVENT_NAME" == "pull_request" ]]; then
+              echo "python_only=true" | tee -a "$GITHUB_OUTPUT"
+            fi
             if [[ "$mode" == "map" ]]; then
               binary=""
               runs=$(gh api "repos/${REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=10" \
@@ -483,7 +488,7 @@ jobs:
   ci:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}CI (${{ matrix.os }}, shard ${{ matrix.shard }}/2)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     # 45 left a 4% margin over the macOS shard-1 healthy duration (~43 min),
     # so any slow runner day converted a green run into a timeout cancellation.
@@ -755,7 +760,7 @@ jobs:
   release-checks:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Release build and release checks (${{ matrix.os }})
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -859,7 +864,7 @@ jobs:
   channel-tests:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Channel feature tests (${{ matrix.os }})
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -939,7 +944,7 @@ jobs:
   clippy-checks:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Clippy and forward-deployed checks (${{ matrix.os }})
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1027,6 +1032,9 @@ jobs:
     if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       KKERNEL: ${{ github.workspace }}/crates/target/debug/kkernel
@@ -1038,10 +1046,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
+          # The job holds actions: read and then runs the pull request's own tests:
+          # keep the token out of the checkout's git config so that code cannot read it.
+          persist-credentials: false
+      - name: Look for the Python integration build on main
+        id: python-kernel
+        if: github.event_name == 'pull_request' && needs.changed-paths.outputs.python_only == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci/python-kkernel.py restore
       - uses: dtolnay/rust-toolchain@1.95.0
+        if: steps.python-kernel.outputs.binary == ''
       - name: Pin the real toolchain bin on PATH
+        if: steps.python-kernel.outputs.binary == ''
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
+        if: steps.python-kernel.outputs.binary == ''
         with:
           workspaces: crates
           cache-on-failure: true
@@ -1089,18 +1109,33 @@ jobs:
       - name: No-stub placeholder scan (before any cargo)
         run: scripts/ci.sh no-stubs-scan
       - name: Build debug kkernel
+        if: steps.python-kernel.outputs.binary == ''
         run: cargo build --manifest-path crates/Cargo.toml --locked -p kkernel --bin kkernel --features full
+      - name: Record the Python integration build
+        id: record-python-kernel
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -I scripts/ci/python-kkernel.py publish
       - name: Install dependencies and run Python tests
+        env:
+          KKERNEL: ${{ steps.python-kernel.outputs.binary || env.KKERNEL }}
         # pytest exits nonzero when no tests are collected; no separate floor is needed.
         run: |
           set -o pipefail
           uv run --no-project --with 'pydantic>=2.7' --with 'pytest>=8' --with 'blake3>=1' --with 'httpx>=0.27' --with 'mcp>=1.2,<2' --with 'uvicorn>=0.30' --with 'starlette>=0.37' pytest -rs python/tests 2>&1 | tee "$RUNNER_TEMP/python-tests.txt"
           python3 scripts/ci/python-skip-guard.py "$RUNNER_TEMP/python-tests.txt"
+      - name: Publish the tested Python integration build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-kkernel-${{ steps.record-python-kernel.outputs.fingerprint }}
+          path: ${{ runner.temp }}/python-kkernel/
+          retention-days: 2
+          if-no-files-found: error
 
   kg-editor:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}KG Studio (Next.js)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     # Allow the browser download's four-minute retry budget and the OS
     # dependency install's eight-minute backstop, with eight minutes remaining
@@ -1227,7 +1262,7 @@ jobs:
   supply-chain:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Supply-chain (cargo-deny)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -1432,7 +1467,7 @@ jobs:
   doc-build:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Doc build (-D warnings)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     defaults:
@@ -1511,7 +1546,7 @@ jobs:
   wasm-parity:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}wasm-parity (khive-changeset)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     defaults:
@@ -1723,7 +1758,7 @@ jobs:
   vamana-portability:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}vamana portability (ADR-110 Layer A)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     defaults:
@@ -1749,7 +1784,7 @@ jobs:
   minio-blob-compat:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}MinIO BlobStore compatibility (ADR-111 Amendment 2)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     defaults:
@@ -1924,7 +1959,7 @@ jobs:
   postgres-store:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Postgres store (ADR-228)
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     defaults:
@@ -2089,7 +2124,7 @@ jobs:
   core-only:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Core-only feature set build and tests
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
@@ -2216,7 +2251,7 @@ jobs:
   s3-blob-tests:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}S3 blob store library tests
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
@@ -2279,7 +2314,7 @@ jobs:
   check-windows:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Windows compile check
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
     defaults:
@@ -2698,13 +2733,10 @@ jobs:
           COVERAGE_SKIPS: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/integration/') }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          # The push guard may skip on run shape. Dependency review
-          # completes an explicit no-work step outside PRs; missing coverage
-          # inputs fail the ratchet. The lane jobs may skip only when the
-          # classifier succeeded and reported docs_only=true. The coverage
-          # jobs may also skip when the classifier succeeded with a crate-list
-          # test scope (ADR-205 D6), and on every pull request and integration
-          # push, where coverage does not run. Any other skip fails the gate.
+          # A successful classifier can exempt only the named jobs for its lane.
+          # Python keeps the full client suite, dependency review and general guards.
+          # Coverage and the push guard have separate event rules.
+          echo "$NEEDS" | jq -r '"Python lane: \(.["changed-paths"].outputs.python_only // "unset")"'
           echo "$NEEDS" | jq -r '"documentation lane: \(.["changed-paths"].result) docs_only=\(.["changed-paths"].outputs.docs_only // "unset")"'
           echo "$NEEDS" | jq -r '"test scope: \(.["changed-paths"].result) test_scope=\(.["changed-paths"].outputs.test_scope // "unset")"'
           bad=$(echo "$NEEDS" | jq -r '
@@ -2717,6 +2749,14 @@ jobs:
                      "core-only", "release-checks", "channel-tests",
                      "s3-blob-tests", "clippy-checks"]
                else [] end) as $docs_lane_skips
+            | (if env.GITHUB_EVENT_NAME == "pull_request"
+                  and .["changed-paths"].result == "success"
+                  and .["changed-paths"].outputs.docs_only == "false"
+                  and .["changed-paths"].outputs.python_only == "true"
+               then ["ci", "check-windows", "kg-editor", "supply-chain", "doc-build",
+                     "wasm-parity", "vamana-portability", "minio-blob-compat", "postgres-store",
+                     "core-only", "release-checks", "channel-tests", "s3-blob-tests", "clippy-checks"]
+               else [] end) as $python_lane_skips
             | (.["changed-paths"].outputs.test_scope // "") as $scope
             | (if .["changed-paths"].result == "success"
                   and $scope != "" and ($scope | ascii_downcase) != "full"
@@ -2727,7 +2767,7 @@ jobs:
             | to_entries[] | .key as $job
             | select(.value.result != "success" and
                 (.value.result != "skipped"
-                  or (($allowed_skips + $docs_lane_skips + $scoped_skips + $event_skips) | index($job) | not)))
+                  or (($allowed_skips + $docs_lane_skips + $python_lane_skips + $scoped_skips + $event_skips) | index($job) | not)))
             | .key')
           if [ -n "$bad" ]; then
             echo "Gate failure — jobs not green: $bad"

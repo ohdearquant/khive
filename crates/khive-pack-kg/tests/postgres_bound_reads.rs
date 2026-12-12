@@ -1,12 +1,12 @@
-//! End-to-end knowledge-graph reads through a runtime bound to a live Postgres project (ADR-228).
+//! End-to-end knowledge-graph reads and writes through a runtime bound to a live Postgres project
+//! (ADR-228).
 //!
 //! Each test reads the database URL from `KHIVE_TEST_POSTGRES_URL`. When unset, the test prints a
 //! skip line and returns, unless `KHIVE_TEST_POSTGRES_REQUIRED=1` is set, which fails the test.
 //! Each test runs in its own uniquely named schema and drops it even when an assertion fails.
 //!
-//! At this commit, `PostgresStores` serves reads only (`upsert_entity`, `upsert_note`, and
-//! `upsert_edge` all refuse as unserved), so fixtures are seeded via plain SQL through a
-//! read-write `PostgresStore` transaction.
+//! The read tests seed their fixtures with plain SQL through a read-write `PostgresStore`
+//! transaction; the write test writes through the bound runtime's kg verbs.
 
 #![cfg(feature = "postgres")]
 
@@ -568,14 +568,30 @@ async fn read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids() {
             "expected NotFound for unknown id, got {unknown:?}"
         );
 
-        // create -> BackendUnserved naming the verb and backend.
+        // merge -> BackendUnserved naming the verb and backend.
+        let refused_merge = registry
+            .dispatch(
+                "merge",
+                json!({"source_id": seeded.entity_b, "target_id": seeded.entity_a}),
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused_merge,
+                Err(RuntimeError::BackendUnserved { backend, verb, .. })
+                if backend == "postgres" && verb == "merge"
+            ),
+            "expected BackendUnserved for merge, got {refused_merge:?}"
+        );
+
+        // create is not served on a Postgres backend and refuses by name.
         let refused_create = registry
             .dispatch("create", json!({"kind": "concept", "name": "Gamma"}))
             .await;
         assert!(
             matches!(
                 &refused_create,
-                Err(RuntimeError::BackendUnserved { backend, verb, .. })
+                Err(RuntimeError::BackendUnserved { backend, verb })
                 if backend == "postgres" && verb == "create"
             ),
             "expected BackendUnserved for create, got {refused_create:?}"
@@ -937,6 +953,194 @@ async fn read_write_binding_migrates_fresh_schema_and_serves_reads() {
             entries_under(data.path()).is_empty(),
             "bound runtime created files: {:?}",
             entries_under(data.path())
+        );
+    })
+    .await;
+}
+
+/// On a read-write binding `link` writes the edge and its event to the project and opens no
+/// local file. `create`, `update`, `delete` and `apply_changeset` are not served on a Postgres
+/// backend and refuse by name, leaving the project as it was.
+#[tokio::test]
+async fn read_write_binding_serves_link_without_local_files() {
+    let Some(url) = live_url("read_write_binding_serves_link_without_local_files") else {
+        return;
+    };
+
+    run_in_schema(url, "rw_link", false, |url, schema| async move {
+        let data = tempfile::tempdir().expect("data directory");
+        let base = runtime_under(data.path());
+        let own = base.backend();
+        let bound = base
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadWrite),
+            )
+            .await
+            .expect("bind read-write Postgres project");
+        let seeded = seed_postgres(&url, &schema).await;
+        let registry = registry_over(&bound);
+        let readers_before = own.pool().reader_acquisition_snapshot();
+        let writers_before = own.pool().writer_acquisition_snapshot();
+
+        let edge = registry
+            .dispatch(
+                "link",
+                json!({"source_id": seeded.note_a, "target_id": seeded.entity_b, "relation": "annotates"}),
+            )
+            .await
+            .expect("link");
+        let edge_id = edge["id"].clone();
+        let fetched = registry
+            .dispatch("get", json!({"id": edge_id}))
+            .await
+            .expect("get the new edge");
+        assert_eq!(fetched["relation"], "annotates");
+        assert_eq!(fetched["source_id"], json!(seeded.note_a));
+        assert_eq!(fetched["target_id"], json!(seeded.entity_b));
+
+        let mut delta = serde_json::to_string(&khive_changeset::Envelope::new(
+            "producer",
+            "family",
+            khive_types::Timestamp::from_secs(1),
+        ))
+        .expect("envelope");
+        delta.push('\n');
+        delta.push_str(
+            &json!({"op": "create", "id": Uuid::new_v4(), "namespace": "local",
+                "target": {"kind": "entity", "entity_kind": "concept", "name": "Changeset"}})
+            .to_string(),
+        );
+        delta.push('\n');
+        for (refused_verb, args) in [
+            ("create", json!({"kind": "concept", "name": "Gamma"})),
+            (
+                "update",
+                json!({"id": seeded.entity_a, "description": "renamed"}),
+            ),
+            ("delete", json!({"id": seeded.edge_ab})),
+            ("apply_changeset", json!({"delta": delta})),
+        ] {
+            let refused = registry.dispatch(refused_verb, args).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(RuntimeError::BackendUnserved { backend, verb })
+                    if backend == "postgres" && verb == refused_verb
+                ),
+                "expected BackendUnserved for {refused_verb}, got {refused:?}"
+            );
+        }
+
+        // The link is in the project with its event; the refused verbs changed nothing.
+        let token = bound.authorize(Namespace::local()).expect("local token");
+        let entities = bound.entities(&token).expect("bound entities");
+        let alpha = entities
+            .get_entity(seeded.entity_a)
+            .await
+            .expect("read alpha")
+            .expect("alpha in the project");
+        assert_eq!(alpha.description.as_deref(), Some("First concept"));
+        let seeded_edge = registry
+            .dispatch("get", json!({"id": seeded.edge_ab}))
+            .await
+            .expect("the seeded edge is still live");
+        assert_eq!(seeded_edge["relation"], "extends");
+        let edge_uuid: Uuid = serde_json::from_value(edge_id).expect("edge id");
+        let link_events = bound
+            .events(&token)
+            .expect("bound events")
+            .query_events(
+                khive_storage::EventFilter {
+                    target_id: Some(edge_uuid),
+                    kinds: vec![khive_types::EventKind::LinkCreated],
+                    ..khive_storage::EventFilter::default()
+                },
+                khive_storage::PageRequest {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await
+            .expect("read link events");
+        assert_eq!(link_events.items.len(), 1, "one link event in the project");
+
+        assert_eq!(
+            own.pool().reader_acquisition_snapshot(),
+            readers_before,
+            "a bound link must not touch the own SQLite reader pool"
+        );
+        assert_eq!(
+            own.pool().writer_acquisition_snapshot(),
+            writers_before,
+            "a bound link must not touch the own SQLite writer pool"
+        );
+        assert!(
+            entries_under(data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(data.path())
+        );
+    })
+    .await;
+}
+
+/// `link` to an endpoint in a namespace the caller cannot see gives the same outcome on a
+/// read-write Postgres binding as on SQLite, and a link between visible endpoints succeeds on both.
+#[tokio::test]
+async fn read_write_binding_matches_sqlite_on_cross_namespace_link() {
+    let Some(url) = live_url("read_write_binding_matches_sqlite_on_cross_namespace_link") else {
+        return;
+    };
+
+    run_in_schema(url, "ns_link", false, |url, schema| async move {
+        let pg_data = tempfile::tempdir().expect("pg data directory");
+        let bound = runtime_under(pg_data.path())
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadWrite),
+            )
+            .await
+            .expect("bind read-write Postgres project");
+        let seeded = seed_postgres(&url, &schema).await;
+        let pg_registry = registry_over(&bound);
+        let pg_token = bound.authorize(Namespace::local()).expect("pg local token");
+        assert_eq!(pg_token.visible_namespaces(), &[Namespace::local()]);
+
+        let sqlite_data = tempfile::tempdir().expect("sqlite data directory");
+        let sqlite = runtime_under(sqlite_data.path());
+        seed_sqlite(&sqlite, &seeded).await;
+        let sqlite_registry = registry_over(&sqlite);
+        let sqlite_token = sqlite
+            .authorize(Namespace::local())
+            .expect("sqlite local token");
+        assert_eq!(sqlite_token.visible_namespaces(), &[Namespace::local()]);
+
+        let visible =
+            json!({"source_id": seeded.note_a, "target_id": seeded.entity_b, "relation": "annotates"});
+        let hidden = json!({"source_id": seeded.entity_a, "target_id": seeded.other_ns_entity, "relation": "extends"});
+        for (label, args) in [("visible", visible), ("hidden", hidden)] {
+            let pg_outcome = pg_registry
+                .dispatch_in_scope("link", args.clone(), &pg_token)
+                .await;
+            let sqlite_outcome = sqlite_registry
+                .dispatch_in_scope("link", args, &sqlite_token)
+                .await;
+            let pg_summary = summarize_outcome(&pg_outcome).map(|_| ());
+            let sqlite_summary = summarize_outcome(&sqlite_outcome).map(|_| ());
+            assert_eq!(
+                pg_summary, sqlite_summary,
+                "Postgres and SQLite disagreed on the {label} link:\npg={pg_outcome:?}\nsqlite={sqlite_outcome:?}"
+            );
+            if label == "visible" {
+                assert!(pg_summary.is_ok(), "the visible link failed: {pg_outcome:?}");
+            }
+            eprintln!("{label} link parity outcome: {pg_summary:?}");
+        }
+
+        assert!(
+            entries_under(pg_data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(pg_data.path())
         );
     })
     .await;

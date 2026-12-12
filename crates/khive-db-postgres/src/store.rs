@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use khive_storage::{validate_postgres_schema_name, PostgresUrl, StorageCapability, StorageError};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
 
@@ -14,6 +15,7 @@ use crate::schema::{
 use crate::writer_claim::{verify_writer_claim_in_tx, writer_claim_lost_error, WriterClaimCell};
 
 const MIGRATE: &str = "postgres_migrate";
+const CREATE_SCHEMA: &str = "postgres_create_schema";
 const SCHEMA_VERSION_CHECK: &str = "postgres_schema_version";
 const DROP_SCHEMA: &str = "drop_schema_checked";
 /// Bound on how long the drop waits for its table locks; local to the drop transaction.
@@ -252,6 +254,11 @@ pub(crate) fn ledger_refusal(operation: &'static str, message: String) -> Storag
 
 fn schema_refusal(message: String) -> StorageError {
     ledger_refusal(SCHEMA_VERSION_CHECK, message)
+}
+
+/// The refusal of [`PostgresStore::create`] on a schema that already exists.
+fn schema_exists_refusal() -> StorageError {
+    ledger_refusal(CREATE_SCHEMA, "the schema already exists".to_owned())
 }
 
 /// The refusal of a write on a store opened read-only, or none.
@@ -770,6 +777,34 @@ impl PostgresStore {
         mode: OpenMode,
         options: &OpenOptions,
     ) -> Result<Self, StorageError> {
+        Self::connect_and_migrate(url, schema, mode, options, false).await
+    }
+
+    /// Create `schema` in the database `url` names and open it read-write, refusing when the
+    /// schema already exists, an empty one included.
+    ///
+    /// This is [`Self::open_with_options`] with [`OpenMode::ReadWrite`] and one guard: the first
+    /// migration's transaction, under the schema's transaction-scoped advisory lock, refuses when
+    /// `pg_namespace` holds the schema, and runs `CREATE SCHEMA` without `IF NOT EXISTS`, so a
+    /// schema another session created first fails it with `42P06` and gets the same refusal. The
+    /// refusal is [`StorageError::Conflict`] with operation `postgres_create_schema`; its
+    /// transaction rolls back, so nothing is created or migrated, and the error carries no part of
+    /// the URL. Two concurrent calls for one schema give one store and one refusal.
+    pub async fn create(
+        url: &PostgresUrl,
+        schema: &str,
+        options: &OpenOptions,
+    ) -> Result<Self, StorageError> {
+        Self::connect_and_migrate(url, schema, OpenMode::ReadWrite, options, true).await
+    }
+
+    async fn connect_and_migrate(
+        url: &PostgresUrl,
+        schema: &str,
+        mode: OpenMode,
+        options: &OpenOptions,
+        create: bool,
+    ) -> Result<Self, StorageError> {
         check_schema_name(schema)?;
         let settings = settings_with_options(url, options)?;
         let conn = PgConnection::connect(settings).await?;
@@ -780,8 +815,10 @@ impl PostgresStore {
             identity: Self::identity_for(url, schema),
         };
         if mode == OpenMode::ReadWrite {
+            let mut require_absent = create;
             for migration in MIGRATIONS {
-                store.apply(migration).await?;
+                store.apply_migration(migration, require_absent).await?;
+                require_absent = false;
             }
         }
         store.verify_schema().await?;
@@ -1065,6 +1102,16 @@ impl PostgresStore {
     /// schema's transaction-scoped advisory lock (`pg_advisory_xact_lock`), are idempotent, and
     /// run at open before any writer claim exists.
     pub(crate) async fn apply(&mut self, migration: &Migration) -> Result<(), StorageError> {
+        self.apply_migration(migration, false).await
+    }
+
+    /// [`Self::apply`], refusing inside the locked transaction when `require_absent` is set and
+    /// the schema already exists.
+    async fn apply_migration(
+        &mut self,
+        migration: &Migration,
+        require_absent: bool,
+    ) -> Result<(), StorageError> {
         let schema = self.schema.clone();
         let checksum = migration.checksum();
         let transaction = self.write_transaction_unchecked(MIGRATE).await?;
@@ -1080,7 +1127,15 @@ impl PostgresStore {
             transaction
                 .batch_execute(&format!("CREATE SCHEMA {}", quote_ident(&schema)))
                 .await
-                .map_err(driver(MIGRATE))?;
+                .map_err(|error| {
+                    if require_absent && error.code() == Some(&SqlState::DUPLICATE_SCHEMA) {
+                        schema_exists_refusal()
+                    } else {
+                        driver(MIGRATE)(error)
+                    }
+                })?;
+        } else if require_absent {
+            return Err(schema_exists_refusal());
         }
         let ledger = ledger_name(&schema);
         if !relation_exists(transaction.as_transaction(), &ledger, MIGRATE).await? {

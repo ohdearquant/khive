@@ -874,33 +874,40 @@ impl KhiveRuntime {
         // post-hoc read could otherwise misreport which endpoint was actually
         // missing at write time.
         let attribution = crate::EventAttribution::from_token(token);
-        let outcome = compose_graph_mutation_events(
-            self.backend(),
-            GraphMutationRequest::Single {
-                request: EdgeUpsertRequest { edge, resurrect },
-                guard_endpoints: true,
-            },
-            GraphMutationPreconditions::default(),
-            Vec::new(),
-            move |outcome| match &outcome.mutation {
-                GraphMutationOutcome::Single(GuardedEdgeUpsertOutcome::Written(result)) => {
-                    Ok(vec![Self::link_mutation_event(
-                        &attribution,
-                        result,
-                        source_kind,
-                        target_kind,
-                    )])
-                }
-                _ => Err(Self::link_composition_shape_error(
-                    "expected a written singleton",
-                )),
-            },
-        )
-        .await?;
-        let GraphMutationOutcome::Single(outcome) = outcome.mutation else {
-            return Err(RuntimeError::Internal(
-                "link: unexpected composition outcome".into(),
-            ));
+        let request = EdgeUpsertRequest { edge, resurrect };
+        let outcome = if self.core_store_binding().is_some() {
+            self.link_on_bound_stores(token, request, &attribution, source_kind, target_kind)
+                .await?
+        } else {
+            let outcome = compose_graph_mutation_events(
+                self.backend(),
+                GraphMutationRequest::Single {
+                    request,
+                    guard_endpoints: true,
+                },
+                GraphMutationPreconditions::default(),
+                Vec::new(),
+                move |outcome| match &outcome.mutation {
+                    GraphMutationOutcome::Single(GuardedEdgeUpsertOutcome::Written(result)) => {
+                        Ok(vec![Self::link_mutation_event(
+                            &attribution,
+                            result,
+                            source_kind,
+                            target_kind,
+                        )])
+                    }
+                    _ => Err(Self::link_composition_shape_error(
+                        "expected a written singleton",
+                    )),
+                },
+            )
+            .await?;
+            let GraphMutationOutcome::Single(outcome) = outcome.mutation else {
+                return Err(RuntimeError::Internal(
+                    "link: unexpected composition outcome".into(),
+                ));
+            };
+            outcome
         };
         let result = match outcome {
             GuardedEdgeUpsertOutcome::Written(result) => result,
@@ -1101,6 +1108,35 @@ impl KhiveRuntime {
                 "link: unexpected composition outcome".into(),
             )),
         }
+    }
+
+    /// `link` on bound core stores. The bound graph store guards the endpoints and the
+    /// tombstone policy inside its own write; the bound event store shares no transaction with
+    /// it, so the link event is appended after the edge is written, as an entity write on a
+    /// binding appends its event. A failed append is reported with the id of the edge that
+    /// persists.
+    async fn link_on_bound_stores(
+        &self,
+        token: &NamespaceToken,
+        request: EdgeUpsertRequest,
+        attribution: &crate::EventAttribution,
+        source_kind: EdgeEndpointKind,
+        target_kind: EdgeEndpointKind,
+    ) -> RuntimeResult<GuardedEdgeUpsertOutcome> {
+        let outcome = self
+            .graph(token)?
+            .upsert_edge_guarded_observed(request)
+            .await?;
+        if let GuardedEdgeUpsertOutcome::Written(result) = &outcome {
+            let event = Self::link_mutation_event(attribution, result, source_kind, target_kind);
+            if let Err(error) = self.events(token)?.append_event(event).await {
+                return Err(RuntimeError::Internal(format!(
+                    "edge {} persists but its link event failed: {error}",
+                    result.edge.id
+                )));
+            }
+        }
+        Ok(outcome)
     }
 
     fn link_mutation_event(

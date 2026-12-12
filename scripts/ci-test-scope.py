@@ -10,8 +10,8 @@ to, the dependents closure, and the reason for every `full`. Every failure print
 classifier can only fail toward the full suite (ADR-205 D3).
 
 The order is fixed (ADR-205 D4). The path rules run on the list of changed paths alone, before the
-binary is touched, so a change to the workspace manifest, a workflow, a script or anything else outside
-crate source goes to the full suite. Two path classes are read as data before the binary runs
+binary is touched. A change to the workspace manifest, a workflow or a CI script runs the full suite.
+Two path classes are read as data before the binary runs
 (ADR-205 Amendment 1, D2 and D3):
 
 - A crate's own `Cargo.toml` is admitted only when every difference between its base and head copies is
@@ -44,8 +44,9 @@ writes, resolve each changed crate to its project with `code.list(kind="project"
 incoming `depends_on` closure with `code.deps(direction="incoming", max_depth=1)`, one depth at a
 time until the set stops growing, so the verb's depth bound never truncates a closure.
 
-`--paths-only` stops after the path rules and the manifest and lockfile reads and prints `full` or
-`map`: `map` means the change is crate source, admitted manifest and lockfile changes and Markdown
+`--paths-only` prints `python` for isolated client changes. Only the pull request workflow consumes
+that decision. The Python suite and general guards still run. All other results are `full` or
+`map`. The latter means the change is crate source, admitted manifest and lockfile changes and Markdown
 only, so the caller should fetch the binary and run the full classification. The
 workflow runs it first, so a pull request the path rules send to the full suite never downloads one.
 
@@ -117,7 +118,6 @@ FULL_SUITE_NAMES = {
 FULL_SUITE_PREFIXES = {
     ".github/": "workflow or local action",
     "scripts/": "CI or lint script",
-    "python/": "Python package",
     "apps/": "application",
     "tests/": "repository-level test",
     "benches/": "repository-level benchmark",
@@ -171,6 +171,11 @@ def path_rule(path):
     for prefix, label in FULL_SUITE_PREFIXES.items():
         if path.startswith(prefix):
             raise Full(f"{label}: {path}")
+    if path.startswith("python/"):
+        if (path.endswith((".py", ".pyi", ".md", ".ipynb"))
+                or path in {"python/pyproject.toml", "python/.python-version", "python/khive/py.typed"}):
+            return "python"
+        raise Full(f"unknown Python package input: {path}")
     if path.endswith(".md"):
         return "markdown"
     if path.startswith(CRATES):
@@ -499,7 +504,7 @@ def foreign_includes(head, manifests):
                 joined = [os.path.join(os.path.dirname(path), literal)]
             for candidate in dict.fromkeys(joined):
                 target = os.path.normpath(candidate) + ("/" if not complete and candidate.endswith("/") else "")
-                if target.startswith("../") or not target.startswith(CRATES):
+                if not target.startswith((CRATES, "python/")):
                     continue
                 named.append((target, not complete, reader, f"{path}:{line}"))
     if sites == 0:
@@ -1065,13 +1070,28 @@ def closure(kernel, changed, by_name):
 def classify(base, head, binary, paths_only=False):
     paths = changed_paths(base, head)
     assert_no_submodule(head)
-    sorted_paths = {"markdown": [], "crate": [], "crate-manifest": [], "lockfile": []}
+    sorted_paths = {"markdown": [], "python": [], "crate": [], "crate-manifest": [], "lockfile": []}
     for path in paths:
         sorted_paths[path_rule(path)].append(path)
     markdown, crate_paths = sorted_paths["markdown"], sorted_paths["crate"]
     manifest_paths, lockfile = sorted_paths["crate-manifest"], bool(sorted_paths["lockfile"])
     if markdown:
         check_markdown(base, head, markdown)
+    python_paths = sorted_paths["python"]
+    if python_paths:
+        if not paths_only or crate_paths or manifest_paths or lockfile:
+            raise Full("Python inputs require an isolated pull request")
+        # A client file can be an input to a Rust target even without a dependency edge.
+        assert_no_submodule(base)
+        for revision in (base, head):
+            if symbolic_links(revision, [CRATES, "python/"]):
+                raise Full(f"symbolic link under crates/ or python/ at {revision}")
+        named = foreign_includes(head, load_manifests(head))
+        for path in python_paths:
+            if named_by_another_crate(path, None, named):
+                raise Full(f"Rust reads {path}")
+        log("Python client, tests and documentation only")
+        return "python"
     if not crate_paths and not manifest_paths and not lockfile:
         raise Full("no crate source changed")
     # git show returns a link's target text while cargo reads the file the link names, so a manifest or lockfile
@@ -1161,7 +1181,7 @@ def main(argv):
         log(f"full suite: classifier error: {error!r}")
         print("full")
         return 0
-    print("map" if paths_only else " ".join(scope))
+    print((scope or "map") if paths_only else " ".join(scope))
     return 0
 
 
