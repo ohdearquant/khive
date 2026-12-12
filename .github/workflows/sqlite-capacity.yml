@@ -33,7 +33,7 @@ jobs:
     # A draft pull request skips this job, and with it the job that needs it; marking the draft ready
     # runs both. Push and dispatch runs carry no pull request and pass through.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 2
     steps:
       - run: echo "Not a draft pull request."
@@ -44,7 +44,7 @@ jobs:
     # Pull requests from this repository's work/ branches skip this job.
     # Combined train/ pull requests run it on the proposed merged tree.
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'work/') && github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
