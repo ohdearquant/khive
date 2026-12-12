@@ -1,7 +1,7 @@
 //! `KnowledgePack` struct, factory, and `PackRuntime` impl.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -15,13 +15,16 @@ use khive_runtime::resource_admission::{
 use khive_runtime::{
     KhiveRuntime, Namespace, NamespaceToken, PackSchemaPlan, Resolved, RuntimeError, VerbRegistry,
 };
-use khive_storage::types::{SqlStatement, SqlValue};
-use khive_storage::{PhaseCancelledPayload, PhaseCompletedPayload, PhaseStartedPayload};
+use khive_storage::types::SqlValue;
+use khive_storage::{
+    PhaseCancelledPayload, PhaseCompletedPayload, PhaseStartedPayload, SqlAccess, SqlDialect,
+};
 use khive_types::{EventKind, HandlerDef, Pack};
 
 use crate::knowledge::util::{atom_from_row, atom_to_json, domain_from_row, domain_to_json};
 use crate::knowledge::vamana;
 use crate::knowledge::KnowledgeHandlers;
+use crate::queries::{self, Query};
 use crate::vocab::{
     KNOWLEDGE_HANDLERS, KNOWLEDGE_POSTGRES_MIGRATIONS, KNOWLEDGE_SCHEMA_PLAN_STMTS,
 };
@@ -52,6 +55,7 @@ fn atom_vector_identity(
 /// Knowledge corpus pack — atoms, domains, TF-IDF search, fold, import, and KG concept verbs.
 pub struct KnowledgePack {
     pub(crate) runtime: KhiveRuntime,
+    pub(crate) sql: Arc<dyn SqlAccess>,
     pub(crate) ann: vamana::SharedAnn,
     /// Pack-local Tier-3 feedback state, isolated by exact namespace.
     ///
@@ -94,12 +98,58 @@ impl KnowledgePack {
     /// same cost.
     pub fn new_with_index_role(runtime: KhiveRuntime, builds_corpus_indexes: bool) -> Self {
         let brain_profile = runtime.config().brain_profile.clone();
+        let sql = runtime.sql();
         Self {
             runtime,
+            sql,
             ann: vamana::new_shared_for_role(builds_corpus_indexes),
             section_posteriors: Mutex::new(HashMap::new()),
             brain_profile,
         }
+    }
+
+    /// Construct a knowledge pack backed by an explicit [`SqlAccess`] handle for its own tables
+    /// while retaining `runtime` for cross-pack reads and writes (events, KG concepts, brain).
+    pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
+        let brain_profile = runtime.config().brain_profile.clone();
+        let builds_corpus_indexes = sql.dialect() == SqlDialect::Sqlite;
+        Self {
+            runtime,
+            sql,
+            ann: vamana::new_shared_for_role(builds_corpus_indexes),
+            section_posteriors: Mutex::new(HashMap::new()),
+            brain_profile,
+        }
+    }
+
+    /// Rebuild and integrity-check the SQLite FTS5 indexes on this pack's bound store.
+    ///
+    /// Refuses with [`khive_storage::StorageError::Unsupported`] on Postgres, where SQLite FTS5
+    /// virtual tables do not exist.
+    pub async fn rebuild_fts_indexes(&self) -> Result<Value, RuntimeError> {
+        crate::knowledge::index_handler::rebuild_fts_indexes_with_sql(self.sql.as_ref()).await
+    }
+
+    /// Embed sections on this pack's bound store into `knowledge_sections.embedding`.
+    pub async fn embed_sections(
+        &self,
+        token: &NamespaceToken,
+        drop_existing: bool,
+        batch_size: usize,
+        atom_id: Option<&str>,
+    ) -> Result<(usize, usize, usize, usize), RuntimeError> {
+        let (indexed, skipped, superseded, failed, _) =
+            crate::knowledge::sections_index::embed_sections_with_sql(
+                &self.runtime,
+                self.sql.as_ref(),
+                token,
+                drop_existing,
+                batch_size,
+                None,
+                atom_id,
+            )
+            .await?;
+        Ok((indexed, skipped, superseded, failed))
     }
 }
 
@@ -269,7 +319,7 @@ impl PackRuntime for KnowledgePack {
         // Vamana warm may register a missing ANN consumer or publish a rebuilt
         // checkpoint. A snapshot runtime keeps only the pure embedder warm
         // below; it must not enter a writer-bearing ANN lifecycle.
-        if !self.runtime.is_read_only() {
+        if !self.runtime.is_read_only() && self.sql.dialect() == SqlDialect::Sqlite {
             crate::knowledge::vamana::warm_known_snapshots(&self.runtime, &self.ann).await;
             crate::knowledge::vamana::start_rotation_watcher(&self.runtime, &self.ann);
         }
@@ -316,31 +366,106 @@ impl PackRuntime for KnowledgePack {
     ) -> Result<Value, RuntimeError> {
         match verb {
             "knowledge.upsert_atoms" => {
-                KnowledgeHandlers::upsert_atoms(&self.runtime, token, params).await
+                KnowledgeHandlers::upsert_atoms_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    false,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.upsert_domains" => {
-                KnowledgeHandlers::upsert_domains(&self.runtime, token, params).await
+                KnowledgeHandlers::upsert_domains_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
-            "knowledge.get" => KnowledgeHandlers::get(&self.runtime, token, params).await,
-            "knowledge.list" => KnowledgeHandlers::list(&self.runtime, token, params).await,
-            "knowledge.export" => KnowledgeHandlers::export(&self.runtime, token, params).await,
+            "knowledge.get" => {
+                KnowledgeHandlers::get_with_sql(&self.runtime, token, params, Arc::clone(&self.sql))
+                    .await
+            }
+            "knowledge.list" => {
+                KnowledgeHandlers::list_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    Arc::clone(&self.sql),
+                )
+                .await
+            }
+            "knowledge.export" => {
+                KnowledgeHandlers::export_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    Arc::clone(&self.sql),
+                )
+                .await
+            }
             "knowledge.lint" => self.handle_lint(token, params, registry).await,
             "knowledge.delete_atoms" => {
-                KnowledgeHandlers::delete_atoms(&self.runtime, token, params).await
+                KnowledgeHandlers::delete_atoms_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
-            "knowledge.stats" => KnowledgeHandlers::stats(&self.runtime, token, params).await,
+            "knowledge.stats" => {
+                KnowledgeHandlers::stats_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    Arc::clone(&self.sql),
+                )
+                .await
+            }
             "knowledge.eval_retrieval" => {
-                KnowledgeHandlers::eval_retrieval(&self.runtime, token, params, &self.ann).await
+                KnowledgeHandlers::eval_retrieval_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    &self.ann,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.index" => {
-                KnowledgeHandlers::index(&self.runtime, token, params, &self.ann, None).await
+                KnowledgeHandlers::index_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    &self.ann,
+                    None,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.fold" => KnowledgeHandlers::fold(&self.runtime, token, params).await,
             "knowledge.search" => {
-                KnowledgeHandlers::search(&self.runtime, token, params, &self.ann).await
+                KnowledgeHandlers::search_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    &self.ann,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.suggest" => {
-                KnowledgeHandlers::suggest(&self.runtime, token, params, &self.ann).await
+                KnowledgeHandlers::suggest_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    &self.ann,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.compose" => {
                 // Public registry dispatch pre-applies an explicit namespace,
@@ -374,26 +499,53 @@ impl PackRuntime for KnowledgePack {
                 let type_weights = self
                     .resolve_compose_type_weights(registry, &effective_token)
                     .await;
-                KnowledgeHandlers::compose(
+                KnowledgeHandlers::compose_with_sql(
                     &self.runtime,
                     &effective_token,
                     params,
                     &self.ann,
                     type_weights,
+                    Arc::clone(&self.sql),
                 )
                 .await
             }
             "knowledge.edit" => {
-                KnowledgeHandlers::edit(&self.runtime, token, params, &self.ann).await
+                KnowledgeHandlers::edit_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    &self.ann,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.import" => {
-                KnowledgeHandlers::import(&self.runtime, token, params, &self.ann).await
+                KnowledgeHandlers::import_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    &self.ann,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.challenge" => {
-                KnowledgeHandlers::challenge(&self.runtime, token, params).await
+                KnowledgeHandlers::challenge_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.adjudicate" => {
-                KnowledgeHandlers::adjudicate(&self.runtime, token, params).await
+                KnowledgeHandlers::adjudicate_with_sql(
+                    &self.runtime,
+                    token,
+                    params,
+                    Arc::clone(&self.sql),
+                )
+                .await
             }
             "knowledge.learn" => self.handle_learn(token, params).await,
             "knowledge.cite" => self.handle_cite(token, params).await,
@@ -414,7 +566,8 @@ impl PackByIdResolver for KnowledgePack {
     /// `knowledge_atoms`. The domain mirror atom shares the domain's UUID
     /// (crud.rs:279/300) so domains must win over the mirror.
     async fn resolve_by_id(&self, id: Uuid) -> Result<Option<Resolved>, RuntimeError> {
-        let sql = self.runtime.sql();
+        let sql = Arc::clone(&self.sql);
+        let dialect = sql.dialect();
         let id_str = id.to_string();
 
         let mut reader = sql
@@ -424,11 +577,12 @@ impl PackByIdResolver for KnowledgePack {
 
         // 1. Check knowledge_domains first (canonical over the mirror atom).
         let domain_row = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_resolver_live_domain").into(),
-                params: vec![SqlValue::Text(id_str.clone())],
-                label: Some("knowledge.resolve_by_id.domain".into()),
-            })
+            .query_row(queries::statement_labelled(
+                Query::ResolverLiveDomain,
+                dialect,
+                vec![SqlValue::Text(id_str.clone())],
+                "knowledge.resolve_by_id.domain",
+            ))
             .await
             .map_err(|e| {
                 RuntimeError::Internal(format!("knowledge resolve_by_id domain query: {e}"))
@@ -446,11 +600,12 @@ impl PackByIdResolver for KnowledgePack {
 
         // 2. Check knowledge_atoms.
         let atom_row = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_resolver_live_atom").into(),
-                params: vec![SqlValue::Text(id_str)],
-                label: Some("knowledge.resolve_by_id.atom".into()),
-            })
+            .query_row(queries::statement_labelled(
+                Query::ResolverLiveAtom,
+                dialect,
+                vec![SqlValue::Text(id_str)],
+                "knowledge.resolve_by_id.atom",
+            ))
             .await
             .map_err(|e| {
                 RuntimeError::Internal(format!("knowledge resolve_by_id atom query: {e}"))
@@ -476,7 +631,8 @@ impl PackByIdResolver for KnowledgePack {
         &self,
         id: Uuid,
     ) -> Result<Option<Resolved>, RuntimeError> {
-        let sql = self.runtime.sql();
+        let sql = Arc::clone(&self.sql);
+        let dialect = sql.dialect();
         let id_str = id.to_string();
 
         let mut reader = sql.reader().await.map_err(|e| {
@@ -486,11 +642,12 @@ impl PackByIdResolver for KnowledgePack {
         })?;
 
         let domain_row = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_resolver_domain_including_deleted").into(),
-                params: vec![SqlValue::Text(id_str.clone())],
-                label: Some("knowledge.resolve_by_id_incl_deleted.domain".into()),
-            })
+            .query_row(queries::statement_labelled(
+                Query::ResolverDomainIncludingDeleted,
+                dialect,
+                vec![SqlValue::Text(id_str.clone())],
+                "knowledge.resolve_by_id_incl_deleted.domain",
+            ))
             .await
             .map_err(|e| {
                 RuntimeError::Internal(format!(
@@ -509,11 +666,12 @@ impl PackByIdResolver for KnowledgePack {
         }
 
         let atom_row = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_resolver_atom_including_deleted").into(),
-                params: vec![SqlValue::Text(id_str)],
-                label: Some("knowledge.resolve_by_id_incl_deleted.atom".into()),
-            })
+            .query_row(queries::statement_labelled(
+                Query::ResolverAtomIncludingDeleted,
+                dialect,
+                vec![SqlValue::Text(id_str)],
+                "knowledge.resolve_by_id_incl_deleted.atom",
+            ))
             .await
             .map_err(|e| {
                 RuntimeError::Internal(format!(
@@ -548,7 +706,8 @@ impl PackByIdResolver for KnowledgePack {
     /// For domains, also tombstones the mirror atom in `knowledge_atoms`.
     /// Hard-delete (`hard=true`): permanently removes rows from the table(s).
     async fn delete_by_id(&self, id: Uuid, hard: bool) -> Result<serde_json::Value, RuntimeError> {
-        let sql = self.runtime.sql();
+        let sql = Arc::clone(&self.sql);
+        let dialect = sql.dialect();
         let id_str = id.to_string();
         let runtime = self.runtime.clone();
         let now_us = std::time::SystemTime::now()
@@ -561,14 +720,16 @@ impl PackByIdResolver for KnowledgePack {
                     // Resolve on the writer so the record and its namespace cannot
                     // change between resolution, tombstoning, and index cleanup.
                     let domain = writer
-                        .query_row(SqlStatement::new(
-                            khive_runtime::sql!("knowledge_resolver_domain_including_deleted"),
+                        .query_row(queries::statement(
+                            Query::ResolverDomainIncludingDeleted,
+                            dialect,
                             vec![SqlValue::Text(id.to_string())],
                         ))
                         .await?;
                     let atom = writer
-                        .query_row(SqlStatement::new(
-                            khive_runtime::sql!("knowledge_resolver_atom_including_deleted"),
+                        .query_row(queries::statement(
+                            Query::ResolverAtomIncludingDeleted,
+                            dialect,
                             vec![SqlValue::Text(id.to_string())],
                         ))
                         .await?;
@@ -585,32 +746,39 @@ impl PackByIdResolver for KnowledgePack {
                     } else {
                         (None, false)
                     };
+                    // SQLite's FieldVectorPurge inspects main.sqlite_master for vec_*
+                    // virtual tables, which do not exist on Postgres.
                     let purge = match atom_namespace {
-                        Some(namespace) if hard || atom_live => Some(
-                            khive_runtime::atomic_prepare::FieldVectorPurge::prepare(
-                                writer, &runtime, &namespace,
+                        Some(namespace) if dialect == SqlDialect::Sqlite && (hard || atom_live) => {
+                            Some(
+                                khive_runtime::atomic_prepare::FieldVectorPurge::prepare(
+                                    writer, &runtime, &namespace,
+                                )
+                                .await?,
                             )
-                            .await?,
-                        ),
+                        }
                         _ => None,
                     };
                     if hard {
                         writer
-                            .execute(SqlStatement::new(
-                                khive_runtime::sql!("knowledge_atom_sections_delete"),
+                            .execute(queries::statement(
+                                Query::AtomSectionsDelete,
+                                dialect,
                                 vec![SqlValue::Text(id.to_string())],
                             ))
                             .await?;
                         writer
-                            .execute(SqlStatement::new(
-                                khive_runtime::sql!("knowledge_atom_hard_delete"),
+                            .execute(queries::statement(
+                                Query::AtomHardDelete,
+                                dialect,
                                 vec![SqlValue::Text(id.to_string())],
                             ))
                             .await?;
                         if kind == "domain" {
                             writer
-                                .execute(SqlStatement::new(
-                                    khive_runtime::sql!("knowledge_domain_hard_delete"),
+                                .execute(queries::statement(
+                                    Query::DomainHardDelete,
+                                    dialect,
                                     vec![SqlValue::Text(id.to_string())],
                                 ))
                                 .await?;
@@ -618,15 +786,17 @@ impl PackByIdResolver for KnowledgePack {
                     } else {
                         if kind == "domain" {
                             writer
-                                .execute(SqlStatement::new(
-                                    khive_runtime::sql!("knowledge_domain_soft_delete"),
+                                .execute(queries::statement(
+                                    Query::DomainSoftDelete,
+                                    dialect,
                                     vec![SqlValue::Integer(now_us), SqlValue::Text(id.to_string())],
                                 ))
                                 .await?;
                         }
                         writer
-                            .execute(SqlStatement::new(
-                                khive_runtime::sql!("knowledge_atom_soft_delete"),
+                            .execute(queries::statement(
+                                Query::AtomSoftDelete,
+                                dialect,
                                 vec![SqlValue::Integer(now_us), SqlValue::Text(id.to_string())],
                             ))
                             .await?;

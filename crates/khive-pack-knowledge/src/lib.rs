@@ -5,6 +5,7 @@ pub(crate) mod handlers;
 pub(crate) mod knowledge;
 mod lint;
 mod pack;
+pub mod queries;
 mod vocab;
 
 pub use knowledge::snapshot_invalidation::invalidate_legacy_vamana_snapshots;
