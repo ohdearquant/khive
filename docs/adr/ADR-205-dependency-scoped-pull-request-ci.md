@@ -444,3 +444,21 @@ scheduled and manual runs keep their existing rules.
 
 The inert-data tests in `scripts/tests/test_ci_workflows.py` write `CHANGELOG.md` inside temporary repositories.
 The documentation classifier ignores that single fixture reference. Any other reader still counts.
+
+## Core-only checks on member changes · D5 amendment (2026-12-12)
+
+Keep the Core-only job and its required gate. For an eligible member pull request or a push to main or an
+integration branch, compile every target of kkernel and khive-mcp without default features. Check the normal
+Git pack dependency tree across targets. Require Git and reject Exec and Tool. Run both checks with the lock
+file, without loading an embedding model. The documentation and Python-only exemptions still apply to members.
+
+Run the full Core-only suite on every ready pull request whose head begins with `train/`, including documentation
+and Python-only trains. The gate refuses a skipped Core-only job on those trains. Keep the draft refusal.
+Scheduled and manually dispatched runs, including replays, also use the full suite. Keep both reduced checks,
+the embedding model, pack boot probes, library and integration tests, all feature combinations, operator probe
+and independent per-pack checks. A member change that breaks only a no-default feature test is first caught at
+the train or the nightly.
+
+The CI infrastructure workflow opens one issue for each failed, cancelled or timed-out scheduled main attempt.
+Closed issues count for deduplication. Check the latest scheduled main CI result directly before merging.
+A missing, pending, cancelled or failed result does not establish a green nightly. Closing an issue cannot clear it.
