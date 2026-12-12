@@ -815,13 +815,73 @@
       "unique_clones": 180,
       "views": 110,
       "unique_views": 6
+    },
+    "2026-11-30": {
+      "clones": 2212,
+      "unique_clones": 314,
+      "views": 9,
+      "unique_views": 9
+    },
+    "2026-12-01": {
+      "clones": 1647,
+      "unique_clones": 202,
+      "views": 34,
+      "unique_views": 9
+    },
+    "2026-12-02": {
+      "clones": 3125,
+      "unique_clones": 189,
+      "views": 141,
+      "unique_views": 17
+    },
+    "2026-12-03": {
+      "clones": 2652,
+      "unique_clones": 283,
+      "views": 74,
+      "unique_views": 25
+    },
+    "2026-12-04": {
+      "clones": 2677,
+      "unique_clones": 187,
+      "views": 97,
+      "unique_views": 5
+    },
+    "2026-12-05": {
+      "clones": 3828,
+      "unique_clones": 280,
+      "views": 76,
+      "unique_views": 29
+    },
+    "2026-12-06": {
+      "clones": 3800,
+      "unique_clones": 354,
+      "views": 11,
+      "unique_views": 10
+    },
+    "2026-12-07": {
+      "clones": 1942,
+      "unique_clones": 244,
+      "views": 13,
+      "unique_views": 5
+    },
+    "2026-12-08": {
+      "clones": 1879,
+      "unique_clones": 181,
+      "views": 68,
+      "unique_views": 12
+    },
+    "2026-12-09": {
+      "clones": 1967,
+      "unique_clones": 155,
+      "views": 44,
+      "unique_views": 6
     }
   },
   "last_snapshot": {
-    "taken_at": "2026-12-01T05:33:16Z",
-    "clones_14d": 23175,
-    "unique_clones_14d": 1209,
-    "views_14d": 596,
-    "unique_views_14d": 39
+    "taken_at": "2026-12-12T05:26:09Z",
+    "clones_14d": 33476,
+    "unique_clones_14d": 1970,
+    "views_14d": 1021,
+    "unique_views_14d": 98
   }
 }
