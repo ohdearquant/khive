@@ -426,6 +426,12 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
             {
                 value["code"] = json!("external_id_unverifiable");
             }
+            // A pack refusal names its code in `details.refusal`; the caller reads it as `code`.
+            if k.kind() == khive_types::ErrorKind::InvalidInput {
+                if let Some(refusal) = k.details().and_then(|d| d.get("refusal")) {
+                    value["code"] = json!(refusal);
+                }
+            }
             if k.kind() == khive_types::ErrorKind::Unavailable
                 && k.details().and_then(|d| d.get("reason")) == Some("neighbor_cursor_unavailable")
             {

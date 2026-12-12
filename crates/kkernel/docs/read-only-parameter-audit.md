@@ -139,6 +139,10 @@ Parameters were then added to read handlers:
   operation as the one-operation read does, through the SQL reader, against the version named by
   `type` and `version` or by `proposal`, and returns departure counts only. `operation` is no
   longer required: a call gives it or `operations`. It writes nothing.
+- `operation.contract` (`as_of`): for a published version, `pack_approval.rs::published_contract`
+  reads the time at which `in_force` is given, the call's time when it is absent, and passes it to
+  `in_force_view`, which sets `effective_from` and `in_force` on the reply from the version states
+  already read. It writes nothing.
 
 `blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
 from verified bytes after hydration. These parameters do not write an object.

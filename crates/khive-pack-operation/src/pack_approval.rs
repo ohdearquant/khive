@@ -9,6 +9,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::conformance::measured_type;
+use super::in_force::{in_force_view, state_index};
 use super::proposing::{as_caller, digest_of, proposal_statuses};
 use super::record_items::{prepare, Prepared};
 use super::{
@@ -43,6 +44,8 @@ struct Proposal {
     /// as its row holds them; none for a version 1 (A37.3).
     base_version: Option<i64>,
     base_digest: Option<String>,
+    /// The time the version it publishes takes effect from, when the proposal names one (A44.6).
+    effective_from_us: Option<i64>,
 }
 
 /// Refuses `proposal_digest_mismatch` when the candidate read from the proposal's change set does
@@ -64,7 +67,7 @@ fn check_candidate_digest(params: &Params, proposal: &Proposal) -> Result<(), Ru
 }
 
 /// One stored approval row.
-struct Approval {
+pub(super) struct Approval {
     version: i64,
     part: String,
     part_digest: String,
@@ -74,7 +77,7 @@ struct Approval {
     approved_at: i64,
 }
 
-fn approvals(rows: &[SqlRow]) -> StorageResult<Vec<Approval>> {
+pub(super) fn approvals(rows: &[SqlRow]) -> StorageResult<Vec<Approval>> {
     rows.iter()
         .map(|row| {
             Ok(Approval {
@@ -90,7 +93,7 @@ fn approvals(rows: &[SqlRow]) -> StorageResult<Vec<Approval>> {
         .collect()
 }
 
-fn approvals_of_type(namespace: &str, type_id: &str) -> khive_storage::SqlStatement {
+pub(super) fn approvals_of_type(namespace: &str, type_id: &str) -> khive_storage::SqlStatement {
     stmt(
         include_str!("../sql/approvals-of-type.sql"),
         vec![text(namespace), text(type_id)],
@@ -140,7 +143,7 @@ fn names_part(row: &Approval, part: &str, removal: bool) -> bool {
     }
 }
 
-fn counted_approvals(
+pub(super) fn counted_approvals(
     parts: Vec<Value>,
     rows: &[Approval],
     author: Option<&str>,
@@ -317,6 +320,7 @@ fn parse_proposal(
         candidate_digest: field(body, "candidate_digest")?,
         base_version: None,
         base_digest: None,
+        effective_from_us: body["effective_from_us"].as_i64(),
     })
 }
 
@@ -369,6 +373,7 @@ impl OperationPack {
             "closed": closed(status.as_deref()),
             "proposer": proposal.proposer,
             "candidate_digest": proposal.candidate_digest,
+            "effective_from": proposal.effective_from_us.map(format_time),
         });
 
         // A version published from the proposal is read from its published bytes (A23.1), with
@@ -428,10 +433,13 @@ impl OperationPack {
     }
 
     /// A proposal's parts with the roles that approve each, and the parts it removes (A37.2). For
-    /// a later proposal a part the base version has is approved by the roles the base version
-    /// allows for it and an added part by those its approvers give, and a removed part is one
-    /// the base version has and the proposed version does not, with its base digest and the
-    /// roles the base version allows for it. A version 1 proposal removes nothing.
+    /// a later proposal the roles are read from the newest version up to the base that is approved
+    /// or was published by an approval (A21.1, A44.6): a part that version has is approved by the
+    /// roles it allows for the part, and any other part by those the proposal's approvers give.
+    /// With no such version a part the base version has is approved by the roles the base version
+    /// allows for it. A removed part is one the base version has and the proposed version does
+    /// not, with its base digest and the roles that version allows for it, or the base version
+    /// where that version does not have it. A version 1 proposal removes nothing.
     async fn proposal_parts(
         &self,
         params: &Params,
@@ -458,11 +466,45 @@ impl OperationPack {
             .iter()
             .filter_map(|part| part["part"].as_str().map(str::to_owned))
             .collect();
+        let states = self
+            .version_states(
+                params,
+                token,
+                &proposal.type_id,
+                &proposal.namespace,
+                &proposal.namespace,
+            )
+            .await?;
+        let source = states
+            .iter()
+            .rev()
+            .filter(|state| state.version <= base_version)
+            .find(|state| state.approved || state.proposal.is_some());
+        let roles_from = |held: &[Value], name: &Value| {
+            held.iter()
+                .find(|held| held["part"] == *name)
+                .map(|held| held["approvers"].clone())
+        };
         for part in &mut parts {
-            if let Some(held) = base_parts.iter().find(|held| held["part"] == part["part"]) {
-                part["approvers"] = held["approvers"].clone();
+            let roles = match source {
+                Some(source) => roles_from(&source.parts, &part["part"]),
+                None => roles_from(&base_parts, &part["part"]),
+            };
+            if let Some(roles) = roles {
+                part["approvers"] = roles;
             }
         }
+        let base_parts: Vec<Value> = base_parts
+            .into_iter()
+            .map(|mut held| {
+                if let Some(roles) =
+                    source.and_then(|source| roles_from(&source.parts, &held["part"]))
+                {
+                    held["approvers"] = roles;
+                }
+                held
+            })
+            .collect();
         let removed = base_parts
             .into_iter()
             .filter(|held| {
@@ -497,27 +539,23 @@ impl OperationPack {
             .contract_view(params, type_id, version, type_namespace, token)
             .await?;
         let publishing = view["namespace"].as_str().unwrap_or_default().to_owned();
-        let (author, from_proposal) = self
-            .definition_author(&publishing, type_id, version)
+        // Each part with the roles that may approve it, read with the versions before it
+        // (A44.6), and the approvals that count.
+        let states = self
+            .version_states(params, token, type_id, &publishing, approvals_namespace)
             .await?;
-        let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(approvals_of_type(approvals_namespace, type_id))
-            .await?;
-        drop(reader);
-        let rows = approvals(&rows)?;
-        let parts = match view["parts"].take() {
-            Value::Array(parts) => parts,
-            _ => Vec::new(),
-        };
-        let (parts, approved) = with_approvals(parts, &rows, author.as_deref());
-        view["parts"] = Value::Array(parts);
-        view["approved"] = json!(approved);
-        view["author"] = json!(author);
+        let index = state_index(&states, type_id, version)?;
+        let state = &states[index];
+        view["parts"] = Value::Array(state.parts.clone());
+        view["approved"] = json!(state.approved);
+        view["author"] = json!(state.author);
         view["approvals_namespace"] = json!(approvals_namespace);
-        if let Some(id) = from_proposal {
+        if let Some(id) = &state.proposal {
             view["proposal"] = json!({ "id": id });
         }
+        // Read at the call's as_of, the call's time when it gives none.
+        let as_of_us = params.time("as_of")?.unwrap_or_else(now_us);
+        in_force_view(&mut view, &states, index, as_of_us);
         Ok(view)
     }
 
@@ -657,7 +695,7 @@ impl OperationPack {
                 ),
             )));
         }
-        let mut view = self
+        let view = self
             .contract_view(
                 params,
                 &call.type_id,
@@ -667,13 +705,13 @@ impl OperationPack {
             )
             .await?;
         let publishing = view["namespace"].as_str().unwrap_or_default().to_owned();
-        let (author, _) = self
-            .definition_author(&publishing, &call.type_id, call.version)
+        // The roles that may approve each part, read with the versions before it (A44.6).
+        let states = self
+            .version_states(params, token, &call.type_id, &publishing, &call.namespace)
             .await?;
-        let parts = match view["parts"].take() {
-            Value::Array(parts) => parts,
-            _ => Vec::new(),
-        };
+        let state = &states[state_index(&states, &call.type_id, call.version)?];
+        let author = state.author.clone();
+        let parts = state.parts.clone();
         let allowed = find_part(params, &parts, &call.part, &call.part_digest)?;
         let verb = params.verb.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
@@ -699,7 +737,7 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         unit_value(out, &params.verb)
     }
 
@@ -767,6 +805,7 @@ impl OperationPack {
         let verb = params.verb.clone();
         let proposer = proposal.proposer.clone();
         let proposal_id = proposal.id.clone();
+        let effective_from_us = proposal.effective_from_us;
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 // Published from this proposal already, by an approval that committed first:
@@ -886,6 +925,7 @@ impl OperationPack {
                     let publisher = Publisher {
                         by: &proposer,
                         proposal: Some(&proposal_id),
+                        effective_from_us,
                     };
                     for stored in &document.step_types {
                         if !held_same(&mut *writer, &verb, &call.namespace, stored).await? {
@@ -925,7 +965,7 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         let mut reply = unit_value(out, &params.verb)?;
         if !reply["published"].is_null() {
             // The publish has committed and stands whatever the graph write and the settling
@@ -1080,31 +1120,6 @@ impl OperationPack {
             col_i64(&row, "version")?,
             col_text(&row, "digest")?,
         )))
-    }
-
-    /// Who published a version and the proposal it was published from, each none where the
-    /// store does not hold it (A21.3).
-    async fn definition_author(
-        &self,
-        namespace: &str,
-        type_id: &str,
-        version: i64,
-    ) -> Result<(Option<String>, Option<String>), RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
-        let row = reader
-            .query_row(stmt(
-                include_str!("../sql/definition-author.sql"),
-                vec![text(namespace), text(type_id), SqlValue::Integer(version)],
-            ))
-            .await?;
-        drop(reader);
-        let Some(row) = row else {
-            return Ok((None, None));
-        };
-        Ok((
-            col_opt_text(&row, "published_by")?,
-            col_opt_text(&row, "proposal_id")?,
-        ))
     }
 }
 
@@ -1281,6 +1296,7 @@ mod tests {
             candidate_digest,
             base_version: None,
             base_digest: None,
+            effective_from_us: None,
         }
     }
 

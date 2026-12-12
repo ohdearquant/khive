@@ -96,6 +96,9 @@ pub(crate) struct TraceElement {
     pub element: Element,
     pub sequence: i64,
     pub observed_us: i64,
+    /// The document record the element's act names by `document` (A44.5): none for a document
+    /// element and for an act that names only a document type.
+    pub document: Option<String>,
     pub fields_before: BTreeSet<String>,
     pub fields_after: BTreeSet<String>,
 }
@@ -473,10 +476,15 @@ pub(crate) fn read(
             .collect();
         let mut fields_after = fields_before.clone();
         fields_after.extend(group_fields[at].iter().map(|name| (*name).to_owned()));
+        let document = match &record.payload {
+            Payload::Act { document, .. } => document.clone(),
+            _ => None,
+        };
         elements.push(TraceElement {
             element,
             sequence: record.sequence,
             observed_us: record.observed_us,
+            document,
             fields_before,
             fields_after,
         });
@@ -584,6 +592,52 @@ pub(crate) fn direct(rows: &[Vec<u64>]) -> Vec<Vec<usize>> {
             direct
         })
         .collect()
+}
+
+/// For each element, the positions in `elements` of the elements whose acts are on the same
+/// document as its act and were observed strictly earlier (A44.5). Two acts are on one document
+/// when both name the same document record by `document`; acts observed at the same time are
+/// unordered. This order is beside the trace's and never enters its key.
+pub(crate) fn on_document_before(elements: &[TraceElement]) -> Vec<Vec<usize>> {
+    elements
+        .iter()
+        .map(|later| match &later.document {
+            None => Vec::new(),
+            Some(document) => elements
+                .iter()
+                .enumerate()
+                .filter(|(_, earlier)| {
+                    earlier.document.as_ref() == Some(document)
+                        && earlier.observed_us < later.observed_us
+                })
+                .map(|(index, _)| index)
+                .collect(),
+        })
+        .collect()
+}
+
+/// The pairs (earlier, later) of one operation's elements that `traces` can give as
+/// `on_document_order` (A44.5): each of the two elements occurs exactly once in the operation,
+/// their acts are on one document, and the earlier one's act was observed strictly before the
+/// later one's.
+pub(crate) fn on_document_pairs(elements: &[TraceElement]) -> BTreeSet<(Element, Element)> {
+    let mut occurs: HashMap<&Element, usize> = HashMap::new();
+    for held in elements {
+        *occurs.entry(&held.element).or_default() += 1;
+    }
+    let once = |held: &TraceElement| occurs.get(&held.element) == Some(&1);
+    let mut pairs = BTreeSet::new();
+    for (later, earlier) in elements.iter().zip(on_document_before(elements)) {
+        if !once(later) {
+            continue;
+        }
+        for index in earlier {
+            if once(&elements[index]) {
+                pairs.insert((elements[index].element.clone(), later.element.clone()));
+            }
+        }
+    }
+    pairs
 }
 
 /// The pairs a trace key is taken over: each element with the sorted multiset of every element

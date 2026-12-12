@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 
 use crate::definition::{canonical_json, fold, Refusal};
 use crate::frontier::{Identity, IdentityKey, Payload};
-use crate::trace::{change_groups, Element, TraceElement, TraceRecord};
+use crate::trace::{
+    change_groups, element_view, on_document_pairs, Element, TraceElement, TraceRecord,
+};
 
 /// What an act's `by` names: the role and qualifier of the binding of its slot, or a role given
 /// alone, or neither.
@@ -77,8 +79,9 @@ pub(crate) struct Built {
     pub slots: Vec<Value>,
     pub steps: Vec<Step>,
     /// One entry per line of the candidate, with the declared source where the forms graph
-    /// states the line.
-    pub lines: Vec<(Value, Option<Value>)>,
+    /// states the line, and for an `after` read from acts on one document the pairs it was
+    /// read from (A44.5).
+    pub lines: Vec<(Value, Option<Value>, Option<Value>)>,
     /// The lines only some operations of the group give, with their count (A23.5).
     pub partial: Vec<Value>,
     /// The facts about an identity with no slot in version 1, with their count (A23.4).
@@ -668,13 +671,62 @@ pub(crate) fn build(key: &str, members: &[Member<'_>]) -> Result<Built, Refusal>
         }
     }
 
-    let mut lines: Vec<(Value, Option<Value>)> = Vec::new();
+    // Acts on one document (A44.5): a pair every operation of the group orders by observed
+    // time places its earlier element's step in the `after` of its later element's step, when no
+    // element the pairs place between them and the trace order does not already give it. A
+    // group of one operation gives no pair.
+    let mut on_document: BTreeMap<Line, Value> = BTreeMap::new();
+    if n >= 2 {
+        let mut pairs: Option<BTreeSet<(Element, Element)>> = None;
+        for member in members {
+            let held = on_document_pairs(member.elements);
+            pairs = Some(match pairs {
+                None => held,
+                Some(pairs) => pairs.intersection(&held).cloned().collect(),
+            });
+        }
+        let pairs = pairs.unwrap_or_default();
+        for (earlier, later) in &pairs {
+            let (Some(step), Some(after)) = (base.get(later), base.get(earlier)) else {
+                continue;
+            };
+            let between = pairs
+                .iter()
+                .any(|(from, to)| from == earlier && pairs.contains(&(to.clone(), later.clone())));
+            let traced = members.iter().all(|member| {
+                let index_of = |wanted: &Element| {
+                    member
+                        .elements
+                        .iter()
+                        .position(|held| &held.element == wanted)
+                };
+                match (index_of(earlier), index_of(later)) {
+                    (Some(earlier), Some(later)) => member.before[later].contains(&earlier),
+                    _ => false,
+                }
+            });
+            if between || traced {
+                continue;
+            }
+            let line = Line::After {
+                step: step.clone(),
+                after: after.clone(),
+            };
+            kept.insert(line.clone());
+            on_document.insert(
+                line,
+                json!([{ "earlier": element_view(earlier), "later": element_view(later) }]),
+            );
+        }
+    }
+
+    let mut lines: Vec<(Value, Option<Value>, Option<Value>)> = Vec::new();
     for name in slots.values() {
-        lines.push((json!({ "slot": name }), None));
+        lines.push((json!({ "slot": name }), None, None));
     }
     for step in steps.values_mut() {
         step.outcome = step.name == outcome_step;
-        lines.push((json!({ "step": step.name }), None));
+        lines.push((json!({ "step": step.name }), None, None));
     }
     for line in &kept {
         match line {
@@ -699,9 +751,13 @@ pub(crate) fn build(key: &str, members: &[Member<'_>]) -> Result<Built, Refusal>
                 }
             }
         }
-        lines.push((line.view(), declared.get(line).cloned()));
+        lines.push((
+            line.view(),
+            declared.get(line).cloned(),
+            on_document.get(line).cloned(),
+        ));
     }
-    lines.push((json!({ "outcome": outcome_step }), None));
+    lines.push((json!({ "outcome": outcome_step }), None, None));
 
     Ok(Built {
         slots: slot_views,
