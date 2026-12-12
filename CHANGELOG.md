@@ -147,6 +147,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
 
+### Knowledge graph
+
+- A refused compound proposal now names how many steps it supplied and the one-step limit, also
+  when the compound sits inside single-step wrappers. `propose`, the apply worker and the apply
+  fallback give the same message (#7119).
+
 ### Storage
 
 - **Postgres serves the `kg` pack's reads (ADR-228).** A `kkernel` built with the `postgres`

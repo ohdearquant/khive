@@ -21,7 +21,8 @@ use khive_types::{
 };
 
 use super::budget::{
-    check_note_proposal_admission, count_new_entries, has_multi_step_compound, WriteBudget,
+    check_note_proposal_admission, compound_step_error, count_new_entries, multi_step_refusal,
+    WriteBudget,
 };
 use crate::projection_worker::ProposalsProjectionWorker;
 
@@ -200,16 +201,9 @@ impl ProposalApplyWorker {
             )),
             _ => legacy_preimage,
         };
-        if has_multi_step_compound(&changeset) {
-            self.emit_apply_failed(
-                token,
-                proposal_id,
-                "multi-step Compound proposals are not supported until atomic proposal apply is available"
-                    .to_string(),
-                0,
-                legacy_preimage,
-            )
-            .await;
+        if let Some(reason) = multi_step_refusal(&changeset) {
+            self.emit_apply_failed(token, proposal_id, reason, 0, legacy_preimage)
+                .await;
             return Ok(EmbeddingTruncationReport::default());
         }
 
@@ -533,13 +527,11 @@ impl ProposalApplyWorker {
                     // vocabulary for the entity's kind; a clear passes
                     // through untouched.
                     let entity_type = match &patch.entity_type {
-                        Some(Some(raw)) => {
-                            Some(crate::handlers::validate_entity_type(
-                                &entity.kind,
-                                Some(raw.as_str()),
-                                registry,
-                            )?)
-                        }
+                        Some(Some(raw)) => Some(crate::handlers::validate_entity_type(
+                            &entity.kind,
+                            Some(raw.as_str()),
+                            registry,
+                        )?),
                         other => other.clone(),
                     };
                     let plan = prepare_update_entity_plan(
@@ -649,8 +641,7 @@ impl ProposalApplyWorker {
                     })
                 }
                 ProposalChangeset::AddNote { note } => {
-                    let kind =
-                        crate::handlers::canonical_note_kind(note.kind.as_str(), registry)?;
+                    let kind = crate::handlers::canonical_note_kind(note.kind.as_str(), registry)?;
                     budget.consume_new_entry()?;
                     check_note_proposal_admission(note, &kind, registry)?;
                     let args = serde_json::json!({
@@ -676,10 +667,7 @@ impl ProposalApplyWorker {
                     let from_entity = self.runtime.get_entity(token, from_id).await?;
                     refuse_registry_tags(&into_entity.tags, "merge")?;
                     refuse_registry_tags(&from_entity.tags, "merge")?;
-                    Ok(PreparedApply::CanonicalMerge {
-                        into_id,
-                        from_id,
-                    })
+                    Ok(PreparedApply::CanonicalMerge { into_id, from_id })
                 }
                 ProposalChangeset::SupersedeEntity { old, new } => {
                     self.validate_supersede_entity_preconditions(token, changeset)
@@ -703,10 +691,7 @@ impl ProposalApplyWorker {
                         created_records: vec![],
                     }),
                     [step] => self.prepare_changeset(token, step, registry, budget).await,
-                    _ => Err(RuntimeError::InvalidInput(
-                        "multi-step Compound proposals are not supported until atomic proposal apply is available"
-                            .to_string(),
-                    )),
+                    _ => Err(RuntimeError::InvalidInput(compound_step_error(steps.len()))),
                 },
             }
         })
