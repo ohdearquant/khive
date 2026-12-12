@@ -1489,7 +1489,8 @@ writing nothing. The format's members are `form_id`, `revision`, `title`, `print
 
 ## Amendment 16 (2026-12-12): comparing two revisions of one form
 
-**Status**: Proposed. It does not change the status of the base ADR or of any accepted amendment.
+**Status**: Accepted 2026-12-12 (#7875). It does not change the status of the base ADR or of any
+accepted amendment.
 
 Serves #7784 item 19 (b) and #7842.
 
