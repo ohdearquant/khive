@@ -149,6 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Storage
 
+- SQLite and Postgres reject uppercase letters in dense vector model keys before opening
+  a store. Keys that differ only in case used to share a physical table (#7827).
 - **Postgres serves the `kg` pack's reads (ADR-228).** A `kkernel` built with the `postgres`
   feature serves a `[[backends]]` entry with `kind = "postgres"`; the feature is off by default,
   and a default build pulls in no Postgres crate. The backend's `[postgres.<name>]` table names
@@ -200,6 +202,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Check dense vector model keys before upgrading (#7827).** Keys must match `[a-z0-9_]+`.
+  Built-in models already use lowercase keys. Display names keep their case. Check custom
+  provider names, explicit keys and existing vector tables and registry entries together.
+  A key with an uppercase letter now fails to open. Existing rows are left in place.
+  Back up affected stores and rebuild each affected index from its own source under a
+  distinct, unused lowercase key. Changing only the spelling can reuse a shared table.
 - **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
   than `local` and relies on its operations writing to `local` now writes to `<ns>`, including
   each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name

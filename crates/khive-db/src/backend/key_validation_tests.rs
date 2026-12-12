@@ -6,6 +6,32 @@ fn invalid_model_key_rejected() {
 }
 
 #[test]
+fn vector_keys_refuse_uppercase_before_creating_any_table() {
+    let backend = StorageBackend::memory().unwrap();
+    let expected = "invalid model_key 'MiniLM': must be non-empty and contain only lowercase ASCII letters, digits and underscores";
+    assert!(matches!(
+        backend.vectors("MiniLM", "MiniLM", 3),
+        Err(SqliteError::InvalidData(message)) if message == expected
+    ));
+    assert!(matches!(
+        backend.ensure_vector_tables(&[("other_2", 3), ("MiniLM", 3)]),
+        Err(SqliteError::InvalidData(message)) if message == expected
+    ));
+    {
+        let reader = backend.pool.reader().unwrap();
+        for table in ["vec_MiniLM", "vec_minilm", "vec_other_2"] {
+            assert!(
+                !sqlite_table_exists(reader.conn(), table).unwrap(),
+                "{table}"
+            );
+        }
+    }
+    // Opening the lowercase key creates its vec0 table, which needs the vectors feature.
+    #[cfg(feature = "vectors")]
+    backend.vectors("minilm", "MiniLM", 3).unwrap();
+}
+
+#[test]
 fn invalid_table_key_rejected() {
     let backend = StorageBackend::memory().unwrap();
     assert!(backend.text("bad key!").is_err());

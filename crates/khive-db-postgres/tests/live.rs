@@ -7197,6 +7197,14 @@ mod vector_live {
         let writer_stores = PostgresStores::new(writer);
         crate::common::take_test_claim(&writer_stores, "vector-live-5", "holder").await;
 
+        assert!(matches!(
+            writer_stores.vector_store("Shared_key", "model-3d", 3, "ns"),
+            Err(StorageError::InvalidInput {
+                capability: StorageCapability::Vectors,
+                operation,
+                ..
+            }) if operation == "vectors_for_namespace"
+        ));
         let store_3d = writer_stores
             .vector_store("shared_key", "model-3d", 3, "ns")
             .expect("3d store");

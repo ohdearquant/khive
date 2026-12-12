@@ -10,6 +10,23 @@ fn make_pool() -> Arc<crate::pool::ConnectionPool> {
 }
 
 #[test]
+fn sqlite_vec_store_refuses_uppercase_model_key_at_construction() {
+    let pool = make_pool();
+    let open = |key: &str| {
+        SqliteVecStore::new(
+            Arc::clone(&pool),
+            false,
+            key.to_owned(),
+            "MiniLM".into(),
+            3,
+            "local".into(),
+        )
+    };
+    assert!(matches!(open("miniLM"), Err(SqliteError::InvalidData(_))));
+    assert_eq!(open("minilm").unwrap().table_name, "vec_minilm");
+}
+
+#[test]
 fn sqlite_vec_store_capabilities_are_correct() {
     let store = SqliteVecStore::new(
         make_pool(),

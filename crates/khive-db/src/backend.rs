@@ -203,21 +203,6 @@ fn warn_scan_fallback_once(table: &str) {
     });
 }
 
-fn validate_vector_model_key(model_key: &str) -> Result<(), SqliteError> {
-    if model_key.is_empty()
-        || !model_key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(SqliteError::InvalidData(format!(
-            "invalid model_key '{}': must be non-empty and contain only \
-             alphanumeric/underscore characters",
-            model_key
-        )));
-    }
-    Ok(())
-}
-
 fn validate_vector_table_columns(
     conn: &rusqlite::Connection,
     table: &str,
@@ -1091,8 +1076,8 @@ impl StorageBackend {
     /// Get a VectorStore for a specific embedding model, scoped to the default namespace.
     ///
     /// Creates the vec0 virtual table if it does not already exist. The `model_key`
-    /// must contain only ASCII alphanumeric/underscore characters. The `embedding_model`
-    /// is the canonical display name stored in each vector row.
+    /// must match `[a-z0-9_]+`. The `embedding_model` is the canonical display name
+    /// stored in each vector row.
     pub fn vectors(
         &self,
         model_key: &str,
@@ -1108,7 +1093,7 @@ impl StorageBackend {
     /// is a default for trait methods that lack a per-call namespace parameter
     /// (count, delete, info). Access control is enforced at the runtime layer.
     ///
-    /// The `model_key` must contain only ASCII alphanumeric/underscore characters.
+    /// The `model_key` must match `[a-z0-9_]+`.
     /// The `embedding_model` is the canonical display name stored in the `embedding_model`
     /// column of each vector row (e.g. `"all-minilm-l6-v2"`).
     pub fn vectors_for_namespace(
@@ -1118,7 +1103,7 @@ impl StorageBackend {
         dimensions: usize,
         namespace: &str,
     ) -> Result<Arc<dyn khive_storage::VectorStore>, SqliteError> {
-        validate_vector_model_key(model_key)?;
+        vectors::validate_model_key(model_key)?;
         if namespace.trim().is_empty() {
             return Err(SqliteError::InvalidData(
                 "vector store namespace must be non-empty".to_string(),
@@ -1150,7 +1135,7 @@ impl StorageBackend {
         key_version: &str,
         dimensions: usize,
     ) -> Result<(), SqliteError> {
-        validate_vector_model_key(model_key)?;
+        vectors::validate_model_key(model_key)?;
         let expected_dim = i64::try_from(dimensions)
             .map_err(|_| SqliteError::InvalidData(format!("invalid vector width {dimensions}")))?;
         let table = format!("vec_{model_key}");
@@ -1211,7 +1196,7 @@ impl StorageBackend {
     /// the next call repeats the check.
     pub fn ensure_vector_tables(&self, models: &[(&str, usize)]) -> Result<(), SqliteError> {
         for (model_key, _) in models {
-            validate_vector_model_key(model_key)?;
+            vectors::validate_model_key(model_key)?;
         }
         if models.is_empty() {
             return Ok(());
