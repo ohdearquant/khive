@@ -48,6 +48,11 @@ pub(crate) const CHARTER_POSTGRES_MIGRATIONS: &[PackPostgresMigration] = &[
         name: "charter_waiting_changes",
         text: include_str!("../sql/postgres/003-charter-waiting-changes.pgsql"),
     },
+    PackPostgresMigration {
+        version: 4,
+        name: "charter_waiting_changes_insert_lock",
+        text: include_str!("../sql/postgres/004-charter-waiting-changes-insert-lock.pgsql"),
+    },
 ];
 
 #[cfg(test)]

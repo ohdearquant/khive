@@ -29,4 +29,5 @@ postgres = ["khive-db-postgres/postgres"]
 
 [dev-dependencies]
 khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres", features = ["test-support"] }
+sha2 = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
