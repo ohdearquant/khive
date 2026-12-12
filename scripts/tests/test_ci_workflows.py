@@ -577,6 +577,9 @@ class AggregateGateWorkflowTests(unittest.TestCase):
     # Every job that skips on the documentation lane is a gate dependency, so none is ungated.
     UNGATED_DOCS_LANE_JOBS = set()
     PYTHON_SKIPS = DOCS_LANE_JOBS - SCOPED_SKIP_JOBS - {"khive-py", "dependency-review"}
+    CORE_CONDITION = (f"(({DOCS_LANE_PREDICATE} && {PYTHON_PREDICATE}) || "
+                      "(github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/')))"
+                      f" && {DRAFT_PREDICATE}")
 
     def setUp(self):
         self.workflow = workflow_text("ci.yml")
@@ -589,7 +592,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
 
     def run_gate(self, results, docs_only="false", classifier=None, test_scope="full", coverage_skips=None,
-                 python_only=None, event="pull_request"):
+                 python_only=None, event="pull_request", train=False):
         """test_scope=None leaves the output unset, as when the scope step did not run."""
         needs = {job: {"result": result} for job, result in results.items()}
         if "changed-paths" in needs:
@@ -603,7 +606,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         return subprocess.run(
             ["bash", "-e", "-c", self.script],
             env={**{k: v for k, v in os.environ.items() if k != "COVERAGE_SKIPS"}, "NEEDS": json.dumps(needs),
-                 "GITHUB_EVENT_NAME": event,
+                 "GITHUB_EVENT_NAME": event, "CORE_TRAIN": str(train).lower(),
                  **({} if coverage_skips is None else {"COVERAGE_SKIPS": coverage_skips})},
             capture_output=True, text=True, timeout=5, check=False,
         )
@@ -612,6 +615,8 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         return re.findall(r"(?m)^    if: (.+)$", indented_block(self.workflow, job, 2))
 
     def lane_conditions(self, job):
+        if job == "core-only":
+            return [[self.CORE_CONDITION]]
         predicate = self.DOCS_LANE_PREDICATE
         if job in self.PYTHON_SKIPS:
             predicate += " && " + self.PYTHON_PREDICATE
@@ -653,6 +658,52 @@ class AggregateGateWorkflowTests(unittest.TestCase):
             with self.subTest(kept=job):
                 self.assertNotIn(self.DOCS_LANE_PREDICATE, indented_block(self.workflow, job, 2))
         self.assertIn("- changed-paths", indented_block(self.gate, "needs", 4))
+
+    def test_core_eligibility_mode_and_required_train_result(self):
+        job = indented_block(self.workflow, "core-only", 2)
+        mode = re.search(r"(?m)^      CORE_FULL: \$\{\{ (.+) \}\}$", job)[1]
+        gate = re.search(r"(?m)^          CORE_TRAIN: \$\{\{ (.+) \}\}$", self.gate)[1]
+        # Run the same restricted expressions as the matrix test, including GitHub's case folding.
+        def evaluate(expression):
+            for key, value in context.items():
+                expression = expression.replace(key, repr(value))
+            expression = expression.replace("&&", " and ").replace("||", " or ")
+            scope = {"true": True, "startsWith": lambda value, prefix: value.lower().startswith(prefix)}
+            return eval(expression, {"__builtins__": {}}, scope)
+
+        for event, head, train, full in (
+            ("pull_request", "work/member", False, False),
+            ("pull_request", "split/stacked", False, False),
+            ("pull_request", "train-branch", False, False),
+            ("pull_request", "other/train/member", False, False),
+            ("pull_request", "train/1213", True, True),
+            ("push", "", False, False),
+            ("push", "train/push", False, False),
+            ("schedule", "", False, True),
+            ("workflow_dispatch", "", False, True),
+        ):
+            for draft, docs, python in ((False, False, False), (True, False, False),
+                                        (False, True, False), (False, False, True)):
+                if event != "pull_request" and (draft or docs or python):
+                    continue
+                context = {
+                    "github.event_name": event, "github.head_ref": head,
+                    "github.event.pull_request.draft": draft,
+                    "needs.changed-paths.outputs.docs_only": str(docs).lower(),
+                    "needs.changed-paths.outputs.python_only": str(python).lower(),
+                }
+                with self.subTest(context=context):
+                    self.assertEqual(evaluate(self.job_conditions("core-only")[0]),
+                                     not draft and (train or not (docs or python)))
+                    self.assertEqual(evaluate(mode), full)
+                    self.assertEqual(evaluate(gate), train)
+        for lane, args in ((self.DOCS_LANE_JOBS, {"docs_only": "true"}),
+                           (self.PYTHON_SKIPS, {"python_only": "true"})):
+            results = {job: "skipped" if job in lane else "success" for job in self.needs}
+            for outcome in ("success", "skipped", "failure", "cancelled"):
+                results["core-only"] = outcome
+                result = self.run_gate(results, train=True, **args)
+                self.assertEqual(result.returncode, 0 if outcome == "success" else 1, result.stdout)
 
     def test_python_skips_need_positive_classification_and_all_retained_checks(self):
         results = {job: "skipped" if job in self.PYTHON_SKIPS else "success" for job in self.needs}
@@ -2337,10 +2388,46 @@ class LockfilePhaseTests(unittest.TestCase):
 
 
 class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
+    def test_full_only_steps_and_always_on_checks(self):
+        job = indented_block(workflow_text("ci.yml"), "core-only", 2)
+        checks = {
+            "Pin the real toolchain bin on PATH", "Report Core-only mode",
+            "Compile every target without the optional packs",
+            "Keep Git's normal dependency graph independent of Exec and Tool",
+        }
+        named = job.split("      - name: ")[1:]
+        self.assertEqual(len(named), 18)
+        for step in named:
+            name = step.splitlines()[0]
+            required = "env.CORE_FULL == 'true'"
+            if name == "Warm the embedding model cache":
+                required += " && steps.model-cache.outputs.cache-hit != 'true'"
+            elif name == "Check each optional pack independently":
+                required = "${{ !cancelled() && env.CORE_FULL == 'true' }}"
+            self.assertEqual(re.findall(r"(?m)^        if: (.*)$", step),
+                             [] if name in checks else [required], name)
+
+    def test_git_dependency_probe_requires_git_and_refuses_exec_or_tool(self):
+        job = indented_block(workflow_text("ci.yml"), "core-only", 2)
+        step = step_block(job, "Keep Git's normal dependency graph independent of Exec and Tool")
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = pathlib.Path(tmp) / "cargo"
+            cargo.write_text('#!/bin/sh\necho "$@" > "$RUNNER_TEMP/args"\nprintf "%s\\n" "$PACKAGES"\n')
+            cargo.chmod(0o700)
+            for packages, ok in (("git", True), ("kg", False), ("git exec", False), ("git tool", False)):
+                result = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True, timeout=5,
+                    env={"PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                         "PACKAGES": "\n".join("khive-pack-" + p + " v1" for p in packages.split())})
+                self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+                self.assertEqual((pathlib.Path(tmp) / "args").read_text().strip(),
+                                 "tree --locked -p khive-pack-git --edges normal --target all --prefix none --format {p}")
+
     def run_feature_checks(self, failing_feature):
         job = indented_block(workflow_text("ci.yml"), "core-only", 2)
         step = step_block(job, "Check each optional pack independently")
-        self.assertIn("if: ${{ !cancelled() }}", step)
+        self.assertIn("if: ${{ !cancelled() && env.CORE_FULL == 'true' }}", step)
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory(prefix="core-features-") as directory:
             root = pathlib.Path(directory)
@@ -2766,8 +2853,8 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
         # Hosted R2 evidence showed literal name expressions when job-level
         # eligibility skipped a job. This prevents that source pattern; only a
         # hosted run can establish how GitHub renders the resulting check names.
-        # Two job-level predicates are admitted: the documentation lane, and
-        # on the coverage jobs the test scope beside it. A job they skip is
+        # The classifier admits documentation, Python and scoped lanes.
+        # Core-only also runs for all ready trains. A job they skip is
         # reported under its unevaluated name, which is neither a required
         # check name nor an ordinary job name, so the replay distinction holds;
         # CI gate and the secret scan never carry them, and the gate accepts
@@ -2791,6 +2878,9 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
                 conditions = re.findall(r"(?m)^    if: (.+)$", job)
                 self.assertNotRegex(job, r"(?m)^    if: [>|]",
                                     "CHECK_NAME_ADMISSION: no folded eligibility predicate")
+                if name == "core-only":
+                    self.assertEqual(conditions, [AggregateGateWorkflowTests.CORE_CONDITION])
+                    continue
                 self.assertIn(conditions, [[], ["always()"], [docs_lane], [f"always() && {docs_lane}"], [python_lane],
                                            [scoped_lane], [f"always() && {scoped_lane}"]],
                               "CHECK_NAME_ADMISSION: eligibility belongs on steps")

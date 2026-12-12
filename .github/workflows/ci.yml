@@ -2124,10 +2124,11 @@ jobs:
   core-only:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Core-only feature set build and tests
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
+    if: ((needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true') || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/'))) && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
+      CORE_FULL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/')) }}
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
@@ -2148,10 +2149,14 @@ jobs:
           workspaces: crates
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Report Core-only mode
+        run: |
+          if [[ "$CORE_FULL" == true ]]; then echo 'Core-only mode is full'; else echo 'Core-only mode is reduced'; fi
       # The same embedding model cache the ci job restores, under the same key. With
       # LATTICE_OFFLINE set above, a library test that needs the model fails naming
       # the missing directory instead of fetching from huggingface.co.
       - name: Resolve the embedding model cache key
+        if: env.CORE_FULL == 'true'
         id: model-cache-key
         working-directory: ${{ github.workspace }}
         run: |
@@ -2165,16 +2170,18 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "resolved lattice-inference $version"
       - name: Restore the embedding model cache
+        if: env.CORE_FULL == 'true'
         id: model-cache
         uses: actions/cache@v4
         with:
           path: ~/.lattice/models
           key: lattice-models-${{ runner.os }}-all-minilm-l6-v2-${{ steps.model-cache-key.outputs.version }}
       - name: Warm the embedding model cache
-        if: steps.model-cache.outputs.cache-hit != 'true'
+        if: env.CORE_FULL == 'true' && steps.model-cache.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
         run: scripts/warm-model-cache.sh all-minilm-l6-v2
       - name: Build and boot each default pack set
+        if: env.CORE_FULL == 'true'
         run: |
           cargo build -p kkernel --bin kkernel --no-default-features --locked
           python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg
@@ -2196,41 +2203,50 @@ jobs:
             exit 1
           fi
       - name: Run the library tests without the optional packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel -p khive-mcp --no-default-features --lib --locked
       # These integration tests assert which packs are linked and selectable. Their
       # feature-off branches are what catch a core crate linking an optional pack.
       - name: Run all available kkernel tests without the optional packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --no-default-features --locked
       # Exercise these individually selectable packs and their feature-on suites.
       - name: Run the library tests with all packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel -p khive-mcp --features full --lib --locked
       - name: Run the pack composition tests with all packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --features full --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture
       # The mount suite selects the agent pack in every scenario, and the agent pack is
       # not part of `full`, so it is named here. The suite starts the fixture binary
       # built beside it, so the fixture is named in the same command.
       - name: Run the kkernel mount suite with the agent pack
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --features full,pack-agent --locked --test mount_fixture --test mounts
       - name: Run the server suites that need an optional pack
+        if: env.CORE_FULL == 'true'
         run: cargo test -p khive-mcp --features pack-agent,pack-telemetry,pack-web --locked --test mcp_mount_fixture --test mounts --test telemetry_activation --test web_backend_routing
       - name: Run full-pack server catalog and namespace census
+        if: env.CORE_FULL == 'true'
         run: cargo test -p khive-mcp --features full --locked --test namespace_move_pack_census --test verb_surface_conformance
       # kg-adapters and repo-showcase are off by default, so the ci job runs only the
       # refusal side of kg import and none of the repo commands. This step runs the
       # import adapter and repository showcase suites with both features on.
       - name: Run the kg import adapter and repository showcase suites
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --features full,kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
       # The install gate probes the operator build with an isolated config, and a pack
       # that refuses to register under that config fails every install. This step
       # builds kkernel with the build-local feature set and runs the same probe on it,
       # so that refusal fails the pull request instead.
       - name: Probe a kkernel built with the operator feature set
+        if: env.CORE_FULL == 'true'
         run: |
           cargo build -p kkernel --bin kkernel --locked --features full,channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
           make -C .. fleet-check FLEET_ARTIFACT="$PWD/target/debug/kkernel"
 
       - name: Check each optional pack independently
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CORE_FULL == 'true' }}
         shell: bash
         run: |
           status=0
@@ -2729,6 +2745,7 @@ jobs:
           exit 1
       - name: Check aggregated job results
         env:
+          CORE_TRAIN: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') }}
           NEEDS: ${{ toJSON(needs) }}
           COVERAGE_SKIPS: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/integration/') }}
         run: |
@@ -2767,6 +2784,7 @@ jobs:
             | to_entries[] | .key as $job
             | select(.value.result != "success" and
                 (.value.result != "skipped"
+                  or ($job == "core-only" and env.CORE_TRAIN == "true")
                   or (($allowed_skips + $docs_lane_skips + $python_lane_skips + $scoped_skips + $event_skips) | index($job) | not)))
             | .key')
           if [ -n "$bad" ]; then
