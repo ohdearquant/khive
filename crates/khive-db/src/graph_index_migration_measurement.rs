@@ -1,5 +1,6 @@
 //! Opt-in V65 cost attribution on disposable synthetic stores (#6459).
 //! This measures the raw DB migration entry, not Runtime/MCP boot or cold-cache I/O.
+//! The historical V70 control requires 4b9b893bc. Use current_graph_index_upgrade on this tree.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -69,12 +70,13 @@ fn through(connection: &mut Connection, policy: &MigrationWritePolicy, version: 
     let current = writes
         .admitted(|conn| bootstrap_migration_ledger(conn, &admission))
         .unwrap();
+    let latest = latest_schema_version();
     for migration in MIGRATIONS
         .iter()
         .filter(|migration| current < migration.version && migration.version <= version)
     {
         let result = writes
-            .admitted(|conn| apply_versioned_migration(conn, migration, &admission, PINNED_LATEST))
+            .admitted(|conn| apply_versioned_migration(conn, migration, &admission, latest))
             .unwrap();
         assert!(matches!(result, MigrationStep::Applied));
     }
@@ -222,6 +224,7 @@ impl MigrationTransactions for TimedMigrations<'_> {
 }
 
 fn measure(edges: usize) -> Value {
+    let latest = latest_schema_version();
     let temp = tempfile::tempdir().unwrap();
     let baseline = temp.path().join("baseline.sqlite3");
     let policy = migration_test_policy();
@@ -278,9 +281,9 @@ fn measure(edges: usize) -> Value {
     // Finish this independent cohort normally; IF NOT EXISTS must retain the exact index.
     assert_eq!(
         run_migrations_with_policy(&mut statement, &policy).unwrap(),
-        PINNED_LATEST
+        latest
     );
-    validate_applied_migration_ledger(&statement, PINNED_LATEST).unwrap();
+    validate_applied_migration_ledger(&statement, latest).unwrap();
     assert_index(&statement, true);
     statement.close().unwrap();
 
@@ -296,7 +299,7 @@ fn measure(edges: usize) -> Value {
     };
     assert_eq!(
         run_migrations_with_database_gc_owner(&mut writes, &owner, &admission).unwrap(),
-        PINNED_LATEST
+        latest
     );
     let steps = writes.steps;
     drop(owner);
@@ -306,7 +309,7 @@ fn measure(edges: usize) -> Value {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        ((BASELINE + 1)..=PINNED_LATEST).collect::<Vec<_>>()
+        ((BASELINE + 1)..=latest).collect::<Vec<_>>()
     );
     let index_time = steps
         .iter()
@@ -316,7 +319,7 @@ fn measure(edges: usize) -> Value {
     let rest_time = upgrade_time.checked_sub(index_time).unwrap();
     assert_index(&upgraded, true);
     assert_data(&upgraded, edges);
-    validate_applied_migration_ledger(&upgraded, PINNED_LATEST).unwrap();
+    validate_applied_migration_ledger(&upgraded, latest).unwrap();
     let upgraded_ledger = ledger(&upgraded);
     upgraded.close().unwrap();
 
@@ -324,7 +327,7 @@ fn measure(edges: usize) -> Value {
     let mut reopened = open(&upgrade_path);
     assert_eq!(
         run_migrations_with_policy(&mut reopened, &policy).unwrap(),
-        PINNED_LATEST
+        latest
     );
     let reopen_time = started.elapsed();
     assert_index(&reopened, true);
@@ -336,9 +339,14 @@ fn measure(edges: usize) -> Value {
     assert_data(&reopened, edges);
     reopened.close().unwrap();
 
+    let label = if latest == PINNED_LATEST {
+        "synthetic_v63_graph_index_upgrade"
+    } else {
+        "synthetic_v63_graph_index_upgrade_current"
+    };
     json!({
-        "label": "synthetic_v63_graph_index_upgrade", "entities": ENTITIES, "edges": edges,
-        "baseline_version": BASELINE, "latest_version": PINNED_LATEST, "baseline_bytes": baseline_bytes,
+        "label": label, "entities": ENTITIES, "edges": edges,
+        "baseline_version": BASELINE, "latest_version": latest, "baseline_bytes": baseline_bytes,
         "sqlite_version": sqlite_version, "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         "page_size": page_size, "journal_mode": "wal", "synchronous": "normal",
         "cache_condition": "fixture copies and OS cache uncontrolled; not a cold-cache claim",
@@ -362,6 +370,22 @@ fn graph_index_migration_measurement() {
         "use the pinned V70 source revision"
     );
     for count in [0, edges] {
+        println!("{}", measure(count));
+    }
+}
+
+#[test]
+#[ignore = "opt-in current upgrade, set KHIVE_GRAPH_INDEX_EDGES=1..5000000"]
+fn current_graph_index_upgrade() {
+    // V71 indexes pending work, V72 also scans edges for live supersedes
+    // (absent in this fixture), and V73 indexes acknowledgement recipients.
+    // Keep their costs in upgrade_rest_us and visible in migration_units.
+    assert_eq!(
+        latest_schema_version(),
+        73,
+        "review new migration costs before measuring"
+    );
+    for count in [0, requested_edges()] {
         println!("{}", measure(count));
     }
 }
