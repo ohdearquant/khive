@@ -55,6 +55,35 @@ fn fresh_schema(label: &str) -> String {
     )
 }
 
+async fn claimed_pool(
+    project: &str,
+    migrations: &[PackPostgresMigration],
+) -> Option<(String, PostgresStore, PostgresStores)> {
+    let url = live_url()?;
+    let schema = fresh_schema(&project.replace('-', "_"));
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+    if !migrations.is_empty() {
+        admin
+            .apply_pack_migrations("cancel_probe", migrations)
+            .await
+            .expect("apply pack migrations");
+    }
+
+    let stores = PostgresStores::with_pool_cap(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open stores"),
+        1,
+    );
+    stores
+        .take_writer_claim(project, "holder", Duration::from_secs(60))
+        .await
+        .expect("take claim");
+    Some((schema, admin, stores))
+}
+
 async fn drop_schema(store: &mut PostgresStore) {
     let statement = format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", store.schema());
     let transaction = store
@@ -266,26 +295,11 @@ async fn assert_fresh_write_succeeds(
 
 #[tokio::test]
 async fn write_unit_commit_dropped_after_one_poll_marks_connection_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_wu_commit");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-    admin
-        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
-        .await
-        .expect("apply pack migrations");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-wu-commit", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) =
+        claimed_pool("cancel-wu-commit", TEST_PACK_MIGRATIONS).await
+    else {
+        return;
+    };
     let probe = stores
         .register_owner_statements(
             "cancel_probe",
@@ -371,22 +385,9 @@ async fn write_unit_commit_dropped_after_one_poll_marks_connection_and_recovers(
 
 #[tokio::test]
 async fn write_unit_rollback_unit_dropped_after_one_poll_marks_connection_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_wu_rb");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-wu-rb", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) = claimed_pool("cancel-wu-rb", &[]).await else {
+        return;
+    };
 
     let rolled_back = sample_entity("dropped-rollback-unit");
     let rolled_back_id = rolled_back.id;
@@ -426,22 +427,9 @@ async fn write_unit_rollback_unit_dropped_after_one_poll_marks_connection_and_re
 
 #[tokio::test]
 async fn roll_back_abandoned_transaction_dropped_after_one_poll_keeps_mark_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_rb_aband");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-rb-aband", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) = claimed_pool("cancel-rb-aband", &[]).await else {
+        return;
+    };
 
     let abandoned_id = Uuid::new_v4();
     {
@@ -492,22 +480,9 @@ async fn roll_back_abandoned_transaction_dropped_after_one_poll_keeps_mark_and_r
 
 #[tokio::test]
 async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_recover() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_gtx_w");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-gtx-w", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) = claimed_pool("cancel-gtx-w", &[]).await else {
+        return;
+    };
 
     // 1. GuardedTransaction::commit dropped mid-await.
     let commit_id = Uuid::new_v4();
@@ -608,22 +583,9 @@ async fn guarded_write_tx_commit_and_rollback_dropped_after_one_poll_mark_and_re
 
 #[tokio::test]
 async fn guarded_read_tx_commit_dropped_after_one_poll_marks_connection_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_gtx_r");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-gtx-r", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) = claimed_pool("cancel-gtx-r", &[]).await else {
+        return;
+    };
 
     {
         let mut store = stores.store().await.expect("checkout for read commit");
@@ -784,22 +746,9 @@ async fn writer_claim_take_renew_release_dropped_after_one_poll_mark_and_recover
 
 #[tokio::test]
 async fn pack_schema_verify_and_apply_dropped_after_one_poll_mark_and_recover() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_pack");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-pack", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) = claimed_pool("cancel-pack", &[]).await else {
+        return;
+    };
 
     // 1. apply_pack_migrations on a pooled connection dropped mid-await.
     {
@@ -850,22 +799,9 @@ async fn pack_schema_verify_and_apply_dropped_after_one_poll_mark_and_recover() 
 
 #[tokio::test]
 async fn transfer_export_and_import_dropped_after_one_poll_mark_and_recover() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_transfer");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-transfer", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) = claimed_pool("cancel-transfer", &[]).await else {
+        return;
+    };
 
     // 1. export_ndjson dropped mid-await.
     poll_once_and_drop(stores.export_ndjson()).await;
@@ -913,26 +849,11 @@ async fn transfer_export_and_import_dropped_after_one_poll_mark_and_recover() {
 
 #[tokio::test]
 async fn store_trait_writes_and_reads_dropped_after_one_poll_mark_and_recover() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_traits");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-    admin
-        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
-        .await
-        .expect("apply pack migrations");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-traits", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) =
+        claimed_pool("cancel-traits", TEST_PACK_MIGRATIONS).await
+    else {
+        return;
+    };
     let probe = stores
         .register_owner_statements(
             "cancel_probe",
@@ -987,26 +908,11 @@ async fn store_trait_writes_and_reads_dropped_after_one_poll_mark_and_recover() 
 
 #[tokio::test]
 async fn sql_access_reader_query_dropped_after_one_poll_marks_connection_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_sql_rd");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-    admin
-        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
-        .await
-        .expect("apply pack migrations");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-sql-rd", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) =
+        claimed_pool("cancel-sql-rd", TEST_PACK_MIGRATIONS).await
+    else {
+        return;
+    };
 
     {
         let mut reader = stores.reader().await.expect("checkout sql reader");
@@ -1045,26 +951,11 @@ async fn sql_access_reader_query_dropped_after_one_poll_marks_connection_and_rec
 
 #[tokio::test]
 async fn sql_access_writer_execute_dropped_after_one_poll_marks_connection_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_sql_wr");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-    admin
-        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
-        .await
-        .expect("apply pack migrations");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-sql-wr", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) =
+        claimed_pool("cancel-sql-wr", TEST_PACK_MIGRATIONS).await
+    else {
+        return;
+    };
 
     {
         let mut writer = stores.writer().await.expect("checkout sql writer");
@@ -1126,26 +1017,11 @@ async fn sql_access_writer_execute_dropped_after_one_poll_marks_connection_and_r
 
 #[tokio::test]
 async fn sql_access_atomic_unit_commit_dropped_after_one_poll_marks_connection_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_sql_au_c");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-    admin
-        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
-        .await
-        .expect("apply pack migrations");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-sql-au-c", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) =
+        claimed_pool("cancel-sql-au-c", TEST_PACK_MIGRATIONS).await
+    else {
+        return;
+    };
 
     let entered_commit = Arc::new(AtomicBool::new(false));
     let entered_commit_op = Arc::clone(&entered_commit);
@@ -1229,26 +1105,11 @@ async fn sql_access_atomic_unit_commit_dropped_after_one_poll_marks_connection_a
 
 #[tokio::test]
 async fn sql_access_atomic_unit_rollback_dropped_after_one_poll_marks_connection_and_recovers() {
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_sql_au_r");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-    admin
-        .apply_pack_migrations("cancel_probe", TEST_PACK_MIGRATIONS)
-        .await
-        .expect("apply pack migrations");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-sql-au-r", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((schema, mut admin, stores)) =
+        claimed_pool("cancel-sql-au-r", TEST_PACK_MIGRATIONS).await
+    else {
+        return;
+    };
 
     let entered_rollback = Arc::new(AtomicBool::new(false));
     let entered_rollback_op = Arc::clone(&entered_rollback);
@@ -1316,22 +1177,9 @@ async fn sql_access_atomic_unit_rollback_dropped_after_one_poll_marks_connection
 async fn attachment_insert_and_list_dropped_after_one_poll_mark_and_recover() {
     use khive_storage::{Attachment, AttachmentSubstrate, ContentRef};
 
-    let Some(url) = live_url() else { return };
-    let schema = fresh_schema("cancel_attach");
-    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-        .await
-        .expect("open admin");
-
-    let stores = PostgresStores::with_pool_cap(
-        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open stores"),
-        1,
-    );
-    stores
-        .take_writer_claim("cancel-attach", "holder", Duration::from_secs(60))
-        .await
-        .expect("take claim");
+    let Some((_, mut admin, stores)) = claimed_pool("cancel-attach", &[]).await else {
+        return;
+    };
 
     let attachment = Attachment {
         record_uuid: Uuid::new_v4(),
