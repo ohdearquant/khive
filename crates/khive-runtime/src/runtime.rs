@@ -1854,6 +1854,9 @@ impl KhiveRuntime {
         model_name: &str,
     ) -> RuntimeResult<Arc<dyn khive_storage::VectorStore>> {
         let (model_name, dims) = self.vector_model_metadata(model_name)?;
+        if let Some(store) = self.bound_vectors(&model_name, dims, token.namespace().as_str())? {
+            return Ok(store);
+        }
         Ok(self
             .local_backend("vectors_for_model")
             .vectors_for_namespace(
@@ -2058,6 +2061,9 @@ impl KhiveRuntime {
         token: &NamespaceToken,
     ) -> RuntimeResult<Arc<dyn khive_storage::TextSearch>> {
         let _ = token;
+        if let Some(store) = self.bound_text("entities")? {
+            return Ok(store);
+        }
         Ok(self.local_backend("text").text("entities")?)
     }
 
@@ -2067,6 +2073,9 @@ impl KhiveRuntime {
         token: &NamespaceToken,
     ) -> RuntimeResult<Arc<dyn khive_storage::TextSearch>> {
         let _ = token;
+        if let Some(store) = self.bound_text("notes")? {
+            return Ok(store);
+        }
         Ok(self.local_backend("text_for_notes").text("notes")?)
     }
 
