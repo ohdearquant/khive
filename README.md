@@ -29,6 +29,8 @@ pip install khive
 
 On other platforms, install `kkernel` separately.
 
+To install `kkernel` without Python, download its archive and the matching SHA-256 file from [GitHub Releases](https://github.com/ohdearquant/khive/releases): macOS arm64 (`kkernel-aarch64-apple-darwin.tar.gz`) or Linux x86-64 (`kkernel-x86_64-unknown-linux-gnu.tar.gz`, glibc 2.31 or newer). In the download directory, run `shasum -a 256 -c <archive>.sha256` (or `sha256sum -c <archive>.sha256`), extract the archive, and put `kkernel` on your PATH.
+
 With a Rust toolchain ([rustup](https://rustup.rs)), install the `kkernel` binary from crates.io:
 
 ```bash
