@@ -293,7 +293,7 @@ async fn only_the_owner_bound_gives_the_owners_line_and_waits_on_the_accounts() 
     );
     assert_eq!(
         view["lines_not_asked"],
-        json!({"rule": 0, "optional_slot_unbound": 0}),
+        json!({"rule": 0, "optional_slot_unbound": 0, "not_this_type": 0}),
         "{view}"
     );
     // The item is grouped under the owner beside the owner's acts.
@@ -401,7 +401,7 @@ async fn an_optional_slot_unbound_is_not_asked_until_bound() {
     assert!(of_kind(&view, "value_missing").is_empty(), "{view}");
     assert_eq!(
         view["lines_not_asked"],
-        json!({"rule": 0, "optional_slot_unbound": 1}),
+        json!({"rule": 0, "optional_slot_unbound": 1, "not_this_type": 0}),
         "{view}"
     );
     let mut bound = records;
@@ -837,7 +837,7 @@ async fn the_applicant_who_owns_the_property_is_not_asked_for_the_owners_lines()
     assert!(of_kind(&view, "value_missing").is_empty(), "{view}");
     assert_eq!(
         view["lines_not_asked"],
-        json!({"rule": 2, "optional_slot_unbound": 0}),
+        json!({"rule": 2, "optional_slot_unbound": 0, "not_this_type": 0}),
         "{view}"
     );
 }
@@ -956,13 +956,18 @@ async fn an_answer_outside_the_fields_values_leaves_its_line_owed() {
 const LETTER_LABEL: &str = "Letter of authority from the owner";
 
 /// Puts the letter of authority about `about` and adds a second line of the same label and
-/// document type about `twin`.
-fn twin_letters(value: &mut Value, about: &str, twin: &str) {
+/// document type about `twin`. With `group`, the two lines are the members of one `one_of`
+/// group of that name.
+fn twin_letters(value: &mut Value, about: &str, twin: &str, group: Option<&str>) {
     match value {
         Value::Object(map) => {
             if let Some(Value::Array(items)) = map.get_mut("items") {
                 if let Some(at) = items.iter().position(|item| item["label"] == LETTER_LABEL) {
                     items[at]["about"] = json!(about);
+                    if let Some(group) = group {
+                        items[at]["necessity"] = json!("one_of");
+                        items[at]["group"] = json!(group);
+                    }
                     let mut copy = items[at].clone();
                     copy["order"] = json!(6);
                     copy["about"] = json!(twin);
@@ -971,12 +976,12 @@ fn twin_letters(value: &mut Value, about: &str, twin: &str) {
                 }
             }
             for value in map.values_mut() {
-                twin_letters(value, about, twin);
+                twin_letters(value, about, twin, group);
             }
         }
         Value::Array(list) => {
             for value in list {
-                twin_letters(value, about, twin);
+                twin_letters(value, about, twin, group);
             }
         }
         _ => {}
@@ -987,12 +992,22 @@ fn twin_letters(value: &mut Value, about: &str, twin: &str) {
 /// the applicant, loaded and defined. With `undecided`, the form's property owner takes a role
 /// no slot of the type takes, so that subject resolves to no slot.
 async fn twin_letter_store(undecided: bool) -> (Store, Value) {
+    twin_letter_store_with(undecided, "applicant", None).await
+}
+
+/// As [`twin_letter_store`], with the second letter line about `twin`, and the two letter lines
+/// one `one_of` group when `group` names one.
+async fn twin_letter_store_with(
+    undecided: bool,
+    twin: &str,
+    group: Option<&str>,
+) -> (Store, Value) {
     let fixture: Value = serde_json::from_str(PERMIT).expect("fixture B");
     let case = &fixture["cases"][0];
     let store = Store::new();
     for step in case["setup"].as_array().expect("setup") {
         let mut document = step["args"]["document"].clone();
-        twin_letters(&mut document, "property-owner", "applicant");
+        twin_letters(&mut document, "property-owner", twin, group);
         if undecided && document["form_id"] == "BP-1" {
             for subject in document["subjects"].as_array_mut().expect("subjects") {
                 if subject["id"] == "property-owner" {
@@ -1095,4 +1110,89 @@ async fn a_line_sharing_a_label_with_a_left_out_line_is_still_owed() {
         // The property owner's letter and its legal name line.
         assert_eq!(view["lines_waiting"]["subject_unresolved"], 2, "{view}");
     }
+}
+
+/// Decides the form's property owner with `decision` (`not_this_type`, or a slot) and checks
+/// that the decision is the one kept.
+async fn decide_owner(store: &Store, decision: Value) {
+    let mut params = json!({"type": "building-permit", "form": "BP-1",
+        "subjects": ["property-owner"], "reason": "read against the form's signature page"});
+    for (key, value) in decision.as_object().expect("decision") {
+        params[key] = value.clone();
+    }
+    let decided = store.call("operation.decide", params, true).await;
+    for (key, value) in decision.as_object().expect("decision") {
+        assert_eq!(decided["decision"][key], *value, "{decided}");
+    }
+}
+
+/// The permit of `store` read for an applicant who does not own the property.
+async fn not_owner_frontier(store: &Store, given: &Value) -> Value {
+    let mut records: Vec<Value> = given["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter(|record| record["field"] != OWNS)
+        .cloned()
+        .collect();
+    records.push(fact(
+        "owns",
+        OWNS,
+        json!("no"),
+        Some(who("person", "applicant-1")),
+    ));
+    store
+        .frontier("building-permit", given["bindings"].clone(), records, None)
+        .await
+}
+
+/// A subject decided `not_this_type` is decided: its lines are not asked and wait on nothing
+/// (A42).
+#[tokio::test]
+async fn a_subject_decided_not_this_type_leaves_no_line_waiting() {
+    let (store, given) = twin_letter_store(true).await;
+    decide_owner(&store, json!({"not_this_type": true})).await;
+    let view = not_owner_frontier(&store, &given).await;
+    assert_eq!(letter_owed(&view), (1, true), "{view}");
+    assert_eq!(view["lines_waiting"]["subject_unresolved"], 0, "{view}");
+    // The property owner's letter and its legal name line.
+    assert_eq!(view["lines_not_asked"]["not_this_type"], 2, "{view}");
+}
+
+/// A later decision naming the subject with a slot replaces a `not_this_type` one: its lines
+/// leave `lines_not_asked` and are owed again.
+#[tokio::test]
+async fn a_later_slot_decision_moves_the_lines_out_of_not_this_type() {
+    let (store, given) = twin_letter_store(true).await;
+    decide_owner(&store, json!({"not_this_type": true})).await;
+    decide_owner(&store, json!({"slot": "property-owner"})).await;
+    let view = not_owner_frontier(&store, &given).await;
+    assert_eq!(letter_owed(&view), (2, true), "{view}");
+    assert_eq!(view["lines_not_asked"]["not_this_type"], 0, "{view}");
+    assert_eq!(view["lines_waiting"]["subject_unresolved"], 0, "{view}");
+}
+
+/// A member of a `one_of` group whose subject is decided `not_this_type` is no member of the
+/// group: the group is owed through the member left, and nothing waits (A42).
+#[tokio::test]
+async fn a_one_of_member_decided_not_this_type_does_not_make_its_group_wait() {
+    let (store, given) = twin_letter_store_with(true, "applicant", Some("authority")).await;
+    decide_owner(&store, json!({"not_this_type": true})).await;
+    let view = not_owner_frontier(&store, &given).await;
+    assert_eq!(letter_owed(&view), (1, true), "{view}");
+    assert_eq!(view["lines_waiting"]["subject_unresolved"], 0, "{view}");
+    assert_eq!(view["lines_not_asked"]["not_this_type"], 2, "{view}");
+}
+
+/// A `one_of` group whose every member is about a subject decided `not_this_type` does not
+/// wait and gives no `document_missing` (A42).
+#[tokio::test]
+async fn a_one_of_group_wholly_not_this_type_neither_waits_nor_is_owed() {
+    let (store, given) = twin_letter_store_with(true, "property-owner", Some("authority")).await;
+    decide_owner(&store, json!({"not_this_type": true})).await;
+    let view = not_owner_frontier(&store, &given).await;
+    assert_eq!(letter_owed(&view), (0, false), "{view}");
+    assert_eq!(view["lines_waiting"]["subject_unresolved"], 0, "{view}");
+    // Both letter lines and the owner's legal name line.
+    assert_eq!(view["lines_not_asked"]["not_this_type"], 3, "{view}");
 }

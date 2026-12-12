@@ -21,8 +21,17 @@ surface.
 ```bash
 git clone https://github.com/ohdearquant/khive
 cd khive
-cargo install --path crates/kkernel --locked
+cargo install --path crates/kkernel --locked --features full
 ```
+
+`--features full` links every production pack. Without a feature flag the build
+links the kg pack alone, which covers the entity, note and link steps below;
+`--features operations` links kg, forms and operation.
+
+The first write that embeds text downloads the default embedding model
+(all-MiniLM-L6-v2) from Hugging Face, so that write needs network access. To run
+without embeddings, put `engines = []` in the config file
+([Configuration](../configuration.md)).
 
 For the guarded developer install, run from the repository root:
 

@@ -707,6 +707,7 @@ async fn serial_typed_preflight_rejects_later_prev_before_first_write() {
         false,
         None,
         false,
+        "local".to_string(),
     )
     .await
     .expect_err("later $prev must fail before the first serial handler starts");
@@ -776,6 +777,7 @@ async fn serial_whole_snapshot_preflight_does_not_change_default_chunk_commit_pa
         false,
         None,
         false,
+        "local".to_string(),
     )
     .await
     .expect_err("default mode must reject the typed-invalid second chunk");
@@ -819,6 +821,7 @@ async fn serial_whole_snapshot_preflight_does_not_change_default_chunk_commit_pa
         false,
         None,
         false,
+        "local".to_string(),
     )
     .await
     .expect_err("serial mode must reject the later invalid op before dispatch");
@@ -906,6 +909,7 @@ async fn ops_file_write_leaves_no_wal_sidecar_after_return() {
         false,
         None,
         false,
+        "local".to_string(),
     )
     .await
     .expect("ops-file write must succeed");
@@ -960,6 +964,7 @@ async fn atomic_dry_run_uses_the_real_read_only_admission() {
             true,
             None,
             false,
+            "local".to_string(),
         )
         .await
         .expect_err("create is inadmissible in an atomic unit");
@@ -984,6 +989,7 @@ async fn atomic_dry_run_uses_the_real_read_only_admission() {
         true,
         Some(0),
         false,
+        "local".to_string(),
     )
     .await
     .expect_err("atomic dry-run must apply the configured op ceiling");
@@ -1463,6 +1469,7 @@ async fn atomic_rollback_exits_nonzero_with_or_without_save_and_strict() {
         true,
         None,
         false,
+        "local".to_string(),
     )
     .await
     .expect_err("atomic rollback must exit non-zero without --strict");
@@ -1482,6 +1489,7 @@ async fn atomic_rollback_exits_nonzero_with_or_without_save_and_strict() {
         true,
         None,
         true,
+        "local".to_string(),
     )
     .await
     .expect_err("atomic rollback must exit non-zero with --strict and --save-file");
@@ -1581,6 +1589,7 @@ async fn atomic_invalid_save_directory_is_rejected_before_commit() {
         true,
         None,
         true,
+        "local".to_string(),
     )
     .await
     .unwrap_err();
@@ -1638,6 +1647,7 @@ async fn atomic_preflighted_save_keeps_prior_file_on_execution_error() {
         true,
         Some(1),
         true,
+        "local".to_string(),
     )
     .await
     .unwrap_err();
