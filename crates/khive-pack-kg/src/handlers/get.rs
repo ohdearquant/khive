@@ -2,12 +2,13 @@
 
 use std::str::FromStr;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 use uuid::Uuid;
 
+use khive_runtime::presentation::{project_row_fields, validate_projection_fields};
 use khive_runtime::{
     hex_prefix_to_uuid_pattern, KhiveRuntime, MailboxView, NamespaceToken, Resolved, RuntimeError,
     VerbRegistry,
@@ -25,6 +26,102 @@ use super::common::{
 use super::redirect::{followed_entity, reject_live_redirect};
 use crate::sql::sql;
 use crate::KgPack;
+
+const ENTITY_FIELDS: &[&str] = &[
+    "id",
+    "kind",
+    "namespace",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "name",
+    "properties",
+    "tags",
+    "version",
+    "attachments",
+    "entity_type",
+    "description",
+    "merged_into",
+    "merge_event_id",
+    "content_ref",
+    "aliases",
+    "redirected_from",
+];
+const NOTE_FIELDS: &[&str] = &[
+    "id",
+    "kind",
+    "namespace",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "name",
+    "properties",
+    "tags",
+    "version",
+    "attachments",
+    "content",
+    "display_name",
+    "status",
+    "lifecycle",
+    "salience",
+    "decay_factor",
+    "expires_at",
+    "key",
+];
+const EDGE_FIELDS: &[&str] = &[
+    "id",
+    "kind",
+    "namespace",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "source_id",
+    "target_id",
+    "relation",
+    "weight",
+    "metadata",
+    "target_backend",
+    "annotations",
+];
+
+impl GetParams {
+    fn prepare_projection(&mut self) -> Result<(), RuntimeError> {
+        let Some(fields) = self.fields.as_mut() else {
+            return Ok(());
+        };
+        if self.parse_content || !self.hydrate.is_empty() {
+            return Err(RuntimeError::InvalidInput(
+                "get: fields excludes parse_content=true and nonempty hydrate".into(),
+            ));
+        }
+        if fields.is_empty() || fields.iter().collect::<HashSet<_>>().len() != fields.len() {
+            return Err(RuntimeError::InvalidInput(
+                "get: fields must be a nonempty list of unique names".into(),
+            ));
+        }
+        for required in ["id", "kind"] {
+            if !fields.iter().any(|field| field == required) {
+                fields.push(required.into());
+            }
+        }
+        Ok(())
+    }
+
+    // The resolver selects the allowlist. Never infer it from a caller-controlled
+    // kind or project a row before applying the normal visibility checks.
+    fn project(&self, record: Value, allowed: &[&str]) -> Result<Value, RuntimeError> {
+        let Some(fields) = self.fields.as_deref() else {
+            return Ok(record);
+        };
+        if allowed.is_empty() {
+            return Err(RuntimeError::InvalidInput(
+                "get: fields is supported only for entities, notes and edges".into(),
+            ));
+        }
+        validate_projection_fields("get", Some(fields), allowed)?;
+        Ok(project_row_fields(record, Some(fields), &[]))
+    }
+}
 
 fn reject_nonrecord_hydration(roles: &[String]) -> Result<(), RuntimeError> {
     if let Some(role) = roles.first() {
@@ -82,8 +179,11 @@ impl KgPack {
             .authorize_effective_kg_read(graph_token, "get", effective_args, entity.id)
             .await?;
         let record = flatten_get_result("entity", normalize_entity_timestamps(to_json(&entity)?))?;
-        self.get_with_attachments(entity.id, record, &p.hydrate)
-            .await
+        p.project(
+            self.get_with_attachments(entity.id, record, &p.hydrate)
+                .await?,
+            ENTITY_FIELDS,
+        )
     }
 
     pub(crate) async fn handle_get(
@@ -93,7 +193,8 @@ impl KgPack {
         params: Value,
         registry: &VerbRegistry,
     ) -> Result<Value, RuntimeError> {
-        let p: GetParams = deser(params.clone())?;
+        let mut p: GetParams = deser(params.clone())?;
+        p.prepare_projection()?;
         let mailbox = self
             .runtime
             .authorize_mailbox_view(token, "get", None, &params)?;
@@ -153,7 +254,11 @@ impl KgPack {
                     p.parse_content,
                 )?,
             )?;
-            return self.get_with_attachments(note.id, record, &p.hydrate).await;
+            return p.project(
+                self.get_with_attachments(note.id, record, &p.hydrate)
+                    .await?,
+                NOTE_FIELDS,
+            );
         }
         if p.kind.is_some() || p.note_kind.is_some() {
             return Err(RuntimeError::InvalidInput(
@@ -189,7 +294,7 @@ impl KgPack {
             None => {
                 if let Some(payload_val) = self.try_get_proposal_payload(token, id_ref).await? {
                     reject_nonrecord_hydration(&p.hydrate)?;
-                    return Ok(payload_val);
+                    return p.project(payload_val, &[]);
                 }
                 return Err(RuntimeError::NotFound(id_ref.to_string()));
             }
@@ -222,9 +327,11 @@ impl KgPack {
                 reject_live_redirect(&entity)?;
                 let record =
                     flatten_get_result("entity", normalize_entity_timestamps(to_json(&entity)?))?;
-                return self
-                    .get_with_attachments(entity.id, record, &p.hydrate)
-                    .await;
+                return p.project(
+                    self.get_with_attachments(entity.id, record, &p.hydrate)
+                        .await?,
+                    ENTITY_FIELDS,
+                );
             }
             Some(Resolved::Note(note)) => {
                 if !mailbox.permits_message_note(token, &note) {
@@ -237,7 +344,11 @@ impl KgPack {
                         p.parse_content,
                     )?,
                 )?;
-                return self.get_with_attachments(note.id, record, &p.hydrate).await;
+                return p.project(
+                    self.get_with_attachments(note.id, record, &p.hydrate)
+                        .await?,
+                    NOTE_FIELDS,
+                );
             }
             _ => {}
         }
@@ -256,9 +367,11 @@ impl KgPack {
                     value["redirected_from"] = to_json(&redirected_from)?;
                 }
                 let record = flatten_get_result("entity", value)?;
-                return self
-                    .get_with_attachments(entity.id, record, &p.hydrate)
-                    .await;
+                return p.project(
+                    self.get_with_attachments(entity.id, record, &p.hydrate)
+                        .await?,
+                    ENTITY_FIELDS,
+                );
             }
         }
 
@@ -279,7 +392,11 @@ impl KgPack {
             let remapped = remap_note_status(note_val);
             let record =
                 flatten_get_result("note", parse_note_content(remapped, p.parse_content)?)?;
-            return self.get_with_attachments(note.id, record, &p.hydrate).await;
+            return p.project(
+                self.get_with_attachments(note.id, record, &p.hydrate)
+                    .await?,
+                NOTE_FIELDS,
+            );
         }
         if include_deleted {
             if let Some(deleted) = self
@@ -295,9 +412,11 @@ impl KgPack {
                 let remapped = remap_note_status(note_val);
                 let record =
                     flatten_get_result("note", parse_note_content(remapped, p.parse_content)?)?;
-                return self
-                    .get_with_attachments(deleted.id, record, &p.hydrate)
-                    .await;
+                return p.project(
+                    self.get_with_attachments(deleted.id, record, &p.hydrate)
+                        .await?,
+                    NOTE_FIELDS,
+                );
             }
         }
 
@@ -330,7 +449,7 @@ impl KgPack {
             if let Some(obj) = edge_val.as_object_mut() {
                 obj.insert("annotations".to_string(), Value::Array(annotations));
             }
-            return flatten_get_result("edge", edge_val);
+            return p.project(flatten_get_result("edge", edge_val)?, EDGE_FIELDS);
         }
         if include_deleted {
             if let Some(deleted) = self
@@ -365,12 +484,15 @@ impl KgPack {
                 if let Some(obj) = edge_val.as_object_mut() {
                     obj.insert("annotations".to_string(), Value::Array(annotations));
                 }
-                return flatten_get_result("edge", edge_val);
+                return p.project(flatten_get_result("edge", edge_val)?, EDGE_FIELDS);
             }
         }
 
         if let Some(event) = self.get_event_unfiltered_by_id(token, id).await? {
-            return flatten_get_result("event", normalize_event_timestamps(to_json(&event)?));
+            return p.project(
+                flatten_get_result("event", normalize_event_timestamps(to_json(&event)?))?,
+                &[],
+            );
         }
 
         // Pack-resolver probe: ask each registered resolver for pack-private records
@@ -379,12 +501,12 @@ impl KgPack {
             if let Some(Resolved::PackRecord { kind, data, .. }) =
                 resolver.resolve_by_id(id).await?
             {
-                return flatten_get_result(&kind, data);
+                return p.project(flatten_get_result(&kind, data)?, &[]);
             }
         }
 
         if let Some(payload_val) = self.try_get_proposal_payload(token, id_ref).await? {
-            return Ok(payload_val);
+            return p.project(payload_val, &[]);
         }
 
         Err(RuntimeError::NotFound(id_ref.to_string()))

@@ -151,6 +151,10 @@ Parameters were then added to read handlers:
   into `sql/operations-to-trace.sql`, which keeps the operations holding a binding record of that
   identity that no record supersedes, before the cap on the operations read is counted. It writes
   nothing.
+- `get` (`fields`): `handlers/get.rs` validates the list before any read, then projects the
+  entity, note or edge record already read and checked for visibility through
+  `presentation::project_row_fields`, which copies the named top-level keys in memory. Any other
+  record kind refuses `fields`. It writes nothing.
 
 `blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
 from verified bytes after hydration. These parameters do not write an object.

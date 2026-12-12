@@ -139,6 +139,26 @@ async fn message_get_preserves_each_party_copy_on_both_backends() {
             assert_eq!(found["id"], own.id.to_string());
             assert_eq!(found["content"], own.content);
             assert_missing(&f.registry, actor, json!({"id": other.id})).await;
+            let selected = dispatch(
+                &f.registry,
+                actor,
+                "get",
+                json!({"id": own.id, "fields": ["content"]}),
+            )
+            .await
+            .expect("own projected copy");
+            assert_eq!(
+                selected,
+                json!({"id": own.id, "kind": "message", "content": own.content})
+            );
+            for field in ["content", "relation"] {
+                assert_missing(
+                    &f.registry,
+                    actor,
+                    json!({"id": other.id, "fields": [field]}),
+                )
+                .await;
+            }
         }
         for note in [&f.outbound, &f.inbound] {
             assert_missing(&f.registry, "observer", json!({"id": note.id})).await;
@@ -260,6 +280,18 @@ async fn message_get_scopes_edge_endpoints_and_annotation_bodies() {
             .await
             .expect("ordinary edge");
         assert!(observer["annotations"].as_array().unwrap().is_empty());
+        let selected = dispatch(
+            &f.registry,
+            "observer",
+            "get",
+            json!({"id": parent.id.0, "fields": ["annotations"]}),
+        )
+        .await
+        .expect("filtered edge annotations");
+        assert_eq!(
+            selected,
+            json!({"id": parent.id.0, "kind": "edge", "annotations": []})
+        );
         for (actor, own) in [("sender", &f.outbound), ("recipient", &f.inbound)] {
             let found = dispatch(&f.registry, actor, "get", json!({"id": parent.id.0}))
                 .await
