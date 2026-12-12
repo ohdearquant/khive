@@ -455,6 +455,7 @@ impl OperationPack {
                 "evidence_digest": evidence_digest,
                 "counted_at": format_time(counted_at),
             },
+            "effective_from_us": params.time("effective_from")?,
         });
         let base_digest = base.digest.clone();
         let proposal_id = self

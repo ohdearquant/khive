@@ -175,10 +175,12 @@ pub(super) fn stored_summary(stored: &Stored) -> Value {
 }
 
 /// Who published a definition and, when an approval published it, through which proposal
-/// (ADR-222 A21.3, A23.1).
+/// (ADR-222 A21.3, A23.1), and the time an operation type it publishes takes effect from, the
+/// time it is published when none is given (A44.6).
 pub(super) struct Publisher<'a> {
     pub by: &'a str,
     pub proposal: Option<&'a str>,
+    pub effective_from_us: Option<i64>,
 }
 
 pub(super) async fn insert_definition(
@@ -202,6 +204,13 @@ pub(super) async fn insert_definition(
                 SqlValue::Integer(now),
                 text(publisher.by),
                 SqlValue::from_opt_text(publisher.proposal),
+                // A step type takes effect with the operation types that pin it, so only an
+                // operation type keeps a time of its own.
+                if stored.kind == "operation_type" {
+                    SqlValue::Integer(publisher.effective_from_us.unwrap_or(now))
+                } else {
+                    SqlValue::Null
+                },
             ],
         ))
         .await?;

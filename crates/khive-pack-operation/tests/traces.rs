@@ -381,7 +381,8 @@ async fn a_typed_act_reads_its_step_type_and_an_imported_act_on_steps_of_two_act
             "act_type_key": "operation/act_type/request", "document_type_key": null,
             "sequence": trace["elements"][0]["sequence"],
             "observed_at": trace["elements"][0]["observed_at"],
-            "directly_before": [], "fields_before": [], "fields_after": [],
+            "directly_before": [], "on_document_before": [], "fields_before": [],
+            "fields_after": [],
         }]),
         "{trace}"
     );

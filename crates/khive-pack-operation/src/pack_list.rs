@@ -194,6 +194,8 @@ impl OperationPack {
             "type": type_view,
             "parent": col_opt_text(row, "parent_operation_id")?,
             "opened_at": format_time(col_i64(row, "opened_at_us")?),
+            "opened_unapproved": col_opt_i64(row, "opened_unapproved")?.map(|flag| flag != 0),
+            "as_of": col_opt_i64(row, "opened_as_of_us")?.map_or(Value::Null, format_time),
             "goals": goals,
             "latest": latest,
         }))
