@@ -234,7 +234,21 @@ fn find_node<'g>(graph: &'g Graph, spec: &str) -> Result<&'g Entity, RuntimeErro
             .document_type_by_id(id)
             .ok_or_else(|| invalid(format!("no document type \"{id}\" is loaded")));
     }
-    if let Ok(found) = graph.find_form(spec).or_else(|_| graph.find_field(spec)) {
+    match graph.find_form(spec) {
+        Ok(found) => return Ok(found),
+        // A form ID loaded at several revisions is refused naming them, as forms.fields refuses
+        // it, and is never read as a field or a term spelled the same.
+        Err(several)
+            if graph
+                .of_type(FORM)
+                .iter()
+                .any(|f| prop_text(f, "form_id").as_deref() == Some(spec)) =>
+        {
+            return Err(several)
+        }
+        Err(_) => {}
+    }
+    if let Ok(found) = graph.find_field(spec) {
         return Ok(found);
     }
     // A term is named by its list and itself: kind:party, role:payer.

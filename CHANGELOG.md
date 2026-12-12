@@ -48,6 +48,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field; decided as another type, the load warns and the rule stays unchecked. An export holding
   such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
   (ADR-223 Amendment 14, #7758).
+- **`forms.neighbourhood` names the revisions of a form ID loaded at several.** A `node`, or an
+  entry of `nodes`, giving a form ID loaded at more than one revision is refused with the
+  revisions listed, as `forms.fields` refuses it, and is not read as a field or a term spelled the
+  same. Before, it was refused as if no form, field or term had that name. A form ID loaded at one
+  revision answers as before, and `form_id@revision` answers for each revision (#7784).
+- **`forms.load` refuses a document member it does not know.** A top-level member of the document
+  outside the format (`form_id`, `revision`, `title`, `printed_number`, `printed_edition`,
+  `source`, `document_type`, `issuer`, `terms`, `purposes`, `subjects`, `fields`, `sections`,
+  `items`, `rules`, `relations`, `constraints`) is refused by name with nothing written. Before,
+  it was dropped unread, so a misspelt member was lost without a word (#7784).
+- **A date field takes a calendar date.** `forms.check` reads an answer to a `date` field as a date
+  only when it is an ISO 8601 calendar date written `YYYY-MM-DD` that exists in the proleptic
+  Gregorian calendar, or a list of them. Any other answer, `next tuesday`, `2026-02-30`, a date
+  with a time or with surrounding spaces among them, is listed under `unresolved_answers` as "a
+  date field takes a date written YYYY-MM-DD" and leaves its line missing (#7784).
+- **`forms.load` checks the source digest.** A document's `source.sha256` is taken only as 64
+  hex digits, in either case as before; anything else is refused with the value quoted and nothing
+  written. Before, any text was stored as the digest (#7784).
+- **`operation.record` checks a document record's digest.** A `document` item's `digest` is taken
+  only as `<algorithm>:<hex>`, the algorithm one of `sha256`, `sha384`, `sha512` and `blake3` and
+  the hex that algorithm's full output, both in lowercase. Any other value, bare hex with no
+  algorithm among them, is refused as `digest_shape` with the accepted algorithms named, and
+  nothing is written. `operation.import_records` takes a record already held as it was written
+  (#7784).
 - **Operation refusals carry their code.** A refusal an `operation.*` verb gives now arrives with
   kind `invalid_input`, `code` set to the refusal's code (for example `operation_present`) and the
   same code in `details.refusal`, whether it is raised before the verb writes or inside the
@@ -136,6 +160,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `kind = "postgres"` backend needs a `postgres` build.** A `kkernel` built without the
   `postgres` feature refuses such a backend by name at startup, and `full` does not include it.
   Build with `cargo install --path crates/kkernel --locked --features full,postgres` to serve one.
+- **Form documents with an unknown top-level member no longer load.** Remove or rename the member
+  `forms.load` names in its refusal; nothing already stored changes.
+- **Answers to a `date` field are written `YYYY-MM-DD`.** A caller that answered a date field in
+  another form (`12/11/2026`, `2026-12-11T10:00:00Z`) rewrites the answer; until then the line
+  reads as missing and the answer is listed under `unresolved_answers`.
+- **A form's `source.sha256` is 64 hex digits.** A form document whose source digest carries an
+  algorithm prefix, or is not a whole SHA-256 digest, is refused by `forms.load` until the value is
+  written as the bare digest; forms already loaded keep theirs.
+- **A document record's digest names its algorithm.** A caller of `operation.record` that gave a
+  document's digest as bare hex writes `sha256:<hex>` (or the algorithm it used). Records written
+  before this release keep their value: they read, export and import as they are, and
+  `operation.export_records` lists them, each `document` record's `payload.digest` as it was
+  written.
 - **`operation.open` with no `version` no longer takes the latest published version on a type
   whose versions name approvers.** It takes the newest version in force, so a version published
   by `operation.define` and not yet approved is not opened by default, and a type with no version

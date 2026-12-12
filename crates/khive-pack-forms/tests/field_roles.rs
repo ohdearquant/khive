@@ -104,7 +104,7 @@ fn form(form_id: &str, n: u8, fields: Vec<Value>, items: Vec<Value>) -> Value {
         "form_id": form_id,
         "revision": "2026-01",
         "title": format!("Request {form_id}"),
-        "source": {"url": format!("https://forms.example/roles-{n}.pdf"), "sha256": n.to_string().repeat(64)},
+        "source": {"url": format!("https://forms.example/roles-{n}.pdf"), "sha256": format!("{n:0>64}")},
         "terms": {"kinds": ["party"], "roles": ["requester", "reviewer"]},
         "subjects": [
             {"id": "requester", "kind": "party", "role": "requester"},
