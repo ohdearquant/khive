@@ -6265,7 +6265,7 @@ digests are computed as before.
 
 ## Amendment 42 (2026-12-11): the lines of a subject decided `not_this_type`
 
-**Status**: Accepted 2026-12-11. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-11 (#7771). It does not change the status of the base ADR.
 
 Serves #7758 point 6:
 
