@@ -6,9 +6,11 @@ use khive_runtime::{
     secret_gate, KhiveRuntime, NamespaceToken, RefusalEventRecording, RefusalRecordingErrorClass,
     RuntimeError,
 };
-use khive_storage::{Event, SqlStatement, SqlValue};
+use khive_storage::{Event, SqlAccess, SqlStatement, SqlValue};
 use khive_types::{EventKind, EventOutcome, SubstrateKind};
 use serde_json::{json, Value};
+
+use crate::queries;
 
 pub(super) struct SubmissionRefusal {
     pub source: RuntimeError,
@@ -101,6 +103,7 @@ pub(super) fn validate_submission_located(
 /// Import's pre-existing refusal policy does not append these public-upsert events.
 pub(super) async fn refuse_batch(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     atoms: &[Option<AtomWrite>],
     mut failures: Vec<Option<RuntimeError>>,
@@ -115,7 +118,7 @@ pub(super) async fn refuse_batch(
     }
     // Read every target before opening an event writer. These lookups do not create,
     // revive, deprecate or otherwise mutate the serving records.
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = match sql.reader().await {
         Ok(reader) => reader,
         Err(_) => {
@@ -146,7 +149,9 @@ pub(super) async fn refuse_batch(
             }
         };
         let row = reader.query_row(SqlStatement {
-            sql: format!("SELECT a.* FROM knowledge_atoms a WHERE {predicate} AND a.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM knowledge_domains d WHERE d.id = a.id) LIMIT 1"),
+            sql: queries::refusal_target_sql(dialect, predicate, || {
+                format!("SELECT a.* FROM knowledge_atoms a WHERE {predicate} AND a.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM knowledge_domains d WHERE d.id = a.id) LIMIT 1")
+            }),
             params, label: Some("knowledge.upsert_atoms.refusal_target".into()),
         }).await;
         let target = match row {

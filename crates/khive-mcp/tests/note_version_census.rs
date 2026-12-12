@@ -365,12 +365,28 @@ fn assignment_list(sql: &str) -> Option<&str> {
             }
             _ => {
                 if depth == 0 {
-                    if start.is_none() && starts_with_ci(bytes, i, b" SET ") {
+                    // SET and WHERE each count at the top level whatever whitespace
+                    // stands on either side, so a statement that breaks its line before
+                    // either keyword is read the same as one written on one line.
+                    if start.is_none()
+                        && c.is_ascii_whitespace()
+                        && starts_with_ci(bytes, i + 1, b"SET")
+                        && bytes.get(i + 4).is_some_and(u8::is_ascii_whitespace)
+                    {
                         start = Some(i + 5);
                         i += 5;
                         continue;
                     }
-                    if start.is_some() && end.is_none() && starts_with_ci(bytes, i, b" WHERE ") {
+                    // A top-level WHERE ends the list whatever whitespace stands on each
+                    // side of it: a statement written with the predicate on its own line
+                    // (`SET a = ?1\nWHERE ...`) has its list end there too, rather than
+                    // running on into a subquery of the predicate.
+                    if start.is_some()
+                        && end.is_none()
+                        && c.is_ascii_whitespace()
+                        && starts_with_ci(bytes, i + 1, b"WHERE")
+                        && bytes.get(i + 6).is_some_and(u8::is_ascii_whitespace)
+                    {
                         end = Some(i);
                     }
                 }
@@ -1921,6 +1937,36 @@ fn a_dynamic_update_target_is_admitted_only_on_a_static_version_free_assignment_
     // literal, which is the branch `assignment_list` takes when it finds no
     // top-level predicate.
     assert!(assignments_rule_out_version("UPDATE {} SET namespace = ?2"));
+}
+
+/// A top-level WHERE that follows a line break or a tab ends the assignment list,
+/// so an interpolated table in a subquery of the predicate is not read as part of
+/// what the statement assigns.
+#[test]
+fn a_where_after_any_whitespace_ends_the_assignment_list() {
+    for gap in ["\n", "\t", "\r\n", "  "] {
+        let admitted = format!(
+            "UPDATE {{}} SET a = ?1{gap}WHERE id = ?2 AND EXISTS (SELECT 1 FROM {{schema}}.t)"
+        );
+        assert!(assignments_rule_out_version(&admitted), "{admitted:?}");
+        let refused = format!("UPDATE {{}} SET version = ?1{gap}WHERE id = ?2");
+        assert!(!assignments_rule_out_version(&refused), "{refused:?}");
+        let set_on_its_line = format!("UPDATE {{schema}}.t{gap}SET a = a + 1{gap}WHERE id = ?1");
+        assert!(
+            assignments_rule_out_version(&set_on_its_line),
+            "{set_on_its_line:?}"
+        );
+        let version_on_its_line =
+            format!("UPDATE {{schema}}.t{gap}SET version = ?1{gap}WHERE id = ?2");
+        assert!(
+            !assignments_rule_out_version(&version_on_its_line),
+            "{version_on_its_line:?}"
+        );
+    }
+    // A WHERE inside a quoted span still does not end the list.
+    assert!(!assignments_rule_out_version(
+        "UPDATE {} SET a = '\nWHERE ', version = ?1\nWHERE id = ?2"
+    ));
 }
 
 /// A quoted identifier cannot be used to hide the rest of the assignment list.

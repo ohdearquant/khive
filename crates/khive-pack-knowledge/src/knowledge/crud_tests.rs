@@ -7,7 +7,7 @@
 
 use khive_runtime::secret_gate::check;
 use khive_runtime::{KhiveRuntime, VerbRegistryBuilder};
-use khive_storage::SqlValue;
+use khive_storage::{SqlDialect, SqlValue};
 
 #[test]
 fn key_only_list_projection_does_not_select_atom_content() {
@@ -29,7 +29,8 @@ async fn get_prefix_query_plan_uses_primary_key_range_seeks() {
     let mut reader = runtime.sql().reader().await.expect("prefix plan reader");
     let rows = reader
         .explain(
-            super::knowledge_get_prefix_statement("0b6cf134").expect("valid compact UUID prefix"),
+            super::knowledge_get_prefix_statement(SqlDialect::Sqlite, "0b6cf134")
+                .expect("valid compact UUID prefix"),
         )
         .await
         .expect("explain knowledge prefix query");
@@ -71,7 +72,8 @@ async fn delete_atoms_key_statements_seek_an_index_at_a_full_chunk() {
     for table in ["knowledge_atoms", "knowledge_domains"] {
         let head = format!("SELECT id, slug FROM {table}");
         let lead = vec![SqlValue::Text("local".into())];
-        let [by_id, by_slug] = super::key_match_statements(&head, lead, &keys);
+        let [by_id, by_slug] =
+            super::key_match_statements(SqlDialect::Sqlite, table, "id, slug", &head, lead, &keys);
         assert_eq!(by_id.params.len(), super::HYDRATION_ID_CHUNK + 1);
         assert_eq!(by_slug.params.len(), super::HYDRATION_ID_CHUNK + 1);
 
@@ -207,7 +209,11 @@ impl khive_storage::SqlReader for AtomicReader {
         statement: khive_storage::SqlStatement,
     ) -> khive_storage::StorageResult<Option<khive_storage::types::SqlRow>> {
         if matches!(self.fault, AtomicFault::TargetRead)
-            && statement.sql == khive_runtime::sql!("knowledge_target_domain_probe")
+            && statement.sql
+                == crate::queries::select(
+                    crate::queries::Query::TargetDomainProbe,
+                    khive_storage::SqlDialect::Sqlite,
+                )
         {
             return Err(khive_storage::StorageError::Internal(
                 "fixture-target-reader-interrupted".into(),

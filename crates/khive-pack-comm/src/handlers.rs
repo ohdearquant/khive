@@ -24,8 +24,8 @@ use khive_storage::{Attachment, AttachmentSubstrate, ContentRef, NewAttachment};
 use crate::idempotency::MessageIdentity;
 use crate::inbox_signal::InboxSignal;
 use crate::message::{
-    dual_write_message_with_transport, note_to_message_json, project_message_json, short_id,
-    validate_message_projection_fields, MessageWrite, COMM_SCHEMA_VERSION,
+    dual_write_message_with_transport_and_sql, note_to_message_json, project_message_json,
+    short_id, validate_message_projection_fields, MessageWrite, COMM_SCHEMA_VERSION,
     COMM_STABLE_PROPERTY_KEYS,
 };
 use crate::params::{
@@ -61,16 +61,18 @@ mod validation;
 mod withheld_body;
 #[doc(hidden)]
 pub use probe_cursor::PROBE_SQL;
-pub(crate) use probe_cursor::{handle_cursor_commit, handle_cursor_get, handle_probe};
-pub(crate) use thread::handle_thread;
+pub(crate) use probe_cursor::{
+    handle_cursor_commit_with_sql, handle_cursor_get_with_sql, handle_probe_with_sql,
+};
+pub(crate) use thread::handle_thread_with_sql;
 pub(crate) use topic::{
-    handle_post, handle_topic_members, handle_topic_open, handle_topics, topic_has_participant,
-    topic_ref_by_slug,
+    handle_post_with_sql, handle_topic_members_with_sql, handle_topic_open_with_sql,
+    handle_topics_with_sql, topic_has_participant_with_sql, topic_ref_by_slug_with_sql,
 };
 
 #[cfg(test)]
 use health::channel_stalled;
-pub(crate) use health::handle_health;
+pub(crate) use health::handle_health_with_sql;
 pub use outbox_scan::{
     record_outbox_scan, record_outbox_scan_with_holds, OutboxScan, OutboxScanOutcome,
 };
@@ -100,14 +102,22 @@ use read_marking::{
     read_recheck_filter, read_result_with_body, validate_bulk_read_targets, validate_read_target,
 };
 
+#[cfg(test)]
 pub(crate) use reply::handle_reply;
+pub(crate) use reply::handle_reply_with_sql;
 pub use suppression::{
-    apply_suppression_mirror_refresh, load_inbound_email_suppressions,
-    load_outbound_email_suppressions, record_mailto_unsubscribe_suppression,
-    record_reply_opt_out_suppression, suppression_mirror_last_refresh,
+    apply_suppression_mirror_refresh, apply_suppression_mirror_refresh_with_sql,
+    load_inbound_email_suppressions, load_inbound_email_suppressions_with_sql,
+    load_outbound_email_suppressions, load_outbound_email_suppressions_with_sql,
+    record_mailto_unsubscribe_suppression, record_mailto_unsubscribe_suppression_with_sql,
+    record_reply_opt_out_suppression, record_reply_opt_out_suppression_with_sql,
+    suppression_mirror_last_refresh, suppression_mirror_last_refresh_with_sql,
 };
+#[cfg(test)]
+pub(crate) use suppression::{handle_suppression_add, handle_suppression_list};
 pub(crate) use suppression::{
-    handle_suppression_add, handle_suppression_list, handle_suppression_remove,
+    handle_suppression_add_with_sql, handle_suppression_list_with_sql,
+    handle_suppression_remove_with_sql,
 };
 pub(crate) use withheld_body::handle_withheld_body;
 
@@ -131,8 +141,19 @@ use validation::{
 /// written, and its sender transport row commits in the same transaction as the message pair.
 /// A node-form recipient with no route installed is refused as disabled; it is never handled as
 /// an ordinary actor label.
+#[cfg(test)]
 pub(crate) async fn handle_send(
     runtime: &KhiveRuntime,
+    inbox_signal: &InboxSignal,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    handle_send_with_sql(runtime, runtime.sql().as_ref(), inbox_signal, token, params).await
+}
+
+pub(crate) async fn handle_send_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn khive_storage::SqlAccess,
     inbox_signal: &InboxSignal,
     token: &NamespaceToken,
     params: Value,
@@ -307,8 +328,9 @@ pub(crate) async fn handle_send(
         outbound: outbound_note,
         embedding_truncation,
         replayed,
-    } = dual_write_message_with_transport(
+    } = dual_write_message_with_transport_and_sql(
         runtime,
+        sql,
         token,
         "comm.send",
         &caller_ns,

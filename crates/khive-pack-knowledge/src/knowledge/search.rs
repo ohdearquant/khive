@@ -91,7 +91,7 @@ mod compose_helpers;
 #[cfg(test)]
 use compose_helpers::load_atom_by_id_or_slug;
 use compose_helpers::{
-    load_atom_body_line_counts, load_domain_by_id_or_slug, load_domain_member_token_sizes,
+    load_atom_body_line_counts, load_domain_by_id_or_slug_with_sql, load_domain_member_token_sizes,
     parse_domain_members, rerank_text_items, search_kg_entities, KgEntityHit, ScoredTextItem,
     KG_BLEND_CAP,
 };

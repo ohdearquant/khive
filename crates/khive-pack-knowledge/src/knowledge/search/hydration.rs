@@ -1,5 +1,7 @@
 //! Canonical hit hydration and coordinated candidate acquisition.
 
+use khive_storage::SqlDialect;
+
 use super::{
     atom_embed_text_fields, filter_hits_by_status, filter_hits_by_type, has_domain_mirror_tag,
     is_read_timeout, is_timeout, json, row_bool, row_str, search_ann_with_warm_wait,
@@ -8,6 +10,7 @@ use super::{
     RuntimeError, ScoreProvenance, ScoredHit, SearchCoreOutcome, SearchCtx, SqlStatement, SqlValue,
     Value, HYDRATION_ID_CHUNK,
 };
+use crate::queries::{self, Query};
 
 /// Operator-only accounting for one public request, including repeated ANN prefixes.
 pub(super) struct StaleAnnDiagnostics {
@@ -48,7 +51,16 @@ impl Drop for StaleAnnDiagnostics {
 /// namespace once per chunk instead of doing 250 point lookups. `+namespace`
 /// removes the column from consideration as an index term so the primary key
 /// wins regardless of table size or missing statistics. Do not remove it.
+#[cfg(test)]
 pub(super) fn hydrate_atoms_statement(ns: &str, ids: &[String]) -> SqlStatement {
+    hydrate_atoms_statement_for(SqlDialect::Sqlite, ns, ids)
+}
+
+pub(super) fn hydrate_atoms_statement_for(
+    dialect: SqlDialect,
+    ns: &str,
+    ids: &[String],
+) -> SqlStatement {
     let placeholders = ids
         .iter()
         .enumerate()
@@ -58,10 +70,12 @@ pub(super) fn hydrate_atoms_statement(ns: &str, ids: &[String]) -> SqlStatement 
     let mut params = vec![SqlValue::Text(ns.to_owned())];
     params.extend(ids.iter().cloned().map(SqlValue::Text));
     SqlStatement {
-        sql: format!(
-            "SELECT id, slug, name, content, tags, finalized, status FROM knowledge_atoms \
-             WHERE id IN ({placeholders}) AND +namespace = ?1 AND deleted_at IS NULL"
-        ),
+        sql: queries::hydrate_atoms_sql(dialect, &placeholders, || {
+            format!(
+                "SELECT id, slug, name, content, tags, finalized, status FROM knowledge_atoms \
+                 WHERE id IN ({placeholders}) AND +namespace = ?1 AND deleted_at IS NULL"
+            )
+        }),
         params,
         label: None,
     }
@@ -73,7 +87,16 @@ pub(super) fn hydrate_atoms_statement(ns: &str, ids: &[String]) -> SqlStatement 
 /// reason: `knowledge_domains` also carries a namespace index
 /// (`idx_knowledge_domains_ns`) that the no-statistics planner would
 /// otherwise prefer over the primary key on a large id list.
+#[cfg(test)]
 pub(super) fn hydrate_domains_statement(ns: &str, ids: &[String]) -> SqlStatement {
+    hydrate_domains_statement_for(SqlDialect::Sqlite, ns, ids)
+}
+
+pub(super) fn hydrate_domains_statement_for(
+    dialect: SqlDialect,
+    ns: &str,
+    ids: &[String],
+) -> SqlStatement {
     let placeholders = ids
         .iter()
         .enumerate()
@@ -83,17 +106,19 @@ pub(super) fn hydrate_domains_statement(ns: &str, ids: &[String]) -> SqlStatemen
     let mut params = vec![SqlValue::Text(ns.to_owned())];
     params.extend(ids.iter().cloned().map(SqlValue::Text));
     SqlStatement {
-        sql: format!(
-            "SELECT id, slug, name, description, tags, status FROM knowledge_domains \
-             WHERE id IN ({placeholders}) AND +namespace = ?1 AND deleted_at IS NULL"
-        ),
+        sql: queries::hydrate_domains_sql(dialect, &placeholders, || {
+            format!(
+                "SELECT id, slug, name, description, tags, status FROM knowledge_domains \
+                 WHERE id IN ({placeholders}) AND +namespace = ?1 AND deleted_at IS NULL"
+            )
+        }),
         params,
         label: None,
     }
 }
 
 /// Presence of live IDs in the caller's namespace only; no content is read.
-fn candidate_presence_statement(ns: &str, ids: &[String]) -> SqlStatement {
+fn candidate_presence_statement(dialect: SqlDialect, ns: &str, ids: &[String]) -> SqlStatement {
     let placeholders = ids
         .iter()
         .enumerate()
@@ -103,7 +128,7 @@ fn candidate_presence_statement(ns: &str, ids: &[String]) -> SqlStatement {
     let mut params = vec![SqlValue::Text(ns.to_owned())];
     params.extend(ids.iter().cloned().map(SqlValue::Text));
     SqlStatement {
-        sql: khive_runtime::sql!("knowledge_search_candidate_presence")
+        sql: queries::select(Query::SearchCandidatePresence, dialect)
             .replace("/* ids */ ?2", &placeholders),
         // Both UNION arms reuse the namespace and ID binds below SQLite's ceiling.
         params,
@@ -185,6 +210,7 @@ pub(super) async fn hydrate_empty_hits_recording(
     }
 
     let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = match sql.reader().await {
         Ok(r) => r,
         Err(error) => {
@@ -217,7 +243,10 @@ pub(super) async fn hydrate_empty_hits_recording(
         {
             return ids.len();
         }
-        match reader.query_all(hydrate_atoms_statement(ns, chunk)).await {
+        match reader
+            .query_all(hydrate_atoms_statement_for(dialect, ns, chunk))
+            .await
+        {
             Ok(rows) => {
                 if rows.iter().any(|row| row_str(row, "id").is_none()) {
                     uncertain_ids.extend(chunk.iter().cloned());
@@ -286,7 +315,10 @@ pub(super) async fn hydrate_empty_hits_recording(
         {
             return ids.len();
         }
-        match reader.query_all(hydrate_domains_statement(ns, chunk)).await {
+        match reader
+            .query_all(hydrate_domains_statement_for(dialect, ns, chunk))
+            .await
+        {
             Ok(rows) => {
                 if rows.iter().any(|row| row_str(row, "id").is_none()) {
                     uncertain_ids.extend(chunk.iter().cloned());
@@ -352,7 +384,7 @@ pub(super) async fn hydrate_empty_hits_recording(
         // Failed or malformed evidence is not absence. Preserve degradation and
         // do not expose the presence query or its IDs through an error payload.
         if let Ok(rows) = reader
-            .query_all(candidate_presence_statement(ns, chunk))
+            .query_all(candidate_presence_statement(dialect, ns, chunk))
             .await
         {
             let present = rows

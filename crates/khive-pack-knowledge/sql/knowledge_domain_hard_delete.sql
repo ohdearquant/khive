@@ -1,1 +1,1 @@
-DELETE FROM knowledge_domains WHERE id = ?1
+DELETE FROM {schema}.knowledge_domains WHERE id = ?1

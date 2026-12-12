@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use khive_runtime::{
     hex_prefix_to_uuid_pattern, KhiveRuntime, Namespace, NamespaceToken, RuntimeError,
 };
 use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::SqlAccess;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -13,7 +15,7 @@ use super::{
     atom_embed_text, atom_from_row, attach_hydration_degradation,
     attach_lexical_timeout_degradation, attach_member_sizing_timeout_degradation,
     deprecated_allowed_by_status_policy, deser, filter_hits_by_status, filter_hits_by_type,
-    format_kg_entities_markdown, fuse_ann_hits, is_stop, load_domain_by_id_or_slug,
+    format_kg_entities_markdown, fuse_ann_hits, is_stop, load_domain_by_id_or_slug_with_sql,
     load_domain_member_token_sizes, pack_compose_markdown, parse_domain_members,
     rerank_search_with_stored_vectors, rerank_text_items, rerank_with_embeddings, row_i64,
     run_candidate_stages, search_core, search_decomposed, search_kg_entities, sql_err,
@@ -25,6 +27,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{compose_read_tests, MEMBER_SIZING_READ_TIMEOUT};
+use crate::queries;
 
 const MAX_AUTO_COMPOSE_DOMAINS: usize = 20;
 
@@ -57,6 +60,21 @@ impl KnowledgeHandlers {
         params: Value,
         ann: &vamana::SharedAnn,
     ) -> Result<Value, RuntimeError> {
+        Self::search_with_sql(runtime, token, params, ann, runtime.sql()).await
+    }
+
+    pub(crate) async fn search_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
+        queries::refuse_unsupported_on_postgres(
+            sql.dialect(),
+            "knowledge.search",
+            "knowledge.search requires SQLite FTS5 and Vamana ANN tables, which are not yet supported on Postgres",
+        )?;
         let expansion_params = runtime.query_expansion_enabled().then(|| params.clone());
         let mut trace = None;
         let baseline = Box::pin(Self::search_original(
@@ -348,12 +366,28 @@ impl KnowledgeHandlers {
     /// Present domains without live members have size zero and members zero.
     /// Every unmeasured domain is withheld under the stable
     /// `degraded.member_sizing_timeout.excluded` key, whether sizing timed out or not.
+    #[allow(dead_code)]
     pub(crate) async fn suggest(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
         ann: &vamana::SharedAnn,
     ) -> Result<Value, RuntimeError> {
+        Self::suggest_with_sql(runtime, token, params, ann, runtime.sql()).await
+    }
+
+    pub(crate) async fn suggest_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
+        queries::refuse_unsupported_on_postgres(
+            sql.dialect(),
+            "knowledge.suggest",
+            "knowledge.suggest requires SQLite FTS5 and Vamana ANN tables, which are not yet supported on Postgres",
+        )?;
         let mut stale = super::hydration::StaleAnnDiagnostics::new("knowledge.suggest");
         let (out, _) = Self::suggest_with_query_embedding(
             runtime,
@@ -632,8 +666,19 @@ impl KnowledgeHandlers {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) async fn load_compose_atom_window(
         runtime: &KhiveRuntime,
+        ns: &str,
+        references: &[String],
+    ) -> Result<Vec<Result<Atom, RuntimeError>>, RuntimeError> {
+        Self::load_compose_atom_window_with_sql(runtime, runtime.sql().as_ref(), ns, references)
+            .await
+    }
+
+    pub(super) async fn load_compose_atom_window_with_sql(
+        #[allow(unused_variables)] runtime: &KhiveRuntime,
+        access: &dyn SqlAccess,
         ns: &str,
         references: &[String],
     ) -> Result<Vec<Result<Atom, RuntimeError>>, RuntimeError> {
@@ -647,6 +692,7 @@ impl KnowledgeHandlers {
             .map(|reference| reference.trim())
             .collect();
         let mut inputs = Vec::with_capacity(raw.len());
+        let mut pg_inputs = Vec::with_capacity(raw.len());
         let mut params = vec![SqlValue::Text(ns.to_owned())];
         for (ordinal, reference) in raw.iter().enumerate() {
             let is_uuid = Uuid::parse_str(reference).is_ok();
@@ -662,6 +708,11 @@ impl KnowledgeHandlers {
                 usize::from(is_uuid),
                 first + 1
             ));
+            pg_inputs.push(format!(
+                "({ordinal},?{first}::text,{},?{}::text)",
+                usize::from(is_uuid),
+                first + 1
+            ));
             params.push(SqlValue::Text((*reference).to_owned()));
             params.push(if is_prefix {
                 SqlValue::Text(format!("{}%", hex_prefix_to_uuid_pattern(reference)))
@@ -669,29 +720,33 @@ impl KnowledgeHandlers {
                 SqlValue::Null
             });
         }
+        let dialect = access.dialect();
+        let pg_values = pg_inputs.join(",");
         let statement = SqlStatement {
-            sql: format!(
-                "WITH input(ordinal,raw_ref,is_uuid,prefix) AS (VALUES {}) \
-                 SELECT input.ordinal AS compose_ordinal, \
-                    CASE WHEN input.is_uuid=0 AND NOT EXISTS( \
-                        SELECT 1 FROM knowledge_atoms slug WHERE slug.slug=input.raw_ref \
-                        AND slug.namespace=?1 AND slug.deleted_at IS NULL) THEN 1 ELSE 0 END AS compose_prefix, atom.* \
-                 FROM input JOIN knowledge_atoms atom ON \
-                    atom.rowid IN(SELECT by_id.rowid FROM knowledge_atoms by_id \
-                        WHERE input.is_uuid=1 AND by_id.id=input.raw_ref \
-                        AND by_id.namespace=?1 AND by_id.deleted_at IS NULL \
-                        UNION ALL SELECT by_slug.rowid FROM knowledge_atoms by_slug \
-                        WHERE input.is_uuid=0 AND by_slug.slug=input.raw_ref \
-                        AND by_slug.namespace=?1 AND by_slug.deleted_at IS NULL LIMIT 1) \
-                    OR atom.rowid IN(SELECT prefixed.rowid FROM knowledge_atoms prefixed \
-                        WHERE input.is_uuid=0 AND input.prefix IS NOT NULL \
-                        AND NOT EXISTS(SELECT 1 FROM knowledge_atoms slug \
-                            WHERE slug.slug=input.raw_ref AND slug.namespace=?1 AND slug.deleted_at IS NULL) \
-                        AND prefixed.namespace=?1 AND prefixed.deleted_at IS NULL \
-                        AND prefixed.id LIKE input.prefix LIMIT 2) \
-                 ORDER BY input.ordinal",
-                inputs.join(",")
-            ),
+            sql: queries::compose_atom_window_sql(dialect, &pg_values, || {
+                format!(
+                    "WITH input(ordinal,raw_ref,is_uuid,prefix) AS (VALUES {}) \
+                     SELECT input.ordinal AS compose_ordinal, \
+                        CASE WHEN input.is_uuid=0 AND NOT EXISTS( \
+                            SELECT 1 FROM knowledge_atoms slug WHERE slug.slug=input.raw_ref \
+                            AND slug.namespace=?1 AND slug.deleted_at IS NULL) THEN 1 ELSE 0 END AS compose_prefix, atom.* \
+                     FROM input JOIN knowledge_atoms atom ON \
+                        atom.rowid IN(SELECT by_id.rowid FROM knowledge_atoms by_id \
+                            WHERE input.is_uuid=1 AND by_id.id=input.raw_ref \
+                            AND by_id.namespace=?1 AND by_id.deleted_at IS NULL \
+                            UNION ALL SELECT by_slug.rowid FROM knowledge_atoms by_slug \
+                            WHERE input.is_uuid=0 AND by_slug.slug=input.raw_ref \
+                            AND by_slug.namespace=?1 AND by_slug.deleted_at IS NULL LIMIT 1) \
+                        OR atom.rowid IN(SELECT prefixed.rowid FROM knowledge_atoms prefixed \
+                            WHERE input.is_uuid=0 AND input.prefix IS NOT NULL \
+                            AND NOT EXISTS(SELECT 1 FROM knowledge_atoms slug \
+                                WHERE slug.slug=input.raw_ref AND slug.namespace=?1 AND slug.deleted_at IS NULL) \
+                            AND prefixed.namespace=?1 AND prefixed.deleted_at IS NULL \
+                            AND prefixed.id LIKE input.prefix LIMIT 2) \
+                     ORDER BY input.ordinal",
+                    inputs.join(",")
+                )
+            }),
             params,
             label: Some("compose_atom_window".into()),
         };
@@ -700,7 +755,6 @@ impl KnowledgeHandlers {
         } else {
             "compose atom by slug"
         };
-        let access = runtime.sql();
         let mut reader = access
             .reader()
             .await
@@ -752,12 +806,24 @@ impl KnowledgeHandlers {
         Ok(outcomes)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn compose(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
         ann: &vamana::SharedAnn,
         type_weights: HashMap<String, f32>,
+    ) -> Result<Value, RuntimeError> {
+        Self::compose_with_sql(runtime, token, params, ann, type_weights, runtime.sql()).await
+    }
+
+    pub(crate) async fn compose_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        type_weights: HashMap<String, f32>,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
         let mut stale = super::hydration::StaleAnnDiagnostics::new("knowledge.compose");
         let p: ComposeParams = deser(params)?;
@@ -814,6 +880,11 @@ impl KnowledgeHandlers {
         let mut suggest_hydration_failures = 0usize;
         let mut query_embedding = QueryEmbeddingCache::default();
         if is_auto {
+            queries::refuse_unsupported_on_postgres(
+                sql.dialect(),
+                "knowledge.compose.auto",
+                "auto-compose requires knowledge.suggest (SQLite FTS5 / Vamana ANN), which is not yet supported on Postgres; pass explicit domain_ids or atom_ids",
+            )?;
             let word_count = query_word_count(&raw_query);
             if word_count < 10 {
                 return Err(RuntimeError::InvalidInput(format!(
@@ -936,7 +1007,8 @@ impl KnowledgeHandlers {
             try_or_finish!(khive_storage::ensure_request_read_active(
                 "knowledge.compose"
             ));
-            let domain = try_or_finish!(load_domain_by_id_or_slug(runtime, &ns, id).await);
+            let domain =
+                try_or_finish!(load_domain_by_id_or_slug_with_sql(sql.as_ref(), &ns, id).await);
             let members = try_or_finish!(parse_domain_members(&domain));
             member_slugs.extend(members);
             resolved_domains.push(domain);
@@ -947,8 +1019,9 @@ impl KnowledgeHandlers {
         let mut omitted_members: Vec<String> = Vec::new();
 
         for window in member_slugs.chunks(Self::COMPOSE_ATOM_CHUNK_SIZE) {
-            let outcomes =
-                try_or_finish!(Self::load_compose_atom_window(runtime, &ns, window).await);
+            let outcomes = try_or_finish!(
+                Self::load_compose_atom_window_with_sql(runtime, sql.as_ref(), &ns, window).await
+            );
             for (slug, outcome) in window.iter().zip(outcomes) {
                 try_or_finish!(khive_storage::ensure_request_read_active(
                     "knowledge.compose"
@@ -970,8 +1043,9 @@ impl KnowledgeHandlers {
             }
         }
         for window in atom_ids.chunks(Self::COMPOSE_ATOM_CHUNK_SIZE) {
-            let outcomes =
-                try_or_finish!(Self::load_compose_atom_window(runtime, &ns, window).await);
+            let outcomes = try_or_finish!(
+                Self::load_compose_atom_window_with_sql(runtime, sql.as_ref(), &ns, window).await
+            );
             for outcome in outcomes {
                 try_or_finish!(khive_storage::ensure_request_read_active(
                     "knowledge.compose"
@@ -1067,8 +1141,9 @@ impl KnowledgeHandlers {
             .collect();
 
         try_or_finish!(timing.begin(Phase::Fetch));
-        let section_map =
-            try_or_finish!(super::compose::load_sections(runtime, &ns, &atom_ids).await);
+        let section_map = try_or_finish!(
+            super::compose::load_sections_with_sql(sql.as_ref(), &ns, &atom_ids).await
+        );
 
         let has_sections = !section_map.is_empty();
         try_or_finish!(timing.begin(Phase::Rerank));

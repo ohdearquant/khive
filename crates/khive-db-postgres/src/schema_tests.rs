@@ -1,7 +1,7 @@
 use super::*;
 
 /// The tables the core migrations create.
-const TABLES: [&str; 11] = [
+const TABLES: [&str; 12] = [
     "entities",
     "entities_seq",
     "entity_keys",
@@ -13,6 +13,7 @@ const TABLES: [&str; 11] = [
     "events",
     "event_observations",
     "khive_writer_claim",
+    "attachments",
 ];
 
 fn without_comments(sql: &str) -> String {
@@ -109,11 +110,38 @@ fn versions_start_at_one_and_strictly_increase() {
             pair[1].version
         );
     }
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(
+        MIGRATIONS.iter().map(|m| m.version).collect::<Vec<_>>(),
+        vec![1, 5, 6, 7]
+    );
+    assert_eq!(SCHEMA_VERSION, 7);
     assert_eq!(
         SCHEMA_VERSION,
         MIGRATIONS.last().expect("at least one migration").version
     );
+}
+
+#[test]
+fn migration_007_creates_attachments_table_index_and_constraints() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 7)
+        .expect("migration 7 registered");
+    assert_eq!(migration.name, "attachments");
+    for expected in [
+        "CREATE TABLE IF NOT EXISTS {schema}.attachments",
+        "attachments_substrate_check",
+        "attachments_role_check",
+        "attachments_content_ref_check",
+        "attachments_size_bytes_check",
+        "attachments_pkey",
+        "idx_attachments_content_ref",
+    ] {
+        assert!(
+            migration.sql.contains(expected),
+            "migration 7 missing {expected}"
+        );
+    }
 }
 
 #[test]

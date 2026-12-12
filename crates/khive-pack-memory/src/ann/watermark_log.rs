@@ -27,6 +27,9 @@ pub(super) async fn register_consumer_identity(
     consumer: &str,
 ) -> Result<(), String> {
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_register_consumer").to_string());
+    }
     ann_registry::register_pending_dispatch(
         sql.as_ref(),
         "memory_",
@@ -109,6 +112,9 @@ pub(super) async fn read_consumer_watermark(
     consumer: &str,
 ) -> Result<Option<i64>, String> {
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_read_watermark").to_string());
+    }
     ann_registry::read_watermark(sql.as_ref(), "memory_", consumer, ANN_WILDCARD_NS, model)
         .await
         .map_err(|e| e.to_string())
@@ -134,6 +140,9 @@ pub(super) async fn raise_consumer_watermark_with_authority(
     authority: WatermarkAuthority,
 ) -> Result<(), String> {
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_raise_watermark").to_string());
+    }
     let pathless = ann_segment_dir(rt, model).is_none();
     if pathless {
         i64::try_from(s)
@@ -183,6 +192,9 @@ pub(super) fn memory_corpus() -> CorpusScope<'static> {
 /// matches nothing.
 pub(super) async fn compact_log(rt: &KhiveRuntime, model: &str) -> Result<(), String> {
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_compact_log").to_string());
+    }
     ann_registry::compact_dispatch(
         sql.as_ref(),
         "memory_",
@@ -210,6 +222,9 @@ pub(super) async fn scope_counts(
 ) -> Result<(u64, u64), String> {
     let table_name = format!("vec_{}", sanitize_model_key(model));
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_scope_counts").to_string());
+    }
     let mut reader = sql.reader().await.map_err(|e| e.to_string())?;
     let rows = reader
         .query_all(memory_corpus().scope_counts(&table_name, model, s, "memory_ann_scope_counts"))
@@ -231,6 +246,9 @@ pub(super) async fn scope_counts(
 /// (ADR-079 Amendment 1 restart classifier, rule 6; see `docs/ann.md`).
 pub(super) async fn tail_exists(rt: &KhiveRuntime, model: &str, s: u64) -> Result<bool, String> {
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_tail_exists").to_string());
+    }
     let mut reader = sql.reader().await.map_err(|e| e.to_string())?;
     let rows = reader
         .query_all(memory_corpus().tail_exists(model, s, "memory_ann_tail_exists"))
@@ -256,6 +274,9 @@ pub(crate) async fn fetch_final_tail(
     live_threshold: Option<f64>,
 ) -> Result<(Vec<(Uuid, Option<Vec<f32>>)>, u64), String> {
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_fresh_tail_snapshot").to_string());
+    }
     let mut reader = sql.reader().await.map_err(|e| e.to_string())?;
     fetch_final_tail_on(reader.as_mut(), model, s, live_threshold).await
 }

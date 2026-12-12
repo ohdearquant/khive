@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -9,8 +10,8 @@ use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use khive_runtime::{KhiveRuntime, NamespaceToken, PackRuntime, RuntimeError, VerbRegistry};
 use khive_storage::note::{FilterOp, PropertyFilter};
 use khive_storage::{
-    AtomicUnitOp, EdgeFilter, EdgeRelation, NoteFilter, PageRequest, SqlReader, SqlStatement,
-    SqlValue, StorageCapability, StorageError, StorageResult,
+    AtomicUnitOp, EdgeFilter, EdgeRelation, NoteFilter, PageRequest, SqlAccess, SqlDialect,
+    SqlReader, SqlValue, StorageCapability, StorageError, StorageResult,
 };
 use khive_types::{
     HandlerDef, IdResolutionMode, Pack, PackColumnAddition, PackColumnAffinity, PackSchemaPlan,
@@ -25,6 +26,7 @@ use crate::lang::ast::EntryKind;
 use crate::lang::definition::LANGUAGE;
 use crate::lang::registry::{EntryDef, ParamType};
 use crate::lang::{canonical_json, compile, digest, parse_vocabulary_source, Diagnostic, Registry};
+use crate::queries::{statement as query_stmt, Query};
 
 const DEFAULT_DOMAIN: &str = "default";
 const DEFAULT_LIMIT: i64 = 50;
@@ -287,7 +289,8 @@ pub(crate) static CHARTER_HANDLERS: [HandlerDef; 12] = [
 
 /// Charter recording: compiles charter sources, publishes definitions and records runs.
 pub struct CharterPack {
-    runtime: KhiveRuntime,
+    runtime: Option<KhiveRuntime>,
+    sql: Arc<dyn SqlAccess>,
 }
 
 impl Pack for CharterPack {
@@ -305,7 +308,31 @@ impl Pack for CharterPack {
 
 impl CharterPack {
     pub fn new(runtime: KhiveRuntime) -> Self {
-        Self { runtime }
+        let sql = runtime.sql();
+        Self {
+            runtime: Some(runtime),
+            sql,
+        }
+    }
+
+    /// Construct a charter pack backed directly by a [`SqlAccess`] handle.
+    ///
+    /// Every verb except `charter.sample` (which reads note and graph store instruments from a
+    /// full [`KhiveRuntime`]) operates solely over this SQL handle.
+    pub fn from_sql(sql: Arc<dyn SqlAccess>) -> Self {
+        Self { runtime: None, sql }
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        self.sql.dialect()
+    }
+
+    fn runtime_for_sample(&self) -> Result<&KhiveRuntime, RuntimeError> {
+        self.runtime.as_ref().ok_or_else(|| {
+            RuntimeError::Internal(
+                "charter.sample requires a runtime with note and graph stores".into(),
+            )
+        })
     }
 
     async fn check_subject_scope(
@@ -317,12 +344,12 @@ impl CharterPack {
         let subject_ref = params.str("subject_ref")?;
         let scope = params.scope(token)?;
         let Some(subject) = self
-            .runtime
-            .sql()
+            .sql
             .reader()
             .await?
-            .query_row(stmt(
-                include_str!("../sql/subject-get.sql"),
+            .query_row(query_stmt(
+                Query::SubjectGet,
+                self.dialect(),
                 vec![text(&subject_kind), text(&subject_ref)],
             ))
             .await?
@@ -361,29 +388,31 @@ impl CharterPack {
     ) -> Result<(), RuntimeError> {
         let scope = params.scope(token)?;
         let charter = params.str("charter")?;
+        let dialect = self.dialect();
         let row = match params.opt_i64("version")? {
             Some(version) => {
-                self.runtime
-                    .sql()
+                self.sql
                     .reader()
                     .await?
-                    .query_row(stmt(
-                        include_str!("../sql/definition-get.sql"),
+                    .query_row(query_stmt(
+                        Query::DefinitionGet,
+                        dialect,
                         vec![
                             text(&scope.domain),
                             text(&charter),
                             SqlValue::Integer(version),
+                            SqlValue::Null,
                         ],
                     ))
                     .await?
             }
             None => {
-                self.runtime
-                    .sql()
+                self.sql
                     .reader()
                     .await?
-                    .query_row(stmt(
-                        include_str!("../sql/definition-latest.sql"),
+                    .query_row(query_stmt(
+                        Query::DefinitionLatest,
+                        dialect,
                         vec![text(&scope.domain), text(&charter)],
                     ))
                     .await?
@@ -647,10 +676,6 @@ fn sample_uuid(
         .map_err(|error| params.invalid(format!("{name} must be a UUID string: {error}")))
 }
 
-fn stmt(sql: &str, params: Vec<SqlValue>) -> SqlStatement {
-    SqlStatement::new(sql, params)
-}
-
 fn text(value: &str) -> SqlValue {
     SqlValue::Text(value.to_owned())
 }
@@ -659,10 +684,60 @@ fn visible_namespaces_json(token: &NamespaceToken) -> String {
     json!(token.visible_namespace_strs()).to_string()
 }
 
-fn parse_waiting_cursor(cursor: &str) -> Option<i64> {
-    let hex = cursor.strip_prefix("cc1:")?;
+const WAITING_CURSOR_DIGEST_LEN: usize = 16;
+
+fn waiting_scope_digest(domain: &str, visible_namespaces: &[&str]) -> String {
+    let mut sorted = visible_namespaces.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"khive-pack-charter/waiting-cursor/v2\0");
+    hasher.update(&(domain.len() as u64).to_le_bytes());
+    hasher.update(domain.as_bytes());
+    hasher.update(&(sorted.len() as u64).to_le_bytes());
+    for namespace in sorted {
+        hasher.update(&(namespace.len() as u64).to_le_bytes());
+        hasher.update(namespace.as_bytes());
+    }
+    hasher.finalize().to_hex()[..WAITING_CURSOR_DIGEST_LEN].to_owned()
+}
+
+fn format_waiting_cursor(sequence: i64, scope_digest: &str) -> String {
+    format!("cc2:{sequence:x}:{scope_digest}")
+}
+
+enum ParsedWaitingCursor<'a> {
+    Scoped { sequence: i64, digest: &'a str },
+    LegacyV1,
+}
+
+fn parse_canonical_hex_sequence(hex: &str) -> Option<i64> {
     let sequence = i64::from_str_radix(hex, 16).ok()?;
-    (sequence >= 0 && cursor == format!("cc1:{sequence:x}")).then_some(sequence)
+    (sequence >= 0 && hex == format!("{sequence:x}")).then_some(sequence)
+}
+
+fn is_valid_waiting_cursor_digest(digest: &str) -> bool {
+    digest.len() == WAITING_CURSOR_DIGEST_LEN
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_waiting_cursor(cursor: &str) -> Option<ParsedWaitingCursor<'_>> {
+    if let Some(rest) = cursor.strip_prefix("cc2:") {
+        let (hex, digest) = rest.split_once(':')?;
+        let sequence = parse_canonical_hex_sequence(hex)?;
+        if !is_valid_waiting_cursor_digest(digest) {
+            return None;
+        }
+        return Some(ParsedWaitingCursor::Scoped { sequence, digest });
+    }
+    if let Some(hex) = cursor.strip_prefix("cc1:") {
+        let _ = parse_canonical_hex_sequence(hex)?;
+        return Some(ParsedWaitingCursor::LegacyV1);
+    }
+    None
 }
 
 fn opt_text(value: &Option<String>) -> SqlValue {
@@ -680,10 +755,11 @@ fn refuse(verb: &str, refusal: Refusal) -> StorageError {
 
 async fn registry_from<R: SqlReader + ?Sized>(
     reader: &mut R,
+    dialect: SqlDialect,
     domain: &str,
     namespaces: &str,
 ) -> StorageResult<Registry> {
-    let sources = registry_sources(reader, domain, namespaces).await?;
+    let sources = registry_sources(reader, dialect, domain, namespaces).await?;
     let mut registry = Registry::core();
     for source in sources {
         let parsed = parse_vocabulary_source(&source).map_err(|d| {
@@ -704,12 +780,14 @@ async fn registry_from<R: SqlReader + ?Sized>(
 
 async fn registry_sources<R: SqlReader + ?Sized>(
     reader: &mut R,
+    dialect: SqlDialect,
     domain: &str,
     namespaces: &str,
 ) -> StorageResult<Vec<String>> {
     let rows = reader
-        .query_all(stmt(
-            include_str!("../sql/vocabularies-list.sql"),
+        .query_all(query_stmt(
+            Query::VocabulariesList,
+            dialect,
             vec![text(domain), text(namespaces)],
         ))
         .await?;
@@ -762,11 +840,13 @@ fn registry_from_snapshot(snapshot: Option<String>) -> StorageResult<Registry> {
 
 async fn registry_for_run<R: SqlReader + ?Sized>(
     reader: &mut R,
+    dialect: SqlDialect,
     run_id: &str,
 ) -> StorageResult<Registry> {
     let row = reader
-        .query_row(stmt(
-            include_str!("../sql/definition-source-for-run.sql"),
+        .query_row(query_stmt(
+            Query::DefinitionSourceForRun,
+            dialect,
             vec![text(run_id)],
         ))
         .await?;
@@ -904,15 +984,16 @@ struct InstrumentContext<'a> {
 
 /// Run `op` at most once per caller request key. A repeat of the same request returns the stored
 /// result; the same key on a different request is refused. The receipt commits with the effect.
-fn with_receipt(command: Option<Command>, op: AtomicUnitOp) -> AtomicUnitOp {
+fn with_receipt(dialect: SqlDialect, command: Option<Command>, op: AtomicUnitOp) -> AtomicUnitOp {
     let Some(command) = command else {
         return op;
     };
     Box::new(move |writer| {
         Box::pin(async move {
             let held = writer
-                .query_row(stmt(
-                    include_str!("../sql/command-get.sql"),
+                .query_row(query_stmt(
+                    Query::CommandGet,
+                    dialect,
                     vec![
                         text(&command.scope.actor),
                         text(&command.request_id),
@@ -947,6 +1028,7 @@ fn with_receipt(command: Option<Command>, op: AtomicUnitOp) -> AtomicUnitOp {
                 if let Some(run_id) = result["run_id"].as_str() {
                     result["run"] = run_snapshot(
                         &mut *writer,
+                        dialect,
                         &command.scope.domain,
                         &command.scope.namespace,
                         run_id,
@@ -958,8 +1040,9 @@ fn with_receipt(command: Option<Command>, op: AtomicUnitOp) -> AtomicUnitOp {
                 .as_str()
                 .or_else(|| result["cancelled"].as_str());
             writer
-                .execute(stmt(
-                    include_str!("../sql/command-insert.sql"),
+                .execute(query_stmt(
+                    Query::CommandInsert,
+                    dialect,
                     vec![
                         text(&command.scope.domain),
                         text(&command.scope.actor),
@@ -980,12 +1063,13 @@ fn with_receipt(command: Option<Command>, op: AtomicUnitOp) -> AtomicUnitOp {
 
 async fn run_snapshot<R: SqlReader + ?Sized>(
     reader: &mut R,
+    dialect: SqlDialect,
     domain: &str,
     namespace: &str,
     run_id: &str,
 ) -> StorageResult<Value> {
     let run = reader
-        .query_row(stmt(include_str!("../sql/run-get.sql"), vec![text(run_id)]))
+        .query_row(query_stmt(Query::RunGet, dialect, vec![text(run_id)]))
         .await?
         .ok_or_else(|| StorageError::Internal(format!("charter run {run_id} disappeared")))?;
     if col_text(&run, "policy_domain")? != domain || col_text(&run, "namespace")? != namespace {
@@ -994,8 +1078,9 @@ async fn run_snapshot<R: SqlReader + ?Sized>(
         )));
     }
     let phases = reader
-        .query_all(stmt(
-            include_str!("../sql/phases-for-run.sql"),
+        .query_all(query_stmt(
+            Query::PhasesForRun,
+            dialect,
             vec![text(domain), text(run_id)],
         ))
         .await?;
@@ -1052,10 +1137,11 @@ impl CharterPack {
         let Some(command) = command else {
             return Ok(None);
         };
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let held = reader
-            .query_row(stmt(
-                include_str!("../sql/command-get.sql"),
+            .query_row(query_stmt(
+                Query::CommandGet,
+                self.dialect(),
                 vec![
                     text(&command.scope.actor),
                     text(&command.request_id),
@@ -1088,10 +1174,11 @@ impl CharterPack {
         observation: Observation,
     ) -> Result<Value, RuntimeError> {
         let result_verb = verb.clone();
+        let dialect = self.dialect();
         let result = self
-            .runtime
-            .sql()
+            .sql
             .atomic_unit(with_receipt(
+                dialect,
                 command,
                 Box::new(move |writer| {
                     Box::pin(async move {
@@ -1108,18 +1195,23 @@ impl CharterPack {
                             event_id,
                             sampled,
                         } = observation;
-                        let mut engine = Engine::new(writer, scope.clone());
+                        let mut engine = Engine::with_dialect(writer, dialect, scope.clone());
                         let subject_row = engine
                             .writer()
-                            .query_row(stmt(
-                                include_str!("../sql/subject-get.sql"),
+                            .query_row(query_stmt(
+                                Query::SubjectGet,
+                                dialect,
                                 vec![text(&subject_kind), text(&subject_ref)],
                             ))
                             .await?;
                         let Some(subject_row) = subject_row else {
-                            let registry =
-                                registry_from(&mut *engine.writer(), &scope.domain, &namespaces)
-                                    .await?;
+                            let registry = registry_from(
+                                &mut *engine.writer(),
+                                dialect,
+                                &scope.domain,
+                                &namespaces,
+                            )
+                            .await?;
                             let entry = registry.get(&kind).map(|entry| entry.to_json());
                             validate_observation(
                                 &verb,
@@ -1149,7 +1241,7 @@ impl CharterPack {
                             }
                             let definition = engine.pinned_definition(&run_id).await?;
                             let pinned_registry =
-                                registry_for_run(&mut *engine.writer(), &run_id).await?;
+                                registry_for_run(&mut *engine.writer(), dialect, &run_id).await?;
                             let pinned_entry =
                                 definition.registry.get(&kind).cloned().or_else(|| {
                                     pinned_registry.get(&kind).map(|entry| entry.to_json())
@@ -1185,9 +1277,13 @@ impl CharterPack {
                             targets.push((run_id, charter_id));
                         }
                         if targets.is_empty() {
-                            let registry =
-                                registry_from(&mut *engine.writer(), &scope.domain, &namespaces)
-                                    .await?;
+                            let registry = registry_from(
+                                &mut *engine.writer(),
+                                dialect,
+                                &scope.domain,
+                                &namespaces,
+                            )
+                            .await?;
                             let entry = registry.get(&kind).map(|entry| entry.to_json());
                             resolved_outcome = Some(validate_observation(
                                 &verb,
@@ -1279,9 +1375,9 @@ impl CharterPack {
         domain: &str,
         token: &NamespaceToken,
     ) -> Result<Registry, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         let namespaces = visible_namespaces_json(token);
-        Ok(registry_from(reader.as_mut(), domain, &namespaces).await?)
+        Ok(registry_from(reader.as_mut(), self.dialect(), domain, &namespaces).await?)
     }
 
     async fn compile(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
@@ -1303,12 +1399,13 @@ impl CharterPack {
         let command = params.command(&scope)?;
         let namespaces = visible_namespaces_json(token);
         let verb = params.verb.clone();
+        let dialect = self.dialect();
         let result = self
-            .runtime
-            .sql()
-            .atomic_unit(with_receipt(command, Box::new(move |writer| {
+            .sql
+            .atomic_unit(with_receipt(dialect, command, Box::new(move |writer| {
                 Box::pin(async move {
-                    let registry = registry_from(&mut *writer, &scope.domain, &namespaces).await?;
+                    let registry =
+                        registry_from(&mut *writer, dialect, &scope.domain, &namespaces).await?;
                     let compiled = compile(&source, &registry).map_err(|d| {
                         StorageError::InvalidInput {
                             capability: StorageCapability::Sql,
@@ -1320,7 +1417,7 @@ impl CharterPack {
                         }
                     })?;
                     let definition = &compiled.definition;
-                    let mut engine = Engine::new(writer, scope.clone());
+                    let mut engine = Engine::with_dialect(writer, dialect, scope.clone());
                     for child in definition.phases.iter().flat_map(|p| p.performs.iter()) {
                         match engine.latest_definition(child).await? {
                             None => {
@@ -1362,8 +1459,9 @@ impl CharterPack {
                     }
                     let held = engine
                         .writer()
-                        .query_row(stmt(
-                            include_str!("../sql/definition-get.sql"),
+                        .query_row(query_stmt(
+                            Query::DefinitionGet,
+                            dialect,
                             vec![
                                 text(&scope.domain),
                                 text(&definition.id),
@@ -1393,7 +1491,8 @@ impl CharterPack {
                         })));
                     }
                     let vocabularies =
-                        registry_sources(&mut *engine.writer(), &scope.domain, &namespaces).await?;
+                        registry_sources(&mut *engine.writer(), dialect, &scope.domain, &namespaces)
+                            .await?;
                     let source_snapshot = String::from_utf8(canonical_json(&json!({
                         "charter_source": source,
                         "vocabularies": vocabularies,
@@ -1401,8 +1500,9 @@ impl CharterPack {
                     .map_err(|e| StorageError::Internal(format!("charter: source snapshot: {e}")))?;
                     engine
                         .writer()
-                        .execute(stmt(
-                            include_str!("../sql/definition-insert.sql"),
+                        .execute(query_stmt(
+                            Query::DefinitionInsert,
+                            dialect,
                             vec![
                                 text(&scope.domain),
                                 text(&definition.id),
@@ -1435,10 +1535,10 @@ impl CharterPack {
         let source_digest = digest(source.as_bytes());
         let namespaces = visible_namespaces_json(token);
         let verb = params.verb.clone();
+        let dialect = self.dialect();
         let result = self
-            .runtime
-            .sql()
-            .atomic_unit(with_receipt(command, Box::new(move |writer| {
+            .sql
+            .atomic_unit(with_receipt(dialect, command, Box::new(move |writer| {
                 Box::pin(async move {
                     let parsed = parse_vocabulary_source(&source).map_err(|d| {
                         StorageError::InvalidInput {
@@ -1451,8 +1551,9 @@ impl CharterPack {
                         }
                     })?;
                     let rows = writer
-                        .query_all(stmt(
-                            include_str!("../sql/vocabularies-list.sql"),
+                        .query_all(query_stmt(
+                            Query::VocabulariesList,
+                            dialect,
                             vec![text(&scope.domain), text(&namespaces)],
                         ))
                         .await?;
@@ -1481,7 +1582,8 @@ impl CharterPack {
                             })));
                         }
                     }
-                    let mut registry = registry_from(&mut *writer, &scope.domain, &namespaces).await?;
+                    let mut registry =
+                        registry_from(&mut *writer, dialect, &scope.domain, &namespaces).await?;
                     let added = registry.add(&parsed).map_err(|d| {
                         refuse(
                             &verb,
@@ -1489,8 +1591,9 @@ impl CharterPack {
                         )
                     })?;
                     writer
-                        .execute(stmt(
-                            include_str!("../sql/vocabulary-insert.sql"),
+                        .execute(query_stmt(
+                            Query::VocabularyInsert,
+                            dialect,
                             vec![
                                 text(&scope.domain),
                                 text(&parsed.name),
@@ -1532,24 +1635,27 @@ impl CharterPack {
         let command = params.command(&scope)?;
         let verb = params.verb.clone();
         let view_scope = scope.clone();
+        let dialect = self.dialect();
         let result = self
-            .runtime
-            .sql()
+            .sql
             .atomic_unit(with_receipt(
+                dialect,
                 command,
                 Box::new(move |writer| {
                     Box::pin(async move {
-                        let mut engine = Engine::new(writer, scope.clone());
+                        let mut engine = Engine::with_dialect(writer, dialect, scope.clone());
                         let found = match version {
                             Some(v) => {
                                 engine
                                     .writer()
-                                    .query_row(stmt(
-                                        include_str!("../sql/definition-get.sql"),
+                                    .query_row(query_stmt(
+                                        Query::DefinitionGet,
+                                        dialect,
                                         vec![
                                             text(&scope.domain),
                                             text(&charter_id),
                                             SqlValue::Integer(v),
+                                            SqlValue::Null,
                                         ],
                                     ))
                                     .await?
@@ -1557,8 +1663,9 @@ impl CharterPack {
                             None => {
                                 engine
                                     .writer()
-                                    .query_row(stmt(
-                                        include_str!("../sql/definition-latest.sql"),
+                                    .query_row(query_stmt(
+                                        Query::DefinitionLatest,
+                                        dialect,
                                         vec![text(&scope.domain), text(&charter_id)],
                                     ))
                                     .await?
@@ -1815,7 +1922,7 @@ impl CharterPack {
                     ],
                     ..NoteFilter::default()
                 };
-                let notes = self.runtime.notes(token)?;
+                let notes = self.runtime_for_sample()?.notes(token)?;
                 let counts = notes
                     .count_notes_filtered_bounded_in_snapshot(
                         token.namespace().as_str(),
@@ -1869,7 +1976,7 @@ impl CharterPack {
                 let relation = EdgeRelation::from_str(relation)
                     .map_err(|error| params.invalid(format!("invalid relation: {error}")))?;
                 let edges = self
-                    .runtime
+                    .runtime_for_sample()?
                     .graph(token)?
                     .query_edges(
                         EdgeFilter {
@@ -1974,7 +2081,11 @@ impl CharterPack {
         let id = uuid::Uuid::parse_str(subject_ref).map_err(|error| {
             params.invalid(format!("subject_ref must be a record UUID: {error}"))
         })?;
-        let note = self.runtime.notes(token)?.get_note(id).await?;
+        let note = self
+            .runtime_for_sample()?
+            .notes(token)?
+            .get_note(id)
+            .await?;
         Ok(note.filter(|note| note.kind == expected_kind))
     }
 
@@ -2052,20 +2163,18 @@ impl CharterPack {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let verb = params.verb.clone();
+        let dialect = self.dialect();
         let result = self
-            .runtime
-            .sql()
+            .sql
             .atomic_unit(with_receipt(
+                dialect,
                 command,
                 Box::new(move |writer| {
                     Box::pin(async move {
-                        let mut engine = Engine::new(writer, scope.clone());
+                        let mut engine = Engine::with_dialect(writer, dialect, scope.clone());
                         let row = engine
                             .writer()
-                            .query_row(stmt(
-                                include_str!("../sql/run-get.sql"),
-                                vec![text(&run_id)],
-                            ))
+                            .query_row(query_stmt(Query::RunGet, dialect, vec![text(&run_id)]))
                             .await?;
                         let Some(row) = row else {
                             return Err(refuse(
@@ -2110,24 +2219,39 @@ impl CharterPack {
     }
 
     async fn waiting(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
+        let domain = params.domain()?;
+        let scope_digest = waiting_scope_digest(&domain, &token.visible_namespace_strs());
         let role = params.opt_str("role")?;
         let actor = params.opt_str("actor")?;
         let changed_since = params.opt_str("changed_since")?;
         let sequence = match changed_since.as_deref() {
-            Some(cursor) => Some(parse_waiting_cursor(cursor).ok_or_else(|| {
-                params.invalid("changed_since must be a cursor returned by charter.waiting")
-            })?),
+            Some(cursor) => match parse_waiting_cursor(cursor) {
+                Some(ParsedWaitingCursor::Scoped { sequence, digest })
+                    if digest == scope_digest =>
+                {
+                    Some(sequence)
+                }
+                Some(ParsedWaitingCursor::Scoped { .. } | ParsedWaitingCursor::LegacyV1) => {
+                    return Err(params.invalid(
+                        "changed_since was issued for another visible set; read without it",
+                    ));
+                }
+                None => {
+                    return Err(params
+                        .invalid("changed_since must be a cursor returned by charter.waiting"));
+                }
+            },
             None => None,
         };
         let rows = self
-            .runtime
-            .sql()
+            .sql
             .reader()
             .await?
-            .query_all(stmt(
-                include_str!("../sql/waiting.sql"),
+            .query_all(query_stmt(
+                Query::Waiting,
+                self.dialect(),
                 vec![
-                    text(&params.domain()?),
+                    text(&domain),
                     text(&visible_namespaces_json(token)),
                     opt_text(&params.opt_str("charter")?),
                     opt_text(&params.opt_str("subject_kind")?),
@@ -2193,7 +2317,7 @@ impl CharterPack {
         Ok(json!({
             "count": items.len(),
             "waiting": items,
-            "cursor": format!("cc1:{cursor_order:x}"),
+            "cursor": format_waiting_cursor(cursor_order, &scope_digest),
         }))
     }
 
@@ -2203,10 +2327,11 @@ impl CharterPack {
         run_id: &str,
         evidence_limit: i64,
     ) -> Result<Value, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let mut reader = self.sql.reader().await?;
         if let Some(receipt) = reader
-            .query_row(stmt(
-                include_str!("../sql/command-get.sql"),
+            .query_row(query_stmt(
+                Query::CommandGet,
+                self.dialect(),
                 vec![
                     text(&scope.actor),
                     text(run_id),
@@ -2252,9 +2377,10 @@ impl CharterPack {
         evidence_limit: i64,
         visible_namespaces: Option<&[String]>,
     ) -> Result<Value, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
         let run = reader
-            .query_row(stmt(include_str!("../sql/run-get.sql"), vec![text(run_id)]))
+            .query_row(query_stmt(Query::RunGet, dialect, vec![text(run_id)]))
             .await?;
         let Some(run) = run else {
             return Err(RuntimeError::NotFound(format!("charter run {run_id}")));
@@ -2268,8 +2394,9 @@ impl CharterPack {
             return Err(RuntimeError::NotFound(format!("charter run {run_id}")));
         }
         let phases = reader
-            .query_all(stmt(
-                include_str!("../sql/phases-for-run.sql"),
+            .query_all(query_stmt(
+                Query::PhasesForRun,
+                dialect,
                 vec![text(domain), text(run_id)],
             ))
             .await?;
@@ -2306,8 +2433,9 @@ impl CharterPack {
         });
         if evidence_limit > 0 {
             let rows = reader
-                .query_all(stmt(
-                    include_str!("../sql/evidence-recent.sql"),
+                .query_all(query_stmt(
+                    Query::EvidenceRecent,
+                    dialect,
                     vec![
                         text(domain),
                         text(run_id),
@@ -2340,12 +2468,12 @@ impl CharterPack {
 
     async fn runs(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
         let rows = self
-            .runtime
-            .sql()
+            .sql
             .reader()
             .await?
-            .query_all(stmt(
-                include_str!("../sql/runs-list.sql"),
+            .query_all(query_stmt(
+                Query::RunsList,
+                self.dialect(),
                 vec![
                     text(&params.domain()?),
                     text(&visible_namespaces_json(token)),
@@ -2377,16 +2505,19 @@ impl CharterPack {
     async fn list(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
         let domain = params.domain()?;
         let namespaces = visible_namespaces_json(token);
-        let mut reader = self.runtime.sql().reader().await?;
+        let dialect = self.dialect();
+        let mut reader = self.sql.reader().await?;
         let charters = reader
-            .query_all(stmt(
-                include_str!("../sql/definitions-list.sql"),
+            .query_all(query_stmt(
+                Query::DefinitionsList,
+                dialect,
                 vec![text(&domain), text(&namespaces)],
             ))
             .await?;
         let vocabularies = reader
-            .query_all(stmt(
-                include_str!("../sql/vocabularies-list.sql"),
+            .query_all(query_stmt(
+                Query::VocabulariesList,
+                dialect,
                 vec![text(&domain), text(&namespaces)],
             ))
             .await?;

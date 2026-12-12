@@ -9,8 +9,10 @@
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_score::vector::l2_normalize;
 use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::SqlAccess;
 
 use super::util::{now_us, row_str, sql_err};
+use crate::queries::{self, Query};
 
 struct SectionEmbeddingInput {
     id: String,
@@ -46,11 +48,41 @@ pub(crate) async fn embed_sections(
     ),
     RuntimeError,
 > {
+    embed_sections_with_sql(
+        runtime,
+        runtime.sql().as_ref(),
+        token,
+        drop_existing,
+        batch_size,
+        on_progress,
+        atom_id,
+    )
+    .await
+}
+
+pub(crate) async fn embed_sections_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
+    token: &NamespaceToken,
+    drop_existing: bool,
+    batch_size: usize,
+    on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+    atom_id: Option<&str>,
+) -> Result<
+    (
+        usize,
+        usize,
+        usize,
+        usize,
+        khive_runtime::retrieval::EmbeddingTruncationReport,
+    ),
+    RuntimeError,
+> {
     if runtime.default_embedder_name().is_empty() {
         return Ok((0, 0, 0, 0, Default::default()));
     }
     let ns = token.namespace().as_str().to_owned();
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let page = batch_size.clamp(1, 1000) as i64;
 
     // Build the atom-scope fragment and its bind parameter once.
@@ -76,12 +108,14 @@ pub(crate) async fn embed_sections(
             .map_err(|e| sql_err("section count reader", e))?;
         let row = reader
             .query_row(SqlStatement {
-                sql: format!(
-                    "SELECT count(*) AS cnt FROM knowledge_sections s \
-                     JOIN knowledge_atoms a ON a.id = s.atom_id \
-                     AND a.namespace = s.namespace AND a.deleted_at IS NULL \
-                     WHERE s.namespace = ?1{atom_filter}{null_filter}"
-                ),
+                sql: queries::section_embed_count_sql(dialect, atom_filter, null_filter, || {
+                    format!(
+                        "SELECT count(*) AS cnt FROM knowledge_sections s \
+                         JOIN knowledge_atoms a ON a.id = s.atom_id \
+                         AND a.namespace = s.namespace AND a.deleted_at IS NULL \
+                         WHERE s.namespace = ?1{atom_filter}{null_filter}"
+                    )
+                }),
                 params,
                 label: None,
             })
@@ -136,14 +170,23 @@ pub(crate) async fn embed_sections(
         };
         page_params.push(SqlValue::Integer(page));
         let limit_pos = page_params.len();
-        let query = format!(
-            "SELECT s.id AS id, s.heading AS heading, s.content AS content, \
-                    a.name AS atom_name \
-             FROM knowledge_sections s \
-             JOIN knowledge_atoms a ON a.id = s.atom_id \
-             AND a.namespace = s.namespace AND a.deleted_at IS NULL \
-             WHERE s.namespace = ?1{atom_clause}{null_filter}{keyset_clause} \
-             ORDER BY s.id LIMIT ?{limit_pos}"
+        let query = queries::section_embed_page_sql(
+            dialect,
+            &atom_clause,
+            null_filter,
+            &keyset_clause,
+            limit_pos,
+            || {
+                format!(
+                    "SELECT s.id AS id, s.heading AS heading, s.content AS content, \
+                            a.name AS atom_name \
+                     FROM knowledge_sections s \
+                     JOIN knowledge_atoms a ON a.id = s.atom_id \
+                     AND a.namespace = s.namespace AND a.deleted_at IS NULL \
+                     WHERE s.namespace = ?1{atom_clause}{null_filter}{keyset_clause} \
+                     ORDER BY s.id LIMIT ?{limit_pos}"
+                )
+            },
         );
         let mut reader = sql
             .reader()
@@ -213,10 +256,10 @@ pub(crate) async fn embed_sections(
                         let mut emb = outcome.vector;
                         l2_normalize(&mut emb);
                         match writer
-                            .execute(SqlStatement {
-                                sql: khive_runtime::sql!("knowledge_section_embedding_update")
-                                    .into(),
-                                params: vec![
+                            .execute(queries::statement(
+                                Query::SectionEmbeddingUpdate,
+                                dialect,
+                                vec![
                                     SqlValue::Blob(khive_storage::encode_f32_le(&emb)),
                                     SqlValue::Integer(now),
                                     SqlValue::Text(input.id.clone()),
@@ -224,8 +267,7 @@ pub(crate) async fn embed_sections(
                                     SqlValue::Text(input.content.clone()),
                                     SqlValue::Text(input.atom_name.clone()),
                                 ],
-                                label: None,
-                            })
+                            ))
                             .await
                         {
                             Ok(0) => {

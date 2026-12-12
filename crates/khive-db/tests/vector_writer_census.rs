@@ -128,6 +128,13 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
     // placeholder, so every one of its statements is dynamic-table DML here.
     // It has no vector table.
     (
+        "khive-db-postgres/src/attachment.rs",
+        "insert_attachment_fields_in_tx",
+        "INSERT",
+        "{attachments_table}",
+        1,
+    ),
+    (
         "khive-db-postgres/src/entity.rs",
         "delete_entity_in_tx",
         "DELETE",

@@ -10,7 +10,7 @@ use khive_storage::types::{PageRequest, SqlValue};
 
 use crate::idempotency::MessageIdentity;
 use crate::inbox_signal::InboxSignal;
-use crate::message::{dual_write_message_with_identity, short_id, MessageWrite};
+use crate::message::{dual_write_message_with_identity_and_sql, short_id, MessageWrite};
 use crate::params::deser;
 
 use super::validation::{
@@ -48,8 +48,28 @@ pub(crate) fn reply_subject_for(subject: &str) -> String {
 
 /// `reply` — reply to a message, threading linkage. See
 /// crates/khive-pack-comm/docs/api/message-lifecycle.md#handlersrshandle_reply
+#[cfg(test)]
 pub(crate) async fn handle_reply(
     runtime: &KhiveRuntime,
+    inbox_signal: &InboxSignal,
+    email_domains: &Result<Option<EmailMessageIdDomains>, String>,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    handle_reply_with_sql(
+        runtime,
+        runtime.sql().as_ref(),
+        inbox_signal,
+        email_domains,
+        token,
+        params,
+    )
+    .await
+}
+
+pub(crate) async fn handle_reply_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn khive_storage::SqlAccess,
     inbox_signal: &InboxSignal,
     email_domains: &Result<Option<EmailMessageIdDomains>, String>,
     token: &NamespaceToken,
@@ -291,8 +311,9 @@ pub(crate) async fn handle_reply(
         outbound: reply_note,
         embedding_truncation,
         replayed,
-    } = dual_write_message_with_identity(
+    } = dual_write_message_with_identity_and_sql(
         runtime,
+        sql,
         token,
         "comm.reply",
         &caller_ns,
