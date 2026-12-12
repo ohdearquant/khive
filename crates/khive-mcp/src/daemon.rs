@@ -188,6 +188,9 @@ mod startup_pack_tests;
 mod daemon_slow_tests;
 
 #[cfg(all(test, unix))]
+mod notes_repair_responsiveness_tests;
+
+#[cfg(all(test, unix))]
 mod rendezvous_recovery_tests;
 
 #[cfg(test)]
