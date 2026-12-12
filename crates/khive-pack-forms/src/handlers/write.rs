@@ -1277,7 +1277,8 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                 ))
             }
             Err(error) => Err(format!(
-                "the {name} relation to {target} was not recorded: {error}"
+                "the {name} relation to {target} was not recorded: {}",
+                RuntimeError::from(error)
             )),
         };
         relations.push((relation_kind, planned));

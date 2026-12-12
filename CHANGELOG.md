@@ -146,6 +146,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two or more operations now places a step after the step the group's `on_document_order` puts
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
+- `forms.neighbourhood` tells a missing form from a form ID loaded at several revisions in its
+  one form lookup, so a node name that names no form goes on to fields and terms without a second
+  scan of the forms. Replies are unchanged (#7791).
 
 ### Storage
 
