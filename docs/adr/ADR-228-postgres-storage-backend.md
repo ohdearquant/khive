@@ -245,7 +245,7 @@ A tenant is `(project, schema, access)`: the database URL by reference, the sche
 - a provider contract mapping a tenant to its store, with a refusal mapped to a retryable error;
 - a runtime pool keyed by tenant, with a cap, least-recently-used eviction that never evicts a runtime in use, and a bound on concurrent opens;
 - a connection cap per tenant;
-- open and release;
+- create, open and release;
 - a deletion barrier;
 - migration of every tenant at boot;
 - a host's own tables, added through a pack plan;
@@ -269,6 +269,8 @@ impl KhiveRuntime {
     ) -> RuntimeResult<KhiveRuntime>;
 }
 ```
+
+Tenant creation (`PostgresStore::create`) refuses a schema that already exists, an empty one included, inside the first migration's advisory-locked transaction, so it never creates, migrates or writes into a schema it did not make.
 
 Tenant hard delete drops one schema. It requires the exact schema name, refuses unless the schema carries the khive ledger, and refuses when any object outside the schema depends on one inside it. Only then does it drop the schema with `CASCADE`, so nothing outside it is removed.
 

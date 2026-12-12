@@ -176,6 +176,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as PgBouncer (#7777).
 - The charter, comm, gtd, knowledge, memory and operation packs carry Postgres migrations for
   their tables. Their verbs are not served from Postgres yet (#7750).
+- `PostgresStore::create` creates a schema and opens it read-write, refusing with a conflict when
+  the schema already exists, an empty one included. The refusal comes from inside the first
+  migration's locked transaction, so nothing is created or migrated, and two concurrent creates
+  give one store and one refusal.
 
 ### Server, configuration and CLI
 
