@@ -6642,12 +6642,15 @@ from its publication time.
 
 Whoever may `define` or `propose` the version sets `effective_from`, and nobody else. Because the
 date is outside every digest, the approvers do not approve it: an approval covers what a version
-asks, not the date from which it applies. What that leaves to whoever may define or propose is
-moving the start of an approved version earlier or later; it never makes an earlier version taken
-ahead of a later one in force, since `open` selects by version (below). `contract` takes `as_of`,
-defaulting to the call's time, and gives `effective_from`, `effective_from_set` (`{by, at}`, the
-actor that last set the date and when, so an approver sees a moved date) and `in_force`, whether
-the version is in force at that `as_of`, with the `as_of` it read.
+asks, not the date from which it applies. A version's `effective_from` is set once, at the call
+that publishes or proposes it: a `define` of a held version naming another `effective_from` is
+refused `version_conflict`, writing nothing. To change when work starts on those bytes, publish a
+later version; a version-only republish keeps every approval (A21.2). No date makes an earlier
+version taken ahead of a later one in force, since `open` selects by version (below). `contract`
+takes `as_of`, defaulting to the call's time, and gives `effective_from`, `effective_from_set`
+(`{by, at}`: the actor the version records as its publisher, the proposer for a version an approval
+published, and the time it was published) and `in_force`, whether the version is in force at that
+`as_of`, with the `as_of` it read.
 
 A version is in force at a time T when it is approved (A21.3, read at the call) and its
 `effective_from` is at or before T, or when it names no approvers and is in force without approval
@@ -6762,10 +6765,11 @@ Point 5:
   `unapproved: true` it opens, and `get` gives `opened_unapproved: true`.
 - A `define` of version 3 naming roles of its own is not in force and gives no roles to the next
   proposal until approved under version 2's roles for the parts version 2 has.
-- A version-only republish naming a new `effective_from` keeps every approval, and `contract` gives
-  `effective_from_set` with the actor and time of that republish.
-- Versions 1 and 2 approved, T1 before T2; version 1 republished with an `effective_from` after T2:
-  `open` with no `version` after that time still takes version 2.
+- A version-only republish, a new version number naming a new `effective_from`, keeps every
+  approval, and `contract` gives `effective_from_set` with the actor and time of that republish.
+- Versions 1 and 2 approved, T1 before T2: a `define` of version 1 again with an `effective_from`
+  after T2 is refused `version_conflict`, writing nothing, and `open` with no `version` after that
+  time still takes version 2.
 - Version 3 defined with version 1's bytes after version 2 changed a part: version 3 is not approved
   until that part is approved again, and `open` with no `version` takes version 2.
 - Version 3 identical to version 2 (version-only): approved with no `approve` call.
