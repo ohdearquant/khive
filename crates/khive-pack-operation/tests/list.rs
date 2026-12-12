@@ -597,6 +597,94 @@ async fn type_and_parent_select_what_they_name() {
     }
 }
 
+/// identity narrows the operations operation.traces reads: an operation whose only binding of the
+/// identity is superseded is not read, and the cap of 10,000 operations counts what is left after
+/// the filter.
+#[tokio::test]
+async fn traces_read_only_the_operations_where_the_identity_stays_bound() {
+    const SUPERSEDED: &str = "0190f000-0000-7000-8000-000000000011";
+    let store = Store::new().await;
+    store.load(site_plan()).await;
+    store.load(permit()).await;
+    let kept = permit_operation(&store, json!({"observed_at": D1})).await;
+
+    // kept's records imported under a new id with one more record, which supersedes the binding.
+    let exported = store
+        .clerk("operation.export_records", json!({"ids": [kept]}))
+        .await
+        .expect("export");
+    let records = exported["operations"][0]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("records in {exported}"))
+        .clone();
+    let mut again = records
+        .iter()
+        .find(|record| record["kind"] == "document")
+        .expect("the document")
+        .clone();
+    again["sequence"] = json!(records.len() + 1);
+    again["caller_key"] = json!("d1-again");
+    again["supersedes_sequence"] = records
+        .iter()
+        .find(|record| record["kind"] == "binding")
+        .expect("the binding")["sequence"]
+        .clone();
+    let mut document = exported.clone();
+    document["operations"][0]["operation_id"] = json!(SUPERSEDED);
+    document["operations"][0]["records"]
+        .as_array_mut()
+        .expect("records")
+        .push(again);
+    store
+        .clerk("operation.import_records", json!({"document": document}))
+        .await
+        .unwrap_or_else(|e| panic!("import: {e}"));
+
+    let matched = |reply: &Value| {
+        reply["matched"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("matched in {reply}"))
+    };
+    let traces = |params: Value| store.clerk("operation.traces", params);
+    let all = traces(json!({})).await.expect("traces");
+    assert_eq!(matched(&all), 2, "{all}");
+    let bound = traces(json!({"identity": person("a1")}))
+        .await
+        .expect("traces of a1");
+    assert_eq!(matched(&bound), 1, "{bound}");
+
+    // With 10,002 operations held, a read of all of them is refused, and the identity, applied
+    // before the cap, still reads the one operation where it stays bound.
+    let bare = store.open(json!({"observed_at": D3})).await;
+    let exported = store
+        .clerk("operation.export_records", json!({"ids": [bare]}))
+        .await
+        .expect("export");
+    let template = exported["operations"][0].clone();
+    let mut document = exported.clone();
+    document["operations"] = Value::Array(
+        (0..9_999u32)
+            .map(|index| {
+                let mut operation = template.clone();
+                operation["operation_id"] = json!(format!("0190f000-0000-7000-9000-{index:012x}"));
+                operation
+            })
+            .collect(),
+    );
+    store
+        .clerk("operation.import_records", json!({"document": document}))
+        .await
+        .unwrap_or_else(|e| panic!("import: {e}"));
+    let refused = traces(json!({}))
+        .await
+        .expect_err("more than 10,000 operations");
+    assert!(refused.contains("traces_too_large"), "{refused}");
+    let bound = traces(json!({"identity": person("a1")}))
+        .await
+        .expect("the identity narrows the read before the cap");
+    assert_eq!(matched(&bound), 1, "{bound}");
+}
+
 #[tokio::test]
 async fn pages_walk_the_list_in_order_across_equal_opened_times() {
     let store = Store::new().await;

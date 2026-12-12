@@ -652,6 +652,147 @@ async fn the_same_version_published_again_keeps_its_effective_from() {
     assert_eq!(contract["effective_from"], T1, "{contract}");
 }
 
+/// `open` takes the greatest version in force, whatever the order of their effective times:
+/// version 2 starts before version 1, and once both are in force version 2 is taken.
+#[tokio::test]
+async fn open_takes_the_greatest_version_in_force_whatever_their_start() {
+    let store = Store::new();
+    store.list().await;
+    store
+        .define(permit(1, Some(auditors()), false), Some(T2))
+        .await;
+    store.approve_all(1, "auditor").await;
+    // Version 2 differs from version 1 in its version alone, and starts earlier.
+    store
+        .define(permit(2, Some(auditors()), false), Some(T1))
+        .await;
+    let second = store.contract(2, None).await;
+    assert_eq!(second["approved"], true, "{second}");
+
+    let between = store.open(json!({"as_of": BETWEEN})).await;
+    assert_eq!(version_of(&between), 2, "{between}");
+    let after = store.open(json!({"as_of": AFTER})).await;
+    assert_eq!(version_of(&after), 2, "both versions are in force: {after}");
+    let now = store.open(json!({})).await;
+    assert_eq!(version_of(&now), 2, "{now}");
+    store
+        .refused(
+            office(),
+            "operation.open",
+            json!({"type": TYPE, "as_of": BEFORE}),
+            "no_version_in_force",
+        )
+        .await;
+}
+
+/// Versions 1 and 2 approved, T1 before T2: version 1 defined again to start after T2 is refused,
+/// and `open` after that time still takes version 2.
+#[tokio::test]
+async fn a_held_version_cannot_be_moved_past_a_later_one() {
+    let store = two_approved_versions().await;
+    store
+        .refused(
+            author(),
+            "operation.define",
+            json!({"document": {"operation_types": [permit(1, Some(auditors()), false)]},
+                "effective_from": AFTER}),
+            "version_conflict",
+        )
+        .await;
+    let first = store.contract(1, None).await;
+    assert_eq!(first["effective_from"], T1, "{first}");
+    let after = store.open(json!({"as_of": AFTER})).await;
+    assert_eq!(version_of(&after), 2, "{after}");
+}
+
+/// A version bringing back version 1's bytes after version 2 changed every part is asked again:
+/// version 1's approvals do not carry past version 2, and `open` keeps taking version 2 until
+/// version 3 is approved.
+#[tokio::test]
+async fn bytes_brought_back_after_a_later_version_changed_them_are_asked_again() {
+    let store = Store::new();
+    store.list().await;
+    store
+        .define(permit(1, Some(auditors()), false), Some(T1))
+        .await;
+    store.approve_all(1, "auditor").await;
+    store
+        .define(permit(2, Some(auditors()), true), Some(T2))
+        .await;
+    store.approve_all(2, "auditor").await;
+    store
+        .define(permit(3, Some(auditors()), false), Some(AFTER))
+        .await;
+    let third = store.contract(3, None).await;
+    let first = store.contract(1, None).await;
+    assert_eq!(
+        part_of(&third, "slot:clerk")["digest"],
+        part_of(&first, "slot:clerk")["digest"],
+        "version 3 has version 1's bytes"
+    );
+    assert_eq!(third["approved"], false, "{third}");
+    assert_eq!(third["in_force"], false, "{third}");
+    assert_eq!(
+        part_of(&third, "slot:clerk")["approvals"],
+        json!([]),
+        "{third}"
+    );
+    let now = store.open(json!({})).await;
+    assert_eq!(version_of(&now), 2, "{now}");
+
+    store.approve_all(3, "auditor").await;
+    let now = store.open(json!({})).await;
+    assert_eq!(version_of(&now), 3, "{now}");
+}
+
+/// An approval carries from the newest approved version below, an unapproved version between them
+/// aside: version 3 with version 1's bytes keeps version 1's approvals while version 2, which
+/// changed them, is not approved.
+#[tokio::test]
+async fn approvals_carry_from_the_newest_approved_version_below() {
+    let store = Store::new();
+    store.list().await;
+    store
+        .define(permit(1, Some(auditors()), false), Some(T1))
+        .await;
+    store.approve_all(1, "auditor").await;
+    store
+        .define(permit(2, Some(auditors()), true), Some(T2))
+        .await;
+    let second = store.contract(2, None).await;
+    assert_eq!(second["approved"], false, "{second}");
+    store
+        .define(permit(3, Some(auditors()), false), Some(AFTER))
+        .await;
+    let third = store.contract(3, None).await;
+    assert_eq!(third["approved"], true, "{third}");
+    let now = store.open(json!({})).await;
+    assert_eq!(version_of(&now), 3, "{now}");
+}
+
+/// A version-only republish, a new version number with an effective_from of its own, is approved
+/// with no approve call, and `contract` names who published each version and when.
+#[tokio::test]
+async fn a_version_only_republish_keeps_its_approvals_and_names_who_set_its_date() {
+    let store = two_approved_versions().await;
+    store
+        .define(permit(3, Some(auditors()), false), Some(AFTER))
+        .await;
+    let third = store.contract(3, None).await;
+    assert_eq!(third["approved"], true, "{third}");
+    assert_eq!(third["effective_from"], AFTER, "{third}");
+    assert_eq!(third["effective_from_set"]["by"], AUTHOR, "{third}");
+    assert!(third["effective_from_set"]["at"].is_string(), "{third}");
+    let first = store.contract(1, None).await;
+    assert_eq!(first["effective_from_set"]["by"], AUTHOR, "{first}");
+    assert!(
+        first["effective_from_set"]["at"].as_str() <= third["effective_from_set"]["at"].as_str(),
+        "{first} {third}"
+    );
+    let now = store.open(json!({})).await;
+    assert_eq!(version_of(&now), 3, "{now}");
+}
+
 #[tokio::test]
 async fn records_documents_carry_opened_unapproved() {
     let store = two_approved_versions().await;

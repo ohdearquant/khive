@@ -118,7 +118,7 @@ pub(crate) static FORMS_HANDLERS: [HandlerDef; 13] = [
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
-            param("node", "string", false, "A node id, a form (form_id or form_id@revision), a field name, or a term as kind:<name>, role:<name> or relation:<name>, or a document type as document_type:<id>. Give node or nodes, not both."),
+            param("node", "string", false, "A node id, a form (form_id or form_id@revision; a form_id loaded at several revisions is refused, naming them), a field name, or a term as kind:<name>, role:<name> or relation:<name>, or a document type as document_type:<id>. Give node or nodes, not both."),
             param("nodes", "array of string", false, "1 to 1,000 names, each in any form node takes, answered in order against one load of the forms graph."),
             param("depth", "integer", false, "Edges to follow outward: 1 to 3, default 1."),
         ],

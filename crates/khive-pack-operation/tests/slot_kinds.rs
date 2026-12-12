@@ -248,6 +248,38 @@ async fn open_bind_and_record_refuse_an_identity_of_another_kind_than_the_slot()
         .expect("a slot that declares no kind");
 }
 
+/// define takes a slot kind only when a term list of the namespace holds it, so a slot and an
+/// identity can never meet on a word no list holds: an identity of such a kind is refused.
+#[tokio::test]
+async fn a_slot_kind_no_list_holds_is_refused_at_define() {
+    let store = Store::new().await;
+    let refused = store
+        .as_actor(
+            TYPES,
+            "operation.define",
+            json!({"namespace": TYPES, "document": {"operation_types": [{
+                "id": "bench", "version": 1,
+                "slots": [{"name": "tool", "kind": "robot", "role": "clerk"}],
+                "steps": [{"name": "run", "by": "tool", "act": "run", "outcome": true}]
+            }]}}),
+        )
+        .await
+        .expect_err("a slot of a kind no list holds")
+        .to_string();
+    assert!(refused.contains("unknown_term"), "{refused}");
+    assert!(
+        refused.contains("slot tool names the kind \"robot\""),
+        "{refused}"
+    );
+    let opened = store
+        .call(
+            "operation.open",
+            json!({"type": "bench", "bindings": {"tool": {"kind": "robot", "key": "t"}}}),
+        )
+        .await;
+    assert!(opened.is_err(), "no bench type was published: {opened:?}");
+}
+
 #[tokio::test]
 async fn a_held_binding_of_another_kind_survives_export_and_import() {
     let a = Store::new().await;
@@ -281,4 +313,23 @@ async fn a_held_binding_of_another_kind_survives_export_and_import() {
     )
     .await
     .expect("a binding beside the held one");
+
+    // A retry of the held binding replays: an item the operation holds is not checked against
+    // its slot again.
+    let key = document["operations"][0]["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .find(|record| record["payload"]["kind"] == "binding")
+        .expect("the binding")["caller_key"]
+        .clone();
+    let replayed = b
+        .call(
+            "operation.record",
+            json!({"operation": operation, "items": [{"kind": "binding", "key": key,
+                "slot": "office", "identity": {"kind": "account", "key": "clerk-1"}}]}),
+        )
+        .await
+        .expect("a retry of the held binding");
+    assert_eq!(replayed["recorded"][0]["replayed"], true, "{replayed}");
 }

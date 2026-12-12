@@ -48,6 +48,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field; decided as another type, the load warns and the rule stays unchecked. An export holding
   such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
   (ADR-223 Amendment 14, #7758).
+- **`forms.neighbourhood` names the revisions of a form ID loaded at several.** A `node`, or an
+  entry of `nodes`, giving a form ID loaded at more than one revision is refused with the
+  revisions listed, as `forms.fields` refuses it, and is not read as a field or a term spelled the
+  same. Before, it was refused as if no form, field or term had that name. A form ID loaded at one
+  revision answers as before, and `form_id@revision` answers for each revision (#7784).
+- **`forms.load` refuses a document member it does not know.** A top-level member of the document
+  outside the format (`form_id`, `revision`, `title`, `printed_number`, `printed_edition`,
+  `source`, `document_type`, `issuer`, `terms`, `purposes`, `subjects`, `fields`, `sections`,
+  `items`, `rules`, `relations`, `constraints`) is refused by name with nothing written. Before,
+  it was dropped unread, so a misspelt member was lost without a word (#7784).
+- **A date field takes a calendar date.** `forms.check` reads an answer to a `date` field as a date
+  only when it is an ISO 8601 calendar date written `YYYY-MM-DD` that exists in the proleptic
+  Gregorian calendar, or a list of them. Any other answer, `next tuesday`, `2026-02-30`, a date
+  with a time or with surrounding spaces among them, is listed under `unresolved_answers` as "a
+  date field takes a date written YYYY-MM-DD" and leaves its line missing (#7784).
+- **`forms.load` checks the source digest.** A document's `source.sha256` is taken only as 64
+  hex digits, in either case as before; anything else is refused with the value quoted and nothing
+  written. Before, any text was stored as the digest (#7784).
+- **`operation.record` checks a document record's digest.** A `document` item's `digest` is taken
+  only as `<algorithm>:<hex>`, the algorithm one of `sha256`, `sha384`, `sha512` and `blake3` and
+  the hex that algorithm's full output, both in lowercase. Any other value, bare hex with no
+  algorithm among them, is refused as `digest_shape` with the accepted algorithms named, and
+  nothing is written. `operation.import_records` takes a record already held as it was written
+  (#7784).
 - **Operation refusals carry their code.** A refusal an `operation.*` verb gives now arrives with
   kind `invalid_input`, `code` set to the refusal's code (for example `operation_present`) and the
   same code in `details.refusal`, whether it is raised before the verb writes or inside the
@@ -57,8 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A slot that declares a kind takes an identity of that kind alone.** `operation.open`,
   `operation.bind` and a binding item of `operation.record` refuse an identity of another kind as
   `slot_kind_mismatch`, naming the slot, its kind and the kind offered. Both kinds are read in the
-  term lists of the namespace that publishes the type, so an alias of the slot's kind is taken, and
-  a kind no list holds is refused. A slot that declares no kind takes any identity, and a retried
+  term lists of the namespace that publishes the type, so an alias of the slot's kind is taken. An
+  identity of a kind no list holds is refused, since `operation.define` takes a slot kind only
+  when a list holds it. A slot that declares no kind takes any identity, and a retried
   item the operation already holds replays as before. `operation.import_records` keeps a binding
   as written (#7784).
 - **A version 1 proposed from traces declares the status words its operations recorded.**
@@ -95,17 +120,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `operation.propose` take `effective_from`, the time from which a version may be in force; with
   none it is the time the version is published, and it is kept outside every digest. A version is
   in force at a time when its `effective_from` is at or before it and it is approved, or when it
-  names no approvers and no earlier version of the type does. `open` takes the one in force at
-  `as_of` with the latest `effective_from`, and refuses `no_version_in_force` when there is none.
+  names no approvers and no earlier version of the type does. `open` takes the greatest version in
+  force at `as_of`, and refuses `no_version_in_force` when there is none: `effective_from` decides
+  only when a version starts, never which of two versions in force is taken.
   `as_of` defaults to the time of the call; `observed_at` never picks the version, so a back-dated
   open that wants the version of its day names `as_of`. Naming a version that is not approved is
   refused `version_unapproved` unless the call gives `unapproved: true`. The operation keeps the
   version it opened with and every later read uses it. The reply, `operation.get` and
   `operation.list` give `opened_unapproved` and the `as_of` the open resolved with, and records
   documents carry both.
-  `operation.contract` takes `as_of` and gives `effective_from` and `in_force`. A version defined
-  after an approved one is in force nowhere until it is approved, and counts an approval only for
-  a role the newest approved earlier version also allows for that part (ADR-222 A44.6, #7758).
+  `operation.contract` takes `as_of` and gives `effective_from`, `effective_from_set` (who
+  published the version, which set its `effective_from`, and when) and `in_force`. A version
+  defined after an approved one is in force nowhere until it is approved, and counts an approval
+  only for a role the newest approved earlier version also allows for that part. An approval held
+  for an earlier version counts for a part only when the version it follows, or the newest approved
+  version below it, read that approval for a part with the same digest (ADR-222 A44.6, #7758).
 - **Trace reads give the order of acts on one document.** Two acts are on one document when both
   name the same document record by `document`. `operation.trace` gives each element
   `on_document_before`, the positions of the elements whose acts are on its act's document and
@@ -157,6 +186,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
 
+### Packaging
+
+- **Added: a standalone `kkernel` archive on each stable release.** Publishing a release now
+  attaches `kkernel-aarch64-apple-darwin.tar.gz` and `kkernel-x86_64-unknown-linux-gnu.tar.gz`,
+  each with a `.sha256` file, so installing without Python or a Rust toolchain is a download.
+  Each binary is built from the tagged commit with the same features as the binary in the Python
+  wheels, and checked to report that commit in `kkernel --version`. The Linux binary needs glibc
+  2.31 or newer (#6653).
+
 ### Upgrade notes
 
 - **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
@@ -173,12 +211,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `kind = "postgres"` backend needs a `postgres` build.** A `kkernel` built without the
   `postgres` feature refuses such a backend by name at startup, and `full` does not include it.
   Build with `cargo install --path crates/kkernel --locked --features full,postgres` to serve one.
+- **Form documents with an unknown top-level member no longer load.** Remove or rename the member
+  `forms.load` names in its refusal; nothing already stored changes.
+- **Answers to a `date` field are written `YYYY-MM-DD`.** A caller that answered a date field in
+  another form (`12/11/2026`, `2026-12-11T10:00:00Z`) rewrites the answer; until then the line
+  reads as missing and the answer is listed under `unresolved_answers`.
+- **A form's `source.sha256` is 64 hex digits.** A form document whose source digest carries an
+  algorithm prefix, or is not a whole SHA-256 digest, is refused by `forms.load` until the value is
+  written as the bare digest; forms already loaded keep theirs.
+- **A document record's digest names its algorithm.** A caller of `operation.record` that gave a
+  document's digest as bare hex writes `sha256:<hex>` (or the algorithm it used). Records written
+  before this release keep their value: they read, export and import as they are, and
+  `operation.export_records` lists them, each `document` record's `payload.digest` as it was
+  written.
 - **`operation.open` with no `version` no longer takes the latest published version on a type
-  whose versions name approvers.** It takes the newest version in force, so a version published
+  whose versions name approvers.** It takes the greatest version in force, so a version published
   by `operation.define` and not yet approved is not opened by default, and a type with no version
   approved in the namespace the call writes is refused `no_version_in_force`. Approve the version,
   or name it with `unapproved: true`. A type none of whose versions names approvers opens as
   before. Types moved into a store by bundle arrive without their approvals (#7779).
+- **An approval no longer carries to bytes a later version changed.** A part of a version counts
+  an approval held for an earlier version only when the version it follows, or the newest approved
+  version below it, read that approval for a part with the same digest. A version that brings back an older version's bytes after a later
+  version changed them is not approved until those parts are approved again, and `open` with no
+  `version` keeps taking the later version until then. A version that differs from the one it
+  follows in its version alone keeps every approval, as before, and a part a version keeps
+  unchanged from the one it follows keeps the approvals that version read, approved or not
+  (ADR-222 A44.6).
 - **The first start adds three columns.** SQLite stores gain
   `operation_definitions.effective_from_us`, `operations.opened_unapproved` and
   `operations.opened_as_of_us` on start; Postgres stores run operation migration 6. Existing rows

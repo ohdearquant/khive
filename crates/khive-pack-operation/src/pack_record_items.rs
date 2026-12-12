@@ -9,6 +9,30 @@ use crate::frontier::{Payload, Placed};
 
 use super::{parse_identity, parse_time, Loaded, Params};
 
+/// The algorithms a document record's digest may name (ADR-222 A8.2), each with the number of hex
+/// digits of its full output.
+const DOCUMENT_DIGEST_ALGORITHMS: &[(&str, usize)] = &[
+    ("sha256", 64),
+    ("sha384", 96),
+    ("sha512", 128),
+    ("blake3", 64),
+];
+
+/// Whether `value` is `<algorithm>:<hex>`, the algorithm one of `DOCUMENT_DIGEST_ALGORITHMS` and the
+/// hex that algorithm's full output, both in lowercase. A record imported from a records document
+/// is not read through here, so a value held before the check keeps its form.
+fn is_document_digest(value: &str) -> bool {
+    let Some((algorithm, hex)) = value.split_once(':') else {
+        return false;
+    };
+    DOCUMENT_DIGEST_ALGORITHMS
+        .iter()
+        .any(|(name, digits)| *name == algorithm && hex.len() == *digits)
+        && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub(super) struct Prepared {
     pub(super) key: String,
     pub(super) payload: Payload,
@@ -345,10 +369,24 @@ pub(super) fn parse_item(
                     "items[{index}].revision is the revision of a form, so it is given only with form"
                 )));
             }
+            let document_digest = name("digest")?;
+            if !is_document_digest(&document_digest) {
+                return Err(params.refused(Refusal::new(
+                    "digest_shape",
+                    format!(
+                        "items[{index}].digest {document_digest:?} is not written <algorithm>:<hex>: the algorithm is one of {} in lowercase, and the hex is that algorithm's full output in lowercase",
+                        DOCUMENT_DIGEST_ALGORITHMS
+                            .iter()
+                            .map(|(algorithm, _)| *algorithm)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )));
+            }
             Payload::Document {
                 document_type: name("document_type")?,
                 reference: name("reference")?,
-                digest: name("digest")?,
+                digest: document_digest,
                 issued_by,
                 issued_on,
                 form,

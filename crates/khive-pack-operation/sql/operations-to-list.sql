@@ -17,6 +17,9 @@ WHERE o.namespace = ?1
             AND NOT EXISTS (SELECT 1 FROM operation_records AS s
                 WHERE s.operation_id = b.operation_id AND s.supersedes_sequence = b.sequence)))
     AND (?8 IS NULL OR o.opened_at_us > ?8 OR (o.opened_at_us = ?8 AND o.operation_id > ?9))
+    -- A typing record types its operation whether or not a later record names it in
+    -- supersedes_sequence, as the header and the typing reads take it: operation.record never
+    -- supersedes one, and only a records document can load a record that does.
     AND (?10 IS NULL OR o.definition_id = ?10 OR (o.definition_id IS NULL AND EXISTS (
         SELECT 1 FROM operation_records AS y
         WHERE y.operation_id = o.operation_id AND y.kind = 'typing'

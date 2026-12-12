@@ -90,7 +90,7 @@ impl Store {
 }
 
 fn source(n: u8) -> Value {
-    json!({"url": format!("https://forms.example/types-{n}.pdf"), "sha256": n.to_string().repeat(64)})
+    json!({"url": format!("https://forms.example/types-{n}.pdf"), "sha256": format!("{n:0>64}")})
 }
 
 fn fields() -> Value {

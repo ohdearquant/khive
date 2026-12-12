@@ -769,6 +769,120 @@ async fn an_untyped_operation_travels_with_no_definition() {
     assert_eq!(b.held().await, document);
 }
 
+/// A document item, keyed `key`, giving `digest`.
+fn document_item(key: &str, digest: String) -> Value {
+    json!([{"kind": "document", "key": key, "document_type": "permit",
+        "reference": "file:permit", "digest": digest, "observed_at": D1}])
+}
+
+/// Loads the office's permit form, whose document type a document record of an operation with no
+/// type names.
+async fn load_permit(store: &Store) {
+    store
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "PR-1",
+                "revision": "2030-01",
+                "title": "Permit",
+                "source": {"url": "https://forms.example/PR-1.pdf", "sha256": "6".repeat(64)},
+                "document_type": {"id": "permit", "name": "Permit", "origin": "applicant"},
+                "subjects": [{"id": "applicant", "kind": "person", "role": "applicant"}],
+                "terms": {"kinds": ["person"], "roles": ["applicant"]},
+                "fields": [{"name": "parcel number", "definition": "The number of the parcel.",
+                    "value_type": "text"}],
+                "items": [{"label": "Field", "page": 1, "order": 1, "item_kind": "text",
+                    "about": "applicant", "filled_by": "applicant", "field": "parcel number"}]
+            }}),
+        )
+        .await;
+}
+
+/// A document record's digest is `<algorithm>:<hex>` (ADR-222 A8.2). `operation.record` refuses
+/// any other shape as `digest_shape`, naming the algorithms it takes, and writes nothing; each
+/// algorithm at its full output is taken.
+#[tokio::test]
+async fn record_takes_a_document_digest_only_as_an_algorithm_and_its_full_hex() {
+    let store = Store::new();
+    load_permit(&store).await;
+    let untyped = store.open(json!({})).await;
+    for digest in [
+        format!("sha256:{}", "A".repeat(64)),
+        format!("sha256:{}", "a".repeat(63)),
+        format!("sha512:{}", "a".repeat(64)),
+        format!("md5:{}", "a".repeat(32)),
+        format!("SHA256:{}", "a".repeat(64)),
+        format!("sha256:{}", "g".repeat(64)),
+        "a".repeat(64),
+    ] {
+        let refused = store
+            .refused(
+                "operation.record",
+                json!({"operation": untyped, "items": document_item("copy", digest.clone())}),
+            )
+            .await;
+        assert!(
+            refused.contains("digest_shape")
+                && refused.contains("sha256, sha384, sha512, blake3")
+                && refused.contains(&digest),
+            "{digest}: {refused}"
+        );
+    }
+    assert_eq!(
+        store.held().await["operations"][0]["records"],
+        json!([]),
+        "a refused digest writes nothing"
+    );
+    for (algorithm, digits) in [
+        ("sha256", 64),
+        ("sha384", 96),
+        ("sha512", 128),
+        ("blake3", 64),
+    ] {
+        let digest = format!("{algorithm}:{}", "0".repeat(digits));
+        store
+            .record(&untyped, document_item(algorithm, digest.clone()))
+            .await;
+    }
+    assert_eq!(
+        store.held().await["operations"][0]["records"]
+            .as_array()
+            .map(Vec::len),
+        Some(4)
+    );
+}
+
+/// A document record held before the digest check keeps its value: import takes it as written,
+/// and it exports and imports again unchanged.
+#[tokio::test]
+async fn a_held_bare_document_digest_survives_export_and_import() {
+    let a = Store::new();
+    load_permit(&a).await;
+    let untyped = a.open(json!({})).await;
+    a.record(
+        &untyped,
+        document_item("copy", format!("sha256:{}", "1".repeat(64))),
+    )
+    .await;
+    let mut held = a.held().await;
+    // The bare value a store written before the check holds.
+    let record = &mut held["operations"][0]["records"][0];
+    record["payload"]["digest"] = json!("1".repeat(64));
+    record["payload_digest"] = json!(digest_of(
+        &record["payload"],
+        record["observed_at_us"].clone()
+    ));
+    let b = Store::new();
+    load_permit(&b).await;
+    b.import(&held).await.expect("a held bare digest imports");
+    let exported = b.held().await;
+    assert_eq!(exported, held);
+    let c = Store::new();
+    load_permit(&c).await;
+    c.import(&exported).await.expect("and imports again");
+    assert_eq!(c.held().await, held);
+}
+
 /// An operation with no type is neither opened nor imported in a namespace that publishes
 /// operation definitions; the office, which publishes none, opens it and imports it.
 #[tokio::test]

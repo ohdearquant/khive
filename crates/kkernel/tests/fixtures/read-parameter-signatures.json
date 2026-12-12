@@ -555,6 +555,7 @@
     ["version", "integer", false]
   ],
   "operation.contract": [
+    ["as_of", "string", false],
     ["proposal", "string", false],
     ["type", "string", false],
     ["type_namespace", "string", false],
@@ -585,7 +586,9 @@
     ["opened_from", "string", false],
     ["opened_to", "string", false],
     ["page", "object", false],
+    ["parent", "string", false],
     ["trace", "string", false],
+    ["type", "string", false],
     ["typed", "boolean", false],
     ["voided", "string", false]
   ],
@@ -605,6 +608,7 @@
     ["act_type", "string", false],
     ["document_type", "string", false],
     ["goal", "string", false],
+    ["identity", "object", false],
     ["typed", "boolean", false],
     ["voided", "string", false]
   ],

@@ -1,0 +1,144 @@
+name: Release binaries
+
+# Attach a standalone kkernel archive and its SHA-256 file to each published
+# stable release. The build matches the binary the Python wheels carry: the
+# same features, and on Linux the same glibc 2.31 floor.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-binaries-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Package kkernel (${{ matrix.target }})
+    if: ${{ !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify source and set build timestamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+      - name: Pin the real toolchain bin on PATH
+        run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        with:
+          python-version: '3.12'
+      - name: Install Linux build tools
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        run: python -m pip install ziglang==0.13.0 cargo-zigbuild==0.20.1
+      - name: Build Linux binary
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        working-directory: crates
+        env:
+          CFLAGS_x86_64_unknown_linux_gnu: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int32_t=uint32_t -Du_int64_t=uint64_t"
+        run: cargo zigbuild --locked --profile dist --target "${TARGET}.2.31" -p kkernel --features operations
+      - name: Check the glibc floor
+        if: ${{ endsWith(matrix.target, '-linux-gnu') }}
+        run: python3 scripts/python-wheels.py check-glibc "crates/target/${TARGET}/dist/kkernel"
+      - name: Build macOS binary
+        if: ${{ !endsWith(matrix.target, '-linux-gnu') }}
+        working-directory: crates
+        run: cargo build --locked --profile dist --target "$TARGET" -p kkernel --features operations
+      - name: Verify build provenance and package binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="crates/target/${TARGET}/dist/kkernel"
+          version="$("$binary" --version)"
+          grep -F "(revision ${GITHUB_SHA}, built " <<< "$version"
+          mkdir -p dist package
+          install -m 755 "$binary" package/kkernel
+          archive="kkernel-${TARGET}.tar.gz"
+          tar -czf "dist/$archive" -C package kkernel
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-kkernel-${{ matrix.target }}
+          path: dist/kkernel-*
+          if-no-files-found: error
+          retention-days: 14
+
+  attach:
+    name: Attach kkernel assets
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-kkernel-*
+          path: dist
+          merge-multiple: true
+      - name: Verify the release and attach assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          refs="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          sha="$(awk -v ref="refs/tags/$TAG" '$2 == ref { tag = $1 }
+            $2 == ref "^{}" { commit = $1 } END { print (commit ? commit : tag) }' <<< "$refs")"
+          test "$sha" = "$GITHUB_SHA"
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")"
+          jq -e --arg tag "$TAG" '.tag_name == $tag and (.draft or .prerelease or .immutable | not)' <<< "$release"
+
+          missing=()
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            archive="kkernel-${target}.tar.gz"
+            (cd dist && sha256sum --check "$archive.sha256")
+            for asset in "$archive" "$archive.sha256"; do
+              found="$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // "unknown"' <<< "$release")"
+              if [[ -z "$found" ]]; then
+                missing+=("dist/$asset")
+              else
+                digest="$(sha256sum "dist/$asset")"
+                if [[ "$found" != "sha256:${digest%% *}" ]]; then
+                  echo "::error::$asset already exists with a different or unknown digest"
+                  exit 1
+                fi
+              fi
+            done
+          done
+          if (( ${#missing[@]} > 0 )); then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+          fi

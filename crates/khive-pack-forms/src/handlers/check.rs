@@ -50,6 +50,30 @@ fn number(node: &Entity, key: &str) -> f64 {
     prop(node, key).and_then(Value::as_f64).unwrap_or(f64::MAX)
 }
 
+/// An answer a date field takes: an ISO 8601 calendar date written YYYY-MM-DD that exists in
+/// the proleptic Gregorian calendar, or a list of them.
+fn is_date_answer(value: &Value) -> bool {
+    match value {
+        Value::String(text) => is_calendar_date(text),
+        Value::Array(list) => {
+            !list.is_empty()
+                && list
+                    .iter()
+                    .all(|value| value.as_str().is_some_and(is_calendar_date))
+        }
+        _ => false,
+    }
+}
+
+fn is_calendar_date(text: &str) -> bool {
+    let shaped = text.len() == 10
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    shaped && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
+}
+
 /// The items of the checked forms that ask for a field but are bound to none
 /// yet, each with its form.
 type Unbound<'g> = Vec<(&'g Entity, &'g Entity)>;
@@ -1223,8 +1247,9 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             }
         };
         let value_type = prop_text(field, "value_type");
-        // A boolean field takes a JSON boolean and a list field a JSON array. Anything else is
-        // not an answer, so it cannot count the line as filled.
+        // A boolean field takes a JSON boolean, a list field a JSON array and a date field a
+        // calendar date written YYYY-MM-DD. Anything else is not an answer, so it cannot count
+        // the line as filled.
         let mistyped = match value_type.as_deref() {
             Some("boolean") => {
                 (!answer.value.is_boolean()).then_some("a boolean field takes true or false")
@@ -1232,6 +1257,8 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             Some("list") => {
                 (!answer.value.is_array()).then_some("a list field takes a list of values")
             }
+            Some("date") => (!is_date_answer(&answer.value))
+                .then_some("a date field takes a date written YYYY-MM-DD"),
             _ => None,
         };
         if let Some(reason) = mistyped {
