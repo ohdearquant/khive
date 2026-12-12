@@ -263,6 +263,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   republished a version to move the time it takes effect from publishes a new version with that
   time; the held version keeps its own.
 
+### Documentation
+
+- The multi-backend guide says which `link` calls cross backends: a single link sent through the
+  multi-backend MCP server with full UUIDs for both endpoints. A bulk `links` array, a name or a
+  short ID, and a direct registry call resolve both endpoints on the local backend.
+
 ### Security
 
 - `lettre` 0.11.26 (RUSTSEC-2026-0665 to RUSTSEC-2026-0669). A long outbound email body could take
