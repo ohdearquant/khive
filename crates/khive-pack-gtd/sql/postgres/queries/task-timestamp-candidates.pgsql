@@ -1,5 +1,6 @@
 -- Postgres replaces SQLite json_each/typeof/json_extract/json_type/COLLATE BINARY with jsonb_array_elements_text, json/jsonb extraction, exact numeric magnitude checks, explicit nullable cursor casts, and COLLATE "C".
-WITH scoped AS (
+-- Validate each candidate once. Keep only its two source tokens in the shared result.
+WITH scoped AS MATERIALIZED (
     SELECT
         id,
         namespace,
@@ -8,21 +9,8 @@ WITH scoped AS (
         CASE
             WHEN properties IS NOT NULL
              AND pg_catalog.pg_input_is_valid(properties, 'jsonb')
-             AND pg_catalog.jsonb_typeof(properties::jsonb) = 'object'
-                THEN (properties::json -> 'status')::text
-        END AS stored_status_json,
-        CASE
-            WHEN properties IS NOT NULL
-             AND pg_catalog.pg_input_is_valid(properties, 'jsonb')
-             AND pg_catalog.jsonb_typeof(properties::jsonb) = 'object'
-                THEN (properties::json -> 'archived_at')::text
-        END AS archived_json,
-        CASE
-            WHEN properties IS NOT NULL
-             AND pg_catalog.pg_input_is_valid(properties, 'jsonb')
-             AND pg_catalog.jsonb_typeof(properties::jsonb) = 'object'
-                THEN properties::jsonb -> 'archived_at'
-        END AS archived_jsonb
+                THEN ARRAY[properties::json -> 'status', properties::json -> 'archived_at']
+        END AS sources
     FROM {schema}.notes
     WHERE kind = 'task'
       AND deleted_at IS NULL
@@ -31,29 +19,17 @@ WITH scoped AS (
            OR namespace COLLATE "C" > ?2::text COLLATE "C"
            OR (namespace COLLATE "C" = ?2::text COLLATE "C"
                AND id COLLATE "C" > ?3::text COLLATE "C"))
-), parsed AS (
-    SELECT
-        id,
-        namespace,
-        created_at,
-        updated_at,
-        stored_status_json,
-        archived_json,
-        pg_catalog.jsonb_typeof(archived_jsonb) AS archived_type,
-        CASE
-            WHEN pg_catalog.jsonb_typeof(archived_jsonb) = 'number'
-                THEN archived_jsonb::numeric
-        END AS archived_value
-    FROM scoped
 ), measurements AS (
     SELECT id, namespace, 'created_at'::text AS field, 'number'::text AS value_type, created_at::numeric AS value
-    FROM parsed
+    FROM scoped
     UNION ALL
     SELECT id, namespace, 'updated_at'::text, 'number'::text, updated_at::numeric
-    FROM parsed
+    FROM scoped
     UNION ALL
-    SELECT id, namespace, 'archived_at'::text, archived_type, archived_value
-    FROM parsed
+    SELECT id, namespace, 'archived_at'::text, pg_catalog.json_typeof(sources[2]),
+        CASE WHEN pg_catalog.json_typeof(sources[2]) = 'number'
+             THEN sources[2]::jsonb::numeric END
+    FROM scoped
 ), bucketed AS (
     SELECT id, namespace, field,
         CASE
@@ -80,9 +56,10 @@ WITH scoped AS (
     FROM bucketed
     GROUP BY namespace, id
 )
-SELECT s.id, s.namespace, s.created_at, s.updated_at, s.stored_status_json, s.archived_json,
+SELECT s.id, s.namespace, s.created_at, s.updated_at,
+       s.sources[1]::text AS stored_status_json, s.sources[2]::text AS archived_json,
        c.created_bucket, c.updated_bucket, c.archived_bucket
-FROM parsed AS s
+FROM scoped AS s
 JOIN classified AS c ON c.namespace = s.namespace AND c.id = s.id
 WHERE c.created_bucket <> 'magnitude_16_digits'
    OR c.updated_bucket <> 'magnitude_16_digits'
