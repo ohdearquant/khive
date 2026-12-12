@@ -195,6 +195,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wheels, and checked to report that commit in `kkernel --version`. The Linux binary needs glibc
   2.31 or newer (#6653).
 
+### Python client
+
+- **`Khive` and `Khive.local` accept `visible_namespaces`.** The list is passed to the session
+  for the local daemon connection, travels on each request frame and defaults to empty. An
+  operation's own `namespace` argument is unchanged, and `HttpTransport` still omits the list and
+  takes identity from the API key (#7784).
+
 ### Upgrade notes
 
 - **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
