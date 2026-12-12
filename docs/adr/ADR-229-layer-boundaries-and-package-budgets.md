@@ -122,10 +122,13 @@ without a corresponding actual member and row in the other file fails the check.
    test-module declaration under `#[cfg(test)]` in production files. Keep the body in the
    test tree. Reject inclusion of executable production logic from exempt paths. Keep the
    existing file-size check and its shrinking allowlist.
-3. Record the actual three runtime values on the commit that lands the Postgres integration
-   train. Thereafter a runtime value cannot exceed either that ceiling or its value on the
-   base of the change. Never transfer a budget into the runtime. Name the destination owner
-   of new work. Record reductions as the new ceiling.
+3. The runtime ceiling is its measured value at `945bb119aa26adaa32d6f6dbeb041455134ad0f3`:
+   127,610 non-test lines, 13 direct workspace dependencies and 27 external ones.
+   `khive-db-postgres` has its own ceiling from the same commit: 22,716 lines, 3 workspace
+   dependencies and 15 external ones, including `khive-score`, `blake3` and `icu_normalizer`.
+   Thereafter no value of either package can exceed its ceiling or its value on the base of
+   the change. Never transfer a budget into the runtime. Name the destination owner of new
+   work. Record reductions as the new ceiling. A raise names its ADR or issue on the budget line.
 4. Record initial limits for every other existing member at its measured baseline. A connecting
    change for a new base package makes the corresponding cap below exact or lowers it. Names
    in the table refer to packages. Each member has its own allowlist. The implementation
@@ -170,7 +173,7 @@ still puts it under review.
 
 Resolve the locked graph for all features and targets. Inspect `custom-build` and `proc-macro`
 targets in full metadata. Count external identities by name, version and source. The initial
-ceiling is 533 for the shared lock. Ratchet it down when removals land. A new external name,
+ceiling is 533 for the shared lock at `945bb119`. Ratchet it down when removals land. A new external name,
 an additional resolved version or a build or install hook needs approval before the PR.
 Include test tools, Python and web dependencies and workflow actions. A version-only replacement
 that adds no package or execution target follows ordinary review. Pin actions to reviewed commits.
@@ -233,7 +236,8 @@ One tenant's schema and role grants remain isolated from every other tenant.
   an unauthorized macro, an added lock package and an unapproved duplicate version each fail.
 - A direct SQL fragment in an app, a new engine alias and a changed legacy fingerprint fail
   independently. The intended deletion and a paired lowering in storage pass.
-- Each of the three runtime ceilings fails on a one-unit increase, even if another metric falls.
+- Each of the three runtime ceilings and the three `khive-db-postgres` ceilings fails on a
+  one-unit increase, even if another metric falls.
   Nested test directories, inline test blocks and a production include from a test path have
   distinct positive and negative fixtures.
 - A second owner, an unrelated budget edit and a missing design reference fail. A transfer
