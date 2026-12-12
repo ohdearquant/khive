@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Behaviour tests for the CI infra retry step: which runs it retries, and how."""
+"""Behaviour tests for the CI infrastructure retry and nightly report jobs."""
 
 from __future__ import annotations
 
@@ -171,6 +171,95 @@ class CiInfraRetryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(posts, [])
         self.assertIn("retry budget is exhausted", result.stdout)
+
+
+class NightlyReportTests(unittest.TestCase):
+    REPO = "ohdearquant/khive"
+
+    def setUp(self):
+        self.workflow = WORKFLOW.read_text()
+        self.job = self.workflow.split("\n  report-nightly:\n", 1)[1]
+        self.script = textwrap.dedent(self.job.split("        run: |\n", 1)[1])
+
+    def test_scheduled_main_only_with_scoped_issue_permission(self):
+        self.assertIn("types: [completed]", self.workflow)
+        self.assertIn("branches: [main]", self.workflow)
+        self.assertEqual(self.workflow.count("issues: write"), 1)
+        self.assertIn("\n    permissions:\n      issues: write\n    runs-on:", self.job)
+        self.assertNotIn("uses:", self.job)
+        self.assertNotIn("secrets.", self.job)
+        self.assertNotIn("${{", self.script)
+        self.assertIn("group: ci-infra-retry-${{ github.event.workflow_run.id }}"
+                      "${{ github.event.workflow_run.event == 'schedule' && "
+                      "format('-{0}', github.event.workflow_run.run_attempt) || '' }}", self.workflow)
+        for name, field in (("RUN_ID", "id"), ("ATTEMPT", "run_attempt"), ("CREATED", "created_at")):
+            self.assertIn(name + ": ${{ github.event.workflow_run." + field + " }}", self.job)
+        predicate = " ".join(self.job.split("    if: >-\n")[1].split("\n    permissions:")[0].split())
+        predicate = predicate.replace("&&", " and ").replace("||", " or ")
+        run = {"event": "schedule", "head_branch": "main", "head_repository.full_name": self.REPO,
+               "path": ".github/workflows/ci.yml", "conclusion": "failure"}
+
+        def eligible(repo=self.REPO, **overrides):
+            expression = predicate.replace("github.repository", repr(repo))
+            for name, value in {**run, **overrides}.items():
+                expression = expression.replace("github.event.workflow_run." + name, repr(value))
+            return eval(expression, {"__builtins__": {}}, {})
+
+        for outcome in ("failure", "cancelled", "timed_out"):
+            self.assertTrue(eligible(conclusion=outcome))
+        for change in ({"event": "push"}, {"event": "pull_request"}, {"event": "workflow_dispatch"},
+                       {"head_branch": "other"}, {"head_repository.full_name": "fork/khive"},
+                       {"repo": "fork/khive", "head_repository.full_name": "fork/khive"},
+                       {"path": ".github/workflows/other.yml"}, {"conclusion": "success"},
+                       {"conclusion": "skipped"}):
+            self.assertFalse(eligible(**change), change)
+
+    def report(self, pages="[]", *, error=False, **overrides):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            gh = root / "gh"
+            gh.write_text("""#!/bin/bash
+set -eu
+if [[ "$2" == --method ]]; then
+  [[ "$3" == POST && "$4" == repos/ohdearquant/khive/issues ]] || exit 2
+  [[ "$5" == -f && "$7" == -f && "$9" == --silent ]] || exit 2
+  [[ "$FAIL" != write ]] || exit 1
+  printf '%s\\n' "$6" "$8" >> "$DIR/posts"
+else
+  [[ "$2" == --paginate && "$3" == 'repos/ohdearquant/khive/issues?state=all&since=2026-12-12T06:17:00Z&per_page=100' ]] || exit 2
+  printf '%s\\n' "$PAGES"
+  [[ "$FAIL" != read ]] || exit 1
+fi
+""")
+            gh.chmod(0o700)
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "DIR": tmp, "PAGES": pages, "FAIL": "",
+                   "RUN_ID": "47", "ATTEMPT": "1", "CREATED": "2026-12-12T06:17:00Z", **overrides}
+            result = subprocess.run(["bash", "-c", self.script], env=env, capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode != 0, error, result.stderr)
+            post = root / "posts"
+            return post.read_text() if post.exists() else ""
+
+    def test_one_issue_per_attempt_including_closed_issues_on_later_pages(self):
+        first = self.report()
+        title, body = first.split("\n", 1)
+        self.assertEqual(title, "title=Nightly CI did not pass (run 47, attempt 1)")
+        self.assertIn("https://github.com/ohdearquant/khive/actions/runs/47/attempts/1", body)
+        issue = {"title": title[6:], "body": body[5:], "user": {"login": "github-actions[bot]"}}
+        for fields in ({"state": "open"}, {"state": "closed", "title": "edited"}, {"body": None}):
+            self.assertFalse(self.report("[]\n" + json.dumps([{**issue, **fields}])))
+        for fields in ({"pull_request": {}}, {"user": {"login": "other"}}):
+            self.assertEqual(self.report(json.dumps([{**issue, **fields}])), first)
+        second = self.report(json.dumps([issue]), ATTEMPT="2")
+        self.assertIn("/runs/47/attempts/2", second)
+        self.assertEqual(second.count("title="), 1)
+
+    def test_refuse_bad_metadata_and_fail_on_api_errors(self):
+        for change in ({"RUN_ID": "0"}, {"ATTEMPT": "-1"}, {"RUN_ID": "1/x"},
+                       {"CREATED": "bad"}, {"FAIL": "read"}, {"FAIL": "write"},
+                       {"pages": ""}, {"pages": "{}"}, {"pages": "invalid"}):
+            with self.subTest(change=change):
+                self.assertFalse(self.report(error=True, **change))
 
 
 if __name__ == "__main__":
