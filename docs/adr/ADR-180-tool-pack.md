@@ -2368,11 +2368,10 @@ correct a registration or rewriting its creation provenance.
 
 ## Amendment 16 (2026-12-06): folded exact-label retirement
 
-**Status:** Proposed.
+**Status:** Accepted 2026-12-11 (#7493).
 
 This amendment records the consequences of Amendment 12 raised in [#6704][issue-6704]
-and covers the unpinned grant case in [#6710][issue-6710]. The pre-fix policy decision was
-established by reading `policy::decide`.
+and covers the unpinned grant case in [#6710][issue-6710].
 
 1. **Existing case variants enter matching at upgrade.** Once Amendment 12 applies, existing
    policy and grant rows whose tool patterns differ only in ASCII case can match the registered
