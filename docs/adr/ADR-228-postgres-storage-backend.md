@@ -93,6 +93,8 @@ The knowledge graph and the private graph live in separate schemas of one databa
 
 Postgres search uses the database's own text search (`tsvector`, `pg_trgm`) and `pgvector`, with the filter and visibility rules SQLite applies. The ranking difference from SQLite is measured on a shared corpus and published as a delta table; the tolerance is set after the first measured table, not before. Until that change lands, search on Postgres refuses by name.
 
+A store needs `pg_trgm` to open, because the text search migration creates it; `pgvector` is needed only by vector writes, so the first vector write creates it inside its own transaction where the role may and is refused with a message naming the extension where it may not, and vector reads with no stored vectors return no hits.
+
 ### Moving data (R11)
 
 One canonical NDJSON format moves a graph in both directions, with a preservation mode that carries ids, edges, versions, events and timestamps exactly. Both directions are tested as the supported path.

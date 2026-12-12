@@ -1,7 +1,7 @@
 use super::*;
 
 /// The tables the core migrations create.
-const TABLES: [&str; 12] = [
+const TABLES: [&str; 16] = [
     "entities",
     "entities_seq",
     "entity_keys",
@@ -14,6 +14,10 @@ const TABLES: [&str; 12] = [
     "event_observations",
     "khive_writer_claim",
     "attachments",
+    "text_documents",
+    "_embedding_models",
+    "vector_tables",
+    "vector_provenance",
 ];
 
 fn without_comments(sql: &str) -> String {
@@ -112,7 +116,7 @@ fn versions_start_at_one_and_strictly_increase() {
     }
     assert_eq!(
         MIGRATIONS.iter().map(|m| m.version).collect::<Vec<_>>(),
-        vec![1, 5, 6, 7]
+        vec![1, 2, 4, 5, 6, 7]
     );
     assert_eq!(SCHEMA_VERSION, 7);
     assert_eq!(
@@ -209,4 +213,16 @@ fn an_identifier_is_quoted_with_its_quotes_doubled() {
 #[should_panic(expected = "render_schema_sql requires a validated Postgres schema name")]
 fn render_schema_sql_debug_asserts_validated_schema_name() {
     let _ = render_schema_sql("CREATE TABLE {schema}.t (id BIGINT);", "bad;schema");
+}
+
+#[test]
+fn the_text_search_migration_guards_pg_trgm_creation_with_a_clear_refusal() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.name == "text-search")
+        .expect("text-search migration");
+    let sql = without_comments(migration.sql);
+    assert!(sql.contains("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
+    assert!(sql.contains("WHEN insufficient_privilege THEN"));
+    assert!(sql.contains("requires the pg_trgm extension"));
 }

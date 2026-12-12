@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use khive_storage::types::{SqlStatement, SqlValue};
 use khive_storage::{
     EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit, NoteStore, SqlAccess,
-    StorageError, StorageResult,
+    StorageError, StorageResult, TextSearch, VectorStore,
 };
 use uuid::Uuid;
 
@@ -65,6 +65,26 @@ pub trait CoreStores: Send + Sync + 'static {
     /// Whether these stores refuse every write. A runtime bound to them reports this as its
     /// read-only state.
     fn read_only(&self) -> bool;
+
+    /// The text index of `corpus` (`entities` or `notes`), or `None` when these stores keep no
+    /// text index of their own and the runtime's SQLite index serves it.
+    fn text(&self, corpus: &str) -> StorageResult<Option<Arc<dyn TextSearch>>> {
+        let _ = corpus;
+        Ok(None)
+    }
+
+    /// The vector store of one embedding model in `namespace`, or `None` when these stores keep
+    /// no vectors of their own and the runtime's SQLite vectors serve them.
+    fn vectors(
+        &self,
+        model_key: &str,
+        model_name: &str,
+        dimensions: usize,
+        namespace: &str,
+    ) -> StorageResult<Option<Arc<dyn VectorStore>>> {
+        let _ = (model_key, model_name, dimensions, namespace);
+        Ok(None)
+    }
 
     /// The entity and note rows `ids` name, live or deleted, in any namespace. An id with no
     /// row is left out. The default reads them over [`Self::sql`] in the SQLite dialect.
@@ -408,6 +428,37 @@ impl CoreStoreBinding {
                 site,
                 "the runtime's own SQLite backend was reached before the binding was sealed"
             );
+        }
+    }
+}
+
+impl crate::KhiveRuntime {
+    /// The bound stores' text index for `corpus`, or `None` when no binding is in place or its
+    /// stores keep no such index, so the caller reads the runtime's own backend.
+    pub(crate) fn bound_text(&self, corpus: &str) -> StorageResult<Option<Arc<dyn TextSearch>>> {
+        match self.core_store_binding() {
+            Some(binding) => binding.stores().text(corpus),
+            None => Ok(None),
+        }
+    }
+
+    /// The bound stores' vectors of `model_name` at `dimensions` in `namespace`, or `None` when no
+    /// binding is in place or its stores keep no vectors, so the caller reads the runtime's own
+    /// backend.
+    pub(crate) fn bound_vectors(
+        &self,
+        model_name: &str,
+        dimensions: usize,
+        namespace: &str,
+    ) -> StorageResult<Option<Arc<dyn VectorStore>>> {
+        match self.core_store_binding() {
+            Some(binding) => binding.stores().vectors(
+                &crate::config::sanitize_key(model_name),
+                model_name,
+                dimensions,
+                namespace,
+            ),
+            None => Ok(None),
         }
     }
 }

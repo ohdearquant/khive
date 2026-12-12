@@ -21,6 +21,16 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../sql/001-core-kg.pgsql"),
     },
     Migration {
+        version: 2,
+        name: "text-search",
+        sql: include_str!("../sql/002-text-search.pgsql"),
+    },
+    Migration {
+        version: 4,
+        name: "vectors",
+        sql: include_str!("../sql/004-vectors.pgsql"),
+    },
+    Migration {
         version: 5,
         name: "note-external-id",
         sql: include_str!("../sql/005-note-external-id.pgsql"),

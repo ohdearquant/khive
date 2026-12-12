@@ -12,9 +12,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use khive_db_postgres::{OpenMode, OpenOptions, PostgresPools, PostgresStores};
+use khive_storage::types::{
+    BatchWriteSummary, IndexRebuildScope, TextDocument, TextFilter, TextIndexStats, TextSearchHit,
+    TextSearchOptions, TextSearchReport, TextSearchRequest, TextTermStats, TextTermStatsRequest,
+};
 use khive_storage::{
     Direction, EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit, NeighborQuery,
-    NoteStore, PostgresUrl, SqlAccess, StorageResult,
+    NoteStore, PostgresUrl, SqlAccess, StorageResult, SubstrateKind, TextSearch, VectorStore,
 };
 use uuid::Uuid;
 
@@ -35,7 +39,7 @@ const WRITER_CLAIM_LEASE: Duration = Duration::from_secs(60);
 const WRITER_CLAIM_WAIT_MARGIN: Duration = Duration::from_secs(5);
 
 /// The verbs each pack serves from a Postgres project. A pack not listed is not served there.
-const SERVED_VERBS: &[(&str, &[&str])] = &[("kg", &["get", "neighbors", "context"])];
+const SERVED_VERBS: &[(&str, &[&str])] = &[("kg", &["get", "neighbors", "context", "search"])];
 
 /// One Postgres project: the database `url` names, the `schema` that holds the project,
 /// whether this runtime may write it, and the options the connection opens with.
@@ -223,6 +227,30 @@ impl CoreStores for PostgresCoreStores {
         self.stores.mode() == OpenMode::ReadOnly
     }
 
+    fn text(&self, corpus: &str) -> StorageResult<Option<Arc<dyn TextSearch>>> {
+        let kind = match corpus {
+            "entities" => SubstrateKind::Entity,
+            "notes" => SubstrateKind::Note,
+            _ => return Ok(None),
+        };
+        Ok(Some(Arc::new(CorpusText {
+            stores: self.stores.clone(),
+            kind,
+        })))
+    }
+
+    fn vectors(
+        &self,
+        model_key: &str,
+        model_name: &str,
+        dimensions: usize,
+        namespace: &str,
+    ) -> StorageResult<Option<Arc<dyn VectorStore>>> {
+        Ok(Some(Arc::new(self.stores.vector_store(
+            model_key, model_name, dimensions, namespace,
+        )?)))
+    }
+
     async fn records_by_id(&self, ids: &[Uuid]) -> StorageResult<Vec<RecordRow>> {
         Ok(self
             .stores
@@ -267,16 +295,186 @@ impl CoreStores for PostgresCoreStores {
     }
 }
 
+/// One corpus of a Postgres project's text index: the documents of one substrate. The project
+/// keeps every corpus in one table, so each read here is narrowed to the corpus's substrate, as
+/// the local store's separate table per corpus is. An upsert passes through, since the document
+/// names its own substrate; a delete removes a document only when it is of this corpus's substrate.
+struct CorpusText {
+    stores: PostgresStores,
+    kind: SubstrateKind,
+}
+
+impl CorpusText {
+    fn scope(&self, filter: Option<TextFilter>) -> Option<TextFilter> {
+        corpus_filter(self.kind, filter)
+    }
+}
+
+/// `filter` narrowed to the corpus of substrate `kind`, or `None` when it names only other
+/// substrates, so nothing in that corpus can match it.
+fn corpus_filter(kind: SubstrateKind, filter: Option<TextFilter>) -> Option<TextFilter> {
+    let mut filter = filter.unwrap_or_default();
+    if !filter.kinds.is_empty() && !filter.kinds.contains(&kind) {
+        return None;
+    }
+    filter.kinds = vec![kind];
+    Some(filter)
+}
+
+#[async_trait]
+impl TextSearch for CorpusText {
+    async fn upsert_document(&self, document: TextDocument) -> StorageResult<()> {
+        self.stores.upsert_document(document).await
+    }
+
+    async fn upsert_documents(
+        &self,
+        documents: Vec<TextDocument>,
+    ) -> StorageResult<BatchWriteSummary> {
+        self.stores.upsert_documents(documents).await
+    }
+
+    async fn delete_document(&self, namespace: &str, subject_id: Uuid) -> StorageResult<bool> {
+        // The table holds one document per (namespace, subject_id), so the document read here is
+        // the one the delete would remove; a document of another substrate is left in place.
+        if self.get_document(namespace, subject_id).await?.is_none() {
+            return Ok(false);
+        }
+        self.stores.delete_document(namespace, subject_id).await
+    }
+
+    async fn get_document(
+        &self,
+        namespace: &str,
+        subject_id: Uuid,
+    ) -> StorageResult<Option<TextDocument>> {
+        Ok(self
+            .stores
+            .get_document(namespace, subject_id)
+            .await?
+            .filter(|document| document.kind == self.kind))
+    }
+
+    async fn search(&self, mut request: TextSearchRequest) -> StorageResult<Vec<TextSearchHit>> {
+        let Some(filter) = self.scope(request.filter.take()) else {
+            return Ok(Vec::new());
+        };
+        request.filter = Some(filter);
+        self.stores.search(request).await
+    }
+
+    async fn count(&self, filter: TextFilter) -> StorageResult<u64> {
+        match self.scope(Some(filter)) {
+            Some(filter) => self.stores.count(filter).await,
+            None => Ok(0),
+        }
+    }
+
+    async fn stats(&self) -> StorageResult<TextIndexStats> {
+        Ok(TextIndexStats {
+            document_count: self.count(TextFilter::default()).await?,
+            needs_rebuild: false,
+            last_rebuild_at: None,
+        })
+    }
+
+    async fn rebuild(&self, scope: IndexRebuildScope) -> StorageResult<TextIndexStats> {
+        let rebuilt = self.stores.rebuild(scope).await?;
+        Ok(TextIndexStats {
+            document_count: self.count(TextFilter::default()).await?,
+            ..rebuilt
+        })
+    }
+
+    async fn search_with_options(
+        &self,
+        mut request: TextSearchRequest,
+        options: TextSearchOptions,
+    ) -> StorageResult<Vec<TextSearchHit>> {
+        let Some(filter) = self.scope(request.filter.take()) else {
+            return Ok(Vec::new());
+        };
+        request.filter = Some(filter);
+        self.stores.search_with_options(request, options).await
+    }
+
+    async fn search_report(
+        &self,
+        mut request: TextSearchRequest,
+        options: TextSearchOptions,
+        short_term_scan_rows: u32,
+    ) -> StorageResult<TextSearchReport> {
+        let Some(filter) = self.scope(request.filter.take()) else {
+            return Ok(TextSearchReport {
+                hits: Vec::new(),
+                short_term_scan: None,
+            });
+        };
+        request.filter = Some(filter);
+        self.stores
+            .search_report(request, options, short_term_scan_rows)
+            .await
+    }
+
+    async fn term_stats(
+        &self,
+        mut request: TextTermStatsRequest,
+    ) -> StorageResult<Vec<TextTermStats>> {
+        let excluded = self.scope(request.filter.clone()).is_none();
+        request.filter = Some(TextFilter {
+            kinds: vec![self.kind],
+            ..request.filter.unwrap_or_default()
+        });
+        let mut stats = self.stores.term_stats(request).await?;
+        if excluded {
+            // A filter naming only other substrates matches no document of this corpus: every
+            // term has no document and the corpus counts none, so each idf is the BM25 idf of
+            // (0, 0), ln 2, and 0 for a term that sanitizes to nothing.
+            for term in &mut stats {
+                term.document_frequency = 0;
+                term.document_count = 0;
+                term.inverse_document_frequency = if term.sanitized_term.is_empty() {
+                    0.0
+                } else {
+                    std::f64::consts::LN_2
+                };
+            }
+        }
+        Ok(stats)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn kg_serves_its_three_reads() {
+    fn kg_serves_its_reads_and_search() {
         assert_eq!(
             served_verbs(&["kg"]).expect("kg is served"),
-            ["get", "neighbors", "context"]
+            ["get", "neighbors", "context", "search"]
         );
+    }
+
+    #[test]
+    fn a_corpus_reads_only_its_own_substrate() {
+        let unfiltered = corpus_filter(SubstrateKind::Entity, None).expect("unfiltered");
+        assert_eq!(unfiltered.kinds, [SubstrateKind::Entity]);
+
+        let both = TextFilter {
+            kinds: vec![SubstrateKind::Note, SubstrateKind::Entity],
+            namespaces: vec!["team".into()],
+            ..TextFilter::default()
+        };
+        let narrowed = corpus_filter(SubstrateKind::Note, Some(both)).expect("names notes");
+        assert_eq!(narrowed.kinds, [SubstrateKind::Note]);
+        assert_eq!(narrowed.namespaces, ["team"]);
+
+        let notes_only = TextFilter {
+            kinds: vec![SubstrateKind::Note],
+            ..TextFilter::default()
+        };
+        assert!(corpus_filter(SubstrateKind::Entity, Some(notes_only)).is_none());
     }
 
     #[test]

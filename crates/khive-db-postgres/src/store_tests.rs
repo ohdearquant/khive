@@ -32,7 +32,7 @@ fn a_schema_missing_a_migration_is_refused() {
     let removed = held.pop().expect("latest migration");
     assert_eq!(removed.0, 7);
     let held_versions: Vec<i64> = held.iter().map(|(version, _)| *version).collect();
-    assert_eq!(held_versions, vec![1, 5, 6]);
+    assert_eq!(held_versions, vec![1, 2, 4, 5, 6]);
     let message = refusal_message(check_versions(&held).expect_err("missing"));
     assert!(message.contains("migration 7 (attachments)"), "{message}");
     assert!(message.contains("is not applied"), "{message}");

@@ -22,9 +22,10 @@ use khive_runtime::{
     KhiveRuntime, Namespace, PackRegistry, PostgresProject, RuntimeConfig, RuntimeError,
     VerbRegistry, VerbRegistryBuilder,
 };
-use khive_storage::types::{Edge, LinkId};
+use khive_storage::types::{Edge, LinkId, TextDocument};
 use khive_storage::{
     EdgeRelation, Entity, Note, PostgresUrl, SqlDialect, SqlStatement, SqlValue, StorageError,
+    SubstrateKind, TextSearch,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -617,6 +618,172 @@ async fn read_only_binding_refuses_unserved_verbs_and_shapes_and_unknown_ids() {
             "expected ShapeUnserved(hydrate), got {refused_hydrate:?}"
         );
 
+        assert!(
+            entries_under(data.path()).is_empty(),
+            "bound runtime created files: {:?}",
+            entries_under(data.path())
+        );
+    })
+    .await;
+}
+
+/// Index the seeded rows in the project's text index, as the write verbs do: each entity and the
+/// note under its own substrate. Takes the schema's writer claim to write.
+async fn seed_text(url: &PostgresUrl, schema: &str, seeded: &Seeded) {
+    let stores = PostgresStores::new(
+        PostgresStore::open(url, schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write store for text seeding"),
+    );
+    stores
+        .take_writer_claim(schema, "text-seed:1", Duration::from_secs(60))
+        .await
+        .expect("seeding takes the writer claim");
+    let document =
+        |subject_id, kind, record_kind: &str, namespace: &str, title: &str, body: &str| {
+            TextDocument {
+                subject_id,
+                kind,
+                record_kind: Some(record_kind.to_owned()),
+                namespace: namespace.to_owned(),
+                title: Some(title.to_owned()),
+                body: body.to_owned(),
+                tags: Vec::new(),
+                metadata: None,
+                updated_at: Utc.timestamp_micros(seeded.created_at_micros).unwrap(),
+            }
+        };
+    let summary = stores
+        .upsert_documents(vec![
+            document(
+                seeded.entity_a,
+                SubstrateKind::Entity,
+                "concept",
+                "local",
+                "Alpha",
+                "First concept",
+            ),
+            document(
+                seeded.entity_b,
+                SubstrateKind::Entity,
+                "concept",
+                "local",
+                "Beta",
+                "Second concept",
+            ),
+            document(
+                seeded.other_ns_entity,
+                SubstrateKind::Entity,
+                "concept",
+                "other",
+                "Foreign Alpha",
+                "Other namespace concept",
+            ),
+            document(
+                seeded.note_a,
+                SubstrateKind::Note,
+                "observation",
+                "local",
+                "Alpha note",
+                "Observed on Alpha",
+            ),
+        ])
+        .await
+        .expect("index the seeded rows");
+    assert_eq!(summary.affected, 4, "{summary:?}");
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn read_only_binding_serves_search_from_the_project_text_index() {
+    let Some(url) = live_url("read_only_binding_serves_search_from_the_project_text_index") else {
+        return;
+    };
+
+    run_in_schema(url, "ro_search", true, |url, schema| async move {
+        let seeded = seed_postgres(&url, &schema).await;
+        seed_text(&url, &schema, &seeded).await;
+
+        let data = tempfile::tempdir().expect("data directory");
+        let base = runtime_under(data.path());
+        let own = base.backend();
+        let bound = base
+            .bind_postgres_project(
+                &["kg"],
+                PostgresProject::new(url.clone(), schema.clone(), OpenMode::ReadOnly),
+            )
+            .await
+            .expect("bind read-only Postgres project");
+        let registry = registry_over(&bound);
+        let readers_before = own.pool().reader_acquisition_snapshot();
+        let writers_before = own.pool().writer_acquisition_snapshot();
+
+        // An entity search answers from the project's entity corpus: the matching entity of the
+        // caller's namespace, never the note that also matches, nor the other namespace's entity.
+        let entities = registry
+            .dispatch("search", json!({"query": "Alpha", "kind": "entity"}))
+            .await
+            .expect("entity search");
+        let entity_ids: Vec<&Value> = entities
+            .as_array()
+            .expect("entity search returns an array")
+            .iter()
+            .map(|hit| &hit["id"])
+            .collect();
+        assert_eq!(entity_ids, [&json!(seeded.entity_a)], "{entities}");
+        assert_eq!(entities[0]["name"], "Alpha");
+        assert_eq!(entities[0]["kind"], "concept");
+
+        // A note search answers from the note corpus alone.
+        let notes = registry
+            .dispatch("search", json!({"query": "Alpha", "kind": "note"}))
+            .await
+            .expect("note search");
+        let note_ids: Vec<&Value> = notes
+            .as_array()
+            .expect("note search returns an array")
+            .iter()
+            .map(|hit| &hit["id"])
+            .collect();
+        assert_eq!(note_ids, [&json!(seeded.note_a)], "{notes}");
+
+        // A query nothing in the project matches finds nothing.
+        let none = registry
+            .dispatch("search", json!({"query": "Gamma", "kind": "entity"}))
+            .await
+            .expect("search with no match");
+        assert_eq!(none, json!([]));
+
+        // Each corpus reads and deletes only its own substrate's documents: through the note
+        // corpus the entity's document is absent and deleting it removes nothing.
+        let token = bound.authorize(Namespace::local()).expect("local token");
+        let entity_text = bound.text(&token).expect("entity corpus");
+        let note_text = bound.text_for_notes(&token).expect("note corpus");
+        assert!(note_text
+            .get_document("local", seeded.entity_a)
+            .await
+            .expect("note corpus get")
+            .is_none());
+        assert!(!note_text
+            .delete_document("local", seeded.entity_a)
+            .await
+            .expect("note corpus delete"));
+        assert!(entity_text
+            .get_document("local", seeded.entity_a)
+            .await
+            .expect("entity corpus get")
+            .is_some());
+
+        assert_eq!(
+            own.pool().reader_acquisition_snapshot(),
+            readers_before,
+            "a bound search must not touch the own SQLite reader pool"
+        );
+        assert_eq!(
+            own.pool().writer_acquisition_snapshot(),
+            writers_before,
+            "a bound search must not touch the own SQLite writer pool"
+        );
         assert!(
             entries_under(data.path()).is_empty(),
             "bound runtime created files: {:?}",
