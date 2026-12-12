@@ -235,7 +235,11 @@ impl KhiveRuntime {
         // match `note_kind` are dropped post-fetch — they're a small set
         // bounded by the text∪vector union (≤ 2×candidates), so the read is cheap.
         let note_store = self.notes_async(token).await?;
-        let search_pool = self.backend().pool_arc();
+        // A runtime bound to a project's core stores has no local pool to count the rows on.
+        let search_pool = self
+            .core_store_binding()
+            .is_none()
+            .then(|| self.backend().pool_arc());
         let mailbox_view = crate::MailboxView {
             actor_id: token.actor().id.clone(),
             delegated: false,
@@ -253,7 +257,9 @@ impl KhiveRuntime {
             khive_storage::request_context::SearchPhase::MailboxAuthorization,
         );
         for note in fetched_notes {
-            search_pool.record_note_candidate_hydration_row();
+            if let Some(pool) = &search_pool {
+                pool.record_note_candidate_hydration_row();
+            }
             // Identity batch reads are neutral. Revalidate the full row even
             // when an index candidate claimed a visible namespace.
             if !visible_ns

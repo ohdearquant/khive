@@ -795,6 +795,19 @@ impl KhiveRuntime {
             Some(embedding) => embedding,
             None => self.embed_query_for_token(token, query_text).await?,
         };
+        if self.core_store_binding().is_some() {
+            // A bound project's vectors are its own store: the exact read, with no local graph
+            // and no route counters on the local pool.
+            return self
+                .vector_search(
+                    token,
+                    Some(embedding),
+                    None,
+                    top_k,
+                    Some(SubstrateKind::Note),
+                )
+                .await;
+        }
         let model = self.default_embedder_name();
         let fallback_cause = if model.is_empty() {
             NoteSearchFallbackCause::NoModel
