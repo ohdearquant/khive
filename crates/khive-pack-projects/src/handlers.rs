@@ -66,7 +66,12 @@ pub(crate) async fn describe(
                 "projects.describe requires project, a registered project name".into(),
             )
         })?;
-    let install = admitted(main.project_serving().map(AsRef::as_ref), token, name)?;
+    let install = ProjectServing::admit_maintainer(
+        main.project_serving().map(AsRef::as_ref),
+        name,
+        &token.actor().id,
+        "projects.describe",
+    )?;
     let runtime = install.runtime();
     let primary = token.namespace().as_str();
     let namespaces: Vec<String> = token
@@ -194,37 +199,6 @@ pub(crate) async fn describe(
         }),
     );
     Ok(Value::Object(entry))
-}
-
-/// Resolve one project name and hold the caller to its maintainers, with the
-/// refusals the `project` selector gives.
-fn admitted<'a>(
-    serving: Option<&'a ProjectServing>,
-    token: &NamespaceToken,
-    name: &str,
-) -> Result<&'a ProjectInstall, RuntimeError> {
-    let Some(install) = serving.and_then(|serving| serving.get(name)) else {
-        if let Some(stage) = serving.and_then(|serving| serving.unserved_stage(name)) {
-            return Err(RuntimeError::InvalidInput(format!(
-                "project {name:?} is registered, not served: its install failed at {stage}; the \
-                 server log carries the error"
-            )));
-        }
-        return Err(RuntimeError::InvalidInput(format!(
-            "unknown project {name:?}"
-        )));
-    };
-    let actor = token.actor().id.as_str();
-    if !install.project().is_maintainer(actor) {
-        return Err(RuntimeError::permission_denied(
-            "projects.describe",
-            format!(
-                "project {name:?} is served to its maintainers on this channel, and {actor:?} \
-                 does not hold the maintainer role"
-            ),
-        ));
-    }
-    Ok(install)
 }
 
 fn entry_fields(project: &RegisteredProject) -> Map<String, Value> {

@@ -379,9 +379,8 @@ impl KhiveMcpServer {
         self
     }
 
-    /// Attach the registered projects (ADR-226). A server without them
-    /// refuses every request that names `project` on a graph verb as an
-    /// unknown project.
+    /// Attach the registered projects (ADR-226). A graph request naming a
+    /// project requires a maintainer role on that registration.
     pub fn with_projects(mut self, projects: Arc<ProjectServing>) -> Self {
         self.projects = Some(projects);
         self

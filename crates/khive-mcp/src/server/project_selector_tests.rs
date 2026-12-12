@@ -18,6 +18,7 @@ use crate::tools::request::RequestParams;
 include!("project_embedding_tests.rs");
 
 const MAINTAINER: &str = "maintainer";
+const PROJECT_DENIED: &str = "caller does not hold the maintainer role";
 const LIST_REFUSAL: &str = "the verbs that take project are";
 
 struct Fixture {
@@ -104,8 +105,8 @@ fn server(fixture: &Fixture, serving: Arc<ProjectServing>) -> KhiveMcpServer {
         .with_projects(serving)
 }
 
-async fn request(server: &KhiveMcpServer, ops: &str) -> Value {
-    let raw = server
+async fn raw_reply(server: &KhiveMcpServer, ops: &str) -> String {
+    server
         .dispatch_request_local(RequestParams {
             plan: None,
             ops: ops.into(),
@@ -117,8 +118,11 @@ async fn request(server: &KhiveMcpServer, ops: &str) -> Value {
             request_id: None,
         })
         .await
-        .unwrap();
-    let body: Value = serde_json::from_str(&raw).unwrap();
+        .unwrap()
+}
+
+async fn request(server: &KhiveMcpServer, ops: &str) -> Value {
+    let body: Value = serde_json::from_str(&raw_reply(server, ops).await).unwrap();
     body["results"][0].clone()
 }
 
@@ -158,6 +162,61 @@ fn record_keys(record: &Value) -> Vec<String> {
 
 fn refused_with(answer: &Value, text: &str) -> bool {
     answer["ok"] == false && answer.to_string().contains(text)
+}
+
+#[test]
+fn both_named_routes_use_only_the_shared_project_admission() {
+    use syn::visit::{self, Visit};
+
+    #[derive(Default)]
+    struct Calls {
+        shared: usize,
+        direct: usize,
+    }
+    impl<'ast> Visit<'ast> for Calls {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = call.func.as_ref() {
+                let mut tail = path.path.segments.iter().rev();
+                let method = tail.next().unwrap();
+                if tail.next().is_some_and(|s| s.ident == "ProjectServing") {
+                    if method.ident == "admit_maintainer" {
+                        self.shared += 1;
+                    } else {
+                        self.direct += 1;
+                    }
+                }
+            }
+            visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            match call.method.to_string().as_str() {
+                "is_maintainer" | "unserved_stage" | "installs" | "unserved" | "names" => {
+                    self.direct += 1
+                }
+                "get" if !matches!(call.args.first(), Some(syn::Expr::Lit(_))) => self.direct += 1,
+                _ => {}
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+    let census = |source: &str| {
+        let mut file = syn::parse_file(source).unwrap();
+        // projects.list enumerates entries and filters them independently.
+        file.items
+            .retain(|item| !matches!(item, syn::Item::Fn(f) if f.sig.ident == "list"));
+        let mut calls = Calls::default();
+        calls.visit_file(&file);
+        (calls.shared, calls.direct)
+    };
+    let control =
+        "fn route() { ProjectServing::admit_maintainer(s,n,a,v); s.get(n); s.unserved_stage(n); }";
+    assert_eq!(census(control), (1, 2));
+    for source in [
+        include_str!("project_selector.rs"),
+        include_str!("../../../khive-pack-projects/src/handlers.rs"),
+    ] {
+        assert_eq!(census(source), (1, 0));
+    }
 }
 
 #[tokio::test]
@@ -344,7 +403,7 @@ async fn a_verb_of_another_pack_that_declares_project_keeps_it() {
         let answer = request(&server, ops).await;
         let text = answer.to_string();
         assert!(
-            !text.contains(LIST_REFUSAL) && !text.contains("unknown project"),
+            !text.contains(LIST_REFUSAL) && !text.contains(PROJECT_DENIED),
             "{ops}: {answer}"
         );
     }
@@ -355,7 +414,7 @@ async fn unknown_projects_and_pack_owned_keys_are_refused() {
     let fixture = fixture(MAINTAINER);
     let server = server(&fixture, serving(&fixture, &["alpha"]));
     let unknown = request(&server, r#"search(query="x", project="nope")"#).await;
-    assert!(refused_with(&unknown, "unknown project"), "{unknown}");
+    assert!(refused_with(&unknown, PROJECT_DENIED), "{unknown}");
     for key in ["layer", "inbox_state"] {
         let answer = request(
             &server,
@@ -423,7 +482,7 @@ async fn search_over_projects_fuses_by_rank_and_names_each_hit_project() {
         ),
         (
             r#"search(query="x", projects=["alpha", "nope"])"#,
-            "unknown project",
+            PROJECT_DENIED,
         ),
         (
             r#"search(query="x", project="alpha", projects=["alpha", "beta"])"#,
@@ -737,7 +796,7 @@ async fn unstampable_creates_paged_fusion_and_unserved_projects_are_refused() {
     );
     let unknown = request(&server, r#"search(query="x", project="nope")"#).await;
     assert!(
-        refused_with(&unknown, "unknown project") && !unknown.to_string().contains("not served"),
+        refused_with(&unknown, PROJECT_DENIED) && !unknown.to_string().contains("not served"),
         "{unknown}"
     );
 }
