@@ -190,16 +190,16 @@ fn sqlite_cosine_score(distance: f64) -> Result<DeterministicScore, rusqlite::Er
 #[cfg(test)]
 mod sqlite_cosine_score_tests;
 
-/// Validate that `model_key` is safe to interpolate into a SQLite table name.
-fn validate_model_key(model_key: &str) -> Result<(), SqliteError> {
+/// SQLite identifiers ignore ASCII case. Reject aliases before creating a table.
+pub(crate) fn validate_model_key(model_key: &str) -> Result<(), SqliteError> {
     if model_key.is_empty()
         || !model_key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
     {
         return Err(SqliteError::InvalidData(format!(
-            "invalid model_key '{}': must be non-empty and contain only ASCII alphanumeric/underscore characters",
-            model_key
+            "invalid model_key '{model_key}': must be non-empty and contain only \
+             lowercase ASCII letters, digits and underscores"
         )));
     }
     Ok(())
@@ -232,7 +232,7 @@ impl SqliteVecStore {
 
     /// Create a new store scoped to the given namespace.
     ///
-    /// Returns an error if `model_key` contains characters unsafe for table name interpolation.
+    /// The table key must match `[a-z0-9_]+`. The model's display name keeps its case.
     pub fn new(
         pool: Arc<ConnectionPool>,
         _is_file_backed: bool,

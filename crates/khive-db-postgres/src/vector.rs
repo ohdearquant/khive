@@ -103,17 +103,18 @@ fn non_finite_vector_error(operation: &'static str, idx: usize, value: f32) -> S
     )
 }
 
+/// Reject case aliases before deriving the physical table and index names.
 fn validate_model_key(model_key: &str) -> StorageResult<()> {
     if model_key.is_empty()
         || !model_key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
     {
         return Err(invalid_input(
             "vectors_for_namespace",
             format!(
                 "invalid model_key '{model_key}': must be non-empty and contain only \
-                 ASCII alphanumeric/underscore characters"
+                 lowercase ASCII letters, digits and underscores"
             ),
         ));
     }
@@ -167,17 +168,18 @@ fn short_hex_hash(input: &str) -> String {
 
 /// Deterministic lowercase Postgres table name for `(model_key, dimensions)`, bounded to 63 bytes.
 pub(crate) fn vector_table_name(model_key: &str, dimensions: usize) -> String {
-    let lower = model_key.to_ascii_lowercase();
-    let direct = format!("vec_{lower}_{dimensions}");
+    let direct = format!("vec_{model_key}_{dimensions}");
     if direct.len() <= MAX_PG_IDENT_BYTES {
         return direct;
     }
     let dims = dimensions.to_string();
-    let hash = short_hex_hash(&format!("{lower}:{dimensions}"));
+    let hash = short_hex_hash(&format!("{model_key}:{dimensions}"));
     // "vec_" (4) + prefix + "_" (1) + hash (16) + "_" (1) + dims
     let fixed = 4 + 1 + hash.len() + 1 + dims.len();
-    let prefix_len = MAX_PG_IDENT_BYTES.saturating_sub(fixed).min(lower.len());
-    format!("vec_{}_{hash}_{dims}", &lower[..prefix_len])
+    let prefix_len = MAX_PG_IDENT_BYTES
+        .saturating_sub(fixed)
+        .min(model_key.len());
+    format!("vec_{}_{hash}_{dims}", &model_key[..prefix_len])
 }
 
 /// Deterministic lowercase Postgres index name for `(table_name, suffix)`, bounded to 63 bytes.
@@ -253,7 +255,7 @@ impl fmt::Debug for PostgresVectorStore {
 
 impl PostgresStores {
     /// Open a pgvector-backed [`PostgresVectorStore`] scoped to one embedding model, width and
-    /// default namespace. No database statement runs here; the underlying table and HNSW index
+    /// default namespace. The model key must match `[a-z0-9_]+`. The table and HNSW index
     /// are created lazily on first write inside a transaction.
     pub fn vector_store(
         &self,
@@ -1946,7 +1948,7 @@ mod tests {
 
     #[test]
     fn table_and_index_names_are_lowercase_and_fit_postgres_identifier_limit() {
-        assert_eq!(vector_table_name("MiniLM", 384), "vec_minilm_384");
+        assert_eq!(vector_table_name("minilm", 384), "vec_minilm_384");
         assert_eq!(
             vector_index_name("vec_minilm_384", "hnsw"),
             "idx_vec_minilm_384_hnsw"
@@ -1965,6 +1967,20 @@ mod tests {
             vector_table_name(&long_key, 1536),
             vector_table_name(&format!("{}b", "a".repeat(79)), 1536)
         );
+    }
+
+    #[test]
+    fn vector_model_keys_refuse_uppercase_without_folding() {
+        assert!(matches!(
+            validate_model_key("MiniLM"),
+            Err(StorageError::InvalidInput {
+                capability: StorageCapability::Vectors,
+                operation,
+                message,
+            }) if operation == "vectors_for_namespace" &&
+                message == "invalid model_key 'MiniLM': must be non-empty and contain only lowercase ASCII letters, digits and underscores"
+        ));
+        validate_model_key("minilm").unwrap();
     }
 
     #[test]
