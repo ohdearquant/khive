@@ -6912,7 +6912,9 @@ one field apart, as A43.1 reads it. The finding is:
 - `documents` lists the acts in the fact's change group (A20.1), including acts recorded after the
   fact in that group. Each entry gives the act's key, its step on a typed operation, the document
   record it names (A15.3 or A46.5) or null, and the document type from the act, the document or
-  the step. An act placed on several steps gives one entry per step, in placement order.
+  the step, in that order. On a typed operation an act recorded before typing (A15.9) that names a
+  document gives that document's recorded type, and gives its step's type only when it names no
+  document or the document has no recorded type. An act placed on several steps gives one entry per step, in placement order.
   An untyped act gives a null step. A fact with no change key or no act in its group gives an empty list.
 - A fact with the `placeholder` flag (A18.1) is not compared and is not listed.
 

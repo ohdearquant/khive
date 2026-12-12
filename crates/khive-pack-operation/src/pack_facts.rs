@@ -370,11 +370,19 @@ impl FactHistory {
             };
             match &self.target {
                 Target::Typed(loaded) => {
+                    // A45.4 order: the act's own type, then the named document's recorded type,
+                    // then the step's. An act recorded before typing (A15.9) can name a document
+                    // whose type differs from the one its step declares.
+                    let recorded = document_type
+                        .as_deref()
+                        .or_else(|| document.and_then(|key| types.get(key).copied()));
                     for step in record.payload.act_steps() {
-                        let kind = loaded
-                            .step_types
-                            .get(step)
-                            .and_then(|t| t.document_type.as_deref());
+                        let kind = recorded.or_else(|| {
+                            loaded
+                                .step_types
+                                .get(step)
+                                .and_then(|t| t.document_type.as_deref())
+                        });
                         entries.push(entry(Some(step), kind));
                     }
                 }
