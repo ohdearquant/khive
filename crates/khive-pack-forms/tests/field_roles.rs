@@ -104,7 +104,7 @@ fn form(form_id: &str, n: u8, fields: Vec<Value>, items: Vec<Value>) -> Value {
         "form_id": form_id,
         "revision": "2026-01",
         "title": format!("Request {form_id}"),
-        "source": {"url": format!("https://forms.example/roles-{n}.pdf"), "sha256": n.to_string().repeat(64)},
+        "source": {"url": format!("https://forms.example/roles-{n}.pdf"), "sha256": format!("{n:0>64}")},
         "terms": {"kinds": ["party"], "roles": ["requester", "reviewer"]},
         "subjects": [
             {"id": "requester", "kind": "party", "role": "requester"},
@@ -273,6 +273,57 @@ async fn add_item_and_same_refuse_a_line_about_another_role() {
         .call("forms.same", json!({"item": id, "field": REASON}))
         .await;
     assert_eq!(bound["status"], "bound", "{bound}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_option_obeys_the_fields_subject_roles() {
+    let store = Store::new();
+    let field = json!({
+        "name": "request decision", "definition": "The requester's decision.",
+        "value_type": "choice", "roles": ["requester"],
+        "values": [{"name": "yes", "definition": "The requester agrees."}]
+    });
+    let mut choice = line("Request decision", 1, "requester", "request decision");
+    choice["item_kind"] = json!("choice");
+    store
+        .load(form("ROLE-OPTION", 7, vec![field], vec![choice]))
+        .await;
+
+    let before = store.call("forms.export", json!({})).await;
+    let message = store
+        .refused(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-OPTION",
+                "item": {"label": "Reviewer's decision", "page": 1, "order": 2, "item_kind": "choice", "filled_by": "reviewer", "about": "reviewer"},
+                "value": {"field": "request decision", "value": "yes"}
+            }),
+        )
+        .await;
+    assert!(message.contains("field_role_refused"), "{message}");
+    assert_eq!(store.call("forms.export", json!({})).await, before);
+
+    store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-OPTION",
+                "item": {"label": "Requester's agreement", "page": 1, "order": 3, "item_kind": "choice", "filled_by": "requester", "about": "requester"},
+                "value": {"field": "request decision", "value": "yes"}
+            }),
+        )
+        .await;
+    let view = store
+        .call("forms.neighbourhood", json!({"node": "ROLE-OPTION"}))
+        .await;
+    assert!(
+        view["outline"]
+            .as_array()
+            .expect("outline")
+            .iter()
+            .any(|entry| { entry["label"] == "Requester's agreement" && entry["value"] == "yes" }),
+        "{view}"
+    );
 }
 
 /// A line about no subject holds no role, so it cannot bind a field declared

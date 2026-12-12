@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::Parser;
+#[cfg(feature = "pack-memory")]
+use khive_mcp::pack::PackRegistry;
 use khive_mcp::{
     args::{Args, CatalogVerbosity},
-    pack::PackRegistry,
     serve::build_server,
     server::KhiveMcpServer,
 };
@@ -693,6 +694,7 @@ operation in the request; `bridge.diagnostics(help=true)` describes its schema."
 
 #[test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 fn recall_result_status_is_discoverable_in_full_and_compact_catalogs() {
     isolated(
         "recall_result_status_is_discoverable_in_full_and_compact_catalogs",
@@ -986,7 +988,10 @@ fn index_catalog_stays_within_bound_with_every_linked_pack() {
         "index_catalog_stays_within_bound_with_every_linked_pack",
         async {
             let linked = khive_mcp::server::builtin_pack_names();
-            assert!(linked.len() > 1, "{linked:?}");
+            assert!(linked.contains(&"kg"), "{linked:?}");
+            if cfg!(feature = "pack-gtd") {
+                assert!(linked.contains(&"gtd"), "{linked:?}");
+            }
             let dir = tempfile::tempdir().unwrap();
             let config = dir.path().join("config.toml");
             let db = dir.path().join("main.db");
@@ -995,7 +1000,16 @@ fn index_catalog_stays_within_bound_with_every_linked_pack() {
                 .map(|name| format!("{name:?}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            std::fs::write(&config, format!("[runtime]\npacks = [{packs}]\n")).unwrap();
+            let telemetry = if linked.contains(&"telemetry") {
+                "\n[telemetry]\ndefault_carrier = \"ephemeral\"\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                &config,
+                format!("[runtime]\npacks = [{packs}]\n{telemetry}"),
+            )
+            .unwrap();
             let args = Args::try_parse_from([
                 "mcp",
                 "--config",
@@ -1033,6 +1047,7 @@ fn index_catalog_stays_within_bound_with_every_linked_pack() {
     );
 }
 
+#[cfg(feature = "pack-gtd")]
 async fn parsed_host_case(multi: bool) {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
@@ -1129,6 +1144,7 @@ async fn parsed_host_case(multi: bool) {
 
 #[test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-gtd")]
 fn parsed_single_backend_host_carries_catalog_verbosity() {
     isolated(
         "parsed_single_backend_host_carries_catalog_verbosity",
@@ -1138,6 +1154,7 @@ fn parsed_single_backend_host_carries_catalog_verbosity() {
 
 #[test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-gtd")]
 fn parsed_multi_backend_host_carries_catalog_verbosity() {
     isolated(
         "parsed_multi_backend_host_carries_catalog_verbosity",

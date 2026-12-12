@@ -123,6 +123,8 @@ done
 fixture_pairs=(
     # The classifier's own tests build an ADR index in each fixture repository.
     "scripts/tests/test_ci_workflows.py:docs/adr/README.md"
+    # The inert-data tests create a release log in a temporary repository.
+    "scripts/tests/test_ci_workflows.py:CHANGELOG.md"
 )
 while IFS= read -r -d '' inert_path; do
     name_paths+=(":(top,exclude,literal)$inert_path")

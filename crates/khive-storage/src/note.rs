@@ -557,7 +557,7 @@ pub struct NoteMailboxScope {
 /// never silently ignore Active/Archived. Raw `None` and explicit `Any` retain
 /// the existing all-status population and do not bypass `include_deleted`.
 #[async_trait]
-pub trait NoteStore: Send + Sync + 'static {
+pub trait NoteStore: Send + Sync {
     /// Set the key of a live, unkeyed note in the asserted namespace once.
     /// The namespace is a row predicate, not an authorization check.
     /// An existing key is never replaced, and the live key uniqueness scope is

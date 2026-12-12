@@ -26,6 +26,24 @@ fn collect_op_failures_extracts_reason_with_global_index() {
 }
 
 #[test]
+fn an_ops_file_with_a_failed_or_aborted_op_ends_with_its_counts_on_stderr() {
+    assert_eq!(ops_file_refusal_line(250, 0, 0, false), None);
+    assert_eq!(ops_file_refusal_line(250, 0, 0, true), None);
+    assert_eq!(
+        ops_file_refusal_line(250, 3, 0, false).as_deref(),
+        Some("3 op(s) failed and 0 aborted out of 250; pass --strict to make any failed op a non-zero exit")
+    );
+    assert_eq!(
+        ops_file_refusal_line(250, 0, 2, false).as_deref(),
+        Some("0 op(s) failed and 2 aborted out of 250; pass --strict to make any failed op a non-zero exit")
+    );
+    assert_eq!(
+        ops_file_refusal_line(250, 3, 2, true).as_deref(),
+        Some("3 op(s) failed and 2 aborted out of 250")
+    );
+}
+
+#[test]
 fn collect_op_failures_preserves_structured_error_payloads() {
     let parsed = serde_json::json!({
         "results": [

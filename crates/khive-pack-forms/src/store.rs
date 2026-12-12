@@ -1,17 +1,21 @@
 //! Store access for the forms verbs: a snapshot of the forms graph for reads,
 //! and one transaction for every write.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use khive_changeset::{
-    ChangeSet, CreateOp, CreateTarget, EntityCreateFields, EntityPatch, EntityPreimage, Envelope,
-    LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
+    ChangeSet, CreateOp, CreateTarget, DeleteOp, DeletePreimage, EntityCreateFields, EntityPatch,
+    EntityPreimage, Envelope, LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
 };
 use khive_runtime::{
-    AtomicOpFailure, AtomicRunOutcome, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
-    ENTITY_KEY_ADD_HELD_LABEL,
+    canonical_edge_record, canonical_entity_record, canonical_note_record, AtomicOpFailure,
+    AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
+    ENTITY_KEY_ABSENCE_LABEL, ENTITY_KEY_ADD_HELD_LABEL,
 };
-use khive_storage::Entity;
+use khive_storage::types::SqlValue;
+use khive_storage::{Edge, Entity, EntityFilter, Note};
 use khive_types::{
     Details, EdgeRelation, EntityKind, Id128, KhiveError, Namespace, PropertyValue, Timestamp,
 };
@@ -32,6 +36,15 @@ use crate::vocab::{
 mod tests;
 
 const ENTITY_PAGE: u32 = 500;
+
+/// How many forms graphs this process has loaded. A test reads it before and after a call to
+/// count the loads the call made (ADR-222 A22.3).
+static GRAPH_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of forms graphs this process has loaded so far.
+pub fn graph_loads() -> u64 {
+    GRAPH_LOADS.load(Ordering::Relaxed)
+}
 
 /// The relations the forms graph is drawn with.
 pub(crate) const GRAPH_RELATIONS: [EdgeRelation; 8] = [
@@ -205,8 +218,8 @@ pub(crate) fn document_type_key(document_type_id: &str) -> String {
     format!("document_type:{document_type_id}")
 }
 
-/// What a line does with its field: `asks` (the default), `states` or
-/// `requires`.
+/// What a line does with its field: `asks` (the default), `states`,
+/// `requires` or `computes`.
 pub(crate) fn line_relation(item: &Entity) -> String {
     prop_text(item, "relation").unwrap_or_else(|| "asks".to_owned())
 }
@@ -325,11 +338,126 @@ pub(crate) fn node_content_key<'a>(
     })
 }
 
+/// What one `forms.load` names, for [`Graph::load_for_document`].
+pub(crate) struct DocumentReads {
+    /// Every text the document holds, folded.
+    wordings: HashSet<String>,
+    /// Every text the document holds that is an id.
+    ids: HashSet<Uuid>,
+    /// The ids of the document types the document names.
+    document_types: Vec<String>,
+}
+
+impl DocumentReads {
+    /// The reads of `document`: every text it holds, at any depth, and `document_types`.
+    pub(crate) fn new(document: &Value, document_types: Vec<String>) -> Self {
+        let mut reads = Self {
+            wordings: HashSet::new(),
+            ids: HashSet::new(),
+            document_types,
+        };
+        let mut pending = vec![document];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(text) => {
+                    if let Ok(id) = Uuid::parse_str(text) {
+                        reads.ids.insert(id);
+                    }
+                    reads.wordings.insert(normalize(text));
+                }
+                Value::Array(values) => pending.extend(values),
+                Value::Object(map) => pending.extend(map.values()),
+                _ => {}
+            }
+        }
+        reads
+    }
+
+    /// Whether the document names `field`, by its id or by a wording it answers to. A field
+    /// the load reaches some other way has no edges in the graph read for the document; an
+    /// edge query on it is recorded as a miss (see [`Graph::load_for_document`]).
+    fn names(&self, field: &Entity) -> bool {
+        self.ids.contains(&field.id)
+            || wordings(field)
+                .iter()
+                .any(|wording| self.wordings.contains(wording))
+    }
+}
+
+/// The concept entities of one forms type.
+fn typed(entity_type: &str) -> EntityFilter {
+    EntityFilter {
+        kinds: vec!["concept".to_owned()],
+        entity_types: vec![entity_type.to_owned()],
+        legacy_entity_type_fallback: true,
+        ..Default::default()
+    }
+}
+
+/// Read every entity `filter` matches into `nodes`, keeping the live ones of `entity_type`
+/// in the token's write namespace, as [`Graph::load_written`] keeps them.
+async fn read_written(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    filter: EntityFilter,
+    entity_type: &str,
+    nodes: &mut HashMap<Uuid, Entity>,
+) -> Result<(), RuntimeError> {
+    let written = token.namespace().as_str();
+    let mut after = None;
+    loop {
+        let (page, next) = runtime
+            .list_entities_after_filtered(token, filter.clone(), after, ENTITY_PAGE)
+            .await?;
+        for entity in page {
+            if entity.namespace == written
+                && entity.deleted_at.is_none()
+                && entity.merged_into.is_none()
+                && entity.entity_type.as_deref() == Some(entity_type)
+            {
+                nodes.insert(entity.id, entity);
+            }
+        }
+        if next.is_none() {
+            return Ok(());
+        }
+        after = next;
+    }
+}
+
+/// Whether an edge query went past the edges its graph read. A write holds a clone while the
+/// graph is moved into an attempt, and reads it when the attempt ends.
+#[derive(Clone, Default)]
+pub(crate) struct EdgeMiss(Arc<AtomicBool>);
+
+impl EdgeMiss {
+    /// Whether a query on the graph asked for edges the graph did not read.
+    pub(crate) fn happened(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn record(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The edges [`Graph::load_for_document`] read, by the fields they were read for.
+struct EdgeReads {
+    /// Fields whose outgoing `contains` edges were read: the fields the document names.
+    outgoing: HashSet<Uuid>,
+    /// Fields whose incoming `contains` edges were read: those, and each ordinary field up
+    /// the chain of narrows from one.
+    incoming: HashSet<Uuid>,
+}
+
 /// Every live forms node of a namespace and the forms edges between them.
 pub(crate) struct Graph {
     nodes: HashMap<Uuid, Entity>,
     edges: Vec<(Uuid, EdgeRelation, Uuid)>,
     edge_positions: HashMap<Uuid, Vec<usize>>,
+    /// On a graph read for one document, which edges were read; absent on a whole graph.
+    edge_reads: Option<EdgeReads>,
+    edge_miss: EdgeMiss,
 }
 
 impl Graph {
@@ -345,7 +473,22 @@ impl Graph {
             nodes,
             edges,
             edge_positions,
+            edge_reads: None,
+            edge_miss: EdgeMiss::default(),
         }
+    }
+
+    /// A graph of `nodes` and `edges` that answers edge queries only as far as `reads` goes,
+    /// recording every query past it.
+    fn read_for_document(
+        nodes: HashMap<Uuid, Entity>,
+        edges: Vec<(Uuid, EdgeRelation, Uuid)>,
+        outgoing: HashSet<Uuid>,
+        incoming: HashSet<Uuid>,
+    ) -> Self {
+        let mut graph = Self::from_parts(nodes, edges);
+        graph.edge_reads = Some(EdgeReads { outgoing, incoming });
+        graph
     }
 
     pub(crate) async fn load(
@@ -383,6 +526,7 @@ impl Graph {
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
     ) -> Result<(Self, usize), RuntimeError> {
+        GRAPH_LOADS.fetch_add(1, Ordering::Relaxed);
         let mut nodes = HashMap::new();
         for entity_type in vocab::ALL_TYPES {
             let mut after = None;
@@ -429,6 +573,162 @@ impl Graph {
             .map(|edge| (edge.source_id, edge.relation, edge.target_id))
             .collect();
         Ok((Self::from_parts(nodes, edges), received))
+    }
+
+    /// The part of the write namespace's forms graph one `forms.load` decides on, in place of
+    /// [`Self::load_written`]. Every field, so the fields a wording may mean are every live
+    /// field that answers to it; every form, so each form waiting on a relation to the one
+    /// loaded is found; every term and issuer, which a document's own are resolved against; and
+    /// the document types the document names, each read by its id. Edges are read only for
+    /// the fields the document names: the values each holds and how those compete, the fields
+    /// it contains, and the fields that contain it, up its chain of narrows. No section, item,
+    /// rule or subject is read, nor any edge of a form.
+    ///
+    /// The graph answers an edge query only where those reads reach. Any other edge query,
+    /// such as the values of a field the document does not name, answers empty and is
+    /// recorded in [`Self::edge_miss`]; a write checks it before it commits
+    /// ([`Self::answered_from_reads`]) and reads the whole namespace again.
+    pub(crate) async fn load_for_document(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        reads: &DocumentReads,
+    ) -> Result<Self, RuntimeError> {
+        GRAPH_LOADS.fetch_add(1, Ordering::Relaxed);
+        let mut nodes = HashMap::new();
+        for entity_type in [FIELD, FORM, FORM_TERM, FORM_ISSUER] {
+            read_written(runtime, token, typed(entity_type), entity_type, &mut nodes).await?;
+        }
+        for document_type_id in &reads.document_types {
+            let filter = typed(DOCUMENT_TYPE).property_eq(
+                "$.document_type_id",
+                SqlValue::Text(document_type_id.clone()),
+            );
+            read_written(runtime, token, filter, DOCUMENT_TYPE, &mut nodes).await?;
+        }
+
+        let named: Vec<Uuid> = nodes
+            .values()
+            .filter(|entity| type_of(entity) == FIELD && reads.names(entity))
+            .map(|entity| entity.id)
+            .collect();
+        let outgoing: HashSet<Uuid> = named.iter().copied().collect();
+        let mut rows = runtime
+            .list_edges_from_sources(token, &named, &[EdgeRelation::Contains])
+            .await?;
+        let values: Vec<Uuid> = rows
+            .iter()
+            .map(|edge| edge.target_id)
+            .filter(|target| !nodes.contains_key(target))
+            .collect();
+        for chunk in values.chunks(KhiveRuntime::EDGE_SOURCE_CHUNK) {
+            let filter = EntityFilter {
+                ids: chunk.to_vec(),
+                ..typed(FIELD_VALUE)
+            };
+            read_written(runtime, token, filter, FIELD_VALUE, &mut nodes).await?;
+        }
+        rows.extend(
+            runtime
+                .list_edges_from_sources(token, &values, &[EdgeRelation::CompetesWith])
+                .await?,
+        );
+        // A field's broader field is an ordinary field that contains it, so the walk up a
+        // chain of narrows reads each ordinary container in turn.
+        let mut walked: HashSet<Uuid> = named.iter().copied().collect();
+        let mut pending = named;
+        while let Some(field) = pending.pop() {
+            let mut offset = 0;
+            loop {
+                let page = runtime
+                    .list_edges(
+                        token,
+                        EdgeListFilter {
+                            target_id: Some(field),
+                            relations: vec![EdgeRelation::Contains],
+                            ..Default::default()
+                        },
+                        KhiveRuntime::EDGE_LIST_MAX_LIMIT,
+                        offset,
+                    )
+                    .await?;
+                let full = page.len() == KhiveRuntime::EDGE_LIST_MAX_LIMIT as usize;
+                for edge in &page {
+                    let ordinary = nodes
+                        .get(&edge.source_id)
+                        .is_some_and(|f| type_of(f) == FIELD && !is_general(f));
+                    if edge.deleted_at.is_none() && ordinary && walked.insert(edge.source_id) {
+                        pending.push(edge.source_id);
+                    }
+                }
+                rows.extend(page);
+                if !full {
+                    break;
+                }
+                offset += KhiveRuntime::EDGE_LIST_MAX_LIMIT;
+            }
+        }
+
+        let mut seen = HashSet::new();
+        rows.retain(|edge: &Edge| edge.deleted_at.is_none() && seen.insert(Uuid::from(edge.id)));
+        rows.sort_by_key(|edge| (edge.created_at, Uuid::from(edge.id)));
+        let edges = rows
+            .into_iter()
+            .filter(|edge| {
+                nodes.contains_key(&edge.source_id) && nodes.contains_key(&edge.target_id)
+            })
+            .map(|edge| (edge.source_id, edge.relation, edge.target_id))
+            .collect();
+        Ok(Self::read_for_document(nodes, edges, outgoing, walked))
+    }
+
+    /// The record of edge queries past what this graph read; never set on a whole graph.
+    pub(crate) fn edge_miss(&self) -> EdgeMiss {
+        self.edge_miss.clone()
+    }
+
+    /// Refused once an edge query on this graph went past what it read, so a write never
+    /// commits what it decided on an edge answer its read could not give.
+    pub(crate) fn answered_from_reads(&self) -> Result<(), RuntimeError> {
+        if self.edge_miss.happened() {
+            return Err(invalid(
+                "forms_partial_read: an edge query went past the part of the namespace this write read",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record a query for the edges of `id` under `relation` (outgoing, incoming or both)
+    /// that the read for one document did not make. Those reads hold, for each field the
+    /// document names, its `contains` edges both ways; for each field up the chain of
+    /// narrows from one, its incoming `contains`; and for each value of a named field, the
+    /// `contains` edge from its field and its outgoing `competes_with` edges. A value's
+    /// `competes_with` edges with every other value the graph holds are therefore read both
+    /// ways; one with a value of a field the document does not name is not in the graph, and
+    /// only a question about that other field could need it, which its own field query
+    /// records. Every field, form, term and issuer is held, so an id the graph does not hold
+    /// is a node this write stages (which has no stored edges on any graph) or a node of a
+    /// type the read skips; the load reaches no such node except through an edge of a held
+    /// node, and that query is recorded.
+    fn note_query(&self, id: Uuid, relation: EdgeRelation, outgoing: bool, incoming: bool) {
+        let Some(reads) = &self.edge_reads else {
+            return;
+        };
+        let read = match self.get(id).map(type_of) {
+            None => true,
+            Some(FIELD) => {
+                relation == EdgeRelation::Contains
+                    && (!outgoing || reads.outgoing.contains(&id))
+                    && (!incoming || reads.incoming.contains(&id))
+            }
+            Some(FIELD_VALUE) => {
+                relation == EdgeRelation::CompetesWith
+                    || (relation == EdgeRelation::Contains && !outgoing)
+            }
+            Some(_) => false,
+        };
+        if !read {
+            self.edge_miss.record();
+        }
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Option<&Entity> {
@@ -478,6 +778,7 @@ impl Graph {
     }
 
     pub(crate) fn out(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
+        self.note_query(id, relation, true, false);
         self.sorted(
             self.incident_edges(id)
                 .filter(|(s, r, _)| *s == id && *r == relation)
@@ -486,6 +787,7 @@ impl Graph {
     }
 
     pub(crate) fn incoming(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
+        self.note_query(id, relation, false, true);
         self.sorted(
             self.incident_edges(id)
                 .filter(|(_, r, t)| *t == id && *r == relation)
@@ -495,6 +797,7 @@ impl Graph {
 
     /// Both directions, for the symmetric relations.
     pub(crate) fn either(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
+        self.note_query(id, relation, true, true);
         self.sorted(
             self.incident_edges(id)
                 .filter_map(|&(source, kind, target)| {
@@ -786,6 +1089,15 @@ pub(crate) fn lost_on(error: &RuntimeError) -> Option<String> {
         .then(|| details.get("lost_on").unwrap_or_default().to_owned())
 }
 
+/// The most operations one forms write may stage (ADR-099 Amendment 9). A form loads, and a
+/// namespace replays, as one atomic unit, so this bounds the largest form and export. Measured
+/// on a file-backed store, a 4,096-item form is 15,373 operations and holds the writer about
+/// 1.9 s, about 0.12 ms per operation.
+pub(crate) const FORMS_MAX_OPS: usize = 16_000;
+
+/// The key held while a replay is being written in units.
+pub(crate) const REPLAY_KEY: &str = "forms/replay";
+
 /// The staged operations of one forms write, committed together or not at all.
 pub(crate) struct Writes {
     namespace: Namespace,
@@ -858,6 +1170,17 @@ impl Writes {
         properties: Map<String, Value>,
     ) -> Result<Uuid, RuntimeError> {
         let id = Uuid::new_v4();
+        self.create_note_with_id(id, note_kind, content, properties)?;
+        Ok(id)
+    }
+
+    pub(crate) fn create_note_with_id(
+        &mut self,
+        id: Uuid,
+        note_kind: &str,
+        content: &str,
+        properties: Map<String, Value>,
+    ) -> Result<(), RuntimeError> {
         self.ops.push(Op::Create(CreateOp {
             id: id128(id),
             namespace: self.namespace.clone(),
@@ -870,12 +1193,22 @@ impl Writes {
                 decay_factor: None,
             }),
         }));
-        Ok(id)
+        Ok(())
     }
 
     pub(crate) fn link(&mut self, source: Uuid, relation: EdgeRelation, target: Uuid) {
+        self.link_with_id(Uuid::new_v4(), source, relation, target);
+    }
+
+    pub(crate) fn link_with_id(
+        &mut self,
+        id: Uuid,
+        source: Uuid,
+        relation: EdgeRelation,
+        target: Uuid,
+    ) {
         self.ops.push(Op::Link(LinkOp {
-            id: id128(Uuid::new_v4()),
+            id: id128(id),
             namespace: self.namespace.clone(),
             source: id128(source),
             target: id128(target),
@@ -935,6 +1268,56 @@ impl Writes {
         Ok(())
     }
 
+    /// Stage the removal of `entity`, which holds `keys`. The write refuses if the row changed
+    /// since it was read.
+    pub(crate) fn delete_entity(
+        &mut self,
+        entity: &Entity,
+        keys: Vec<String>,
+    ) -> Result<(), RuntimeError> {
+        let record = canonical_entity_record(entity, keys)?;
+        self.ops.push(Op::Delete(DeleteOp {
+            target_id: id128(entity.id),
+            hard: true,
+            preimage: DeletePreimage::Entity(Box::new(record)),
+        }));
+        Ok(())
+    }
+
+    /// Stage the removal of `note`. The write refuses if the row changed since it was read.
+    pub(crate) fn delete_note(&mut self, note: &Note) -> Result<(), RuntimeError> {
+        let record = canonical_note_record(note)?;
+        self.ops.push(Op::Delete(DeleteOp {
+            target_id: id128(note.id),
+            hard: true,
+            preimage: DeletePreimage::Note(Box::new(record)),
+        }));
+        Ok(())
+    }
+
+    /// Stage the removal of `edge`. The write refuses if the row changed since it was read.
+    pub(crate) fn delete_edge(&mut self, edge: &Edge) -> Result<(), RuntimeError> {
+        let record = canonical_edge_record(edge)?;
+        self.ops.push(Op::Delete(DeleteOp {
+            target_id: id128(Uuid::from(edge.id)),
+            hard: true,
+            preimage: DeletePreimage::Edge(Box::new(record)),
+        }));
+        Ok(())
+    }
+
+    /// How many operations and key claims are staged: what one write of them counts against
+    /// [`FORMS_MAX_OPS`].
+    pub(crate) fn staged(&self) -> usize {
+        self.ops.len() + self.keys.len()
+    }
+
+    /// Stage everything `other` staged after what is staged here.
+    pub(crate) fn append(&mut self, other: Writes) {
+        self.ops.extend(other.ops);
+        self.keys.extend(other.keys);
+    }
+
     /// Commit every staged operation in one transaction.
     pub(crate) async fn commit(
         self,
@@ -955,6 +1338,30 @@ impl Writes {
         token: &NamespaceToken,
         tracked_key: Option<(Uuid, &str)>,
     ) -> Result<Committed, CommitFailure> {
+        self.commit_inner(runtime, registry, token, tracked_key, true)
+            .await
+    }
+
+    /// Commit a replay unit, including its marker changes.
+    pub(crate) async fn commit_replay(
+        self,
+        runtime: &KhiveRuntime,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Committed, RuntimeError> {
+        self.commit_inner(runtime, registry, token, None, false)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn commit_inner(
+        self,
+        runtime: &KhiveRuntime,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        tracked_key: Option<(Uuid, &str)>,
+        guard_replay: bool,
+    ) -> Result<Committed, CommitFailure> {
         if self.ops.is_empty() && self.keys.is_empty() {
             return Ok(Committed {
                 index_warning: None,
@@ -966,15 +1373,27 @@ impl Writes {
             let staged_at = Timestamp::from_secs(chrono::Utc::now().timestamp().max(0) as u64);
             let producer = format!("{}:{}", token.actor().kind, token.actor().id);
             let changeset = ChangeSet::new(Envelope::new(producer, "forms", staged_at), self.ops);
-            khive_runtime::prepare_canonical_changeset(runtime, registry, token, &changeset)
-                .await
-                .map_err(|error| match error {
-                    RuntimeError::CanonicalAdmission { op_index, source } => invalid(format!(
+            khive_runtime::prepare_canonical_changeset_within(
+                runtime,
+                registry,
+                token,
+                &changeset,
+                FORMS_MAX_OPS,
+            )
+            .await
+            .map_err(|error| match error {
+                RuntimeError::CanonicalAdmission { op_index, source } => invalid(format!(
                 "the forms write was refused at operation {op_index} and wrote nothing: {source}"
             )),
-                    other => other,
-                })?
+                other => other,
+            })?
         };
+        if guard_replay {
+            plans.insert(
+                0,
+                khive_runtime::entity_key_absence_plan(self.namespace.as_str(), REPLAY_KEY)?,
+            );
+        }
         let at = chrono::Utc::now().timestamp_micros();
         let mut tracked_guard = None;
         let mut key_guards = Vec::new();
@@ -999,6 +1418,21 @@ impl Writes {
                 failed_op_index,
                 failure,
             }) => {
+                if matches!(&failure, AtomicOpFailure::GuardFailed {
+                    statement_label: Some(label),
+                    observed: 0,
+                    ..
+                } if label == ENTITY_KEY_ABSENCE_LABEL)
+                {
+                    return Err(RuntimeError::from(KhiveError::conflict(
+                        "forms_replay_in_progress: the namespace held a replay marker when the write reached its transaction; nothing was written",
+                    )
+                    .with_details(Details::new_owned([(
+                        "reason",
+                        "forms_replay_in_progress".to_owned(),
+                    )])))
+                    .into());
+                }
                 let held = matches!(&failure, AtomicOpFailure::GuardFailed {
                     statement_label: Some(label),
                     observed: 0,

@@ -355,6 +355,7 @@ fn registration_identity(actor: &str) -> khive_runtime::RequestIdentity {
         owned_namespaces: Vec::new(),
         process_ref: None,
         request_id: None,
+        scope: None,
     }
 }
 

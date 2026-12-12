@@ -4,9 +4,9 @@
 use serde_json::json;
 
 use super::{
-    boxed, col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt,
-    text, unit_value, AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params, Payload,
-    Refusal, RuntimeError, SqlRow, SqlValue, StorageResult, Value,
+    col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text,
+    validate_identity_kind, AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params,
+    Payload, Refusal, RuntimeError, SqlRow, SqlValue, StorageResult, Value,
 };
 use crate::definition::canonical_json;
 
@@ -30,6 +30,8 @@ const OPERATION_KEYS: &[&str] = &[
     "opened_by",
     "opened_at_us",
     "recorded_at_us",
+    "opened_unapproved",
+    "opened_as_of_us",
     "records",
 ];
 const DEFINITION_KEYS: &[&str] = &["namespace", "id", "version", "digest"];
@@ -66,6 +68,12 @@ struct ImportedRecord {
     recorded_by: Option<String>,
 }
 
+/// A collision outside the read scope is returned only before the unit writes anything.
+enum ImportOutcome {
+    Written,
+    NotFound(String),
+}
+
 /// One operation of a records document, read and checked.
 struct ImportedOperation {
     operation_id: String,
@@ -74,6 +82,8 @@ struct ImportedOperation {
     opened_by: String,
     opened_at_us: i64,
     recorded_at_us: Option<i64>,
+    opened_unapproved: Option<bool>,
+    opened_as_of_us: Option<i64>,
     records: Vec<ImportedRecord>,
 }
 
@@ -212,6 +222,58 @@ fn record_digests(payload: &Value, observed_at_us: i64) -> serde_json::Result<[S
     ])
 }
 
+/// Keep the stored format closed without changing how older stored payloads are read.
+/// `change` is deliberately outside Payload; optional fields retain their exact representation,
+/// and a fact's value is opaque JSON rather than another record-shaped object.
+fn known_payload_keys(
+    params: &Params,
+    what: &str,
+    payload: &Value,
+    parsed: &Payload,
+) -> Result<(), RuntimeError> {
+    let fields: &[&str] = match parsed {
+        Payload::Binding { .. } => &["slot", "identity", "role", "qualifier"],
+        Payload::Fact { .. } => &["field", "value", "identity"],
+        Payload::Act { .. } => &[
+            "step",
+            "steps",
+            "identity",
+            "placed",
+            "document",
+            "document_type",
+        ],
+        Payload::Variant { .. } => &["variant"],
+        Payload::Observation { .. } => &[
+            "word", "producer", "identity", "by", "check", "text", "about",
+        ],
+        Payload::Document { .. } => &[
+            "document_type",
+            "reference",
+            "digest",
+            "issued_by",
+            "issued_on",
+            "form",
+            "revision",
+        ],
+        Payload::Goal { .. } => &["goal"],
+        Payload::Typing { .. } => &["namespace", "type", "version", "digest"],
+    };
+    let object = object_of(params, what, payload)?;
+    match object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "kind" | "change") && !fields.contains(&key.as_str()))
+    {
+        Some(key) => Err(invalid_document(
+            params,
+            format!(
+                "{what} has the key {key:?}, which a {} payload does not have in {RECORDS_FORMAT}",
+                parsed.kind()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn parse_definition(
     params: &Params,
     what: &str,
@@ -287,6 +349,23 @@ fn parse_record(
             position,
             &format!("its kind is {kind} and its payload is a {}", parsed.kind()),
         ));
+    }
+    known_payload_keys(params, &format!("{what}.payload"), payload, &parsed)?;
+    let (identity, member) = match &parsed {
+        Payload::Binding { identity, .. } => (Some(identity), "identity"),
+        Payload::Fact { identity, .. }
+        | Payload::Act { identity, .. }
+        | Payload::Observation { identity, .. } => (identity.as_ref(), "identity"),
+        Payload::Document { issued_by, .. } => (issued_by.as_ref(), "issued_by"),
+        Payload::Variant { .. } | Payload::Goal { .. } | Payload::Typing { .. } => {
+            (None, "identity")
+        }
+    };
+    if let Some(identity) = identity {
+        validate_identity_kind(params, &format!("{what}.payload.{member}"), identity)?;
+    }
+    if let Payload::Observation { by: Some(by), .. } = &parsed {
+        validate_identity_kind(params, &format!("{what}.payload.by"), by)?;
     }
     let encode_error = |e: serde_json::Error| params.invalid(format!("{what}: {e}"));
     let bytes = canonical_json(payload).map_err(encode_error)?.into_bytes();
@@ -419,8 +498,34 @@ fn parse_document(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let definition = parse_definition(params, &what, object.get("definition"))?;
+        let opened_unapproved = match object.get("opened_unapproved") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) if definition.is_some() => Some(*flag),
+            Some(Value::Bool(_)) => {
+                return Err(invalid_document(
+                    params,
+                    format!("{what}.opened_unapproved is given only on an operation of a type"),
+                ))
+            }
+            Some(_) => {
+                return Err(invalid_document(
+                    params,
+                    format!("{what}.opened_unapproved must be true, false or null"),
+                ))
+            }
+        };
+        let opened_as_of_us = opt_integer_of(params, &what, object, "opened_as_of_us")?;
+        if opened_as_of_us.is_some() && definition.is_none() {
+            return Err(invalid_document(
+                params,
+                format!("{what}.opened_as_of_us is given only on an operation of a type"),
+            ));
+        }
         operations.push(ImportedOperation {
-            definition: parse_definition(params, &what, object.get("definition"))?,
+            definition,
+            opened_unapproved,
+            opened_as_of_us,
             parent: opt_text_of(params, &what, object, "parent_operation_id")?,
             opened_by: text_of(params, &what, object, "opened_by")?,
             opened_at_us: integer_of(params, &what, object, "opened_at_us")?,
@@ -532,7 +637,11 @@ impl OperationPack {
                 reader
                     .query_all(stmt(
                         include_str!("../sql/operations-of-type.sql"),
-                        vec![text(&namespace), text(&type_id)],
+                        vec![
+                            text(&namespace),
+                            text(&type_id),
+                            SqlValue::Integer((MAX_DOCUMENT_OPERATIONS + 1) as i64),
+                        ],
                     ))
                     .await?
             }
@@ -552,7 +661,10 @@ impl OperationPack {
                 reader
                     .query_all(stmt(
                         include_str!("../sql/operations-in-namespace.sql"),
-                        vec![text(&namespace)],
+                        vec![
+                            text(&namespace),
+                            SqlValue::Integer((MAX_DOCUMENT_OPERATIONS + 1) as i64),
+                        ],
                     ))
                     .await?
             }
@@ -569,7 +681,7 @@ impl OperationPack {
         if keyed.len() > MAX_DOCUMENT_OPERATIONS {
             return Err(export_too_large(
                 &params,
-                format!("{} operations", keyed.len()),
+                format!("at least {} operations", keyed.len()),
             ));
         }
 
@@ -620,7 +732,7 @@ impl OperationPack {
                 .iter()
                 .map(|record| record_entry(operation_id, record))
                 .collect::<StorageResult<Vec<_>>>()?;
-            operations.push(json!({
+            let mut entry = json!({
                 "operation_id": operation_id,
                 "definition": definition,
                 "parent_operation_id": col_opt_text(row, "parent_operation_id")?,
@@ -628,7 +740,17 @@ impl OperationPack {
                 "opened_at_us": opened_at_us,
                 "recorded_at_us": col_opt_i64(row, "recorded_at_us")?,
                 "records": records,
-            }));
+            });
+            // Given only where the store holds it, so a document of operations opened with no
+            // type, or opened before it was kept, reads as it did and imports into an earlier
+            // build.
+            if let Some(flag) = col_opt_i64(row, "opened_unapproved")? {
+                entry["opened_unapproved"] = json!(flag != 0);
+            }
+            if let Some(at) = col_opt_i64(row, "opened_as_of_us")? {
+                entry["opened_as_of_us"] = json!(at);
+            }
+            operations.push(entry);
         }
         Ok(json!({"format": RECORDS_FORMAT, "operations": operations}))
     }
@@ -642,7 +764,69 @@ impl OperationPack {
         let document = params.object("document")?;
         let operations = parse_document(&params, &document)?;
         let namespace = token.namespace().as_str().to_owned();
-        let visible = token.visible_namespace_strs();
+        let visible: BTreeSet<String> = token
+            .visible_namespace_strs()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        // A typing record pins the version it names as an operation opened with a type pins its
+        // type, and is checked as operation.record checks the item, against the namespace this
+        // call writes (ADR-222 A27.5, A27.6): it is the only typing of an operation opened with no
+        // type, which is checked before anything else of the document.
+        let mut typed: Vec<(&str, PinnedDefinition)> = Vec::new();
+        for operation in &operations {
+            let mut typings = operation
+                .records
+                .iter()
+                .filter(|record| record.kind == "typing");
+            let Some(record) = typings.next() else {
+                continue;
+            };
+            let other = if operation.definition.is_some() {
+                Some("was opened with a type")
+            } else if typings.next().is_some() {
+                Some("holds another typing record")
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                return Err(params.refused(Refusal::new(
+                    "operation_typed",
+                    format!(
+                        "operation {} holds a typing record and {other}; an operation is typed once",
+                        operation.operation_id
+                    ),
+                )));
+            }
+            let payload: Payload = serde_json::from_slice(&record.bytes).map_err(|e| {
+                RuntimeError::Internal(format!(
+                    "operation {}: typing record: {e}",
+                    operation.operation_id
+                ))
+            })?;
+            let Payload::Typing {
+                namespace: type_namespace,
+                type_id,
+                version,
+                digest,
+            } = payload
+            else {
+                return Err(RuntimeError::Internal(format!(
+                    "operation {}: a typing record holds a {} payload",
+                    operation.operation_id,
+                    payload.kind()
+                )));
+            };
+            typed.push((
+                operation.operation_id.as_str(),
+                PinnedDefinition {
+                    namespace: type_namespace,
+                    id: type_id,
+                    version,
+                    digest,
+                },
+            ));
+        }
         let mut reader = self.runtime.sql().reader().await?;
         // A namespace that publishes types holds no operation, typed or not (ADR-222 A10.5,
         // Amendment 19).
@@ -664,24 +848,32 @@ impl OperationPack {
                 ));
             }
         }
-        for operation in &operations {
-            let Some(pinned) = &operation.definition else {
-                continue;
-            };
+        // Each operation pins at most one version, its opened type or its typing record, and the
+        // pins are checked in document order (ADR-222 A27.6).
+        let mut typings = typed.iter().peekable();
+        let pins = operations
+            .iter()
+            .filter_map(|operation| match &operation.definition {
+                Some(pinned) => Some((operation.operation_id.as_str(), pinned)),
+                None => typings
+                    .next_if(|(operation_id, _)| *operation_id == operation.operation_id)
+                    .map(|(operation_id, pinned)| (*operation_id, pinned)),
+            });
+        for (operation_id, pinned) in pins {
             let name = format!("{} v{}", pinned.id, pinned.version);
             if pinned.namespace == namespace {
                 return Err(instance_in_type_namespace(
                     &params,
-                    format!("operation {} pins {name}, published in {namespace}, the namespace this call writes; import it into a namespace that publishes no types", operation.operation_id),
+                    format!("operation {operation_id} pins {name}, published in {namespace}, the namespace this call writes; import it into a namespace that publishes no types"),
                 ));
             }
             if publishes {
                 return Err(instance_in_type_namespace(
                     &params,
-                    format!("operation {} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", operation.operation_id, pinned.namespace),
+                    format!("operation {operation_id} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", pinned.namespace),
                 ));
             }
-            let held = if visible.contains(&pinned.namespace.as_str()) {
+            let held = if visible.contains(pinned.namespace.as_str()) {
                 reader
                     .query_row(stmt(
                         include_str!("../sql/definition-get.sql"),
@@ -700,7 +892,7 @@ impl OperationPack {
                 _ => {
                     return Err(params.refused(Refusal::new(
                         "definition_missing",
-                        format!("operation {} pins the operation type {name} of {}, which no namespace this call reads publishes; define it first", operation.operation_id, pinned.namespace),
+                        format!("operation {operation_id} pins the operation type {name} of {}, which no namespace this call reads publishes; define it first", pinned.namespace),
                     )))
                 }
             };
@@ -708,11 +900,66 @@ impl OperationPack {
             if held_digest != pinned.digest {
                 return Err(params.refused(Refusal::new(
                     "definition_mismatch",
-                    format!("operation {} pins {name} of {} at {}, and the store publishes it at {held_digest}", operation.operation_id, pinned.namespace, pinned.digest),
+                    format!("operation {operation_id} pins {name} of {} at {}, and the store publishes it at {held_digest}", pinned.namespace, pinned.digest),
                 )));
             }
         }
         drop(reader);
+        // The version a typing record names must be approved in the namespace this call writes,
+        // as operation.record requires of the item (ADR-222 A27.1).
+        for (operation_id, pinned) in &typed {
+            let contract = self
+                .published_contract(
+                    &params,
+                    token,
+                    &pinned.id,
+                    pinned.version,
+                    Some(&pinned.namespace),
+                    &namespace,
+                )
+                .await?;
+            if contract["approved"] != json!(true) {
+                return Err(params.refused(Refusal::new(
+                    "type_not_approved",
+                    format!(
+                        "operation {operation_id} is typed by {} v{} of {}, which is not approved in {namespace}: each of its parts needs an approval that counts there (operation.contract)",
+                        pinned.id, pinned.version, pinned.namespace
+                    ),
+                )));
+            }
+        }
+        // An operation that says an approval stood behind the version it was opened on is taken
+        // only where that version is approved, as operation.open reads it: a claim of false the
+        // store this call writes cannot show is refused, and true or none is taken as written.
+        let mut approved: BTreeSet<(&str, &str, i64)> = BTreeSet::new();
+        for operation in &operations {
+            let (Some(pinned), Some(false)) = (&operation.definition, operation.opened_unapproved)
+            else {
+                continue;
+            };
+            let key = (
+                pinned.namespace.as_str(),
+                pinned.id.as_str(),
+                pinned.version,
+            );
+            if approved.contains(&key) {
+                continue;
+            }
+            let states = self
+                .version_states(&params, token, &pinned.id, &pinned.namespace, &namespace)
+                .await?;
+            let index = super::in_force::state_index(&states, &pinned.id, pinned.version)?;
+            if !states[index].approved {
+                return Err(params.refused(Refusal::new(
+                    "opened_unapproved_unproven",
+                    format!(
+                        "operation {} says an approval stood behind {} v{} of {} when it was opened, and that version is not approved in {namespace} (operation.contract); give opened_unapproved true, or import it after the version is approved there",
+                        operation.operation_id, pinned.id, pinned.version, pinned.namespace
+                    ),
+                )));
+            }
+            approved.insert(key);
+        }
 
         let verb = params.verb.clone();
         let ids: Vec<String> = operations
@@ -725,12 +972,17 @@ impl OperationPack {
             .sum();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
-                let mut written: BTreeSet<&str> = BTreeSet::new();
+                let get = |id: &str| stmt(include_str!("../sql/operation-get.sql"), vec![text(id)]);
+                // Check every global id before the first insert. A hidden collision returns
+                // the same NotFound as export, without committing an earlier imported row.
+                // Global identity stays unique; a genuinely new id can still be imported.
                 for operation in &operations {
                     let id = operation.operation_id.as_str();
-                    let get =
-                        |id: &str| stmt(include_str!("../sql/operation-get.sql"), vec![text(id)]);
-                    if writer.query_row(get(id)).await?.is_some() {
+                    if let Some(row) = writer.query_row(get(id)).await? {
+                        if !visible.contains(&col_text(&row, "namespace")?) {
+                            return Ok(Box::new(ImportOutcome::NotFound(id.to_owned()))
+                                as Box<dyn std::any::Any + Send>);
+                        }
                         return Err(refuse(
                             &verb,
                             Refusal::new(
@@ -739,6 +991,10 @@ impl OperationPack {
                             ),
                         ));
                     }
+                }
+                let mut written: BTreeSet<&str> = BTreeSet::new();
+                for operation in &operations {
+                    let id = operation.operation_id.as_str();
                     if let Some(parent) = &operation.parent {
                         let present = written.contains(parent.as_str())
                             || match writer.query_row(get(parent)).await? {
@@ -783,6 +1039,8 @@ impl OperationPack {
                                 text(&operation.opened_by),
                                 SqlValue::Integer(operation.opened_at_us),
                                 SqlValue::from_opt_i64(operation.recorded_at_us),
+                                SqlValue::from_opt_i64(operation.opened_unapproved.map(i64::from)),
+                                SqlValue::from_opt_i64(operation.opened_as_of_us),
                             ],
                         ))
                         .await?;
@@ -820,11 +1078,15 @@ impl OperationPack {
                     }
                     written.insert(id);
                 }
-                Ok(boxed(Value::Null))
+                Ok(Box::new(ImportOutcome::Written) as Box<dyn std::any::Any + Send>)
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
-        unit_value(out, &params.verb)?;
-        Ok(json!({"operations": ids, "records": records}))
+        let out = self.run_unit(op).await?;
+        match *out.downcast::<ImportOutcome>().map_err(|_| {
+            RuntimeError::Internal(format!("{}: invalid transaction outcome", params.verb))
+        })? {
+            ImportOutcome::Written => Ok(json!({"operations": ids, "records": records})),
+            ImportOutcome::NotFound(id) => Err(RuntimeError::NotFound(format!("operation {id}"))),
+        }
     }
 }

@@ -377,6 +377,9 @@ impl DaemonDispatch for CancellationAwareDispatch {
 #[path = "daemon/tests/demand_retirement_tests.rs"]
 mod demand_retirement_tests;
 
+#[path = "daemon/tests/request_scope_frame_tests.rs"]
+mod request_scope_frame_tests;
+
 #[async_trait]
 impl DaemonDispatch for MockDispatch {
     fn idle_retirement_blockers(&self) -> Vec<String> {

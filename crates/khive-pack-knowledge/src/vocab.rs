@@ -1,6 +1,8 @@
 //! Static handler descriptor table for the knowledge pack (21 verbs + 1 subhandler).
 
-use khive_types::{HandlerDef, IdResolutionMode, ParamDef, VerbCategory, Visibility};
+use khive_types::{
+    HandlerDef, IdResolutionMode, PackPostgresMigration, ParamDef, VerbCategory, Visibility,
+};
 
 const ROLE_PARAM: ParamDef = ParamDef {
     name: "role",
@@ -26,6 +28,25 @@ const ATOM_ID_PARAM: ParamDef = ParamDef {
 pub(crate) static KNOWLEDGE_SCHEMA_PLAN_STMTS: [&str; 2] = [
     khive_runtime::sql!("knowledge_eval_runs_create"),
     khive_runtime::sql!("knowledge_eval_runs_ns_run_at_index"),
+];
+
+/// Forward-only Postgres schema migrations for the Knowledge pack.
+pub(crate) static KNOWLEDGE_POSTGRES_MIGRATIONS: [PackPostgresMigration; 3] = [
+    PackPostgresMigration {
+        version: 1,
+        name: "knowledge_corpus",
+        text: include_str!("../sql/postgres/001-knowledge-corpus.pgsql"),
+    },
+    PackPostgresMigration {
+        version: 2,
+        name: "knowledge_eval_runs",
+        text: include_str!("../sql/postgres/002-knowledge-eval-runs.pgsql"),
+    },
+    PackPostgresMigration {
+        version: 3,
+        name: "knowledge_atom_weights",
+        text: include_str!("../sql/postgres/003-knowledge-atom-weights.pgsql"),
+    },
 ];
 
 pub(crate) static KNOWLEDGE_HANDLERS: [HandlerDef; 22] = [

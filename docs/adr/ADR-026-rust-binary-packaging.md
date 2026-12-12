@@ -1,6 +1,6 @@
 # ADR-026: Rust Binary Packaging via Per-Platform npm Subpackages
 
-**Status**: deprecated\
+**Status**: deprecated (superseded by [ADR-227](ADR-227-python-distribution.md), 2026-12-09)\
 **Date**: 2026-05-23\
 **Authors**: khive maintainers
 

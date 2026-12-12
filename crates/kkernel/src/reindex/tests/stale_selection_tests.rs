@@ -1,6 +1,8 @@
 //! `--stale-only`: a record keeps its vector only when that vector was written
 //! from the text the record holds now; every other case is re-embedded.
 
+mod batching;
+
 use super::*;
 use async_trait::async_trait;
 use khive_runtime::{EmbedderProvider, NamespaceToken, RuntimeConfig, RuntimeError};
@@ -149,6 +151,38 @@ async fn stale_only_reembeds_missing_changed_and_unknown_vectors_and_keeps_curre
         (notes[2].id, note_embedding_text(&notes[2])),
         (absent, "a record that has no vector".to_string()),
     ];
+    let batched = batching::BatchReader::supported(Arc::clone(&vectors));
+    let looping = batching::BatchReader::unsupported(Arc::clone(&vectors));
+    let batch_judgments = filter_stale(&runtime, &batched, &model_name, &staged)
+        .await
+        .unwrap();
+    let point_judgments = filter_stale(&runtime, &looping, &model_name, &staged)
+        .await
+        .unwrap();
+    assert_eq!(batch_judgments, point_judgments);
+    assert_eq!(
+        batch_judgments.0,
+        HashSet::from([notes[1].id, notes[2].id, absent])
+    );
+    assert_eq!(
+        batch_judgments.1,
+        StaleSelectionReport {
+            current: 1,
+            missing: 1,
+            changed: 1,
+            unknown: 1
+        }
+    );
+    assert_eq!(
+        batched.calls(),
+        (1, Vec::new()),
+        "the supported path must never loop through point reads"
+    );
+    assert_eq!(
+        looping.calls(),
+        (1, staged.iter().map(|(id, _)| *id).collect()),
+        "Unsupported preserves the original per-record fallback"
+    );
     let stale = stale_pass(&runtime, &token, &model_name, &staged).await;
     assert_eq!(
         stale,

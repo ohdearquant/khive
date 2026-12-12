@@ -119,6 +119,7 @@ fn link_accepts_well_formed_args() {
 }
 
 #[test]
+#[cfg(feature = "pack-gtd")]
 fn gtd_transition_rejects_unknown_field() {
     let err = validate_atomic_args(
         "gtd.transition",
@@ -129,6 +130,7 @@ fn gtd_transition_rejects_unknown_field() {
 }
 
 #[test]
+#[cfg(feature = "pack-gtd")]
 fn gtd_transition_accepts_well_formed_args() {
     validate_atomic_args(
         "gtd.transition",
@@ -138,6 +140,7 @@ fn gtd_transition_accepts_well_formed_args() {
 }
 
 #[test]
+#[cfg(feature = "pack-gtd")]
 fn gtd_complete_rejects_unknown_field() {
     let err = validate_atomic_args("gtd.complete", &json!({"id": "x", "resutl": "typo"}))
         .expect_err("typo'd `resutl` must be rejected");
@@ -145,6 +148,7 @@ fn gtd_complete_rejects_unknown_field() {
 }
 
 #[test]
+#[cfg(feature = "pack-gtd")]
 fn gtd_complete_accepts_well_formed_args() {
     validate_atomic_args("gtd.complete", &json!({"id": "x", "result": "ok"}))
         .expect("well-formed gtd.complete args must be accepted");

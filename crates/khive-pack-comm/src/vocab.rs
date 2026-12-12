@@ -1,6 +1,6 @@
 //! Static vocabulary: handler definitions and auxiliary schema for the comm pack.
 
-use khive_types::{HandlerDef, IdResolutionMode, ParamDef, Visibility};
+use khive_types::{HandlerDef, IdResolutionMode, PackPostgresMigration, ParamDef, Visibility};
 
 /// The cursor is pack-owned; indexes on notes belong to core migration V52.
 pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 7] = [
@@ -11,6 +11,30 @@ pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 7] = [
     COMM_TOPIC_SCHEMA_STMT,
     COMM_TOPIC_MEMBER_SCHEMA_STMT,
     COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
+];
+
+/// Forward-only Postgres migrations for the comm pack's auxiliary tables.
+pub(crate) static COMM_POSTGRES_MIGRATIONS: [PackPostgresMigration; 4] = [
+    PackPostgresMigration {
+        version: 1,
+        name: "channel_cursor",
+        text: include_str!("../sql/postgres/001-channel-cursor.pgsql"),
+    },
+    PackPostgresMigration {
+        version: 2,
+        name: "channel_topic",
+        text: include_str!("../sql/postgres/002-channel-topic.pgsql"),
+    },
+    PackPostgresMigration {
+        version: 3,
+        name: "suppression",
+        text: include_str!("../sql/postgres/003-suppression.pgsql"),
+    },
+    PackPostgresMigration {
+        version: 4,
+        name: "topics",
+        text: include_str!("../sql/postgres/004-topics.pgsql"),
+    },
 ];
 
 /// One row per forum topic: its slug, title, opener, the number of its latest post and the

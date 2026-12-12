@@ -123,6 +123,7 @@ async fn opt_in_page_offset_is_chainable_and_the_legacy_page_stays_an_array() {
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-session")]
 async fn due_task_pagination_and_empty_session_lists_share_agent_presentation() {
     let server = server_with_packs(&["kg", "gtd", "session"]);
     for (title, status, assignee, date) in [

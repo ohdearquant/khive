@@ -166,6 +166,31 @@ impl Record {
     }
 }
 
+/// The change-set record of stored entity `row`, which holds `keys`: the preimage a delete of
+/// it carries, so the delete refuses if the row changed since it was read.
+pub fn canonical_entity_record(
+    row: &Entity,
+    keys: Vec<String>,
+) -> RuntimeResult<khive_changeset::EntityRecord> {
+    Ok(khive_changeset::EntityRecord {
+        entity: projection::entity(row)?,
+        keys,
+        aliases: row.aliases.clone(),
+    })
+}
+
+/// The change-set record of stored note `row`: the preimage a delete of it carries, so the
+/// delete refuses if the row changed since it was read.
+pub fn canonical_note_record(row: &Note) -> RuntimeResult<khive_types::Note> {
+    Ok(projection::note(row)?)
+}
+
+/// The change-set record of stored edge `row`: the preimage a delete of it carries, so the
+/// delete refuses if the row changed since it was read.
+pub fn canonical_edge_record(row: &Edge) -> RuntimeResult<khive_types::Link> {
+    Ok(projection::edge(row)?)
+}
+
 /// The change-set view of a stored entity: its fields, the keys it holds and
 /// its aliases with their origins.
 fn entity_record(
@@ -265,14 +290,35 @@ impl KeyLedger {
 ///
 /// Schema, count, and unsupported operation checks run before asynchronous preparation.
 /// Every constituent is authorized with the applying caller. The returned opaque
-/// plans must run together through [`crate::run_atomic_unit`].
+/// plans must run together through [`crate::run_atomic_unit`]. The changeset may hold at
+/// most [`khive_types::pack::ATOMIC_MAX_OPS_DEFAULT`] operations.
 pub async fn prepare_canonical_changeset(
     runtime: &KhiveRuntime,
     registry: &VerbRegistry,
     token: &NamespaceToken,
     changeset: &ChangeSet,
 ) -> RuntimeResult<Vec<AtomicOpPlan>> {
-    validate(changeset)?;
+    prepare_canonical_changeset_within(
+        runtime,
+        registry,
+        token,
+        changeset,
+        khive_types::pack::ATOMIC_MAX_OPS_DEFAULT,
+    )
+    .await
+}
+
+/// [`prepare_canonical_changeset`] with the caller's own operation maximum (ADR-099
+/// Amendment 9). The maximum bounds how long the atomic unit holds the writer, so a caller
+/// passes one above the default only for a write that cannot be split.
+pub async fn prepare_canonical_changeset_within(
+    runtime: &KhiveRuntime,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    changeset: &ChangeSet,
+    max_ops: usize,
+) -> RuntimeResult<Vec<AtomicOpPlan>> {
+    validate(changeset, max_ops)?;
     let now = chrono::Utc::now().timestamp_micros();
     let mut shadow: HashMap<Uuid, Option<Record>> = HashMap::new();
     let mut plans = Vec::with_capacity(changeset.ops.len());
@@ -329,13 +375,18 @@ pub async fn prepare_canonical_changeset(
                             (Record::Entity(row), plan)
                         }
                         CreateTarget::Note(_) => {
-                            let (row, plan) = crate::atomic_prepare::prepare_add_note_record(
+                            let (row, mut plan) = crate::atomic_prepare::prepare_add_note_record(
                                 runtime,
                                 &op_token,
                                 &args,
                                 Some(id),
                             )
                             .await?;
+                            if let AtomicOpPlan::AddNote(plan) = &mut plan {
+                                if let Some(guard) = &mut plan.note_guard {
+                                    guard.use_supersede_read_scope(&request_scope);
+                                }
+                            }
                             projection::note(&row)?;
                             (Record::Note(row), plan)
                         }
@@ -596,16 +647,16 @@ pub async fn prepare_canonical_changeset(
     Ok(plans)
 }
 
-fn validate(changeset: &ChangeSet) -> RuntimeResult<()> {
+fn validate(changeset: &ChangeSet, max: usize) -> RuntimeResult<()> {
     if changeset.envelope.schema_version != khive_changeset::CURRENT_SCHEMA_VERSION {
         return Err(RuntimeError::InvalidInput(
             "unsupported canonical schema_version".into(),
         ));
     }
-    let max = khive_types::pack::ATOMIC_MAX_OPS_DEFAULT;
     if changeset.ops.len() > max {
         return Err(RuntimeError::InvalidInput(format!(
-            "canonical changeset exceeds {max} operations"
+            "canonical changeset has {} operations; maximum is {max}",
+            changeset.ops.len()
         )));
     }
     for (op_index, op) in changeset.ops.iter().enumerate() {
@@ -995,6 +1046,8 @@ fn reject_delete_alias(op: &DeleteOp) -> RuntimeResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod max_ops_tests;
 #[cfg(test)]
 mod reserved_property_tests;
 #[cfg(test)]

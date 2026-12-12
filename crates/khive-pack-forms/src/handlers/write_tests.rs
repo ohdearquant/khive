@@ -7,6 +7,7 @@ use khive_runtime::{
 use khive_types::{Namespace, Pack};
 
 use super::*;
+use crate::store::lost_on;
 use crate::FormsPack;
 
 struct Harness {
@@ -1282,3 +1283,155 @@ async fn a_revision_held_in_another_read_namespace_loads_into_the_write_namespac
         .expect("the revision loads");
     assert_eq!(alone_loaded["loaded"], true, "{alone_loaded}");
 }
+
+/// The values of `delivery` as each attempt of a write reading `reads` saw them, and the
+/// write's answer.
+async fn delivery_values_seen(ctx: &Ctx<'_>, reads: &DocumentReads) -> (Vec<usize>, Value) {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let answer = attempts_reading(ctx, Some(reads), |graph| {
+        let seen = &seen;
+        async move {
+            let field = graph.find_field("delivery")?.id;
+            let values = graph.values_of_field(field).len();
+            seen.lock().expect("seen").push(values);
+            graph.answered_from_reads()?;
+            Ok(json!(values))
+        }
+    })
+    .await
+    .expect("the write answers");
+    (seen.into_inner().expect("seen"), answer)
+}
+
+/// A write on the graph read for one document reaches a field the document does not name,
+/// by a route the document's texts do not cover. Its edge query is not answered from the
+/// empty edge list: the attempt is dropped and the write reads the whole namespace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_reached_outside_the_document_reads_the_whole_namespace() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut seed = document();
+    seed["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!({
+            "name": "delivery", "definition": "How the recipient receives the document.",
+            "value_type": "choice",
+            "values": [{"name": "post", "definition": "By mail."}, {"name": "collect", "definition": "In person."}]
+        }));
+    load(&ctx, json!({"document": seed}))
+        .await
+        .expect("the form loads");
+
+    let unnamed = DocumentReads::new(&json!({"form_id": "OTHER-1"}), Vec::new());
+    let (seen, answer) = delivery_values_seen(&ctx, &unnamed).await;
+    assert_eq!(seen, [0, 2], "the partial read's empty answer is dropped");
+    assert_eq!(answer, json!(2));
+
+    // Control: a document naming the field answers from its own read, once.
+    let named = DocumentReads::new(&json!({"field": "Delivery"}), Vec::new());
+    let (seen, answer) = delivery_values_seen(&ctx, &named).await;
+    assert_eq!(seen, [2]);
+    assert_eq!(answer, json!(2));
+}
+
+/// A form document carrying each of the top-level members a form document takes.
+fn every_member() -> Value {
+    json!({
+        "form_id": "MEMBERS-1",
+        "revision": "1",
+        "title": "Every member",
+        "printed_number": "M-1",
+        "printed_edition": "Rev. 1",
+        "source": {"url": "https://forms.example/members-1.pdf", "sha256": "7".repeat(64)},
+        "document_type": {"id": "members-permit", "name": "Members permit", "origin": "applicant"},
+        "issuer": {"name": "Office of Example", "jurisdiction": "US"},
+        "terms": {"kinds": ["party"], "roles": ["applicant"],
+            "purposes": [{"name": "filing", "definition": "Filing with the office."}]},
+        "purposes": ["filing"],
+        "subjects": [{"id": "applicant", "kind": "party", "role": "applicant"}],
+        "fields": [
+            {"name": "gate", "definition": "Whether the condition applies.", "value_type": "choice",
+             "values": [{"name": "yes", "definition": "It applies."}, {"name": "no", "definition": "It does not apply."}]},
+            {"name": "detail", "definition": "The supporting detail.", "value_type": "text"},
+            {"name": "note", "definition": "A note to the office.", "value_type": "text"}
+        ],
+        "sections": [{"label": "Part A", "order": 1}],
+        "items": [
+            {"label": "Gate", "page": 1, "order": 1, "item_kind": "choice", "filled_by": "applicant", "about": "applicant", "section": "Part A", "field": "gate"},
+            {"label": "Detail", "page": 1, "order": 2, "item_kind": "text", "filled_by": "applicant", "about": "applicant", "necessity": "optional", "section": "Part A", "field": "detail"},
+            {"label": "Note", "page": 1, "order": 3, "item_kind": "text", "filled_by": "applicant", "about": "applicant", "necessity": "optional", "section": "Part A", "field": "note"}
+        ],
+        "rules": [
+            {"text": "Give the detail if the condition applies.", "page": 1, "depends_on": [{"field": "gate", "value": "yes"}], "enables": [{"item": "Detail"}]}
+        ],
+        "relations": [{"relation": "competes_with", "form": "MEMBERS-2"}],
+        "constraints": [
+            {"must": "differ", "text": "The note and the detail differ.",
+             "lines": [{"subject": "applicant", "field": "detail"}, {"subject": "applicant", "field": "note"}]}
+        ]
+    })
+}
+
+/// forms.load refuses a member outside `DOCUMENT_MEMBERS` before it reads the document, so the
+/// list and what the load reads must hold the same members. Each listed member is read: a
+/// document carrying all of them loads, and the same document with one member given a value of
+/// the wrong shape is refused naming that member. Each member the load reads by name is listed:
+/// the readers in write.rs and lines.rs take a member as `(doc, "name")`, and the two printed
+/// identifiers are read by `params::validate_printed_identifiers`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_document_members_are_the_members_the_load_reads() {
+    let listed: std::collections::BTreeSet<&str> = DOCUMENT_MEMBERS.iter().copied().collect();
+    assert_eq!(
+        listed.len(),
+        DOCUMENT_MEMBERS.len(),
+        "no member is listed twice"
+    );
+    let document = every_member();
+    let carried: std::collections::BTreeSet<&str> = document
+        .as_object()
+        .expect("document")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(carried, listed, "the document carries every listed member");
+
+    let harness = Harness::new();
+    let token = harness.token();
+    load(&harness.ctx(&token), json!({"document": document.clone()}))
+        .await
+        .expect("a document carrying every member loads");
+    for member in DOCUMENT_MEMBERS {
+        let mut refusals = Vec::new();
+        for wrong in [json!([]), json!({})] {
+            let mut changed = document.clone();
+            changed[*member] = wrong;
+            let harness = Harness::new();
+            let token = harness.token();
+            if let Err(error) = load(&harness.ctx(&token), json!({"document": changed})).await {
+                refusals.push(error.to_string());
+            }
+        }
+        assert!(
+            refusals.iter().any(|refusal| refusal.contains(member)),
+            "{member} given a value of the wrong shape is not refused by name, so the load does not read it: {refusals:?}"
+        );
+    }
+
+    let mut read = std::collections::BTreeSet::new();
+    for source in [include_str!("write.rs"), include_str!("lines.rs")] {
+        for (at, opening) in source.match_indices("(doc, \"") {
+            let rest = &source[at + opening.len()..];
+            read.insert(&rest[..rest.find('"').expect("a closing quote")]);
+        }
+    }
+    read.extend(["printed_number", "printed_edition"]);
+    assert_eq!(
+        read, listed,
+        "the members the load reads by name are the listed members"
+    );
+}
+
+#[path = "write_replay_units_tests.rs"]
+mod replay_units_tests;

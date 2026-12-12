@@ -107,6 +107,16 @@ pub(super) fn read_bounded_ops_line_with_limit<R: std::io::BufRead>(
 /// Validate the complete source before runtime construction or writes, while
 /// spooling a stable bounded snapshot instead of retaining all argument Values.
 pub(super) fn validate_ops_file(path: &Path) -> Result<ValidatedOpsFile> {
+    validate_ops_file_filling_namespace(path, None)
+}
+
+/// [`validate_ops_file`], with `namespace` given to every entry whose `args`
+/// name none (`kkernel exec --namespace`, ADR-007 Rule 0). The snapshot holds
+/// the filled entries, so every dispatch mode reads the same operations.
+pub(super) fn validate_ops_file_filling_namespace(
+    path: &Path,
+    namespace: Option<&str>,
+) -> Result<ValidatedOpsFile> {
     let file =
         std::fs::File::open(path).with_context(|| format!("open ops-file {}", path.display()))?;
     let metadata_len = file
@@ -135,10 +145,28 @@ pub(super) fn validate_ops_file(path: &Path) -> Result<ValidatedOpsFile> {
                 "ops-file exceeds the {MAX_OPS_FILE_BYTES}-byte total limit while reading line {line_num}"
             );
         }
-        if let Some(op) = parse_ops_file_line(&raw, line_num)? {
+        if let Some(mut op) = parse_ops_file_line(&raw, line_num)? {
+            let filled = match (namespace, op.args.as_object_mut()) {
+                (Some(namespace), Some(args)) if !args.contains_key("namespace") => {
+                    args.insert("namespace".to_owned(), serde_json::json!(namespace));
+                    let line = serde_json::json!({"tool": op.tool, "args": op.args}).to_string();
+                    if line.len() > MAX_OPS_FILE_LINE_BYTES {
+                        return Err(refusal_error(
+                            RefusalReason::ParseError,
+                            format!(
+                                "ops-file line {line_num} exceeds the \
+                                 {MAX_OPS_FILE_LINE_BYTES}-byte line limit once --namespace \
+                                 is added to it"
+                            ),
+                        ));
+                    }
+                    Some(line)
+                }
+                _ => None,
+            };
             *per_verb.entry(op.tool).or_insert(0) += 1;
             snapshot
-                .write_all(raw.trim().as_bytes())
+                .write_all(filled.as_deref().unwrap_or(raw.trim()).as_bytes())
                 .context("write validated ops-file snapshot")?;
             snapshot
                 .write_all(b"\n")

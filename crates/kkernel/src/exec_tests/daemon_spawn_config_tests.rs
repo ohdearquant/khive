@@ -15,7 +15,7 @@
 std::thread_local! {
     static SPY_CAPTURED_CONFIG_ID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
-    static SPY_CAPTURED_CONFIG_PATH: std::cell::RefCell<Option<PathBuf>> =
+    static SPY_CAPTURED_CONFIG_PATH: std::cell::RefCell<Option<khive_mcp::daemon::DaemonConfigSelection>> =
         const { std::cell::RefCell::new(None) };
     static SPY_CAPTURED_DB: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
@@ -26,7 +26,7 @@ std::thread_local! {
 #[cfg(unix)]
 fn spy_capture_config_id<'a>(
     frame: &'a DaemonRequestFrame,
-    config: Option<PathBuf>,
+    config: Option<khive_mcp::daemon::DaemonConfigSelection>,
     db: Option<&'a str>,
     packs: Vec<String>,
 ) -> super::ForwardFuture<'a> {
@@ -40,7 +40,7 @@ fn spy_capture_config_id<'a>(
 #[cfg(unix)]
 fn spy_capture_config_and_succeed<'a>(
     frame: &'a DaemonRequestFrame,
-    config: Option<PathBuf>,
+    config: Option<khive_mcp::daemon::DaemonConfigSelection>,
     db: Option<&'a str>,
     packs: Vec<String>,
 ) -> super::ForwardFuture<'a> {
@@ -108,7 +108,7 @@ async fn explicit_config_reaches_daemon_spawn_seam() {
     );
     assert_eq!(
         SPY_CAPTURED_CONFIG_PATH.with(|captured| captured.borrow_mut().take()),
-        Some(config_path),
+        Some(khive_mcp::daemon::DaemonConfigSelection::Explicit(config_path)),
         "the daemon spawn seam must receive the same explicit config path used to resolve the exec frame"
     );
 }

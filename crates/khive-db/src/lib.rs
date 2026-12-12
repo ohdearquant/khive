@@ -12,6 +12,10 @@
 //! and releases the lease. The process keeps running: the host decides whether
 //! to exit.
 
+/// Read-only admin inspection of frozen files and live WAL databases.
+pub mod admin_inspection;
+#[cfg(test)]
+mod admin_inspection_tests;
 /// Transaction-scoped persistence for shared authority records.
 pub mod authority;
 /// Concrete storage backend providing capability-trait factories.
@@ -22,6 +26,7 @@ pub mod checkpoint;
 #[allow(dead_code)]
 mod code_map_vfs;
 mod connection_settlement;
+mod database_copy;
 /// Durable database owner identity paired with the opened physical file.
 pub mod database_owner_identity;
 /// Read-only-by-intent database-integrity and WAL/checkpoint diagnostics.
@@ -53,6 +58,8 @@ pub mod graph_lint;
 /// Canonical physical store sets for cooperative maintenance metadata.
 #[cfg(unix)]
 pub mod maintenance;
+/// Caller-executed bounded reads for the supersede census.
+pub mod memory_census;
 /// Schema migration system (versioned migrations).
 pub mod migrations;
 /// What a live store's schema says about `namespace` (ADR-189).
@@ -85,6 +92,8 @@ mod statement_observer;
 pub mod stores;
 /// Append-only NDJSON writer-timeout event sink (crate-internal).
 mod timeout_sink;
+/// Preservation-mode NDJSON export, import, and parity reporting (ADR-228 R11).
+pub mod transfer;
 /// Metadata-only copy-size estimate for guarded VACUUM admission.
 mod vacuum_capacity;
 /// Cross-process WAL-pin attribution sidecar (ADR-091 Amendment 2 Plank B).
@@ -106,6 +115,10 @@ mod test_process;
 #[cfg(test)]
 mod lease_latency_tests;
 
+pub use admin_inspection::{
+    inspect_database, AdminInspection, AdminInspectionAccess, AdminInspectionError,
+    AdminRecoveryReason,
+};
 pub use backend::StorageBackend;
 pub use checkpoint::{
     checkpoint_once, run_checkpoint_task, CheckpointConfig, CheckpointLifecycleOwner,
@@ -145,10 +158,17 @@ pub use pool::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use read_cancellation::scope_test_read_progress;
-pub use read_cancellation::{sqlite_interrupt_grace_from_env, DEFAULT_SQLITE_INTERRUPT_GRACE_MS};
+pub use read_cancellation::{
+    scope_read_worker_settlement, sqlite_interrupt_grace_from_env,
+    DEFAULT_SQLITE_INTERRUPT_GRACE_MS,
+};
 pub use sql_bridge::SqlBridge;
 #[cfg(any(test, feature = "test-support"))]
 pub use statement_observer::{StartedStatement, StatementStartObservation};
+pub use transfer::{
+    export_ndjson, import_ndjson, parity_report, ParityReport, TableParity, TransferSummary,
+    TransferTable,
+};
 pub use writer_task::WriterTaskHandle;
 
 #[cfg(test)]
@@ -161,3 +181,6 @@ mod reader_lease_tests;
 
 #[cfg(test)]
 mod raw_sql_reader_admission_tests;
+
+#[cfg(test)]
+mod memory_census_query_tests;

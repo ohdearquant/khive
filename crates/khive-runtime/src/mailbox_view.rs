@@ -121,12 +121,12 @@ impl KhiveRuntime {
                 ));
             }
         };
-        let req = GateRequest::new(
+        let req = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.gate_namespace().clone(),
             verb,
             args.clone(),
-        );
+        ));
         validate_mailbox_request(&req)?;
         if let Some(selector_field) = selector_field {
             if args.get(selector_field).and_then(Value::as_str) != selector {

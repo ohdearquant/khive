@@ -47,8 +47,8 @@ pub(crate) static BLOB_HANDLERS: [HandlerDef; 9] = [
     },
     HandlerDef {
         name: "blob.get",
-        description: "Read an object back by ContentRef, base64-encoded in the response. \
-                       Optionally slice a byte range of the object.",
+        description: "Read an object by ContentRef as base64 bytes, or as UTF-8 text with as=\"text\". \
+                       Text mode refuses invalid UTF-8. Ranges select from the verified whole object.",
         visibility: Visibility::Verb,
         category: khive_types::VerbCategory::Assertive,
         params: &[
@@ -63,8 +63,28 @@ pub(crate) static BLOB_HANDLERS: [HandlerDef; 9] = [
                 name: "range",
                 param_type: "object",
                 required: false,
-                description: "Optional { offset, length } byte range, applied to the fetched \
-                               object (the store has no partial-read capability).",
+                description: "Base64 reads only: { offset, length } in bytes. Offset defaults to zero; omitted or null length selects through the end.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "as",
+                param_type: "string",
+                required: false,
+                description: "Set to text to return UTF-8 text instead of base64 bytes.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "line_range",
+                param_type: "object",
+                required: false,
+                description: "Text mode only: { offset, length } in zero-based lines, retaining line terminators. Offset defaults to zero; omitted or null length selects through the end.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "char_range",
+                param_type: "object",
+                required: false,
+                description: "Text mode only: { offset, length } in zero-based Unicode scalar values, applied after line_range. Offset defaults to zero; omitted or null length selects through the end.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
         ],

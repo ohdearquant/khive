@@ -883,6 +883,23 @@ to the channel that loses the original and is specified with #5404's ingest chan
 
 ---
 
+## Amendment 7 (2026-12-09): reading an object as text
+
+`blob.get` accepts `as="text"` to decode the complete verified object as UTF-8 and return
+`text` in place of base64 `bytes`. Invalid UTF-8 is refused. BlobStore retains bytes and
+size, not an object media type; the optional media type on import is receipt metadata.
+
+Text mode accepts `line_range` and `char_range`, each `{offset, length}` with a zero-based
+non-negative offset and optional non-negative length. Line selection precedes character
+selection when both are supplied. Lines include their newline terminators; empty text has
+no lines and a final newline adds no empty line. Characters are Unicode scalar values. An
+offset past the available selection is refused and a length past the end is clipped. A
+returned range reports the selected offset and length; `size` is the full object size in
+bytes. Byte `range` is unavailable in text mode, and text ranges require text mode. Both
+modes retain the existing verified whole-object hydration and response frame limits.
+
+---
+
 ## Implementation Notes
 
 - `crates/khive-storage/src/blob.rs` — `ContentRef`, `BlobOrphanSweepConfig`,

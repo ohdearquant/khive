@@ -4,25 +4,36 @@
 //! and no embedders. This does not exercise daemon forwarding, independent
 //! processes, post-commit obligation failure, or Python's native socket client.
 
+#[cfg(feature = "pack-memory")]
 #[path = "../../khive-runtime/tests/support/receipt_credentials.rs"]
 mod receipt_credentials;
 
+#[cfg(feature = "pack-memory")]
 use std::ops::Deref;
+#[cfg(feature = "pack-memory")]
 use std::time::Duration;
 
-use khive_mcp::server::{compute_config_id, KhiveMcpServer};
+use khive_mcp::server::compute_config_id;
+#[cfg(feature = "pack-memory")]
+use khive_mcp::server::KhiveMcpServer;
 use khive_runtime::credentials::{
     CredentialConfig, CredentialKind, VisibilityReceiptConfig, VisibilityReceiptKeyConfig,
 };
 use khive_runtime::daemon::{config_ids_compatible, first_config_mismatch_field};
-use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig};
+use khive_runtime::RuntimeConfig;
+#[cfg(feature = "pack-memory")]
+use khive_runtime::{KhiveRuntime, Namespace};
+#[cfg(feature = "pack-memory")]
 use khive_storage::{SqlStatement, SqlValue};
+#[cfg(feature = "pack-memory")]
 use rmcp::{
     model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
+#[cfg(feature = "pack-memory")]
 use serde_json::{json, Value};
 
+#[cfg(feature = "pack-memory")]
 const ACTOR: &str = "test:mcp-key-writer";
 
 fn receipt_identity_config() -> RuntimeConfig {
@@ -283,15 +294,18 @@ fn receipt_identity_tracks_shared_credentials_and_every_key_reference() {
     }
 }
 
+#[cfg(feature = "pack-memory")]
 #[derive(Clone, Default)]
 struct MemoryClient;
 
+#[cfg(feature = "pack-memory")]
 impl ClientHandler for MemoryClient {
     fn get_info(&self) -> ClientConfig {
         ClientConfig::default()
     }
 }
 
+#[cfg(feature = "pack-memory")]
 fn memory_runtime() -> anyhow::Result<KhiveRuntime> {
     Ok(KhiveRuntime::new(RuntimeConfig {
         db_path: None,
@@ -303,6 +317,7 @@ fn memory_runtime() -> anyhow::Result<KhiveRuntime> {
     })?)
 }
 
+#[cfg(feature = "pack-memory")]
 async fn connect() -> anyhow::Result<impl Deref<Target = rmcp::service::Peer<rmcp::RoleClient>>> {
     connect_runtime(receipt_credentials::with_receipt_credentials(
         memory_runtime()?,
@@ -310,6 +325,7 @@ async fn connect() -> anyhow::Result<impl Deref<Target = rmcp::service::Peer<rmc
     .await
 }
 
+#[cfg(feature = "pack-memory")]
 async fn connect_runtime(
     runtime: KhiveRuntime,
 ) -> anyhow::Result<impl Deref<Target = rmcp::service::Peer<rmcp::RoleClient>>> {
@@ -325,6 +341,7 @@ async fn connect_runtime(
     Ok(MemoryClient.serve(client_transport).await?)
 }
 
+#[cfg(feature = "pack-memory")]
 async fn request(
     client: &impl Deref<Target = rmcp::service::Peer<rmcp::RoleClient>>,
     tool: &str,
@@ -356,6 +373,7 @@ async fn request(
     Ok(results[0].clone())
 }
 
+#[cfg(feature = "pack-memory")]
 async fn ok(
     client: &impl Deref<Target = rmcp::service::Peer<rmcp::RoleClient>>,
     tool: &str,
@@ -366,6 +384,7 @@ async fn ok(
     Ok(receipt["result"].clone())
 }
 
+#[cfg(feature = "pack-memory")]
 fn remember(key: Option<&str>, namespace: Option<&str>, source_id: Option<&str>) -> Value {
     let mut args = json!({
         "content": "MCP keyed-memory contract sentinel",
@@ -385,12 +404,14 @@ fn remember(key: Option<&str>, namespace: Option<&str>, source_id: Option<&str>)
     args
 }
 
+#[cfg(feature = "pack-memory")]
 fn id(result: &Value) -> &str {
     let id = result["id"].as_str().expect("successful result UUID");
     assert_eq!(uuid::Uuid::parse_str(id).unwrap().to_string(), id);
     id
 }
 
+#[cfg(feature = "pack-memory")]
 fn assert_conflict(receipt: &Value, key: &str, holder_id: &str) {
     assert_eq!(receipt["ok"], false, "replay must refuse: {receipt}");
     assert!(
@@ -412,6 +433,7 @@ fn assert_conflict(receipt: &Value, key: &str, holder_id: &str) {
     assert!(error.get("domain_result").is_none(), "{receipt}");
 }
 
+#[cfg(feature = "pack-memory")]
 fn assert_replay(receipt: &Value, holder_id: &str) {
     assert_eq!(receipt["ok"], true, "replay must succeed: {receipt}");
     assert_eq!(receipt["result"]["replayed"], true, "{receipt}");
@@ -422,6 +444,7 @@ fn assert_replay(receipt: &Value, holder_id: &str) {
     );
 }
 
+#[cfg(feature = "pack-memory")]
 async fn memories(
     client: &impl Deref<Target = rmcp::service::Peer<rmcp::RoleClient>>,
     namespace: &str,
@@ -435,6 +458,7 @@ async fn memories(
     Ok(page["items"].as_array().expect("memory list items").clone())
 }
 
+#[cfg(feature = "pack-memory")]
 async fn annotations(
     client: &impl Deref<Target = rmcp::service::Peer<rmcp::RoleClient>>,
     namespace: &str,
@@ -456,6 +480,7 @@ async fn annotations(
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-memory")]
 async fn memory_keys_mcp_replay_preserves_holder_and_single_source_edge() -> anyhow::Result<()> {
     let client = connect().await?;
     let namespace = "keys:mcp-replay";
@@ -524,6 +549,7 @@ async fn memory_keys_mcp_replay_preserves_holder_and_single_source_edge() -> any
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-memory")]
 async fn memory_keys_mcp_empty_key_is_present_and_unkeyed_calls_remain_distinct(
 ) -> anyhow::Result<()> {
     let client = connect().await?;
@@ -546,6 +572,7 @@ async fn memory_keys_mcp_empty_key_is_present_and_unkeyed_calls_remain_distinct(
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-memory")]
 async fn memory_keys_mcp_namespace_pin_is_exact_and_independent_of_actor_default(
 ) -> anyhow::Result<()> {
     let client = connect().await?;
@@ -582,6 +609,7 @@ async fn memory_keys_mcp_namespace_pin_is_exact_and_independent_of_actor_default
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-memory")]
 async fn memory_keys_mcp_validation_counts_utf8_bytes_before_note_or_edge_writes(
 ) -> anyhow::Result<()> {
     let client = connect().await?;
@@ -631,6 +659,7 @@ async fn memory_keys_mcp_validation_counts_utf8_bytes_before_note_or_edge_writes
 
 /// Snapshot the actual domain rows, including any dynamically created vector
 /// tables, rather than treating equal row counts as proof of a no-write replay.
+#[cfg(feature = "pack-memory")]
 async fn visibility_domain_rows(runtime: &KhiveRuntime) -> anyhow::Result<Value> {
     let mut reader = runtime.sql().reader().await?;
     let tables = reader
@@ -679,6 +708,7 @@ async fn visibility_domain_rows(runtime: &KhiveRuntime) -> anyhow::Result<Value>
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-memory")]
 async fn classified_receipt_replays_reconcile_through_the_request_envelope() -> anyhow::Result<()> {
     for (epoch, expected_reason, retryable) in [
         ("legacy", "legacy_receipt_absent", false),
@@ -784,6 +814,7 @@ async fn classified_receipt_replays_reconcile_through_the_request_envelope() -> 
 }
 
 #[tokio::test]
+#[cfg(feature = "pack-memory")]
 async fn absent_receipt_key_writes_without_a_token_and_keeps_receipt_rows() -> anyhow::Result<()> {
     let runtime = memory_runtime()?;
     let client = connect_runtime(runtime.clone()).await?;

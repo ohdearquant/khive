@@ -116,12 +116,15 @@ pub use runtime_config::{
     apply_env_output_format, build_single_backend_runtime, config_discovery_db_anchor,
     enable_events_forwarding_for_daemon, install_resolved_blob_store, resolve_runtime_config,
     resolve_runtime_config_with_actor_ownership, resolve_runtime_config_with_db_anchor,
-    resolved_actor_disclosure, resolved_database_disclosure, resolved_volume_lock_disclosure,
-    resolved_wal_ceiling_disclosure, ConfiguredActorOwnership, RuntimeConfigInputs,
+    resolve_serving_runtime_config, resolve_serving_runtime_config_with_actor_ownership,
+    resolve_serving_runtime_config_with_db_anchor, resolved_actor_disclosure,
+    resolved_database_disclosure, resolved_volume_lock_disclosure, resolved_wal_ceiling_disclosure,
+    ConfiguredActorOwnership, RuntimeConfigInputs,
 };
 
 use runtime_config::{
-    build_pack_runtime, build_single_backend_runtime_with_max_readers, opened_diagnostic_backends,
+    bind_declared_postgres_backend, build_pack_runtime,
+    build_single_backend_runtime_with_max_readers, opened_diagnostic_backends,
     prepare_core_schema_for_boot, prepare_single_backend_for_schema_admin,
 };
 
@@ -129,8 +132,11 @@ use runtime_config::{
 use runtime_config::{open_single_backend, resolve_runtime_wal_ceiling, volume_lock_disclosure};
 
 use disk_policy::{disk_guard_numbers, open_backend_with_policies, validate_disk_guard_topology};
+#[path = "serve/project_boot.rs"]
+mod project_boot;
 #[path = "serve/project_installs.rs"]
 mod project_installs;
+use project_boot::prepare_projects_for_server;
 #[path = "serve/runtime_hooks.rs"]
 mod runtime_hooks;
 #[cfg(test)]
@@ -140,10 +146,11 @@ pub use events_socket_preflight::{
     preflight_daemon_configuration, preflight_events_socket_for_boot,
     prepare_preflighted_daemon_store_plan,
 };
+#[cfg(all(test, unix))]
+pub(crate) use project_installs::kg_registry_over;
 pub use project_installs::project_install;
-pub(crate) use project_installs::project_serving_for;
-#[cfg(test)]
-pub(crate) use project_installs::{find_or_create_project_entity, kg_registry_over};
+#[cfg(all(test, unix, feature = "pack-projects"))]
+pub(crate) use project_installs::{find_or_create_project_entity, project_serving_for};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -347,6 +354,7 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         backends,
         main_backend,
         shared_hydrator,
+        effective_backends,
     } = prepare_configured_storage_topology(
         base_config,
         khive_cfg,
@@ -395,18 +403,22 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
             // pack the main runtime's embedder wiring for core().
             rt_config.disable_embedding_models();
         }
-        per_pack_runtimes_local.insert(
-            pack_name.clone(),
-            build_pack_runtime(
-                backend,
-                backend_name,
-                rt_config,
-                &main_backend,
-                &default_runtime,
-                declared_backend_db_paths.clone(),
-                diagnostic_backends.clone(),
-            )?,
-        );
+        let runtime = build_pack_runtime(
+            backend,
+            backend_name,
+            rt_config,
+            &main_backend,
+            &default_runtime,
+            declared_backend_db_paths.clone(),
+            diagnostic_backends.clone(),
+        )?;
+        // Bind by the backend as opened: a `:memory:` override has made it in-memory.
+        let opened = effective_backends
+            .iter()
+            .find(|effective| effective.name == backend_name)
+            .unwrap_or(backend_config);
+        let runtime = bind_declared_postgres_backend(runtime, khive_cfg, opened, pack_name).await?;
+        per_pack_runtimes_local.insert(pack_name.clone(), runtime);
     }
 
     let gtd_event_coverage_gap = per_pack_runtimes_local
@@ -545,7 +557,7 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
 
     // Built once per boot, after the main store's boot repair, and recorded on
     // the default runtime, where the server and the projects pack read it.
-    let projects = project_serving_for(khive_cfg, &default_runtime).await?;
+    prepare_projects_for_server(khive_cfg, &default_runtime).await?;
 
     Ok(MultiBackendRegistry {
         registry,
@@ -555,7 +567,6 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         main_backend,
         default_runtime,
         recipient_ingress,
-        projects,
     })
 }
 
@@ -578,6 +589,10 @@ mod poll_timing_tests;
 #[cfg(all(test, feature = "channel-email"))]
 #[path = "serve_outbox_claim_tests.rs"]
 mod outbox_claim_tests;
+
+#[cfg(all(test, feature = "channel-email"))]
+#[path = "serve_delivery_unknown_tests.rs"]
+mod delivery_unknown_tests;
 
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
 #[path = "serve_outbox.rs"]

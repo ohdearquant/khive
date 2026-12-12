@@ -304,6 +304,12 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
             value["retryable"] = json!(false);
             return value;
         }
+        RuntimeError::AfterPossibleDomainWrite { source } => {
+            let mut value = runtime_error_value_inner(*source, disposition);
+            value["domain_disposition"] = json!(disposition.as_str());
+            value["retryable"] = json!(false);
+            return value;
+        }
 
         RuntimeError::WithResolution { context } => {
             let crate::error::ResolutionFailureContext { source, resolution } = context;
@@ -420,6 +426,18 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
             {
                 value["code"] = json!("external_id_unverifiable");
             }
+            // A pack refusal names its code in `details.refusal`; the caller reads it as `code`.
+            if k.kind() == khive_types::ErrorKind::InvalidInput {
+                if let Some(refusal) = k.details().and_then(|d| d.get("refusal")) {
+                    value["code"] = json!(refusal);
+                }
+            }
+            if k.kind() == khive_types::ErrorKind::Unavailable
+                && k.details().and_then(|d| d.get("reason")) == Some("neighbor_cursor_unavailable")
+            {
+                value["code"] = json!("neighbor_cursor_unavailable");
+                value["retryable"] = json!(false);
+            }
             value
         }
         RuntimeError::RemoteFetchError { remote, message } => json!({
@@ -437,6 +455,7 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
         | RuntimeError::Query(_)
         | RuntimeError::InvalidInput(_)
         | RuntimeError::UnknownVerb(_)
+        | RuntimeError::StaleRecipientIngress(_)
         | RuntimeError::Unconfigured(_)
         | RuntimeError::UnknownModel(_)
         | RuntimeError::Embedding(_)
@@ -456,6 +475,9 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
         | RuntimeError::NamespaceMismatch { .. }
         | RuntimeError::AmbiguousPrefix { .. }
         | RuntimeError::CrossBackendMergeUnsupported { .. }
+        | RuntimeError::BackendUnserved { .. }
+        | RuntimeError::BackendTouched { .. }
+        | RuntimeError::ShapeUnserved { .. }
         | RuntimeError::UnknownRemote { .. }
         | RuntimeError::RemoteCacheMissing { .. }
         | RuntimeError::AmbiguousId { .. }

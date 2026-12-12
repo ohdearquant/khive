@@ -10,6 +10,9 @@ execution path. Both targets use ten samples, a 100 ms warmup and a one-second
 measurement target unless Criterion command-line options override them. Setup can
 make total wall time substantially longer than the measured interval.
 
+The separate [hub read-scope comparison](hub-screen-benchmark.md) measures 1K/10K
+neighbor hubs over one and three backends against pinned pre-screen source.
+
 ## Run commands
 
 A qualified-host baseline runs every scenario with its target's own Criterion

@@ -111,6 +111,46 @@ async fn run_bulk(configured: Option<u64>, cli: Option<u32>, expected: u32) {
 }
 
 #[tokio::test]
+async fn graph_reindex_reports_running_memory_index_visibility_on_stderr() {
+    let mut fixture = None;
+    let child = run_exact_test_in_child("KKERNEL_REINDEX_VISIBILITY_CHILD", false, |command| {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("KHIVE_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env(FIXTURE_ROOT, root.path())
+            .env("HOME", home)
+            .env_remove("LATTICE_MODEL_CACHE")
+            .env("KHIVE_TEST_HARNESS", "1")
+            .env("KHIVE_VOLUME_LOCK_DIR", root.path().join("volume-locks"))
+            .env("KHIVE_LOCK", root.path().join("recovery.lock"))
+            .stderr(std::fs::File::create(root.path().join("stderr")).unwrap());
+        fixture = Some(root);
+    });
+    if child {
+        let root = fixture.unwrap();
+        let stderr = std::fs::read_to_string(root.path().join("stderr")).unwrap();
+        assert!(
+            stderr.contains("at most once every five seconds per model"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("best-effort check"), "{stderr}");
+        assert!(
+            stderr.contains("able to build indexes can rebuild in the background"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("no guaranteed completion time"), "{stderr}");
+        return;
+    }
+    run_bulk(None, None, 128).await;
+}
+
+#[tokio::test]
 async fn configured_batch_above_limit_warns_once_with_selected_file_and_effective_value() {
     if capture_in_child(Some(901)) {
         return;

@@ -8,11 +8,14 @@ use khive_types::{
 };
 
 /// Source ingest and registered-map reads (ADR-085, ADR-139).
-pub(crate) static CODE_HANDLERS: [HandlerDef; 4] = [
+pub(crate) static CODE_HANDLERS: [HandlerDef; 7] = [
     INGEST,
     crate::read_vocab::LIST,
     crate::read_vocab::SEARCH,
     crate::read_vocab::DEPS,
+    crate::analysis_vocab::COUPLING,
+    crate::analysis_vocab::HEALTH,
+    crate::analysis_vocab::CYCLES,
 ];
 
 const INGEST: HandlerDef = HandlerDef {

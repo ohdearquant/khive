@@ -1,6 +1,31 @@
 use super::*;
 
 impl KhiveRuntime {
+    /// Recovery uses only a host-resolved service, retaining the Arc and its
+    /// attestation from one registry entry. It never starts cold initialization
+    /// or emits an event using ambient identity.
+    pub(crate) fn cached_embedder_with_input_attestation(
+        &self,
+        name: &str,
+    ) -> RuntimeResult<(Arc<dyn EmbeddingService>, bool)> {
+        let canonical_key = parse_embedding_model_alias(name)
+            .map(|model| model.to_string())
+            .unwrap_or_else(|| name.to_owned());
+        if request_excludes_embedder(&canonical_key) {
+            return Err(RuntimeError::UnknownModel(name.to_owned()));
+        }
+        let entry = self
+            .embedder_registry
+            .read()
+            .map_err(|_| RuntimeError::Internal("embedder registry lock poisoned".into()))?
+            .get_entry(&canonical_key)
+            .ok_or_else(|| RuntimeError::UnknownModel(name.to_owned()))?;
+        let service = entry.cached_service().ok_or_else(|| {
+            RuntimeError::Unconfigured("entity index recovery model is not resolved".into())
+        })?;
+        Ok((service, entry.has_audited_document_preparation()))
+    }
+
     pub(super) async fn embedder_inner(
         &self,
         name: &str,

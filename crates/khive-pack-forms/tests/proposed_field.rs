@@ -112,6 +112,41 @@ fn bound_to(document: &Value, order: u64) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn export_marks_typed_proposals_without_typed_fields() {
+    for (value_type, expected_format) in [
+        ("boolean", "khive.forms/3"),
+        ("list", "khive.forms/3"),
+        ("text", "khive.forms/1"),
+    ] {
+        let store = Store::new();
+        store.load(json!([field("Existing")])).await;
+        let added = store
+            .add(
+                1,
+                json!({"name":"Existing", "definition":"The submitted meaning.",
+                    "value_type":value_type}),
+            )
+            .await;
+        assert_eq!(added["status"], "match");
+        let exported = store.export().await;
+        assert_eq!(exported["format"], expected_format);
+        assert_eq!(stored_proposal(&exported, 1)["value_type"], value_type);
+        assert!(exported["nodes"].as_array().unwrap().iter().all(|node| {
+            node["type"] != "field"
+                || !matches!(
+                    node["properties"]["value_type"].as_str(),
+                    Some("boolean" | "list")
+                )
+        }));
+        let target = Store::new();
+        target
+            .call("forms.replay", json!({"document": exported}))
+            .await;
+        assert_eq!(target.export().await["format"], expected_format);
+    }
+}
+
+#[tokio::test]
 async fn match_no_match_and_creation_keep_the_complete_proposal_in_reply_store_and_views() {
     for (seed, name, status) in [
         (json!([]), "New choice", "new_field"),

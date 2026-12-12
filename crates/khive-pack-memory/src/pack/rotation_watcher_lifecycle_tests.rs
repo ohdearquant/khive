@@ -55,3 +55,32 @@ async fn writable_warm_starts_one_tracked_watcher_idempotently_and_it_exits_on_d
         "the watcher must exit once its ANN state is dropped: {exited:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+#[serial(background_tasks)]
+async fn split_store_warm_does_not_start_rotation_watcher_on_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime_rt = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(dir.path().join("warm-runtime.db")),
+        embedding_model: None,
+        additional_embedding_models: vec![],
+        ..RuntimeConfig::default()
+    })
+    .expect("runtime store");
+    let other_rt = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(dir.path().join("warm-other.db")),
+        embedding_model: None,
+        additional_embedding_models: vec![],
+        ..RuntimeConfig::default()
+    })
+    .expect("other store");
+
+    let pack = MemoryPack::with_sql(runtime_rt, other_rt.sql());
+    let ann = pack.ann_for_test();
+
+    pack.warm().await;
+    assert!(
+        !crate::ann::rotation_watch_started_for_test(&ann),
+        "warm must not start a rotation watcher on the runtime store when pack SQL differs"
+    );
+}

@@ -35,6 +35,7 @@ async fn ops_file_dry_run_writes_nothing() {
         false,
         None,
         false,
+        "local".to_string(),
     )
     .await
     .unwrap();

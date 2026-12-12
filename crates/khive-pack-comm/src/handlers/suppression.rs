@@ -5,9 +5,11 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
-use khive_storage::types::{SqlRow, SqlStatement, SqlValue};
-use khive_storage::Event;
+use khive_storage::types::{SqlRow, SqlValue};
+use khive_storage::{Event, SqlAccess, SqlDialect};
 use khive_types::{EventKind, KhiveError, SubstrateKind};
+
+use crate::queries::{self, Query};
 
 const SCOPES: &[&str] = &["outbound", "inbound"];
 const KINDS: &[&str] = &["address", "domain", "recipient_key"];
@@ -59,8 +61,18 @@ struct SuppressionRecord {
     reason: String,
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_suppression_add(
     runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    handle_suppression_add_with_sql(runtime, runtime.sql().as_ref(), token, params).await
+}
+
+pub(crate) async fn handle_suppression_add_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -74,8 +86,8 @@ pub(crate) async fn handle_suppression_add(
     let id = Uuid::new_v4();
     let created_at = Utc::now().timestamp_micros();
 
-    let inserted = insert_suppression(
-        runtime,
+    let inserted = insert_suppression_with_sql(
+        sql,
         SuppressionInsert {
             id,
             scope,
@@ -107,8 +119,18 @@ pub(crate) async fn handle_suppression_add(
     record_json(&record)
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_suppression_list(
     runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    handle_suppression_list_with_sql(runtime, runtime.sql().as_ref(), token, params).await
+}
+
+pub(crate) async fn handle_suppression_list_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -135,22 +157,35 @@ pub(crate) async fn handle_suppression_list(
         RuntimeError::InvalidInput("suppression_list: `offset` exceeds i64::MAX".into())
     })?;
 
-    let sql = runtime.sql();
-    let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    ensure_suppression_schema(&mut *writer).await?;
-    let rows = writer
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_list").into(),
-            params: vec![
-                scope.map_or(SqlValue::Null, |value| SqlValue::Text(value.into())),
-                kind.map_or(SqlValue::Null, |value| SqlValue::Text(value.into())),
-                SqlValue::Integer(limit as i64),
-                SqlValue::Integer(offset),
-            ],
-            label: Some("comm_suppression_list".into()),
-        })
-        .await
-        .map_err(RuntimeError::Storage)?;
+    let dialect = sql.dialect();
+    let statement = queries::labeled_statement(
+        Query::CommSuppressionList,
+        dialect,
+        "comm_suppression_list",
+        vec![
+            scope.map_or(SqlValue::Null, |value| SqlValue::Text(value.into())),
+            kind.map_or(SqlValue::Null, |value| SqlValue::Text(value.into())),
+            SqlValue::Integer(limit as i64),
+            SqlValue::Integer(offset),
+        ],
+    );
+    let rows = match dialect {
+        SqlDialect::Sqlite => {
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
+            ensure_suppression_schema(&mut *writer, dialect).await?;
+            writer
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+        SqlDialect::Postgres => {
+            let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
+            reader
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+    };
     let items = rows
         .iter()
         .map(|row| parse_record(row, "suppression_list").and_then(|record| record_json(&record)))
@@ -163,8 +198,18 @@ pub(crate) async fn handle_suppression_list(
     }))
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_suppression_remove(
     runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    handle_suppression_remove_with_sql(runtime, runtime.sql().as_ref(), token, params).await
+}
+
+pub(crate) async fn handle_suppression_remove_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -186,27 +231,38 @@ pub(crate) async fn handle_suppression_remove(
         .map(|value| parse_uuid("suppression_remove", "evidence_inbound_message_id", value))
         .transpose()?;
 
-    let sql = runtime.sql();
-    let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    ensure_suppression_schema(&mut *writer).await?;
-    let row = writer
-        .query_row(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_remove_select").into(),
-            params: vec![
-                SqlValue::Text(id.to_string()),
-                evidence_id.map_or(SqlValue::Null, |value| SqlValue::Text(value.to_string())),
-            ],
-            label: Some("comm_suppression_remove_select".into()),
-        })
-        .await
-        .map_err(RuntimeError::Storage)?
-        .ok_or_else(|| RuntimeError::NotFound(format!("suppression entry {id}")))?;
+    let dialect = sql.dialect();
+    let select_stmt = queries::labeled_statement(
+        Query::CommSuppressionRemoveSelect,
+        dialect,
+        "comm_suppression_remove_select",
+        vec![
+            SqlValue::Text(id.to_string()),
+            evidence_id.map_or(SqlValue::Null, |value| SqlValue::Text(value.to_string())),
+        ],
+    );
+    let row = match dialect {
+        SqlDialect::Sqlite => {
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
+            ensure_suppression_schema(&mut *writer, dialect).await?;
+            writer
+                .query_row(select_stmt)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+        SqlDialect::Postgres => {
+            let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
+            reader
+                .query_row(select_stmt)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+    }
+    .ok_or_else(|| RuntimeError::NotFound(format!("suppression entry {id}")))?;
     let record = parse_record(&row, "suppression_remove")?;
     if OPT_OUT_SOURCES.contains(&record.source.as_str()) {
         validate_opt_out_evidence(&record, &row, evidence_id)?;
     }
-
-    drop(writer);
 
     let event = Event::new(
         token.namespace().as_str(),
@@ -237,11 +293,12 @@ pub(crate) async fn handle_suppression_remove(
 
     let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
     let deleted = writer
-        .execute(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_remove_delete").into(),
-            params: vec![SqlValue::Text(id.to_string())],
-            label: Some("comm_suppression_remove".into()),
-        })
+        .execute(queries::labeled_statement(
+            Query::CommSuppressionRemoveDelete,
+            dialect,
+            "comm_suppression_remove",
+            vec![SqlValue::Text(id.to_string())],
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
     if deleted != 1 {
@@ -277,17 +334,37 @@ fn ensure_suppression_caller_allowed(
 pub async fn load_outbound_email_suppressions(
     runtime: &KhiveRuntime,
 ) -> Result<Vec<khive_runtime::EmailSuppression>, RuntimeError> {
-    let sql = runtime.sql();
-    let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    ensure_suppression_schema(&mut *writer).await?;
-    let rows = writer
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_outbound_list").into(),
-            params: vec![],
-            label: Some("comm_suppression_outbound_list".into()),
-        })
-        .await
-        .map_err(RuntimeError::Storage)?;
+    load_outbound_email_suppressions_with_sql(runtime.sql().as_ref()).await
+}
+
+/// Read outbound suppression entries using an explicit [`SqlAccess`].
+pub async fn load_outbound_email_suppressions_with_sql(
+    sql: &dyn SqlAccess,
+) -> Result<Vec<khive_runtime::EmailSuppression>, RuntimeError> {
+    let dialect = sql.dialect();
+    let statement = queries::labeled_statement(
+        Query::CommSuppressionOutboundList,
+        dialect,
+        "comm_suppression_outbound_list",
+        vec![],
+    );
+    let rows = match dialect {
+        SqlDialect::Sqlite => {
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
+            ensure_suppression_schema(&mut *writer, dialect).await?;
+            writer
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+        SqlDialect::Postgres => {
+            let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
+            reader
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+    };
     rows.iter()
         .map(|row| {
             let record = parse_record(row, "outbound_suppression_read")?;
@@ -325,17 +402,37 @@ pub async fn load_outbound_email_suppressions(
 pub async fn load_inbound_email_suppressions(
     runtime: &KhiveRuntime,
 ) -> Result<Vec<khive_runtime::EmailSuppression>, RuntimeError> {
-    let sql = runtime.sql();
-    let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    ensure_suppression_schema(&mut *writer).await?;
-    let rows = writer
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_inbound_list").into(),
-            params: vec![],
-            label: Some("comm_suppression_inbound_list".into()),
-        })
-        .await
-        .map_err(RuntimeError::Storage)?;
+    load_inbound_email_suppressions_with_sql(runtime.sql().as_ref()).await
+}
+
+/// Read inbound suppression entries using an explicit [`SqlAccess`].
+pub async fn load_inbound_email_suppressions_with_sql(
+    sql: &dyn SqlAccess,
+) -> Result<Vec<khive_runtime::EmailSuppression>, RuntimeError> {
+    let dialect = sql.dialect();
+    let statement = queries::labeled_statement(
+        Query::CommSuppressionInboundList,
+        dialect,
+        "comm_suppression_inbound_list",
+        vec![],
+    );
+    let rows = match dialect {
+        SqlDialect::Sqlite => {
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
+            ensure_suppression_schema(&mut *writer, dialect).await?;
+            writer
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+        SqlDialect::Postgres => {
+            let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
+            reader
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+    };
     rows.iter()
         .map(|row| {
             let record = parse_record(row, "inbound_suppression_read")?;
@@ -379,17 +476,19 @@ struct SuppressionInsert<'a> {
 /// channel's mailto opt-out recording both funnel here, so there is a single insert statement for
 /// the list. Uniqueness is `(scope, kind, value, source)`, so a repeated entry inserts nothing and
 /// reports `Ok(false)` rather than failing.
-async fn insert_suppression(
-    runtime: &KhiveRuntime,
+async fn insert_suppression_with_sql(
+    sql: &dyn SqlAccess,
     entry: SuppressionInsert<'_>,
 ) -> Result<bool, RuntimeError> {
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    ensure_suppression_schema(&mut *writer).await?;
+    ensure_suppression_schema(&mut *writer, dialect).await?;
     let inserted = writer
-        .execute(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_insert").into(),
-            params: vec![
+        .execute(queries::labeled_statement(
+            Query::CommSuppressionInsert,
+            dialect,
+            "comm_suppression_add",
+            vec![
                 SqlValue::Text(entry.id.to_string()),
                 SqlValue::Text(entry.scope.to_string()),
                 SqlValue::Text(entry.kind.to_string()),
@@ -399,8 +498,7 @@ async fn insert_suppression(
                 SqlValue::Integer(entry.created_at),
                 SqlValue::Text(entry.reason.to_string()),
             ],
-            label: Some("comm_suppression_add".into()),
-        })
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
     Ok(inserted == 1)
@@ -419,8 +517,22 @@ pub async fn record_mailto_unsubscribe_suppression(
     recipient_key: &str,
     created_by: &str,
 ) -> Result<bool, RuntimeError> {
-    insert_suppression(
-        runtime,
+    record_mailto_unsubscribe_suppression_with_sql(
+        runtime.sql().as_ref(),
+        recipient_key,
+        created_by,
+    )
+    .await
+}
+
+/// Record the suppression entry for a verified mailto unsubscribe using an explicit [`SqlAccess`].
+pub async fn record_mailto_unsubscribe_suppression_with_sql(
+    sql: &dyn SqlAccess,
+    recipient_key: &str,
+    created_by: &str,
+) -> Result<bool, RuntimeError> {
+    insert_suppression_with_sql(
+        sql,
         SuppressionInsert {
             id: Uuid::new_v4(),
             scope: "outbound",
@@ -441,9 +553,19 @@ pub async fn record_reply_opt_out_suppression(
     from_address: &str,
     created_by: &str,
 ) -> Result<bool, RuntimeError> {
+    record_reply_opt_out_suppression_with_sql(runtime.sql().as_ref(), from_address, created_by)
+        .await
+}
+
+/// Record an authenticated delivered reply's opt-out using an explicit [`SqlAccess`].
+pub async fn record_reply_opt_out_suppression_with_sql(
+    sql: &dyn SqlAccess,
+    from_address: &str,
+    created_by: &str,
+) -> Result<bool, RuntimeError> {
     let address = normalize_suppression_value("address", from_address)?;
-    insert_suppression(
-        runtime,
+    insert_suppression_with_sql(
+        sql,
         SuppressionInsert {
             id: Uuid::new_v4(),
             scope: "outbound",
@@ -472,6 +594,22 @@ pub async fn apply_suppression_mirror_refresh(
     recipient_keys: &[String],
     created_by: &str,
 ) -> Result<usize, RuntimeError> {
+    apply_suppression_mirror_refresh_with_sql(
+        runtime.sql().as_ref(),
+        remote_as_of,
+        recipient_keys,
+        created_by,
+    )
+    .await
+}
+
+/// Apply one successful read of the remote suppression mirror using an explicit [`SqlAccess`].
+pub async fn apply_suppression_mirror_refresh_with_sql(
+    sql: &dyn SqlAccess,
+    remote_as_of: &str,
+    recipient_keys: &[String],
+    created_by: &str,
+) -> Result<usize, RuntimeError> {
     if remote_as_of.trim().is_empty() {
         return Err(RuntimeError::InvalidInput(
             "suppression mirror read carries no as_of time".into(),
@@ -488,15 +626,16 @@ pub async fn apply_suppression_mirror_refresh(
     let remote_count = i64::try_from(recipient_keys.len()).map_err(|_| {
         RuntimeError::InvalidInput("suppression mirror set is larger than a count can hold".into())
     })?;
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    ensure_suppression_schema(&mut *writer).await?;
+    ensure_suppression_schema(&mut *writer, dialect).await?;
     let rows = writer
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_outbound_list").into(),
-            params: vec![],
-            label: Some("comm_suppression_mirror_held".into()),
-        })
+        .query_all(queries::labeled_statement(
+            Query::CommSuppressionOutboundList,
+            dialect,
+            "comm_suppression_mirror_held",
+            vec![],
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
     let mut held = std::collections::HashSet::new();
@@ -513,9 +652,11 @@ pub async fn apply_suppression_mirror_refresh(
             continue;
         }
         let inserted = writer
-            .execute(SqlStatement {
-                sql: khive_runtime::sql!("comm_suppression_insert").into(),
-                params: vec![
+            .execute(queries::labeled_statement(
+                Query::CommSuppressionInsert,
+                dialect,
+                "comm_suppression_mirror_add",
+                vec![
                     SqlValue::Text(Uuid::new_v4().to_string()),
                     SqlValue::Text("outbound".to_string()),
                     SqlValue::Text("recipient_key".to_string()),
@@ -525,8 +666,7 @@ pub async fn apply_suppression_mirror_refresh(
                     SqlValue::Integer(Utc::now().timestamp_micros()),
                     SqlValue::Text(reason.clone()),
                 ],
-                label: Some("comm_suppression_mirror_add".into()),
-            })
+            ))
             .await
             .map_err(RuntimeError::Storage)?;
         if inserted == 1 {
@@ -534,15 +674,16 @@ pub async fn apply_suppression_mirror_refresh(
         }
     }
     writer
-        .execute(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_mirror_upsert").into(),
-            params: vec![
+        .execute(queries::labeled_statement(
+            Query::CommSuppressionMirrorUpsert,
+            dialect,
+            "comm_suppression_mirror_stamp",
+            vec![
                 SqlValue::Integer(Utc::now().timestamp_micros()),
                 SqlValue::Text(remote_as_of.to_string()),
                 SqlValue::Integer(remote_count),
             ],
-            label: Some("comm_suppression_mirror_stamp".into()),
-        })
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
     Ok(added)
@@ -554,17 +695,38 @@ pub async fn apply_suppression_mirror_refresh(
 pub async fn suppression_mirror_last_refresh(
     runtime: &KhiveRuntime,
 ) -> Result<Option<DateTime<Utc>>, RuntimeError> {
-    let sql = runtime.sql();
-    let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    ensure_suppression_schema(&mut *writer).await?;
-    let rows = writer
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("comm_suppression_mirror_select").into(),
-            params: vec![],
-            label: Some("comm_suppression_mirror_select".into()),
-        })
-        .await
-        .map_err(RuntimeError::Storage)?;
+    suppression_mirror_last_refresh_with_sql(runtime.sql().as_ref()).await
+}
+
+/// The time of the last successful remote suppression mirror refresh using an explicit
+/// [`SqlAccess`].
+pub async fn suppression_mirror_last_refresh_with_sql(
+    sql: &dyn SqlAccess,
+) -> Result<Option<DateTime<Utc>>, RuntimeError> {
+    let dialect = sql.dialect();
+    let statement = queries::labeled_statement(
+        Query::CommSuppressionMirrorSelect,
+        dialect,
+        "comm_suppression_mirror_select",
+        vec![],
+    );
+    let rows = match dialect {
+        SqlDialect::Sqlite => {
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
+            ensure_suppression_schema(&mut *writer, dialect).await?;
+            writer
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+        SqlDialect::Postgres => {
+            let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
+            reader
+                .query_all(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+    };
     let Some(row) = rows.first() else {
         return Ok(None);
     };
@@ -635,7 +797,11 @@ fn parse_uuid(verb: &str, field: &str, value: &str) -> Result<Uuid, RuntimeError
 
 async fn ensure_suppression_schema(
     writer: &mut dyn khive_storage::SqlWriter,
+    dialect: SqlDialect,
 ) -> Result<(), RuntimeError> {
+    if dialect == SqlDialect::Postgres {
+        return Ok(());
+    }
     for statement in [
         crate::vocab::COMM_SUPPRESSION_SCHEMA_STMT,
         crate::vocab::COMM_SUPPRESSION_MIRROR_SCHEMA_STMT,

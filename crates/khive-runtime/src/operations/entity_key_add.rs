@@ -19,6 +19,9 @@ pub const ENTITY_KEY_ADD_LIVE_LABEL: &str = "entity-key-add-live";
 /// key once the claim has run. It fails when another live entity holds it.
 pub const ENTITY_KEY_ADD_HELD_LABEL: &str = "entity-key-add-held";
 
+/// Label of the assertion that no entity holds a key in a namespace.
+pub const ENTITY_KEY_ABSENCE_LABEL: &str = "entity-key-absence";
+
 /// Units lost to a concurrent writer before an add gives up. Each lost unit
 /// reads the entity and the key's holder again.
 const ENTITY_KEY_ADD_ATTEMPTS: usize = 3;
@@ -50,6 +53,28 @@ fn assertion_plan(target_id: Uuid, statement: SqlStatement) -> AtomicOpPlan {
         note_embedding_inheritance: None,
         graph_effects: Vec::new(),
     }))
+}
+
+/// Assert inside an atomic unit that no entity in `namespace` holds `key`.
+///
+/// Held keys of every entity kind are checked. A released key does not prevent
+/// the assertion from passing. If the key is held, the assertion fails and the
+/// entire unit rolls back with [`ENTITY_KEY_ABSENCE_LABEL`].
+pub fn entity_key_absence_plan(namespace: &str, key: &str) -> RuntimeResult<AtomicOpPlan> {
+    validate_entity_key(key)?;
+    Ok(assertion_plan(
+        Uuid::nil(),
+        SqlStatement {
+            sql: "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM entity_keys \
+                  WHERE namespace = ?1 AND key = ?2 AND released_at IS NULL)"
+                .into(),
+            params: vec![
+                SqlValue::Text(namespace.to_owned()),
+                SqlValue::Text(key.to_owned()),
+            ],
+            label: Some(ENTITY_KEY_ABSENCE_LABEL.into()),
+        },
+    ))
 }
 
 /// The plans that add caller key `key` to entity `entity_id`, of base kind

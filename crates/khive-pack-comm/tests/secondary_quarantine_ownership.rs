@@ -758,3 +758,106 @@ async fn current_migrated_gc_refuses_and_preserves_owned_and_unowned_bytes() {
     }
     assert_eq!(fixture.owner(id).await.unwrap().content_ref, original);
 }
+
+#[tokio::test]
+async fn retained_quarantine_keeps_its_notice_on_main_and_secondary() {
+    const NOTICE: &str = "Inbound channel message quarantined. Original bytes are temporarily available through the attached content reference.";
+    for secondary in [false, true] {
+        let fixture = Fixture::new(secondary);
+        let original = fixture.original().await;
+        let mut params = fixture.params("retained-notice", Some(&original));
+        params["content"] = json!(NOTICE);
+        let first = fixture
+            .registry
+            .dispatch("comm.ingest", params.clone())
+            .await
+            .unwrap();
+        assert_eq!(first["quarantine_original_retained"], true);
+        let id = Fixture::id(&first);
+        let note = fixture.note(id).await;
+        assert_eq!(note.content, NOTICE);
+        assert_eq!(
+            note.properties.as_ref().unwrap()["quarantine_content_ref"],
+            original.to_string()
+        );
+        assert_eq!(fixture.owner(id).await.unwrap().content_ref, original);
+        fixture.assert_bytes(&original).await;
+
+        params["content"] = json!("A changed replay must not replace the retained notice.");
+        let replay = fixture
+            .registry
+            .dispatch("comm.ingest", params)
+            .await
+            .unwrap();
+        assert_eq!(replay["deduplicated"], true);
+        assert_eq!(replay["thread_id"], first["thread_id"]);
+        assert_eq!(fixture.note(id).await.content, NOTICE);
+        assert_eq!(fixture.note_count().await, 1);
+        assert_eq!(fixture.owner_count().await, 1);
+    }
+}
+
+#[tokio::test]
+async fn routed_replay_repairs_only_an_original_in_the_shared_canonical_store() {
+    for published in [false, true] {
+        let fixture = Fixture::new(true);
+        let core = fixture.runtime.core();
+        // Core routing shares the hydrator slot. Differing stores on these two
+        // handles cannot be constructed through the current Runtime API.
+        assert!(Arc::ptr_eq(
+            &fixture.runtime.blob_store().unwrap(),
+            &core.blob_store().unwrap(),
+        ));
+        let original = if published {
+            fixture.original().await
+        } else {
+            ContentRef::from_hex("e".repeat(64)).unwrap()
+        };
+        // A legacy retained reference whose owner is absent exercises the repair
+        // branch without deleting a live owner or changing the replay identity.
+        let mut note = lower_note(&fixture, "legacy-retained-reference");
+        note.properties.as_mut().unwrap()["quarantine_content_ref"] = json!(original.to_string());
+        note.properties.as_mut().unwrap()["to_actor"] = json!(fixture.namespace);
+        note.properties.as_mut().unwrap()["from_actor"] = json!("external:sender");
+        let id = note.id;
+        fixture
+            .runtime
+            .backend()
+            .notes_for_namespace(&fixture.namespace)
+            .unwrap()
+            .upsert_note(note.clone())
+            .await
+            .unwrap();
+        assert!(fixture.owner(id).await.is_none());
+        let before = fixture.note(id).await;
+        let result = fixture
+            .registry
+            .dispatch(
+                "comm.ingest",
+                fixture.params("legacy-retained-reference", Some(&original)),
+            )
+            .await;
+        if published {
+            let replay = result.unwrap();
+            assert_eq!(replay["deduplicated"], true);
+            assert_eq!(replay["thread_id"], id.to_string());
+            assert_eq!(fixture.owner(id).await.unwrap().content_ref, original);
+            fixture.assert_bytes(&original).await;
+            assert_eq!(fixture.owner_count().await, 1);
+        } else {
+            // Ordinary external-id retries validate publication before the note
+            // insert can report a duplicate and enter the repair helper.
+            assert!(
+                matches!(result, Err(RuntimeError::InvalidInput(ref message))
+                if message == &format!(
+                    "trusted ingest attachment refers to an unpublished blob: {original}"
+                )),
+                "unpublished original must refuse without repair: {result:?}"
+            );
+            assert!(fixture.owner(id).await.is_none());
+            assert_eq!(fixture.owner_count().await, 0);
+            assert_eq!(fixture.note(id).await, before);
+        }
+        assert_eq!(fixture.note_count().await, 1);
+    }
+}

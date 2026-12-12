@@ -54,16 +54,9 @@ async fn demand_idle_retirement_and_persistent_probe_control() {
     use khive_runtime::daemon::DaemonLifetime;
     let demand = Fixture::new();
     let persistent = Fixture::new();
-    let (mut demand_child, demand_log) = demand.spawn(
-        demand.direct_daemon_command().args([
-            "--lifetime",
-            "demand",
-            "--idle-timeout-secs",
-            "1",
-            "--no-embed",
-        ]),
-        "demand-idle.log",
-    );
+    // The persistent control is ready before the demand daemon starts, so the demand daemon's
+    // one-second idle window is spent in the probe loop below and not in waiting for the control
+    // to start.
     let (mut persistent_child, _) = persistent.spawn(
         persistent.direct_daemon_command().args([
             "--lifetime",
@@ -74,8 +67,18 @@ async fn demand_idle_retirement_and_persistent_probe_control() {
         ]),
         "persistent-idle.log",
     );
-    let d = wait_lifecycle(&demand, &mut demand_child).await;
     let p = wait_lifecycle(&persistent, &mut persistent_child).await;
+    let (mut demand_child, demand_log) = demand.spawn(
+        demand.direct_daemon_command().args([
+            "--lifetime",
+            "demand",
+            "--idle-timeout-secs",
+            "1",
+            "--no-embed",
+        ]),
+        "demand-idle.log",
+    );
+    let d = wait_lifecycle(&demand, &mut demand_child).await;
     let d_config = d.served_config_id.unwrap();
     let p_config = p.served_config_id.unwrap();
     assert_eq!(

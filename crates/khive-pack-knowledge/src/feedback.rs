@@ -117,7 +117,7 @@ impl KnowledgePack {
         }
         let target = match p.target_id.as_deref() {
             Some(input) => {
-                Some(KnowledgeHandlers::resolve_feedback_target(&self.runtime, input).await?)
+                Some(KnowledgeHandlers::resolve_feedback_target_with_sql(&self.sql, input).await?)
             }
             None => None,
         };

@@ -1,8 +1,8 @@
 use super::super::declaration::Substrate;
 use super::ast_helpers::{literal_string, macro_strings, test_only};
 use super::model::{
-    DetectedClass, RouteClass, RuntimeTableSite, Site, SqlConstantReference, ENTITY_BUILDERS,
-    NOTE_BUILDERS, SQL_CONSTANT_EVIDENCE, STORE_WRITES, UNCLASSIFIED_SQL,
+    below_gate_storage, DetectedClass, RouteClass, RuntimeTableSite, Site, SqlConstantReference,
+    ENTITY_BUILDERS, NOTE_BUILDERS, SQL_CONSTANT_EVIDENCE, STORE_WRITES, UNCLASSIFIED_SQL,
 };
 use super::module_resolution::{
     qualified_target, shadow_bindings, use_bindings, Binding, ModuleBindings, ModuleId, SqlBindings,
@@ -109,7 +109,7 @@ impl<'modules> SourceCollector<'modules> {
     }
 
     pub(super) fn record_sql(&mut self, literal: &str, observed: (usize, usize)) -> (usize, usize) {
-        if self.path.starts_with("khive-db/") {
+        if below_gate_storage(&self.path) {
             return (0, 0);
         }
         let (routes, unclassified) = sql_write_occurrences(literal);
@@ -297,7 +297,7 @@ impl<'ast, 'modules> Visit<'ast> for SourceCollector<'modules> {
 
     fn visit_expr_method_call(&mut self, expr: &'ast ExprMethodCall) {
         let name = expr.method.to_string();
-        if !self.path.starts_with("khive-db/") && STORE_WRITES.contains(&name.as_str()) {
+        if !below_gate_storage(&self.path) && STORE_WRITES.contains(&name.as_str()) {
             let path_index = match name.as_str() {
                 "set_note_property" => Some(1),
                 "try_patch_note_property" | "patch_note_property_atomic" => Some(3),
@@ -324,7 +324,7 @@ impl<'ast, 'modules> Visit<'ast> for SourceCollector<'modules> {
         if let Expr::Path(path) = &*expr.func {
             if let Some(last) = path.path.segments.last() {
                 let name = last.ident.to_string();
-                if !self.path.starts_with("khive-db/") {
+                if !below_gate_storage(&self.path) {
                     let target = if ENTITY_BUILDERS.contains(&name.as_str()) {
                         Some(Substrate::Entity)
                     } else if NOTE_BUILDERS.contains(&name.as_str()) {
@@ -356,7 +356,7 @@ impl<'ast, 'modules> Visit<'ast> for SourceCollector<'modules> {
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
         let ordinal = self.path_ordinal;
         self.path_ordinal += 1;
-        if !self.path.starts_with("khive-db/") {
+        if !below_gate_storage(&self.path) {
             if let Some(segment) = expr.path.segments.last() {
                 let name = segment.ident.to_string();
                 let segments = &expr.path.segments;

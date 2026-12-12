@@ -25,8 +25,8 @@ fn attempt_log_capped_file_reports_drops_and_keeps_failure_rows() {
         &dropped,
         QueuedEvent::new(QueuedEventKind::SlowWrite, "db"),
     );
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
     assert_eq!(
         dropped.snapshot()[QueuedEventKind::WriterAttempt as usize],
         2
@@ -68,7 +68,7 @@ fn disconnected_writer_drains_and_reports_cap_drops_before_first_heartbeat() {
 
     let (sender, receiver) = mpsc::sync_channel(3);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, Arc::clone(&dropped));
+    let handle = SinkHandle::new(sender, Arc::clone(&dropped), QUEUE_CAPACITY * 3 / 4);
     for kind in [
         QueuedEventKind::WriterAttempt,
         QueuedEventKind::WriterAttempt,
@@ -96,6 +96,66 @@ fn disconnected_writer_drains_and_reports_cap_drops_before_first_heartbeat() {
         rows[2]["dropped_by_kind"],
         serde_json::json!({"writer_attempt": 2})
     );
+}
+
+#[test]
+fn a_locked_writer_reports_the_unwritten_final_summary_once() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = AppendSink::new();
+    sink.ensure_open(dir.path());
+    assert!(sink.is_open());
+    let holder = File::open(dir.path().join(retention::LOCK_FILE_NAME)).unwrap();
+    holder.lock().unwrap();
+
+    let dropped = DropCounts::new();
+    dropped.increment(QueuedEventKind::WriterAttempt);
+    dropped.increment(QueuedEventKind::WriterAttempt);
+    dropped.increment(QueuedEventKind::Timeout);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    drop(sender);
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        drain_writer_events(sink, receiver, dir.path(), "db", &dropped, Duration::MAX);
+    });
+    holder.unlock().unwrap();
+
+    let log = log.0.lock().unwrap();
+    let log = std::str::from_utf8(&log).unwrap();
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            line.contains("could not persist the final writer timeout sink drop summary")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{log}");
+    let warning = warnings[0];
+    assert!(warning.contains("WARN"), "{warning}");
+    assert!(warning.contains("dropped_total=3"), "{warning}");
+    assert!(warning.contains(r#""timeout": 1"#), "{warning}");
+    assert!(warning.contains(r#""writer_attempt": 2"#), "{warning}");
+    let path = dir.path().join(ndjson_file_name());
+    assert!(!std::fs::read_to_string(path)
+        .unwrap()
+        .contains("sink_error_summary"));
 }
 
 #[test]
@@ -295,7 +355,7 @@ fn truncate_error_respects_utf8_char_boundaries() {
 fn enqueue_drops_and_counts_on_full_channel() {
     let (sender, _receiver) = mpsc::sync_channel(1);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, dropped.clone());
+    let handle = SinkHandle::new(sender, dropped.clone(), QUEUE_CAPACITY * 3 / 4);
     let kind = QueuedEventKind::Timeout;
     let make_event = || {
         let mut event = QueuedEvent::with_error(kind, "test-db", "boom");
@@ -317,7 +377,7 @@ fn enqueue_drops_and_counts_on_full_channel() {
     assert_eq!(dropped.snapshot()[attempt as usize], 1);
     assert_eq!(
         handle.attempt_slots.load(Ordering::Relaxed),
-        ATTEMPT_QUEUE_CAPACITY
+        QUEUE_CAPACITY * 3 / 4
     );
 }
 
@@ -333,7 +393,7 @@ fn full_attempt_share_leaves_failure_capacity_in_fifo_order() {
     let attempt_share = QUEUE_CAPACITY - 256;
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, dropped.clone());
+    let handle = SinkHandle::new(sender, dropped.clone(), QUEUE_CAPACITY * 3 / 4);
     let attempt = QueuedEventKind::WriterAttempt;
     let timeout = QueuedEventKind::Timeout;
     let slow_write = QueuedEventKind::SlowWrite;
@@ -490,16 +550,16 @@ fn loss_summary_recovers_pending_kinds_once_after_reopen() {
     let mut last_summary = DropSnapshot::default();
     dropped.increment(QueuedEventKind::WriterAttempt);
     dropped.increment(QueuedEventKind::Timeout);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
     assert!(!sink.is_open());
     assert_eq!(last_summary, DropSnapshot::default());
 
     dropped.increment(QueuedEventKind::WriterAttempt);
     sink.set_target(target());
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
     dropped.increment(QueuedEventKind::SlowWrite);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
 
     let written = sink.into_target().unwrap().written;
     let rows: Vec<serde_json::Value> = std::str::from_utf8(&written)
@@ -560,7 +620,11 @@ fn append_sink_recovers_after_transient_directory_failure() {
 fn concurrent_enqueue_then_single_threaded_drain_produces_intact_lines() {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = Arc::new(DropCounts::new());
-    let handle = Arc::new(SinkHandle::new(sender, dropped.clone()));
+    let handle = Arc::new(SinkHandle::new(
+        sender,
+        dropped.clone(),
+        QUEUE_CAPACITY * 3 / 4,
+    ));
     let kind = QueuedEventKind::Timeout;
 
     const THREADS: usize = 64;
@@ -694,6 +758,7 @@ fn writer_attempt_sequence_is_per_sink_and_unrouted_attempts_take_none() {
         succeeded: true,
         rows_changed: 1,
         top_level: false,
+        admission: None,
     };
     for db in [&db_a, &db_unrouted, &db_b, &db_unrouted, &db_a, &db_b] {
         emit_writer_attempt(db, &stages, attempt());
@@ -872,4 +937,67 @@ fn directory_cap_evicts_live_files_left_by_exited_writers() {
     assert!(!exited[0].exists(), "the oldest abandoned file makes room");
     assert!(exited[1].exists());
     assert_eq!(fs::read(dir.join(ndjson_file_name())).unwrap(), b"{}\n");
+}
+
+#[test]
+fn admission_fields_are_optional_and_distinct_from_accepted_queue_residence() {
+    let stages = crate::writer_task::WriterStageObservation {
+        queue_wait_micros: 7_000_000,
+        transaction_acquire_micros: 100,
+        body_micros: 200,
+        commit_micros: 300,
+        total_micros: 7_000_600,
+        queue_depth_at_entry: 4,
+        observed_at_unix_ms: 0,
+        labels: Vec::new(),
+        labels_truncated: None,
+    };
+    let timing = AdmissionTiming {
+        admission_wait_micros: 23,
+        admission_timeout_micros: 100_000,
+    };
+    let make = |admission| {
+        let mut event =
+            QueuedEvent::with_writer_stages(QueuedEventKind::WriterAttempt, "db", &stages);
+        event.ts_utc = "2026-01-01T00:00:00Z".into();
+        event.attempt = Some(WriterAttemptFields {
+            attempt_seq: 1,
+            request_id: Some(713),
+            outcome: "ok",
+            rows_changed: 1,
+            top_level: false,
+            admission,
+        });
+        serde_json::from_str::<serde_json::Value>(&event.into_line()).unwrap()
+    };
+    let old = make(None);
+    let mut observed = make(Some(timing));
+    assert_eq!(observed["queue_wait_micros"], 7_000_000);
+    assert_eq!(observed["admission_wait_micros"], 23);
+    assert_eq!(observed["admission_timeout_micros"], 100_000);
+    observed
+        .as_object_mut()
+        .unwrap()
+        .remove("admission_wait_micros");
+    observed
+        .as_object_mut()
+        .unwrap()
+        .remove("admission_timeout_micros");
+    assert_eq!(
+        observed, old,
+        "existing fields retain the same meaning and shape"
+    );
+    let mut refused = QueuedEvent::new(QueuedEventKind::QueueSaturation, "db");
+    refused.timeout_ms = Some(100);
+    refused.saturation_admission = Some(SaturationAdmissionFields {
+        request_id: None,
+        admission: timing,
+    });
+    let refused: serde_json::Value = serde_json::from_str(&refused.into_line()).unwrap();
+    assert_eq!(refused["timeout_ms"], 100);
+    assert_eq!(refused["admission_wait_micros"], 23);
+    assert!(
+        refused.get("request_id").is_none(),
+        "no request scope must not invent correlation"
+    );
 }

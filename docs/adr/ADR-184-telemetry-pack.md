@@ -340,8 +340,8 @@ every consumer to guess the same thing wrongly in private.
 
 ## Implementation
 
-Source-ready ahead of this record, gated on it: branch `codex/telemetry-pack`, implementation commit
-followed by a census correction that adds the four verbs to the runtime's exhaustive admission-degrade
+Source-ready ahead of this record, gated on it: an implementation commit followed by a census
+correction that adds the four verbs to the runtime's exhaustive admission-degrade
 classification and asserts the retry-policy distinction between reads and emit. Native gates run
 against the pinned toolchain from `crates/`, with `--no-fail-fast`.
 

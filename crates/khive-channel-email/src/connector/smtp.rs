@@ -30,6 +30,9 @@ use tracing::instrument;
 
 use crate::oauth::TokenProvider;
 
+#[path = "smtp_transaction.rs"]
+mod transaction;
+
 const SMTP_ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
 const SMTP_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -70,9 +73,9 @@ impl ConnectionAttempt {
             last_failure = Some(failure);
         }
         Err(match last_failure {
-            Some(failure) => ChannelError::Transport(
-                format!("SMTP connection failed after all resolved addresses failed; last failure: {failure}"),
-            ),
+            Some(failure) => ChannelError::Transport(format!(
+                "SMTP connection failed after all resolved addresses failed; last failure: {failure}"
+            )),
             None => ChannelError::Transport("SMTP relay resolved to no addresses".into()),
         })
     }
@@ -284,6 +287,7 @@ impl LettreSmtp {
         Fut: Future<Output = Result<AsyncSmtpConnection, ChannelError>>,
     {
         let attempt = Arc::new(ConnectionAttempt::default());
+        let mut progress = transaction::Progress::default();
         let exchange = async {
             let mut cached = self.connection.lock().await;
             // Own the connection during every exchange. Cancellation or an error
@@ -293,10 +297,9 @@ impl LettreSmtp {
             // idle sessions on its own schedule, and a socket the server has already
             // closed looks identical to a live one until something is written to it.
             // The probe is the only repair available here: retrying a FAILED send is
-            // not, because `send` drives MAIL, RCPT and DATA, and a transport error
-            // after the server accepted DATA cannot be told apart at this layer from
-            // one before it. Retrying then would deliver the message twice, and a
-            // late notification is better than a duplicated one. A probe is safe
+            // not: a body attempt without an established final reply is Unknown,
+            // and the outbox must hold it rather than repeat it automatically.
+            // Retrying here could deliver the message twice. A probe is safe
             // precisely because it is idempotent and happens before the message is
             // offered.
             let reusable = match cached.take() {
@@ -327,18 +330,15 @@ impl LettreSmtp {
                 }
             };
 
-            // Calling the connection directly cannot reconnect inside MAIL/RCPT/DATA.
+            // The staged adapter cannot reconnect inside MAIL/RCPT/DATA.
             // A new handshake always passes through the connection/AUTH classifier.
-            session
-                .connection
-                .send(message.envelope(), &message.formatted())
-                .await
-                .map_err(|error| {
-                    classify_smtp_send_error(
-                        error.is_permanent(),
-                        format!("SMTP send failed: {error}"),
-                    )
-                })?;
+            transaction::send(
+                &mut session.connection,
+                message.envelope(),
+                &message.formatted(),
+                &mut progress,
+            )
+            .await?;
             *cached = Some(session);
             Ok(())
         };
@@ -350,7 +350,7 @@ impl LettreSmtp {
                 if let Some(failure) = attempt.last_failure.lock().await.as_ref() {
                     message.push_str(&format!("; last connection failure: {failure}"));
                 }
-                Err(ChannelError::Transport(message))
+                Err(progress.deadline(message))
             }
         }
     }
@@ -647,6 +647,8 @@ mod tests {
     };
     use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 
+    include!("smtp_unknown_tests.rs");
+
     #[derive(Debug)]
     struct ScriptedStream(tokio::io::DuplexStream);
 
@@ -692,6 +694,8 @@ mod tests {
         auth: usize,
         noop: usize,
         messages: usize,
+        commands: Vec<String>,
+        bodies: Vec<String>,
     }
 
     struct ScriptedSmtp {
@@ -745,6 +749,7 @@ mod tests {
                     return;
                 }
                 let mut line = String::new();
+                let mut body = String::new();
                 loop {
                     line.clear();
                     assert_ne!(
@@ -755,6 +760,7 @@ mod tests {
                     if expected != "." || line == ".\r\n" {
                         break;
                     }
+                    body.push_str(&line);
                 }
                 assert!(
                     line.starts_with(&expected),
@@ -762,6 +768,11 @@ mod tests {
                 );
                 {
                     let mut counts = counts.lock().unwrap();
+                    if expected == "." {
+                        counts.bodies.push(body);
+                    } else {
+                        counts.commands.push(line.clone());
+                    }
                     if expected.starts_with("AUTH ") {
                         counts.auth += 1;
                     } else if expected == "NOOP" {
@@ -973,7 +984,12 @@ mod tests {
         let failure = attempt.last_failure.lock().await.clone().unwrap();
         assert!(failure.contains(&addresses[1].to_string()), "{failure}");
         assert!(failure.contains("421 last relay unavailable"), "{failure}");
-        assert_eq!(message, format!("SMTP connection failed after all resolved addresses failed; last failure: {failure}"));
+        assert_eq!(
+            message,
+            format!(
+                "SMTP connection failed after all resolved addresses failed; last failure: {failure}"
+            )
+        );
         assert!(!message.contains(&addresses[0].to_string()), "{message}");
         assert!(
             !message.contains("421 first relay unavailable"),
@@ -1140,7 +1156,11 @@ mod tests {
             .expect("transaction deadline did not stop the stalled exchange")
             .unwrap_err();
             assert!(
-                matches!(error, ChannelError::Transport(_)),
+                if stage == "data" {
+                    matches!(error, ChannelError::DeliveryUnknown(_))
+                } else {
+                    matches!(error, ChannelError::Transport(_))
+                },
                 "{stage}: {error:?}"
             );
             assert!(

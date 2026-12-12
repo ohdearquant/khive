@@ -24,8 +24,13 @@ pub enum VectorIndexKind {
 /// code path without relying on error-type matching.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VectorStoreCapabilities {
-    /// Supports metadata pre-filter pushdown into the index scan.
+    /// Supports the generic namespace/substrate/property pre-filter contract.
     pub supports_filter: bool,
+    /// Supports the authoritative live-entity filter subset (ADR-044 A7).
+    /// Independent of `supports_filter`; an instance also needs the backend's
+    /// trusted entity-source binding before using this route.
+    #[serde(default)]
+    pub supports_entity_filter: bool,
     /// Supports batch search (multiple query vectors in one call).
     pub supports_batch_search: bool,
     /// Supports quantization (reduces memory; may trade recall).
@@ -69,6 +74,11 @@ pub struct PropertyFilter {
 }
 
 /// A typed predicate for backend-pushable metadata filtering.
+///
+/// Fields and property predicates are ANDed. Values within a nonempty namespace,
+/// kind or type selector list are ORed; empty lists add no restriction. Request
+/// and explicit filters are conjunctive, so an override must keep a disjoint
+/// intersection distinct from an unrestricted empty list.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VectorMetadataFilter {
     /// Restrict to these namespaces.
@@ -77,12 +87,24 @@ pub struct VectorMetadataFilter {
     pub kinds: Vec<SubstrateKind>,
     /// Typed property predicates.
     pub property_filters: Vec<PropertyFilter>,
+    /// Exact canonical `entities.kind` values, resolved by the caller.
+    /// This is distinct from the substrate discriminants in `kinds`.
+    #[serde(default)]
+    pub entity_kinds: Vec<String>,
+    /// Exact non-null `entities.entity_type` values. No property fallback,
+    /// trimming, case folding or alias resolution occurs in storage.
+    #[serde(default)]
+    pub entity_types: Vec<String>,
 }
 
 impl VectorMetadataFilter {
     /// Returns `true` when no predicates are set (filter is a no-op).
     pub fn is_empty(&self) -> bool {
-        self.namespaces.is_empty() && self.kinds.is_empty() && self.property_filters.is_empty()
+        self.namespaces.is_empty()
+            && self.kinds.is_empty()
+            && self.property_filters.is_empty()
+            && self.entity_kinds.is_empty()
+            && self.entity_types.is_empty()
     }
 }
 

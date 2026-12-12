@@ -140,7 +140,7 @@ pub fn uuid_prefix_bounds(prefix: &str) -> Option<(String, String)> {
     Some((lower, upper))
 }
 
-pub(super) fn resolve_prefix_statement(
+pub(crate) fn resolve_prefix_statement(
     table: &str,
     has_deleted_at: bool,
     include_deleted: bool,

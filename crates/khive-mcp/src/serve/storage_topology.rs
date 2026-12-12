@@ -1014,13 +1014,21 @@ pub fn normalize_redundant_db_override_with_source(
         config.wal_ceiling_configured_bytes = 0;
         config.wal_ceiling_source = khive_runtime::WalCeilingSource::Default;
     } else {
-        select_declared_main_db_path(config, backends);
+        select_declared_main_db_path(config, backends)?;
     }
     Ok(force_memory)
 }
 
 /// Apply the declared main choice without re-reading CLI or environment inputs.
-pub(super) fn select_declared_main_db_path(config: &mut RuntimeConfig, backends: &[BackendConfig]) {
+///
+/// A Postgres main has no database path: in a build with the `postgres` feature
+/// its runtime's own backend is an in-memory store and its core stores are the
+/// project (ADR-228 Amendment 2). A build without that feature refuses it by
+/// name, because an absent path would read as an in-memory store.
+pub(super) fn select_declared_main_db_path(
+    config: &mut RuntimeConfig,
+    backends: &[BackendConfig],
+) -> anyhow::Result<()> {
     if let Some(main) = backends
         .iter()
         .find(|backend| backend.name == BackendId::MAIN)
@@ -1031,8 +1039,17 @@ pub(super) fn select_declared_main_db_path(config: &mut RuntimeConfig, backends:
                 .as_ref()
                 .map(|path| khive_runtime::expand_tilde(path)),
             BackendKind::Memory => None,
+            BackendKind::Postgres if cfg!(feature = "postgres") => None,
+            BackendKind::Postgres => {
+                return Err(anyhow::Error::new(
+                    khive_runtime::ConfigError::PostgresBackendNotServed {
+                        name: main.name.clone(),
+                    },
+                ))
+            }
         };
     }
+    Ok(())
 }
 
 fn override_matches_declared_main_backend(
@@ -1105,6 +1122,8 @@ pub(super) struct PreparedStorageTopology {
     pub(super) backends: HashMap<String, Arc<StorageBackend>>,
     pub(super) main_backend: Arc<StorageBackend>,
     pub(super) shared_hydrator: Option<Arc<BlobHydrator>>,
+    /// The backends as opened: a `:memory:` override has made every one in-memory.
+    pub(super) effective_backends: Vec<BackendConfig>,
 }
 
 pub(super) fn declared_backend_db_paths(config: &KhiveConfig) -> Arc<[PathBuf]> {
@@ -1336,6 +1355,7 @@ pub(super) async fn prepare_configured_storage_topology(
         backends,
         main_backend,
         shared_hydrator,
+        effective_backends,
     })
 }
 

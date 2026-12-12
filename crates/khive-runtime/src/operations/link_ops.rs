@@ -130,6 +130,19 @@ impl KhiveRuntime {
                 }
             };
             let tgt = match self.resolve_edge_endpoint(token, target_id).await? {
+                Some(Resolved::Note(note))
+                    if relation == EdgeRelation::Supersedes
+                        && note.kind == "memory"
+                        && Self::supersede_target_is_hidden(
+                            token,
+                            token.namespace().as_str(),
+                            &note.namespace,
+                        ) =>
+                {
+                    return Err(RuntimeError::NotFound(format!(
+                        "link target {target_id} not found"
+                    )));
+                }
                 Some(r) => r,
                 None => {
                     if self.get_edge(token, target_id).await?.is_some() {
@@ -496,6 +509,20 @@ impl KhiveRuntime {
         })
     }
 
+    /// An out-of-scope refusal gives no evidence that the target row exists.
+    pub(crate) fn supersede_target_is_hidden(
+        read_scope: &NamespaceToken,
+        write_namespace: &str,
+        target_namespace: &str,
+    ) -> bool {
+        !read_scope
+            .visible_namespaces()
+            .iter()
+            .any(|namespace| namespace.as_str() == target_namespace)
+            && !Self::supersede_allowed_target_namespaces(read_scope, write_namespace)
+                .any(|namespace| namespace == target_namespace)
+    }
+
     /// Public delegator for cross-backend link validation.
     ///
     /// Exposes `validate_edge_relation_endpoints` for the `SubstrateCoordinator`
@@ -756,9 +783,8 @@ impl KhiveRuntime {
     /// this path. Both endpoints must exist in the local namespace, so setting
     /// `target_backend = None` is the only valid choice.
     ///
-    /// Endpoint existence is a by-ID check and namespace-agnostic: a record
-    /// that exists in a different namespace than the caller still resolves,
-    /// exactly as `get()` would.
+    /// Endpoint resolution is by ID. A supersede to an unreadable memory row
+    /// outside the allowed target namespaces gets the same refusal as a missing row.
     pub async fn link(
         &self,
         token: &NamespaceToken,
@@ -848,33 +874,40 @@ impl KhiveRuntime {
         // post-hoc read could otherwise misreport which endpoint was actually
         // missing at write time.
         let attribution = crate::EventAttribution::from_token(token);
-        let outcome = compose_graph_mutation_events(
-            self.backend(),
-            GraphMutationRequest::Single {
-                request: EdgeUpsertRequest { edge, resurrect },
-                guard_endpoints: true,
-            },
-            GraphMutationPreconditions::default(),
-            Vec::new(),
-            move |outcome| match &outcome.mutation {
-                GraphMutationOutcome::Single(GuardedEdgeUpsertOutcome::Written(result)) => {
-                    Ok(vec![Self::link_mutation_event(
-                        &attribution,
-                        result,
-                        source_kind,
-                        target_kind,
-                    )])
-                }
-                _ => Err(Self::link_composition_shape_error(
-                    "expected a written singleton",
-                )),
-            },
-        )
-        .await?;
-        let GraphMutationOutcome::Single(outcome) = outcome.mutation else {
-            return Err(RuntimeError::Internal(
-                "link: unexpected composition outcome".into(),
-            ));
+        let request = EdgeUpsertRequest { edge, resurrect };
+        let outcome = if self.core_store_binding().is_some() {
+            self.link_on_bound_stores(token, request, &attribution, source_kind, target_kind)
+                .await?
+        } else {
+            let outcome = compose_graph_mutation_events(
+                self.backend(),
+                GraphMutationRequest::Single {
+                    request,
+                    guard_endpoints: true,
+                },
+                GraphMutationPreconditions::default(),
+                Vec::new(),
+                move |outcome| match &outcome.mutation {
+                    GraphMutationOutcome::Single(GuardedEdgeUpsertOutcome::Written(result)) => {
+                        Ok(vec![Self::link_mutation_event(
+                            &attribution,
+                            result,
+                            source_kind,
+                            target_kind,
+                        )])
+                    }
+                    _ => Err(Self::link_composition_shape_error(
+                        "expected a written singleton",
+                    )),
+                },
+            )
+            .await?;
+            let GraphMutationOutcome::Single(outcome) = outcome.mutation else {
+                return Err(RuntimeError::Internal(
+                    "link: unexpected composition outcome".into(),
+                ));
+            };
+            outcome
         };
         let result = match outcome {
             GuardedEdgeUpsertOutcome::Written(result) => result,
@@ -1075,6 +1108,35 @@ impl KhiveRuntime {
                 "link: unexpected composition outcome".into(),
             )),
         }
+    }
+
+    /// `link` on bound core stores. The bound graph store guards the endpoints and the
+    /// tombstone policy inside its own write; the bound event store shares no transaction with
+    /// it, so the link event is appended after the edge is written, as an entity write on a
+    /// binding appends its event. A failed append is reported with the id of the edge that
+    /// persists.
+    async fn link_on_bound_stores(
+        &self,
+        token: &NamespaceToken,
+        request: EdgeUpsertRequest,
+        attribution: &crate::EventAttribution,
+        source_kind: EdgeEndpointKind,
+        target_kind: EdgeEndpointKind,
+    ) -> RuntimeResult<GuardedEdgeUpsertOutcome> {
+        let outcome = self
+            .graph(token)?
+            .upsert_edge_guarded_observed(request)
+            .await?;
+        if let GuardedEdgeUpsertOutcome::Written(result) = &outcome {
+            let event = Self::link_mutation_event(attribution, result, source_kind, target_kind);
+            if let Err(error) = self.events(token)?.append_event(event).await {
+                return Err(RuntimeError::Internal(format!(
+                    "edge {} persists but its link event failed: {error}",
+                    result.edge.id
+                )));
+            }
+        }
+        Ok(outcome)
     }
 
     fn link_mutation_event(

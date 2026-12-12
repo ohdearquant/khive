@@ -109,18 +109,12 @@ async fn close_returns_while_another_handle_holds_the_directory_lock() {
         super::super::emit_timeout(&db, super::super::Site::PoolAdmission, "held", None);
     }
     drop(held);
-    // Each row may wait for the lock at most once per drain interval, so the
-    // queue drains in about one wait, not one wait per row.
-    let started = std::time::Instant::now();
+    // This is a shutdown watchdog. The paired cooldown test below checks
+    // that subsequent rows do not renew a held-lock wait.
     tokio::time::timeout(WATCHDOG, close.close())
         .await
         .expect("close returns while another handle holds the lock")
         .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "close took {:?}",
-        started.elapsed()
-    );
     holder.unlock().unwrap();
     let held_rows = std::fs::read_to_string(&log)
         .unwrap()
@@ -130,6 +124,55 @@ async fn close_returns_while_another_handle_holds_the_directory_lock() {
     assert_eq!(
         held_rows, 0,
         "no row is appended while the lock is held elsewhere"
+    );
+}
+
+#[test]
+fn a_held_lock_cooldown_preserves_its_deadline_and_appends_after_release() {
+    use super::super::AppendSink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(super::super::ndjson_file_name());
+    let mut sink = AppendSink::<File>::new();
+    sink.ensure_open(temp.path());
+    assert!(sink.is_open());
+    assert!(sink.retention.is_some());
+    let first = "{\"case\":\"uncontended\"}\n";
+    let held = "{\"case\":\"held\"}\n";
+    assert!(sink.write_line(first));
+
+    let holder = File::open(temp.path().join(super::super::retention::LOCK_FILE_NAME)).unwrap();
+    holder.lock().unwrap();
+    assert!(!sink.write_line(held));
+    let recorded_deadline = sink
+        .lock_blocked_until
+        .expect("a real held-lock refusal records the cooldown");
+
+    // Keep the recorded state active independently of coverage scheduling.
+    // This sentinel is not a latency bound or a change to the real cooldown.
+    let retained_deadline = recorded_deadline + Duration::from_secs(60 * 60);
+    sink.lock_blocked_until = Some(retained_deadline);
+    assert!(!sink.write_line(held));
+    assert_eq!(
+        sink.lock_blocked_until,
+        Some(retained_deadline),
+        "a blocked append must reuse the cooldown, not wait and replace it"
+    );
+    assert_eq!(
+        sink.target.as_ref().unwrap().metadata().unwrap().len(),
+        first.len() as u64
+    );
+
+    holder.unlock().unwrap();
+    sink.lock_blocked_until = Some(std::time::Instant::now());
+    assert!(
+        sink.write_line(held),
+        "the append resumes after expiry and release"
+    );
+    drop(sink);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("{first}{held}")
     );
 }
 
@@ -252,7 +295,7 @@ impl Drop for HeldFile {
 #[tokio::test]
 async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
     let temp = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Arc::new(RwLock::new(Registry::default()));
     let directory = temp.path().to_path_buf();
     let (sender, receiver) = mpsc::sync_channel(1);
     let (release, gate) = mpsc::sync_channel(1);
@@ -270,7 +313,7 @@ async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
         gate.recv_timeout(WATCHDOG)
             .expect("file release gate opened");
     });
-    let handle = Arc::new(SinkHandle::new(sender, Arc::new(DropCounts::new())));
+    let handle = Arc::new(SinkHandle::new(sender, Arc::new(DropCounts::new()), 1));
     let entry = Arc::new(Entry {
         directory: directory.clone(),
         state: Mutex::new(State {
@@ -282,10 +325,10 @@ async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
         }),
     });
     registry
-        .lock()
+        .write()
         .directories
         .insert(directory.clone(), entry.clone());
-    registry.lock().routes.insert("controlled".into(), handle);
+    registry.write().routes.insert("controlled".into(), handle);
     let close = TimeoutSinkCloseHandle {
         registry: registry.clone(),
         entry,
@@ -329,12 +372,12 @@ async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
 #[tokio::test]
 async fn registry_contention_drops_without_wait_and_transfers_loss_count() {
     let temp = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Arc::new(RwLock::new(Registry::default()));
     let registration = init_in(&registry, temp.path().into(), "test-db")
         .unwrap()
         .unwrap();
     let pending = Arc::new(DropCounts::new());
-    let held = registry.lock();
+    let held = registry.write();
     let worker_registry = registry.clone();
     let worker_pending = pending.clone();
     let (sent, received) = mpsc::sync_channel(1);
@@ -377,10 +420,31 @@ async fn registry_contention_drops_without_wait_and_transfers_loss_count() {
     );
 }
 
+#[test]
+fn concurrent_registry_readers_route_without_recording_loss() {
+    let (handle, _receiver) = SinkHandle::channel(None);
+    let registry = Arc::new(RwLock::new(Registry::default()));
+    registry
+        .write()
+        .routes
+        .insert("test-db".into(), Arc::clone(&handle));
+    let pending = DropCounts::new();
+    let concurrent_reader = registry.read();
+    let routed = route_in(
+        &registry,
+        &pending,
+        "test-db",
+        QueuedEventKind::QueueSaturation,
+    );
+    assert!(Arc::ptr_eq(&routed.unwrap(), &handle));
+    assert_eq!(pending.snapshot(), super::super::DropSnapshot::default());
+    drop(concurrent_reader);
+}
+
 #[tokio::test]
 async fn different_directories_do_not_share_a_sink_or_its_close() {
     let temp = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Arc::new(RwLock::new(Registry::default()));
     let first = init_in(&registry, temp.path().join("a"), "a")
         .unwrap()
         .unwrap();

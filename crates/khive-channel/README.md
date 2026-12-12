@@ -44,6 +44,25 @@ index on `external_id`, so adapters do not need to dedup themselves. Adapters
 should apply a best-effort server-side filter on `since` to avoid fetching
 large backlogs.
 
+## Outbound delivery outcomes
+
+`ChannelError::delivery_failure_class()` separates retryable failures (`Transient`),
+definitive rejections (`Permanent`) and uncertainty (`Unknown`).
+`ChannelError::DeliveryUnknown(String)` means a delivery body was attempted but its
+final outcome could not be established. The diagnostic string does not determine
+the class. It is neither success nor a definitive rejection.
+
+Under [ADR-122 Amendment 5](../../docs/adr/ADR-122-email-outbound-delivery.md#amendment-5-2026-11-15-hold-email-with-unknown-smtp-delivery),
+the outbound coordinator must durably hold an unknown result without scheduling an
+automatic retry. This classification alone stores no hold and makes no no-repeat
+guarantee. The default `send_with_receipt` propagates the original error without
+resending or converting it to `LegacyAccepted`; transport phase detection and
+durable outbox handling belong to the adapter and coordinator.
+
+Both enums are exhaustive public Rust enums. Consumers must handle the new variants;
+`Channel` method signatures are unchanged. The SMTP, runtime-hold and coordinator
+changes must be integrated with this API before enabling unknown-outcome delivery.
+
 ## Where this sits
 
 `khive-channel` has no `khive-*` dependencies — it is a leaf crate that concrete

@@ -8,8 +8,10 @@
 //! here does not by itself publish its evidence sequence head. No helper opens
 //! or commits a transaction, acquires authority, or admits an external effect.
 
-use khive_storage::{SqlStatement, SqlValue, SqlWriter, StorageCapability, StorageError};
+use khive_storage::{SqlDialect, SqlValue, SqlWriter, StorageCapability, StorageError};
 use thiserror::Error;
+
+use crate::queries::{statement, Query};
 
 /// The closed run-state vocabulary in ADR-193.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,11 +138,21 @@ pub async fn transition_run_in_transaction(
     writer: &mut dyn SqlWriter,
     transition: RunTransition<'_>,
 ) -> Result<i64, TransitionError> {
+    transition_run_in_transaction_for_dialect(writer, SqlDialect::Sqlite, transition).await
+}
+
+/// Advance exactly one guarded run row under `dialect` and return its new revision.
+pub async fn transition_run_in_transaction_for_dialect(
+    writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
+    transition: RunTransition<'_>,
+) -> Result<i64, TransitionError> {
     let next_revision = next_revision(transition.expected_revision)?;
     let affected = writer
         .execute(
-            SqlStatement::new(
-                include_str!("../sql/transition-run.sql"),
+            statement(
+                Query::TransitionRun,
+                dialect,
                 vec![
                     SqlValue::Text(transition.policy_domain.to_owned()),
                     SqlValue::Text(transition.run_id.to_owned()),
@@ -172,11 +184,21 @@ pub async fn transition_phase_in_transaction(
     writer: &mut dyn SqlWriter,
     transition: PhaseTransition<'_>,
 ) -> Result<i64, TransitionError> {
+    transition_phase_in_transaction_for_dialect(writer, SqlDialect::Sqlite, transition).await
+}
+
+/// Advance exactly one guarded phase row under `dialect` and return its new revision.
+pub async fn transition_phase_in_transaction_for_dialect(
+    writer: &mut dyn SqlWriter,
+    dialect: SqlDialect,
+    transition: PhaseTransition<'_>,
+) -> Result<i64, TransitionError> {
     let next_revision = next_revision(transition.expected_revision)?;
     let affected = writer
         .execute(
-            SqlStatement::new(
-                include_str!("../sql/transition-phase.sql"),
+            statement(
+                Query::TransitionPhase,
+                dialect,
                 vec![
                     SqlValue::Text(transition.policy_domain.to_owned()),
                     SqlValue::Text(transition.run_id.to_owned()),

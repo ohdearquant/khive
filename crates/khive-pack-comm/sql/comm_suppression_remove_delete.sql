@@ -1,1 +1,1 @@
-DELETE FROM comm_suppression WHERE id = ?1
+DELETE FROM {schema}.comm_suppression WHERE id = ?1

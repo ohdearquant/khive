@@ -4,11 +4,15 @@ use std::collections::HashSet;
 
 use khive_runtime::KhiveRuntime;
 use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::SqlDialect;
 use uuid::Uuid;
 
 #[cfg(test)]
 use super::SESSION_EXACT_STATEMENT_COUNT;
-use super::{sanitize_model_key, session_fence_predicate, ANN_CONSUMER, ANN_WILDCARD_NS};
+use super::{
+    sanitize_model_key, session_fence_predicate, unsupported_on_postgres, ANN_CONSUMER,
+    ANN_WILDCARD_NS,
+};
 
 /// Return exact cosine candidates only when the same SQL statement also proves
 /// the write fence. An original log row proves the un-compacted tail; this
@@ -94,7 +98,14 @@ pub(crate) async fn session_exact_candidates(
            FROM session_proof p LEFT JOIN session_ranked r ON 1 = 1 \
           ORDER BY r.distance, r.subject_id"
     );
-    let mut reader = rt.sql().reader().await.map_err(|error| error.to_string())?;
+    let sql_access = rt.sql();
+    if sql_access.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_session_exact_snapshot").to_string());
+    }
+    let mut reader = sql_access
+        .reader()
+        .await
+        .map_err(|error| error.to_string())?;
     #[cfg(test)]
     let _ = SESSION_EXACT_STATEMENT_COUNT.try_with(|count| count.set(count.get() + 1));
     let rows = reader

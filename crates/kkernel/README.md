@@ -72,6 +72,28 @@ owned by that attempt, reporting any cleanup failure alongside the original erro
 incumbent temporary is never removed. Callers must serialize exports sharing the same names;
 newly created ancestor directories are not recursively synced.
 
+### Checking a live database
+
+`kkernel db check --config khive.toml` reports every selected backend before deciding
+its exit status. It can read committed live-WAL schema state through a read-only
+connection. The database and WAL are not written; SQLite may update shared-memory
+reader slots. `inspection_mode: "wal_reader"` names that access mode, not proof of a
+running daemon.
+
+A nonempty WAL without usable shared memory is reported as `recovery_required`;
+other inspection failures are `unavailable`. An unreadable backend has null
+`current_version` and `pending`, an `inspection_error`, and never a fabricated
+version zero. Page-accounting and requested-integrity errors retain any readable
+schema version as `page_error` and `integrity_error`. An incomplete JSON report has
+`complete: false`. Both JSON and `--human` output still include the other backends.
+
+An incomplete inspection exits nonzero even without `--strict`, after printing the
+report. `--strict` additionally rejects non-current or noncanonical schemas and
+reported integrity problems. A missing database keeps its existing version-zero
+report without being created. Frozen-snapshot checks, topology selection and alias
+validation retain their existing rules. Recover a writable copy or supply a complete
+frozen snapshot; never delete a live shared-memory sidecar to make a check pass.
+
 ### Updating a remote commit
 
 `kkernel kg update origin --ref v2 --repo .` resolves a remote Git ref to its full
@@ -169,3 +191,9 @@ Governed by [ADR-016](https://github.com/ohdearquant/khive/blob/main/docs/adr/AD
 ## License
 
 Apache-2.0.
+
+See [coordinated entity reranking](docs/cosine-rerank.md) for opt-in cosine scoring
+across compatible backend vector spaces.
+
+See [automatic embedding](docs/automatic-embedding.md) for serving policy across
+MCP, exec, and explicit reindexing.

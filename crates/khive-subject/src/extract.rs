@@ -17,19 +17,7 @@ impl Extractor for FormalExtractor {
         declarations: &[RawDecl],
         ontology: &OntologySpec,
     ) -> Result<OperationPlan, ExtractError> {
-        let mut corpus = HashMap::with_capacity(declarations.len());
-        for (index, declaration) in declarations.iter().enumerate() {
-            if declaration.name.is_empty() {
-                return Err(ExtractError::EmptyName { record: index + 1 });
-            }
-            if let Some(first) = corpus.insert(declaration.name.as_str(), index) {
-                return Err(ExtractError::DuplicateName {
-                    name: declaration.name.clone(),
-                    first_record: first + 1,
-                    duplicate_record: index + 1,
-                });
-            }
-        }
+        let corpus = index_declarations(declarations)?;
         let mut entities = Vec::with_capacity(declarations.len());
         for declaration in declarations {
             let kind =
@@ -84,6 +72,25 @@ impl Extractor for FormalExtractor {
         }
         Ok(OperationPlan { entities, edges })
     }
+}
+
+pub(crate) fn index_declarations(
+    declarations: &[RawDecl],
+) -> Result<HashMap<&str, usize>, ExtractError> {
+    let mut corpus = HashMap::with_capacity(declarations.len());
+    for (index, declaration) in declarations.iter().enumerate() {
+        if declaration.name.is_empty() {
+            return Err(ExtractError::EmptyName { record: index + 1 });
+        }
+        if let Some(first) = corpus.insert(declaration.name.as_str(), index) {
+            return Err(ExtractError::DuplicateName {
+                name: declaration.name.clone(),
+                first_record: first + 1,
+                duplicate_record: index + 1,
+            });
+        }
+    }
+    Ok(corpus)
 }
 
 fn push_edge(edges: &mut Vec<LinkIntent>, seen: &mut HashSet<LinkIntent>, edge: LinkIntent) {

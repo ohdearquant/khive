@@ -8,8 +8,9 @@
 //! null, and the last test adds it to a store created without it. Both boots
 //! record through this tree's verbs, whose record SQL is unchanged since 0.25.0 as well, so this
 //! shows the storage side of a released binary. A released binary's payload enum has no goal
-//! kind, so it decodes a goal record as this tree decodes a `typing` record, a kind it does not
-//! know yet: the operation holding one is refused by name and every other one is read.
+//! kind, so it decodes a goal record as this tree decodes a record it cannot read, here a `typing`
+//! record with none of its fields: the operation holding one is refused by name and every other
+//! one is read.
 
 use std::path::{Path, PathBuf};
 
@@ -401,7 +402,7 @@ async fn a_released_store_is_rebuilt_once_while_the_released_boot_keeps_reading_
         .insert_goal(&third)
         .await
         .expect("the rebuilt check admits goal");
-    // A kind the reader does not know, as a goal is to 0.25.0: that operation is refused by
+    // A record the reader cannot decode, as a goal is to 0.25.0: that operation is refused by
     // name and no other.
     let fifth = current.opened().await;
     current
@@ -417,8 +418,7 @@ async fn a_released_store_is_rebuilt_once_while_the_released_boot_keeps_reading_
         assert_eq!(read, owed);
         let error = store.frontier_error(&fifth).await;
         assert!(
-            error.contains(&format!("operation {fifth}: record payload"))
-                && error.contains("typing"),
+            error.contains(&format!("operation {fifth}: record payload")),
             "{error}"
         );
         assert_eq!(store.frontier(&first).await, first_frontier);

@@ -94,3 +94,74 @@ async fn get_with_range_under_the_frame_cap_still_succeeds_on_a_large_object() {
     let sliced = BASE64.decode(get["bytes"].as_str().unwrap()).unwrap();
     assert_eq!(sliced, vec![7u8; 16]);
 }
+
+#[tokio::test]
+async fn get_text_checks_json_escaped_response_size() {
+    let (registry, _rt, dir) = build_registry();
+    let store = khive_db::stores::blob::FsBlobStore::new(dir.path().to_path_buf(), 0).unwrap();
+    let content_ref = store
+        .put(vec![0; 2 * 1024 * 1024])
+        .await
+        .unwrap()
+        .to_string();
+
+    let error = registry
+        .dispatch(
+            "blob.get",
+            serde_json::json!({ "content_ref": content_ref, "as": "text" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("frame cap"), "{error}");
+
+    let result = registry
+        .dispatch(
+            "blob.get",
+            serde_json::json!({ "content_ref": content_ref, "as": "text", "char_range": { "offset": 1, "length": 3 } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["text"], "\0\0\0");
+    assert_eq!(result["size"], 2 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn get_text_with_small_range_succeeds_on_large_object() {
+    let (registry, _rt, dir) = build_registry();
+    let store = khive_db::stores::blob::FsBlobStore::new(dir.path().to_path_buf(), 0).unwrap();
+    let content_ref = store
+        .put(vec![b'x'; 9 * 1024 * 1024])
+        .await
+        .unwrap()
+        .to_string();
+
+    let result = registry
+        .dispatch(
+            "blob.get",
+            serde_json::json!({ "content_ref": content_ref, "as": "text", "char_range": { "offset": 2, "length": 4 } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["text"], "xxxx");
+    assert_eq!(result["size"], 9 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn get_text_accounts_for_nested_json_escaping() {
+    let (registry, _rt, dir) = build_registry();
+    let store = khive_db::stores::blob::FsBlobStore::new(dir.path().to_path_buf(), 0).unwrap();
+    let content_ref = store
+        .put(vec![b'\\'; 3 * 1024 * 1024])
+        .await
+        .unwrap()
+        .to_string();
+
+    let error = registry
+        .dispatch(
+            "blob.get",
+            serde_json::json!({ "content_ref": content_ref, "as": "text" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("frame cap"), "{error}");
+}

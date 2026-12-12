@@ -22,3 +22,6 @@ post-send response is `unknown`, with no automatic retry. `git.reconcile` leaves
 it unknown without credential or platform access: a matching title cannot prove
 which call created an issue. Existing redaction, bounded platform responses and
 rate-limit reporting apply. See ADR-182 Amendment 36 and issue #7060.
+
+A [platform refusal](platform-refusals.md) keeps its HTTP status and available
+cleaned message in the reply and the receipt's `remote_refusal` result field.

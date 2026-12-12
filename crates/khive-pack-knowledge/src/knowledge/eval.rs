@@ -2,16 +2,19 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::Utc;
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
-use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::types::SqlValue;
+use khive_storage::SqlAccess;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::util::sql_err;
 use super::{vamana, KnowledgeHandlers};
+use crate::queries::{self, Query};
 
 const EVAL_K: usize = 5;
 
@@ -147,12 +150,29 @@ fn score_query(expected_slugs: &HashSet<String>, returned_slugs: &[String]) -> Q
 }
 
 impl KnowledgeHandlers {
+    #[allow(dead_code)]
     pub(crate) async fn eval_retrieval(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
         ann: &vamana::SharedAnn,
     ) -> Result<Value, RuntimeError> {
+        Self::eval_retrieval_with_sql(runtime, token, params, ann, runtime.sql()).await
+    }
+
+    pub(crate) async fn eval_retrieval_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
+        let dialect = sql.dialect();
+        queries::refuse_unsupported_on_postgres(
+            dialect,
+            "knowledge.eval_retrieval",
+            "knowledge.eval_retrieval requires knowledge.search (SQLite FTS5 / Vamana ANN), which is not yet supported on Postgres",
+        )?;
         let p: EvalRetrievalParams = serde_json::from_value(params).map_err(|error| {
             RuntimeError::InvalidInput(format!("knowledge.eval_retrieval: invalid params: {error}"))
         })?;
@@ -234,15 +254,15 @@ impl KnowledgeHandlers {
         let run_id = Uuid::new_v4().to_string();
         let run_at = Utc::now().timestamp_millis();
         let namespace = token.namespace().as_str().to_string();
-        let sql = runtime.sql();
         let mut writer = sql
             .writer()
             .await
             .map_err(|error| sql_err("eval_retrieval writer", error))?;
         writer
-            .execute(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_eval_run_insert").into(),
-                params: vec![
+            .execute(queries::statement_labelled(
+                Query::EvalRunInsert,
+                dialect,
+                vec![
                     SqlValue::Text(run_id.clone()),
                     SqlValue::Text(namespace),
                     SqlValue::Integer(run_at),
@@ -252,8 +272,8 @@ impl KnowledgeHandlers {
                     SqlValue::Float(recall_at_5),
                     SqlValue::Float(mrr),
                 ],
-                label: Some("knowledge.eval_retrieval.persist".into()),
-            })
+                "knowledge.eval_retrieval.persist",
+            ))
             .await
             .map_err(|error| sql_err("eval_retrieval insert", error))?;
 

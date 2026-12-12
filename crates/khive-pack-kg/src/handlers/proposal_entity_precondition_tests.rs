@@ -396,6 +396,7 @@ async fn propose_supersede_entity_accepts_live_entities_and_preserves_direction(
                     owned_namespaces: vec![],
                     process_ref: None,
                     request_id: None,
+                    scope: None,
                 }),
             )
             .await

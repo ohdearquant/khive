@@ -134,6 +134,7 @@ pub(crate) async fn get_on_writer(
 mod tests {
     include!("cursor/tests.rs");
     include!("cursor/mirror_tests.rs");
+    include!("cursor/retry_tests.rs");
 
     #[tokio::test]
     async fn mirror_non_utf8_file_is_named_while_valid_file_commits() {

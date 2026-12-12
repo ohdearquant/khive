@@ -20,9 +20,11 @@
 //! The baseline may only SHRINK. An entry that no longer matches fails the test too,
 //! so the list cannot quietly rot into a permission slip.
 
-use khive_runtime::RuntimeConfig;
 use khive_types::pack::{HandlerDef, Pack, Visibility};
 use std::collections::BTreeSet;
+#[path = "support/linked_packs.rs"]
+mod linked_packs;
+use kkernel as _;
 
 /// Patterns that mean "written for someone with the repository open".
 fn internal_reference(text: &str) -> Option<&'static str> {
@@ -92,23 +94,40 @@ fn packs() -> Vec<(&'static str, &'static [HandlerDef])> {
     // below only in a build that links them.
     #[allow(unused_mut)]
     let mut packs = vec![
+        #[cfg(feature = "pack-blob")]
         ("blob", khive_pack_blob::BlobPack::HANDLERS),
+        #[cfg(feature = "pack-brain")]
         ("brain", khive_pack_brain::BrainPack::HANDLERS),
+        #[cfg(feature = "pack-charter")]
         ("charter", khive_pack_charter::CharterPack::HANDLERS),
+        #[cfg(feature = "pack-code")]
         ("code", khive_pack_code::CodePack::HANDLERS),
+        #[cfg(feature = "pack-comm")]
         ("comm", khive_pack_comm::CommPack::HANDLERS),
+        #[cfg(feature = "pack-exec")]
         ("exec", khive_pack_exec::ExecPack::HANDLERS),
+        #[cfg(feature = "pack-forms")]
         ("forms", khive_pack_forms::FormsPack::HANDLERS),
+        #[cfg(feature = "pack-git")]
         ("git", khive_pack_git::GitPack::HANDLERS),
+        #[cfg(feature = "pack-gtd")]
         ("gtd", khive_pack_gtd::GtdPack::HANDLERS),
         ("kg", khive_pack_kg::KgPack::HANDLERS),
+        #[cfg(feature = "pack-knowledge")]
         ("knowledge", khive_pack_knowledge::KnowledgePack::HANDLERS),
+        #[cfg(feature = "pack-memory")]
         ("memory", khive_pack_memory::MemoryPack::HANDLERS),
+        #[cfg(feature = "pack-operation")]
         ("operation", khive_pack_operation::OperationPack::HANDLERS),
+        #[cfg(feature = "pack-projects")]
         ("projects", khive_pack_projects::ProjectsPack::HANDLERS),
+        #[cfg(feature = "pack-schedule")]
         ("schedule", khive_pack_schedule::SchedulePack::HANDLERS),
+        #[cfg(feature = "pack-session")]
         ("session", khive_pack_session::SessionPack::HANDLERS),
+        #[cfg(feature = "pack-tool")]
         ("tool", khive_pack_tool::ToolPack::HANDLERS),
+        #[cfg(feature = "pack-workspace")]
         ("workspace", khive_pack_workspace::WorkspacePack::HANDLERS),
     ];
     #[cfg(feature = "pack-agent")]
@@ -117,22 +136,12 @@ fn packs() -> Vec<(&'static str, &'static [HandlerDef])> {
     packs.push(("telemetry", khive_pack_telemetry::TelemetryPack::HANDLERS));
     #[cfg(feature = "pack-web")]
     packs.push(("web", khive_pack_web::WebPack::HANDLERS));
+    #[cfg(feature = "pack-formal")]
+    packs.push(("formal", khive_pack_formal::FormalPack::HANDLERS));
+    #[cfg(feature = "pack-moodboard")]
+    packs.push(("moodboard", khive_pack_moodboard::MoodboardPack::HANDLERS));
     packs
 }
-
-/// Linked and publishable, but outside the default set a fresh install loads,
-/// each paired with whether this build links it. A deployment that links one
-/// turns it on by configuration, with no rebuild, so its descriptions reach
-/// callers and belong in this scan.
-const PACKS_OUTSIDE_THE_SHIPPED_SET: [(&str, bool); 7] = [
-    ("charter", true),
-    ("forms", true),
-    ("operation", true),
-    ("projects", true),
-    ("agent", cfg!(feature = "pack-agent")),
-    ("telemetry", cfg!(feature = "pack-telemetry")),
-    ("web", cfg!(feature = "pack-web")),
-];
 
 fn offenders() -> Vec<(Site, String)> {
     let mut out = Vec::new();
@@ -151,21 +160,10 @@ fn no_shipped_description_carries_an_internal_reference() {
         .into_iter()
         .map(|(name, _)| name.to_string())
         .collect();
-    let shipped: BTreeSet<String> = RuntimeConfig::built_in_packs().into_iter().collect();
-    let unscanned: Vec<&String> = shipped.difference(&scanned_packs).collect();
-    assert!(
-        unscanned.is_empty(),
-        "these packs ship by default and this scan does not walk them: {unscanned:?}"
-    );
-    let beyond_shipped: BTreeSet<String> = scanned_packs.difference(&shipped).cloned().collect();
-    let declared_extra: BTreeSet<String> = PACKS_OUTSIDE_THE_SHIPPED_SET
-        .iter()
-        .filter(|(_, linked)| *linked)
-        .map(|(name, _)| name.to_string())
-        .collect();
     assert_eq!(
-        beyond_shipped, declared_extra,
-        "the packs scanned beyond the shipped set must be the ones declared above"
+        scanned_packs,
+        linked_packs::linked_packs(),
+        "the scan must cover every linked pack"
     );
 
     // Assert the instrument reads a non-empty population before believing any
@@ -176,7 +174,7 @@ fn no_shipped_description_carries_an_internal_reference() {
         .filter(|h| h.visibility == Visibility::Verb)
         .count();
     assert!(
-        scanned > 50,
+        scanned >= 20,
         "control: the scan must see a real surface, saw {scanned} published handlers"
     );
 

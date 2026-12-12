@@ -4045,6 +4045,7 @@ async fn t7c_multi_backend_search_min_score_applied() {
 /// `VerbRegistry`, so `session` (registered by `khive-pack-session`) reaches the
 /// coordinator as a note request and routes to note FTS.
 #[tokio::test]
+#[cfg(feature = "pack-session")]
 async fn t7d_multi_backend_search_session_kind_routes_to_note_substrate() {
     let rt_a = memory_runtime();
     let rt_b = memory_runtime();

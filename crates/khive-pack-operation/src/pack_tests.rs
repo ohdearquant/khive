@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use khive_pack_forms as _;
 use khive_pack_kg as _;
 
-use super::forms_reads::field_lines;
-use super::{document_type_node, parse_item, OperationPack, Params};
+use super::forms_reads::{field_lines, untyped_field_lines};
+use super::{document_type_node, parse_item, OperationPack, Params, Target};
 
 const TYPES: &str = "permit-types";
 const CERTIFICATE: &str = "zoning-certificate";
@@ -170,6 +170,30 @@ async fn a_field_nobody_loaded_is_null() {
     assert_eq!(elsewhere, Value::Null);
 }
 
+/// An id the forms pack holds no node with stays a refusal for trace and the typed reads
+/// (ADR-222 A32.7); only the check of an untyped operation reads it as a field the pack does not
+/// hold (A32.6).
+#[tokio::test]
+async fn an_absent_id_is_refused_except_by_the_untyped_check() {
+    let store = Store::new().await;
+    let absent = "11111111-1111-4111-8111-111111111111";
+    let error = store
+        .field(TYPES, absent)
+        .await
+        .expect_err("an absent id is not read as a field no line states");
+    let RuntimeError::Internal(message) = &error else {
+        panic!("the refusal is returned as an error naming it: {error:?}");
+    };
+    assert!(
+        message.contains(&format!("no forms node has id {absent}")),
+        "{message}"
+    );
+    let unheld = untyped_field_lines(&store.registry, &store.token(), TYPES, absent)
+        .await
+        .expect("the read is made");
+    assert_eq!(unheld, Value::Null);
+}
+
 #[tokio::test]
 async fn a_refused_field_read_is_an_error_never_a_field_no_line_states() {
     let store = Store::new().await;
@@ -186,6 +210,58 @@ async fn a_refused_field_read_is_an_error_never_a_field_no_line_states() {
         ) && message.contains("invalid namespace"),
         "{message}"
     );
+}
+
+/// While the type namespace holds a forms replay in progress, the operation pack's read of a
+/// field there is refused with the forms pack's refusal, which names the replay, and is never
+/// taken as a field no line states; with the replay gone, the same read answers.
+#[tokio::test]
+async fn an_operation_read_of_forms_is_refused_while_a_replay_is_in_progress() {
+    let store = Store::new().await;
+    let author = RequestIdentity {
+        namespace: TYPES.to_owned(),
+        actor_id: Some("type-author".to_owned()),
+        ..Default::default()
+    };
+    let digest = "a".repeat(64);
+    let marker = store
+        .registry
+        .dispatch_with_identity(
+            "create",
+            json!({"namespace": TYPES, "kind": "concept", "name": "forms replay",
+                "entity_type": "forms_replay",
+                "properties": {"digest": digest, "units": 3, "written": 1, "state": "replaying"}}),
+            Some(author.clone()),
+        )
+        .await
+        .expect("a replay marker is written");
+    let marker = marker["id"].as_str().expect("marker id").to_owned();
+
+    let refused = store
+        .field(TYPES, PARCEL)
+        .await
+        .expect_err("the forms read is refused");
+    let message = refused.to_string();
+    assert!(
+        message.contains("forms_replay_in_progress") && message.contains(&digest),
+        "{message}"
+    );
+    assert!(message.contains("1 of 3 units"), "{message}");
+
+    store
+        .registry
+        .dispatch_with_identity(
+            "delete",
+            json!({"namespace": TYPES, "id": marker, "hard": true}),
+            Some(author.clone()),
+        )
+        .await
+        .expect("the marker is removed");
+    let reply = store
+        .field(TYPES, PARCEL)
+        .await
+        .expect("with no replay in progress the field is read");
+    assert_eq!(reply["node"]["type"], "field", "{reply}");
 }
 
 /// Placement reads the operation's records before the write (ADR-222 A3.6). A record written to
@@ -245,8 +321,11 @@ async fn an_act_placed_before_a_record_landed_is_refused_and_written_once_placed
     let pack = OperationPack::new(store.runtime.clone());
     let token = store
         .runtime
-        .authorize(Namespace::parse("local").expect("namespace"))
-        .expect("token for the operation's namespace");
+        .authorize_with_visibility(
+            Namespace::parse("local").expect("namespace"),
+            vec![Namespace::parse(TYPES).expect("types namespace")],
+        )
+        .expect("token for the operation's namespace and its types");
     let loaded = pack
         .load(&operation, &token)
         .await
@@ -302,6 +381,119 @@ async fn an_act_placed_before_a_record_landed_is_refused_and_written_once_placed
     assert_eq!(read["records_applied"], 3, "{read}");
 }
 
+/// A write that read the operation with no type, when a typing record lands before its unit
+/// opens (ADR-222 A15.9): the unit refuses the write by name with nothing written, and the
+/// frontier reads the typed operation as it was.
+#[tokio::test]
+async fn a_write_that_read_no_type_is_refused_once_a_typing_record_lands() {
+    let store = Store::new().await;
+    let who = |namespace: &str, actor: &str| RequestIdentity {
+        namespace: namespace.to_owned(),
+        actor_id: Some(actor.to_owned()),
+        visible_namespaces: vec![TYPES.to_owned()],
+        ..Default::default()
+    };
+    let call = |identity: RequestIdentity, verb: &'static str, params: Value| {
+        let registry = &store.registry;
+        async move {
+            registry
+                .dispatch_with_identity(verb, params, Some(identity))
+                .await
+                .unwrap_or_else(|error| panic!("{verb}: {error}"))
+        }
+    };
+    let (author, clerk, auditor) = (
+        who(TYPES, "type-author"),
+        who("local", "clerk"),
+        who("local", "auditor-1"),
+    );
+    call(
+        clerk.clone(),
+        "forms.load",
+        json!({"document": {
+            "form_id": "TERMS", "revision": "r1", "title": "Terms",
+            "source": {"url": "https://forms.example/terms.pdf", "sha256": "2".repeat(64)},
+            "terms": {"kinds": ["party"], "roles": ["holder"]}, "fields": [], "items": []}}),
+    )
+    .await;
+    call(
+        author,
+        "operation.define",
+        json!({"namespace": TYPES, "document": {"operation_types": [{
+            "id": "permit", "version": 1,
+            "slots": [{"name": "office", "kind": "party", "role": "holder"}],
+            "steps": [{"name": "issue", "by": "office", "outcome": true}],
+            "approvers": {"slot:office": ["auditor"], "outcome": ["auditor"]}
+        }]}}),
+    )
+    .await;
+    call(
+        clerk.clone(),
+        "operation.define",
+        json!({"document": {"approver_list": {"version": 1,
+            "approvers": [{"actor": "auditor-1", "roles": ["auditor"]}]}}}),
+    )
+    .await;
+    let contract = call(
+        auditor.clone(),
+        "operation.contract",
+        json!({"type": "permit", "version": 1, "type_namespace": TYPES}),
+    )
+    .await;
+    for part in contract["parts"].as_array().expect("parts") {
+        call(
+            auditor.clone(),
+            "operation.approve",
+            json!({"type": "permit", "version": 1, "type_namespace": TYPES,
+                "part": part["part"], "part_digest": part["digest"], "role": "auditor"}),
+        )
+        .await;
+    }
+    let opened = call(clerk.clone(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"]
+        .as_str()
+        .expect("operation id")
+        .to_owned();
+
+    let pack = OperationPack::new(store.runtime.clone());
+    let token = store
+        .runtime
+        .authorize(Namespace::parse("local").expect("namespace"))
+        .expect("token for the operation's namespace");
+    // A reads the operation with no type and checks its binding against that read.
+    let read = pack
+        .load_target(&operation, &token)
+        .await
+        .expect("the operation");
+    assert!(matches!(read, Target::Untyped { .. }));
+    let params = Params::new("operation.record", json!({"operation": operation})).expect("params");
+    let binding = json!({"kind": "binding", "key": "bind-a", "slot": "me",
+        "identity": {"kind": "party", "key": "c1"}, "role": "holder"});
+    let item = parse_item(&params, 0, &binding).expect("the binding parses");
+    // The typing record lands before A's unit opens.
+    call(
+        clerk.clone(),
+        "operation.record",
+        json!({"operation": operation, "items": [{"kind": "typing", "key": "type-it",
+            "type": "permit", "version": 1, "type_namespace": TYPES}]}),
+    )
+    .await;
+    let frontier = || {
+        call(
+            clerk.clone(),
+            "operation.frontier",
+            json!({"operation": operation, "as_of": "2100-01-01T00:00:00.000000Z"}),
+        )
+    };
+    let before = frontier().await;
+    let refused = pack
+        .append_to(&params, &read, vec![item], &token, None)
+        .await
+        .expect_err("the binding was checked on the operation with no type");
+    assert!(refused.to_string().contains("operation_typed"), "{refused}");
+    assert_eq!(frontier().await, before);
+}
+
 #[tokio::test]
 async fn a_name_that_reads_a_node_other_than_a_field_is_an_error() {
     let store = Store::new().await;
@@ -340,5 +532,46 @@ fn the_records_verbs_state_the_document_bounds_they_enforce() {
             "{verb} states \"{bound}\": {}",
             handler.description
         );
+    }
+}
+
+#[test]
+fn help_describes_the_untyped_frontier_and_check() {
+    let help = |name| {
+        super::OPERATION_HANDLERS
+            .iter()
+            .find(|handler| handler.name == name)
+            .expect("handler")
+            .description
+    };
+    let open = help("operation.open");
+    assert!(open.contains("operation.frontier reads its recorded and named forms"));
+    assert!(open.contains("operation.check reports facts on fields Forms has not loaded"));
+    let frontier = help("operation.frontier");
+    assert!(frontier.contains("additional forms named in forms"));
+    assert!(frontier.contains("operation.check also reports facts on unloaded fields"));
+    assert!(help("operation.check").contains("type_checks is not_assessed"));
+    assert!(super::OPERATION_HANDLERS
+        .iter()
+        .find(|handler| handler.name == "operation.frontier")
+        .unwrap()
+        .params
+        .iter()
+        .any(|parameter| parameter.name == "forms"));
+}
+
+#[test]
+fn untyped_check_rejects_malformed_field_replies() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let valid = json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{"id":id,"name":"parcel","aliases":[]}});
+    assert!(super::validate_check_field(&Value::Null, "parcel", "local").is_ok());
+    assert!(super::validate_check_field(&valid, "parcel", "local").is_ok());
+    for invalid in [
+        json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{}}),
+        json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{"id":id,"name":"other","aliases":[]}}),
+        json!({"node":{"id":id,"type":"field","name":"parcel"}, "field":{"id":id,"name":"parcel","aliases":[1]}}),
+    ] {
+        let error = super::validate_check_field(&invalid, "parcel", "local").unwrap_err();
+        assert!(error.to_string().contains("malformed field"), "{error}");
     }
 }

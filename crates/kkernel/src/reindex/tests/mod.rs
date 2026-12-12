@@ -10,6 +10,7 @@ use serial_test::serial;
 
 mod cross_process_epoch_tests;
 mod cursor_interleaving_tests;
+mod model_preflight_tests;
 use cross_process_epoch_tests::FixedReindexEmbedder;
 
 // Empty TOML retains the normal default engine. FTS-only fixtures must

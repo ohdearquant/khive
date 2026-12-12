@@ -6,19 +6,23 @@ feedback and curation verbs.
 
 ## Verbs
 
-| Verb              | What it does                                                         |
-| ----------------- | -------------------------------------------------------------------- |
-| `memory.remember` | Create a memory note with salience and decay                         |
-| `memory.recall`   | Recall memories via decay-aware hybrid (FTS + vector) ranking        |
-| `memory.feedback` | Emit feedback on a recalled record identified by its full UUID       |
-| `memory.prune`    | Soft-delete memories below a salience floor and/or past `expires_at` |
-| `memory.vacuum`   | Run SQLite `VACUUM` to reclaim space freed by soft-deleted rows      |
+| Verb                      | What it does                                                         |
+| ------------------------- | -------------------------------------------------------------------- |
+| `memory.remember`         | Create a memory note with salience and decay                         |
+| `memory.recall`           | Recall memories via decay-aware hybrid (FTS + vector) ranking        |
+| `memory.feedback`         | Emit feedback on a recalled record identified by its full UUID       |
+| `memory.prune`            | Soft-delete memories below a salience floor and/or past `expires_at` |
+| `memory.vacuum`           | Run SQLite `VACUUM` to reclaim space freed by soft-deleted rows      |
+| `memory.apply_batch`      | Atomically apply memory writes with guarded supersede rules          |
+| `memory.supersede_census` | Page stored supersede findings without changing records              |
 
-These five are `Visibility::Verb` (MCP-callable). `MemoryPack` also declares
+These seven are `Visibility::Verb` (MCP-callable). `MemoryPack` also declares
 five `Visibility::Subhandler` entries (`memory.recall_embed`,
 `recall_candidates`, `recall_fuse`, `recall_rerank`, `recall_score`) that
 expose the recall pipeline's intermediate stages for introspection — they are
 not dispatched over the MCP wire.
+
+See [stored supersede census](docs/api/supersede-census.md) for the fixed work budget, scoped continuation, and local versus remote findings.
 
 ## Decay-aware ranking
 
@@ -102,6 +106,13 @@ A refused call returns an invalid-input error that names the offending key and t
 Without `namespace`, both memory types are written to the caller's actor namespace. An explicit `namespace` always wins, `local` included. A caller with no actor (anonymous) writes to its own namespace, `local`, and every memory it writes, with or without `namespace`, is flagged with `attribution: "unresolved"` in its properties and in the response. Attributed writes carry no `attribution` key.
 
 Every `memory.recall` hit carries `namespace` (where the memory is stored), `tags` (`[]` when none) and `properties` (the stored object, including `memory_type` and `tags`; `{}` when none) beside the content.
+
+## Recalling the next memories
+
+Pass `exclude_ids` to `memory.recall` with full UUIDs from earlier results. Excluded
+memories do not consume fusion ranks or result slots. Retrieval widens within its
+existing bounds to find other candidates. See [recall exclusions](docs/api/recall-exclusions.md)
+for UUID validation and bounded refill behavior.
 
 ## Where this sits
 

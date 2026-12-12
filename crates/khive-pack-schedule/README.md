@@ -19,6 +19,14 @@ and the pending-events executor share one parser (`repeat.rs`), so anything else
 rejected at creation and accepted recurrence never degrades silently to one-shot
 delivery. A recurrence fires no sooner than the daemon's next drain pass.
 
+## Embedded hosts
+
+Hosts can fire their schedules through their own admitted `VerbRegistry` using
+`pending_events::run_pending_events_on_registry`. Claims and receipts use the
+schedule runtime; actions and reminder failure audits use the host registry.
+See [the drain API](docs/api/pending-events.md) for identity, gate, recurrence,
+and existing-executor adapter behavior.
+
 ## Semantics
 
 This pack creates and queries `scheduled_event` notes; the daemon or pending-event

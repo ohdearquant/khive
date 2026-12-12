@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant as AdmissionInstant;
 
 use khive_storage::error::{StorageError, WriterTaskRequestState};
 
@@ -158,6 +159,48 @@ trait TestWriterStageClock: Send + Sync {
     fn at_commit(&self);
 }
 
+#[derive(Clone, Copy)]
+struct BoundedAdmission {
+    started: AdmissionInstant,
+    timeout: Duration,
+}
+
+impl BoundedAdmission {
+    fn start(timeout: Duration) -> Self {
+        Self {
+            started: AdmissionInstant::now(),
+            timeout,
+        }
+    }
+
+    fn deadline(self) -> Option<AdmissionInstant> {
+        self.started.checked_add(self.timeout)
+    }
+
+    fn expired_at(self, now: AdmissionInstant) -> bool {
+        self.deadline().is_some_and(|deadline| now >= deadline)
+    }
+
+    fn bound<F: std::future::Future>(self, future: F) -> tokio::time::Timeout<F> {
+        match self.deadline() {
+            Some(deadline) => tokio::time::timeout_at(deadline, future),
+            None => tokio::time::timeout(self.timeout, future),
+        }
+    }
+
+    fn finish_at(
+        self,
+        accepted_or_refused: AdmissionInstant,
+    ) -> crate::timeout_sink::AdmissionTiming {
+        crate::timeout_sink::AdmissionTiming {
+            admission_wait_micros: duration_micros(
+                accepted_or_refused.duration_since(self.started),
+            ),
+            admission_timeout_micros: duration_micros(self.timeout),
+        }
+    }
+}
+
 struct WriteTelemetryOptions {
     attempt_log: bool,
     top_level: bool,
@@ -180,6 +223,7 @@ struct WriteTelemetry {
     /// context at submit time, so a per-attempt row joins to the caller's
     /// own record of the request. `None` for writes no request scoped.
     request_id: Option<u64>,
+    admission: Option<crate::timeout_sink::AdmissionTiming>,
 }
 
 impl WriteTelemetry {
@@ -203,6 +247,7 @@ impl WriteTelemetry {
             attempt_log: options.attempt_log,
             top_level: options.top_level,
             request_id: khive_storage::current_request_id(),
+            admission: None,
         }
     }
 
@@ -280,6 +325,7 @@ impl WriteTelemetry {
                     succeeded,
                     rows_changed,
                     top_level: self.top_level,
+                    admission: self.admission,
                 },
             );
         }
@@ -1130,6 +1176,30 @@ impl WriterTaskHandle {
         R: Send + 'static,
         F: FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
     {
+        self.enqueue_inner_observed(
+            op,
+            top_level,
+            checkpoint_bypass,
+            vacuum_copy_headroom,
+            labels,
+            None,
+        )
+        .await
+    }
+
+    async fn enqueue_inner_observed<R, F>(
+        &self,
+        op: F,
+        top_level: bool,
+        checkpoint_bypass: bool,
+        vacuum_copy_headroom: bool,
+        labels: SubmitLabels,
+        admission: Option<BoundedAdmission>,
+    ) -> Result<PendingWrite<R>, StorageError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
+    {
         let (reply_tx, reply_rx) = oneshot::channel();
         let receipt = Arc::new(ReplyReceipt::default());
         // Normalize here (once per request) so every submit path — including
@@ -1170,12 +1240,37 @@ impl WriterTaskHandle {
             .reserve()
             .await
             .map_err(|_| self.unavailable_before_acceptance())?;
+        let reserved_at = AdmissionInstant::now();
+        #[cfg(test)]
+        let reserved_at = admission_evidence_tests::reserved_at(admission, reserved_at);
+        if let Some(admission) = admission {
+            // A ready reserve can win the timeout poll after its deadline.
+            // Refuse while we still own the slot and before publishing any request.
+            if admission.expired_at(reserved_at) {
+                drop(permit);
+                return Err(self.capacity_deadline(admission, reserved_at));
+            }
+            request.telemetry.admission =
+                self.attempt_log.then(|| admission.finish_at(reserved_at));
+        }
         if let Some(observation) = request.admission.as_mut() {
             observation.accepted();
         }
         permit.send(request);
 
         Ok(PendingWrite { reply_rx, receipt })
+    }
+
+    fn capacity_deadline(
+        &self,
+        admission: BoundedAdmission,
+        observed_at: AdmissionInstant,
+    ) -> StorageError {
+        let timeout_ms = admission.timeout.as_millis() as u64;
+        let measured = self.attempt_log.then(|| admission.finish_at(observed_at));
+        self.admission_metrics.record_capacity_deadline();
+        crate::timeout_sink::emit_queue_saturation(&self.db, timeout_ms, measured);
+        StorageError::WriteQueueFull { timeout_ms }
     }
 
     /// Send a write operation to the writer task and await its typed reply.
@@ -1199,8 +1294,8 @@ impl WriterTaskHandle {
     /// The timeout applies ONLY to enqueueing the request (the channel
     /// `send().await` that can suspend on a full queue) — never to waiting
     /// for the writer task's reply once the request has been accepted.
-    /// `StorageError::WriteQueueFull` means exactly "the bounded channel was
-    /// full and this request was never accepted"; it must never be returned
+    /// `StorageError::WriteQueueFull` means this request missed its admission
+    /// deadline and was never accepted; it must never be returned
     /// for a request that was accepted and is still executing (or already
     /// committed) by the time `timeout` elapses — that would misreport a
     /// slow op or a lock wait as a queue-capacity failure, and could tell a
@@ -1233,19 +1328,15 @@ impl WriterTaskHandle {
         R: Send + 'static,
         F: FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
     {
-        let reply_rx = match tokio::time::timeout(
-            timeout,
-            self.enqueue_inner(op, false, false, false, labels),
-        )
-        .await
+        let admission = BoundedAdmission::start(timeout);
+        let reply_rx = match admission
+            .bound(self.enqueue_inner_observed(op, false, false, false, labels, Some(admission)))
+            .await
         {
             Ok(Ok(reply_rx)) => reply_rx,
             Ok(Err(e)) => return Err(e),
             Err(_elapsed) => {
-                let timeout_ms = timeout.as_millis() as u64;
-                self.admission_metrics.record_capacity_deadline();
-                crate::timeout_sink::emit_queue_saturation(&self.db, timeout_ms);
-                return Err(StorageError::WriteQueueFull { timeout_ms });
+                return Err(self.capacity_deadline(admission, AdmissionInstant::now()));
             }
         };
 
@@ -1337,19 +1428,22 @@ impl WriterTaskHandle {
         R: Send + 'static,
         F: FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
     {
-        let reply_rx = match tokio::time::timeout(
-            self.enqueue_timeout,
-            self.enqueue_inner(op, true, checkpoint_bypass, vacuum_copy_headroom, labels),
-        )
-        .await
+        let admission = BoundedAdmission::start(self.enqueue_timeout);
+        let reply_rx = match admission
+            .bound(self.enqueue_inner_observed(
+                op,
+                true,
+                checkpoint_bypass,
+                vacuum_copy_headroom,
+                labels,
+                Some(admission),
+            ))
+            .await
         {
             Ok(Ok(reply_rx)) => reply_rx,
             Ok(Err(e)) => return Err(e),
             Err(_elapsed) => {
-                let timeout_ms = self.enqueue_timeout.as_millis() as u64;
-                self.admission_metrics.record_capacity_deadline();
-                crate::timeout_sink::emit_queue_saturation(&self.db, timeout_ms);
-                return Err(StorageError::WriteQueueFull { timeout_ms });
+                return Err(self.capacity_deadline(admission, AdmissionInstant::now()));
             }
         };
 
@@ -1848,6 +1942,10 @@ async fn run_writer_task(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "writer_task_admission_evidence_tests.rs"]
+mod admission_evidence_tests;
 
 #[cfg(test)]
 #[path = "writer_task_tests.rs"]

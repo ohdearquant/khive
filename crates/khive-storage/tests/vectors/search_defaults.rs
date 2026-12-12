@@ -36,8 +36,7 @@ async fn search_with_filter_non_empty_filter_returns_unsupported() {
     };
     let filter = VectorMetadataFilter {
         namespaces: vec!["ns:agent".into()],
-        kinds: vec![],
-        property_filters: vec![],
+        ..Default::default()
     };
     let result = store.search_with_filter(&req, &filter).await;
     assert!(result.is_err());

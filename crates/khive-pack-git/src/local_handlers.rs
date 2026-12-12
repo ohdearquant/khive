@@ -20,6 +20,7 @@ pub(crate) struct Failure {
     pub(crate) reason: &'static str,
     pub(crate) ambiguous: bool,
     pub(crate) detail: Option<String>,
+    pub(crate) remote_refusal: Option<crate::remote_refusal::ReportedRefusal>,
 }
 
 impl Failure {
@@ -28,6 +29,7 @@ impl Failure {
             reason: "invalid_params",
             ambiguous: false,
             detail: Some(detail.into()),
+            remote_refusal: None,
         }
     }
 
@@ -36,6 +38,7 @@ impl Failure {
             reason,
             ambiguous: false,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -56,6 +59,7 @@ impl From<LocalGitError> for Failure {
             reason: error.code(),
             ambiguous: error.is_ambiguous(),
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -66,6 +70,7 @@ impl From<RuntimeError> for Failure {
             reason: "receipt_storage",
             ambiguous: true,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -120,6 +125,7 @@ fn path_refusal(reason: &'static str, detail: String) -> Failure {
         reason,
         ambiguous: false,
         detail: Some(detail),
+        remote_refusal: None,
     }
 }
 
@@ -640,7 +646,7 @@ impl GitPack {
             Err(_) => {
                 return self
                     .finish_local(token, receipt, Err(Failure::refused("git_failed")))
-                    .await
+                    .await;
             }
         };
         let _guard = lock.lock().await;
@@ -719,7 +725,8 @@ impl GitPack {
                 )
                 .await
                 .map_err(checkout_failure)?;
-                let mut reply = json!({"commit":result.commit, "tree":result.tree});
+                let mut reply =
+                    json!({"commit":result.commit, "tree":result.tree, "git_tree":result.git_tree});
                 if let Some(paths) = paths {
                     reply["paths"] = json!(paths);
                 }
@@ -919,7 +926,7 @@ impl GitPack {
                 )
                 .await?;
                 let mut result = json!({"repo":repo.display().to_string(), "sha":sha, "parent":expected,
-                    "tree":tree, "ref":format!("refs/heads/{branch}"), "receipt_id":receipt.id});
+                    "tree":tree, "git_tree":git_tree, "ref":format!("refs/heads/{branch}"), "receipt_id":receipt.id});
                 // Present only on a two-parent commit, so a one-parent result is unchanged.
                 if let Some(merge_parent) = &merge_parent {
                     result["merge_parent"] = json!(merge_parent);
@@ -1041,10 +1048,13 @@ impl GitPack {
                     prior.verb.as_str(),
                     "git.pr_open"
                         | "git.issue_open"
+                        | "git.issue_comment"
+                        | "git.issue_close"
                         | "git.pr_review"
                         | "git.pr_edit"
                         | "git.pr_close"
                         | "git.pr_ready"
+                        | "git.pr_update_branch"
                 ) {
                     // No such platform operation has receipt-specific evidence. An absent PR or
                     // review cannot prove that the original write did not happen, and a later
@@ -1113,7 +1123,6 @@ impl GitPack {
         mut receipt: Receipt,
         outcome: Result<Value, Failure>,
     ) -> Result<Value, RuntimeError> {
-        let mut detail = None;
         let outcome = match outcome {
             Ok(mut result) => {
                 result["receipt_id"] = json!(receipt.id);
@@ -1123,14 +1132,25 @@ impl GitPack {
                 Ok(result)
             }
             Err(failure) => {
-                detail = failure.detail;
+                if let (false, "remote_refused", Some(refusal)) =
+                    (failure.ambiguous, failure.reason, &failure.remote_refusal)
+                {
+                    receipt.result["remote_refusal"] = json!({
+                        "status": refusal.evidence.status(),
+                        "message": refusal.evidence.message(),
+                        "message_cut": refusal.evidence.message_cut(),
+                    });
+                    if let Some(step) = refusal.step {
+                        receipt.result["remote_refusal"]["step"] = json!(step.as_str());
+                    }
+                }
                 receipt.disposition = if failure.ambiguous {
                     Disposition::Unknown
                 } else {
                     Disposition::NotCommitted
                 };
                 receipt.reason = Some(failure.reason.into());
-                Err(())
+                Err(failure)
             }
         };
         receipt.finished_at = Some(khive_storage::now_micros());
@@ -1146,13 +1166,16 @@ impl GitPack {
                 | "git.fetch"
                 | "git.pr_open"
                 | "git.issue_open"
+                | "git.issue_comment"
+                | "git.issue_close"
                 | "git.pr_review"
                 | "git.pr_merge"
                 | "git.pr_edit"
                 | "git.pr_close"
                 | "git.pr_ready"
+                | "git.pr_update_branch"
         ) {
-            self.emit_write_audit(
+            self.emit_write_result_audit(
                 token,
                 &receipt.verb,
                 Path::new(&receipt.repo),
@@ -1174,6 +1197,11 @@ impl GitPack {
                     .get("sha")
                     .or_else(|| receipt.result.get("to"))
                     .and_then(Value::as_str),
+                receipt
+                    .result
+                    .get("git_tree")
+                    .filter(|_| receipt.verb == "git.commit")
+                    .and_then(Value::as_str),
             )
             .await;
         }
@@ -1194,13 +1222,21 @@ impl GitPack {
                 receipt.id
             )));
         }
-        outcome.map_err(|()| {
+        outcome.map_err(|failure| {
             let mut error = wire_error(&receipt);
-            if let (RuntimeError::InvalidInput(message), Some(detail)) = (&mut error, detail) {
+            if let (RuntimeError::InvalidInput(message), Some(detail)) =
+                (&mut error, failure.detail)
+            {
                 message.push_str(": ");
                 message.push_str(&detail);
             }
-            error
+            // An explicit API refusal proves that the requested remote effect did not commit.
+            if receipt.disposition == Disposition::NotCommitted && failure.remote_refusal.is_some()
+            {
+                error.before_requested_write()
+            } else {
+                error
+            }
         })
     }
 
@@ -1332,12 +1368,16 @@ impl GitPack {
     ) -> Result<Value, RuntimeError> {
         let params = crate::params::parse("git.log", params)?;
         let invalid = || RuntimeError::InvalidInput("invalid_params".into());
-        validate_keys(&params, &["repo", "ref", "limit", "path"]).map_err(|_| invalid())?;
+        validate_keys(&params, &["repo", "ref", "limit", "path", "body"]).map_err(|_| invalid())?;
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let reference = optional(&params, "ref")
             .map_err(|_| invalid())?
             .unwrap_or("HEAD");
         let path = optional(&params, "path").map_err(|_| invalid())?;
+        let body = match params.get("body") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(invalid)?,
+        };
         let limit = match params.get("limit") {
             None => 100,
             Some(value) => value
@@ -1352,18 +1392,55 @@ impl GitPack {
             reference,
             limit,
             path,
+            body,
         )
         .await
         .map_err(read_refusal)?;
         let truncated = commits.len() == limit;
         let commits = serde_json::to_value(&commits)
             .map_err(|_| RuntimeError::Internal("log entries did not serialize".into()))?;
-        Ok(json!({
+        let mut reply = json!({
             "repo": canonical.display().to_string(),
             "gate": {"decision":"allow", "source":"git_write.allowed", "id": index},
             "ref": reference,
             "commits": commits,
             "truncated": truncated,
+        });
+        if body {
+            reply["trust"] = json!("untrusted");
+        }
+        Ok(reply)
+    }
+
+    pub(crate) async fn handle_is_ancestor(
+        &self,
+        token: &NamespaceToken,
+        registry: &VerbRegistry,
+        params: Value,
+    ) -> Result<Value, RuntimeError> {
+        let params = crate::params::parse("git.is_ancestor", params)?;
+        let invalid = || RuntimeError::InvalidInput("invalid_params".into());
+        validate_keys(&params, &["repo", "base", "head"]).map_err(|_| invalid())?;
+        let repo = required(&params, "repo").map_err(|_| invalid())?;
+        let base = required(&params, "base").map_err(|_| invalid())?;
+        let head = required(&params, "head").map_err(|_| invalid())?;
+        let (canonical, index) = self
+            .read_gate(token, registry, "git.is_ancestor", repo)
+            .await?;
+        let (base, head, is_ancestor) = local_git::compare_ancestry(
+            self.runtime().config().git_write.git_program(),
+            &canonical,
+            base,
+            head,
+        )
+        .await
+        .map_err(read_refusal)?;
+        Ok(json!({
+            "repo": canonical.display().to_string(),
+            "gate": {"decision":"allow", "source":"git_write.allowed", "id":index},
+            "base": base,
+            "head": head,
+            "is_ancestor": is_ancestor,
         }))
     }
 

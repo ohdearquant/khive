@@ -81,8 +81,8 @@ use ops_file_apply::should_defer_chunk_entry;
 use ops_file_apply::{
     apply_ops_file, apply_ops_file_reader_with_dispatch_mode, apply_ops_file_with_dispatch_mode,
     apply_ops_file_with_response_transform, collect_op_failures, ops_file_progress_line,
-    ops_file_summary, retain_failure_detail, validate_ordered_chunk_envelope, AbortedOpsFileError,
-    OpsFileDispatchMode, OpsFileReportMode,
+    ops_file_refusal_line, ops_file_summary, retain_failure_detail,
+    validate_ordered_chunk_envelope, AbortedOpsFileError, OpsFileDispatchMode, OpsFileReportMode,
 };
 
 #[cfg(test)]

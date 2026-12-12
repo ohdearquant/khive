@@ -15,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -512,6 +513,31 @@ class CoverageRatchetWorkflowTests(unittest.TestCase):
         # reporting and failing steps above to run at all.
         self.assertLess(int(step[0]), int(job[0]))
 
+    def test_measurement_limits_what_it_writes_and_logs_the_split(self):
+        measurement = indented_block(workflow_text("ci.yml"), "coverage-measurement", 2)
+        # The measurement took the runner's only volume to about 1 GiB free and
+        # the store's free-space floor refused test writes under /tmp. The
+        # space was the instrumented build tree, so it is built with no debug
+        # info and no incremental caches.
+        env = mapping_entries(indented_block(measurement, "env", 4))
+        self.assertIn('CARGO_PROFILE_DEV_DEBUG: "0"', env)
+        self.assertIn('CARGO_PROFILE_TEST_DEBUG: "0"', env)
+        self.assertIn('CARGO_INCREMENTAL: "0"', env)
+        self.assertNotIn("TMPDIR", measurement)
+        self.assertNotIn("/mnt", measurement)
+        compute = step_block(measurement, "Compute coverage")
+        # The free space before and after the measurement is in every log,
+        # including a run whose measurement failed, beside how the target,
+        # the raw profiles and the temporary files split the space used.
+        self.assertLess(compute.index("df -h /"), compute.index("cargo llvm-cov"))
+        after = step_block(measurement, "Disk after coverage")
+        self.assertIn("if: always()", after)
+        self.assertIn("continue-on-error: true", after)
+        self.assertIn("df -h /", after)
+        self.assertIn('du -sh "$target"/debug/*', after)
+        self.assertIn("-name '*.profraw'", after)
+        self.assertIn("du -sxh /tmp", after)
+
 
 class AutoMergeGuardWorkflowTests(unittest.TestCase):
     def test_push_guard_has_only_required_write_permissions(self):
@@ -530,6 +556,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
     CONDITIONAL_JOBS = {"automerge-push-guard"}
     FORGIVEN_SKIPS = {"automerge-push-guard"}
     DOCS_LANE_PREDICATE = "needs.changed-paths.outputs.docs_only != 'true'"
+    PYTHON_PREDICATE = "needs.changed-paths.outputs.python_only != 'true'"
     SCOPE_PREDICATE = ("(needs.changed-paths.outputs.test_scope == 'full'"
                        " || needs.changed-paths.outputs.test_scope == '')")
     SCOPED_SKIP_JOBS = {"coverage-measurement", "coverage-ratchet"}
@@ -543,12 +570,13 @@ class AggregateGateWorkflowTests(unittest.TestCase):
     DOCS_LANE_JOBS = {
         "ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
         "dependency-review", "coverage-measurement", "coverage-ratchet",
-        "wasm-parity", "vamana-portability", "minio-blob-compat",
+        "wasm-parity", "vamana-portability", "minio-blob-compat", "postgres-store",
         "core-only", "release-checks", "channel-tests", "s3-blob-tests",
         "clippy-checks",
     }
     # Every job that skips on the documentation lane is a gate dependency, so none is ungated.
     UNGATED_DOCS_LANE_JOBS = set()
+    PYTHON_SKIPS = DOCS_LANE_JOBS - SCOPED_SKIP_JOBS - {"khive-py", "dependency-review"}
 
     def setUp(self):
         self.workflow = workflow_text("ci.yml")
@@ -560,18 +588,22 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         step = self.gate.split("- name: Check aggregated job results\n", 1)[1]
         self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
 
-    def run_gate(self, results, docs_only="false", classifier=None, test_scope="full", coverage_skips=None):
+    def run_gate(self, results, docs_only="false", classifier=None, test_scope="full", coverage_skips=None,
+                 python_only=None, event="pull_request"):
         """test_scope=None leaves the output unset, as when the scope step did not run."""
         needs = {job: {"result": result} for job, result in results.items()}
         if "changed-paths" in needs:
             if classifier is not None:
                 needs["changed-paths"]["result"] = classifier
             needs["changed-paths"]["outputs"] = {"docs_only": docs_only}
+            if python_only is not None:
+                needs["changed-paths"]["outputs"]["python_only"] = python_only
             if test_scope is not None:
                 needs["changed-paths"]["outputs"]["test_scope"] = test_scope
         return subprocess.run(
             ["bash", "-e", "-c", self.script],
             env={**{k: v for k, v in os.environ.items() if k != "COVERAGE_SKIPS"}, "NEEDS": json.dumps(needs),
+                 "GITHUB_EVENT_NAME": event,
                  **({} if coverage_skips is None else {"COVERAGE_SKIPS": coverage_skips})},
             capture_output=True, text=True, timeout=5, check=False,
         )
@@ -581,6 +613,8 @@ class AggregateGateWorkflowTests(unittest.TestCase):
 
     def lane_conditions(self, job):
         predicate = self.DOCS_LANE_PREDICATE
+        if job in self.PYTHON_SKIPS:
+            predicate += " && " + self.PYTHON_PREDICATE
         if job in self.SCOPED_SKIP_JOBS:
             predicate = f"{predicate} && {self.SCOPE_PREDICATE} && {self.EVENT_PREDICATE}"
         else:
@@ -601,7 +635,9 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         self.assertEqual(carrying - self.needs, self.UNGATED_DOCS_LANE_JOBS)
         lists = [set(re.findall(r'"([a-z0-9-]+)"', block.split("]", 1)[0]))
                  for block in self.script.split("then [")[1:]]
-        self.assertEqual(lists, [self.DOCS_LANE_JOBS, self.SCOPED_SKIP_JOBS, self.EVENT_SKIP_JOBS])
+        self.assertEqual(lists, [self.DOCS_LANE_JOBS, self.PYTHON_SKIPS, self.SCOPED_SKIP_JOBS, self.EVENT_SKIP_JOBS])
+        self.assertEqual({job for job in jobs if any(self.PYTHON_PREDICATE in condition
+                                                     for condition in self.job_conditions(job))}, self.PYTHON_SKIPS)
         scoped = {
             job for job in jobs
             if any(self.SCOPE_PREDICATE in condition for condition in self.job_conditions(job))
@@ -617,6 +653,23 @@ class AggregateGateWorkflowTests(unittest.TestCase):
             with self.subTest(kept=job):
                 self.assertNotIn(self.DOCS_LANE_PREDICATE, indented_block(self.workflow, job, 2))
         self.assertIn("- changed-paths", indented_block(self.gate, "needs", 4))
+
+    def test_python_skips_need_positive_classification_and_all_retained_checks(self):
+        results = {job: "skipped" if job in self.PYTHON_SKIPS else "success" for job in self.needs}
+        allowed = self.run_gate(results, python_only="true")
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        for args in ({}, {"python_only": "false"}, {"python_only": "TRUE"},
+                     {"python_only": "true", "classifier": "failure"},
+                     {"python_only": "true", "event": "push"}):
+            with self.subTest(args=args):
+                self.assertNotEqual(self.run_gate(results, **args).returncode, 0)
+        for job in ("khive-py", "dependency-review", "docs", "marketplace", "secret-scan", "data-leak-guard"):
+            with self.subTest(job=job):
+                result = self.run_gate({**results, job: "skipped"}, python_only="true")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(job, result.stdout)
+        for outcome in ("failure", "cancelled"):
+            self.assertNotEqual(self.run_gate({**results, "ci": outcome}, python_only="true").returncode, 0)
 
     def test_coverage_skips_are_forgiven_only_on_pull_requests_and_integration_pushes(self):
         for coverage_skips in ("true", "false", None, "TRUE"):
@@ -783,6 +836,7 @@ class StepOrderWorkflowTests(unittest.TestCase):
     def test_no_run_step_precedes_checkout_in_a_missing_working_directory(self):
         names = sorted(path.name for path in WORKFLOWS.glob("*.yml"))
         self.assertIn("ci.yml", names)
+        self.assertIn("python-wheels.yml", names)
         offenders = {name: steps_before_checkout_in_missing_directory(workflow_text(name)) for name in names}
         self.assertEqual({name: found for name, found in offenders.items() if found}, {})
 
@@ -792,7 +846,7 @@ class StepOrderWorkflowTests(unittest.TestCase):
             on: push
             jobs:
               build:
-                runs-on: ubuntu-latest
+                runs-on: ubuntu-26.04
                 defaults:
                   run:
                     working-directory: crates
@@ -803,7 +857,7 @@ class StepOrderWorkflowTests(unittest.TestCase):
                   - name: After
                     run: echo late
               other:
-                runs-on: ubuntu-latest
+                runs-on: ubuntu-26.04
                 steps:
                   - name: No default directory
                     run: echo fine
@@ -821,8 +875,8 @@ class CiMatrixWorkflowTests(unittest.TestCase):
     semantics, so the test runs the expression itself rather than matching its text.
     """
 
-    UBUNTU = [{"os": "ubuntu-latest", "shard": 1}, {"os": "ubuntu-latest", "shard": 2}]
-    LINUX_ONLY_PREFIXES = ("codex/", "split/", "app/", "docs" + "/")
+    UBUNTU = [{"os": "ubuntu-26.04", "shard": 1}, {"os": "ubuntu-26.04", "shard": 2}]
+    LINUX_ONLY_PREFIXES = ("work/", "split/", "app/", "docs" + "/")
 
     def matrix_for(self, event_name, head_ref="", head_repo=None, repository="ohdearquant/khive",
                    ref="refs/heads/main", macos_required="false"):
@@ -865,7 +919,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
         self.assertEqual(tuple(prefixes), self.LINUX_ONLY_PREFIXES)
 
     def test_own_prefix_pull_requests_skip_macos_only_after_a_negative_path_check(self):
-        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        expected = self.UBUNTU + [{"os": "macos-26", "shard": 1}]
         for prefix in self.LINUX_ONLY_PREFIXES:
             for spelling in (prefix, prefix.upper(), prefix.title()):
                 for required in ("false", "true", "", None):
@@ -877,7 +931,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
                         )
 
     def test_fork_prefix_pull_requests_always_keep_the_macos_lane(self):
-        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        expected = self.UBUNTU + [{"os": "macos-26", "shard": 1}]
         for prefix in self.LINUX_ONLY_PREFIXES:
             for head_repo in ("contributor/khive", None):
                 for required in ("false", "true", ""):
@@ -889,10 +943,11 @@ class CiMatrixWorkflowTests(unittest.TestCase):
                         )
 
     def test_other_pull_requests_keep_the_macos_lane(self):
-        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        expected = self.UBUNTU + [{"os": "macos-26", "shard": 1}]
         for head_ref, head_repo in [
             ("batch/125", "ohdearquant/khive"),
-            ("feature/codex/x", "ohdearquant/khive"),
+            ("train/combined", "ohdearquant/khive"),
+            ("feature/work/x", "ohdearquant/khive"),
             ("feature/split/x", "ohdearquant/khive"),
             ("splitter/x", "ohdearquant/khive"),
             ("application/x", "ohdearquant/khive"),
@@ -904,8 +959,8 @@ class CiMatrixWorkflowTests(unittest.TestCase):
 
     def test_push_schedule_and_dispatch_runs_keep_all_four_jobs(self):
         expected = self.UBUNTU + [
-            {"os": "macos-latest", "shard": 1},
-            {"os": "macos-latest", "shard": 2},
+            {"os": "macos-26", "shard": 1},
+            {"os": "macos-26", "shard": 2},
         ]
         for event_name in ["push", "schedule", "workflow_dispatch"]:
             with self.subTest(event_name=event_name):
@@ -1964,23 +2019,17 @@ class HarnessEnvironmentTests(unittest.TestCase):
         self.assertEqual(child["PRESERVED"], "yes")
         self.assertEqual(child["KHIVE_NO_DAEMON"], "1")
         self.assertTrue(pathlib.Path(child["HOME"]).is_dir())
-        # The smoke default pack set is read from `RuntimeConfig::built_in_packs`,
-        # so a list typed here would be a third copy of the declaration and would
-        # go stale the day a pack lands. Re-derive it independently instead: parse
-        # the declaration with a different expression than the helper uses, and
-        # require a core floor so a parse that silently yields nothing fails here.
-        declaration = (
-            REPO_ROOT / "crates" / "khive-runtime" / "src" / "config.rs"
-        ).read_text()
-        body = declaration.split("pub fn built_in_packs() -> Vec<String> {", 1)[1]
-        body = body.split("]", 1)[0]
-        declared = {
-            token
-            for token in body.split('"')[1::2]
-            if token and all(c.isalpha() or c == "_" for c in token)
-        }
-        self.assertLessEqual({"kg", "gtd", "comm", "memory", "workspace"}, declared)
-        self.assertEqual(set(self.smoke.DEFAULT_PACKS), declared)
+        output = json.dumps([{"name": "kg"}, {"name": "workspace"}, {"name": "telemetry"}])
+        result = subprocess.CompletedProcess([], 0, stdout=output, stderr="")
+        with mock.patch.object(self.smoke.subprocess, "run", return_value=result) as run:
+            self.assertEqual(self.smoke.shipped_pack_set(), frozenset({"kg", "workspace"}))
+        self.assertEqual(run.call_args.args[0][1:], ["pack", "list"])
+        self.assertNotIn("KHIVE_PACKS", run.call_args.kwargs["env"])
+        for malformed in ([], [{"name": "kg"}, {"name": "kg"}]):
+            result.stdout = json.dumps(malformed)
+            with mock.patch.object(self.smoke.subprocess, "run", return_value=result):
+                with self.assertRaises(AssertionError):
+                    self.smoke.shipped_pack_set()
 
     def test_no_new_hand_typed_copy_of_the_shipping_pack_set(self):
         """The shipping pack set had four copies. One was replaced by a read of
@@ -2015,6 +2064,12 @@ class HarnessEnvironmentTests(unittest.TestCase):
             # handler table it publishes, and its first assertion is that the
             # names cover built_in_packs() with a declared, checked remainder.
             "crates/kkernel/tests/descriptions_are_written_for_callers.rs",
+            # Feature-to-factory controls must enumerate the expected names independently.
+            "crates/kkernel/tests/support/linked_packs.rs",
+            "crates/khive-mcp/tests/linked_pack_features.rs",
+            "crates/khive-mcp/tests/verb_surface_conformance.rs",
+            # This is the fixed population of the ADR-133 historical census.
+            "crates/khive-runtime/tests/adr133_writer_census.rs",
         }
         names = {
             "kg", "gtd", "memory", "brain", "comm", "schedule", "knowledge",
@@ -2345,10 +2400,8 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
                 "cargo", "test", "-p", "kkernel", "-p", "khive-mcp",
                 "--no-default-features", "--lib", "--locked",
             ],
-            "Run the pack composition tests without the optional packs": [
+            "Run all available kkernel tests without the optional packs": [
                 "cargo", "test", "-p", "kkernel", "--no-default-features", "--locked",
-                "--test", "optional_pack_features", "--test", "gate_operation_census",
-                "--test", "descriptions_are_written_for_callers",
             ],
         }
         for name, argv in expected.items():
@@ -2358,6 +2411,113 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
         for test in ("optional_pack_features", "gate_operation_census",
                      "descriptions_are_written_for_callers"):
             self.assertTrue((REPO_ROOT / "crates/kkernel/tests" / f"{test}.rs").is_file(), test)
+
+    @staticmethod
+    def selected_target_feature_errors(job, manifest, inferred_targets):
+        """Check kkernel targets explicitly selected by each core-only cargo test command."""
+        features = manifest.get("features", {})
+        targets = {target["name"]: set(target.get("required-features", []))
+                   for target in manifest.get("test", [])}
+        for name in inferred_targets:
+            targets.setdefault(name, set())
+        errors = []
+        checked = 0
+        job = re.sub(r"\\\n\s*", " ", job)
+        for line in job.splitlines():
+            match = re.search(r"\bcargo\s+test\b", line)
+            if not match:
+                continue
+            args = shlex.split(line[match.start():])
+            if any(arg in {";", "&&", "||", "|"} for arg in args):
+                raise AssertionError(f"unsupported shell cargo test command: {line.strip()}")
+            packages, requested, selected = set(), set(), set()
+            all_features = False
+            no_defaults = False
+            i = 2
+            while i < len(args) and args[i] != "--":
+                arg = args[i]
+                value = None
+                if arg in {"-p", "--package", "-F", "--features", "--test"}:
+                    i += 1
+                    value = args[i]
+                elif arg.startswith(("--package=", "--features=", "--test=")):
+                    arg, value = arg.split("=", 1)
+                elif arg.startswith("-p") and len(arg) > 2:
+                    arg, value = "-p", arg[2:].removeprefix("=")
+                elif arg.startswith("-F") and len(arg) > 2:
+                    arg, value = "-F", arg[2:].removeprefix("=")
+                if arg in {"-p", "--package"}:
+                    packages.add(value.split("@", 1)[0])
+                elif arg in {"-F", "--features"}:
+                    requested.update(re.split(r"[,\s]+", value))
+                elif arg == "--test":
+                    selected.add(value)
+                elif arg == "--no-default-features":
+                    no_defaults = True
+                elif arg == "--all-features":
+                    all_features = True
+                i += 1
+            if not selected:
+                continue
+            if not packages and "--workspace" not in args:
+                raise AssertionError(f"cargo test with --test has no explicit package: {line.strip()}")
+            if "kkernel" not in packages and "--workspace" not in args:
+                continue
+            enabled = set(features) if all_features else set()
+            if all_features:
+                enabled.update(name for name, dep in manifest.get("dependencies", {}).items()
+                               if isinstance(dep, dict) and dep.get("optional"))
+            if not no_defaults:
+                enabled.add("default")
+            for feature in requested:
+                if "/" not in feature:
+                    enabled.add(feature)
+                elif feature.startswith("kkernel/"):
+                    enabled.add(feature.removeprefix("kkernel/"))
+            pending = list(enabled)
+            while pending:
+                for dependency in features.get(pending.pop(), []):
+                    if dependency.startswith("kkernel/"):
+                        dependency = dependency.removeprefix("kkernel/")
+                    if "/" not in dependency and not dependency.startswith("dep:") and dependency not in enabled:
+                        enabled.add(dependency)
+                        pending.append(dependency)
+            for target in selected:
+                if target not in targets:
+                    if packages == {"kkernel"}:
+                        errors.append(f"unknown kkernel test target {target}: {line.strip()}")
+                    continue
+                checked += 1
+                missing = targets[target] - enabled
+                if missing:
+                    errors.append(f"{target} requires {sorted(missing)}: {line.strip()}")
+        return errors, checked
+
+    def test_core_only_kkernel_test_targets_have_required_features(self):
+        import tomllib
+
+        job = indented_block(workflow_text("ci.yml"), "core-only", 2)
+        root = REPO_ROOT / "crates/kkernel"
+        manifest = tomllib.loads((root / "Cargo.toml").read_text())
+        tests_dir = root / "tests"
+        inferred = {path.stem for path in tests_dir.glob("*.rs")}
+        inferred.update(path.parent.name for path in tests_dir.glob("*/main.rs"))
+        errors, checked = self.selected_target_feature_errors(job, manifest, inferred)
+        self.assertGreater(checked, 0, "the workflow's kkernel test selections were read")
+        self.assertEqual(errors, [])
+
+    def test_core_only_target_contract_expands_features_for_multiple_packages(self):
+        manifest = {"features": {"default": [], "full": ["inner"], "inner": ["pack-agent"],
+                                 "pack-agent": []},
+                    "test": [{"name": "mounts", "required-features": ["pack-agent"]}]}
+        command = "run: cargo test -p other --package=kkernel --no-default-features --test=mounts"
+        errors, checked = self.selected_target_feature_errors(command + " --features=kkernel/full", manifest, set())
+        self.assertEqual((errors, checked), ([], 1))
+        errors, checked = self.selected_target_feature_errors(command, manifest, set())
+        self.assertEqual(checked, 1)
+        self.assertTrue(any("mounts requires ['pack-agent']" in error for error in errors), errors)
+        errors, checked = self.selected_target_feature_errors(command + " --all-features", manifest, set())
+        self.assertEqual((errors, checked), ([], 1))
 
     def test_core_only_job_is_required_by_the_gate(self):
         workflow = workflow_text("ci.yml")
@@ -2422,6 +2582,7 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
         "wasm-parity": "wasm-parity (khive-changeset)",
         "vamana-portability": "vamana portability (ADR-110 Layer A)",
         "minio-blob-compat": "MinIO BlobStore compatibility (ADR-111 Amendment 2)",
+        "postgres-store": "Postgres store (ADR-228)",
         "check-windows": "Windows compile check",
         "core-only": "Core-only feature set build and tests",
         "release-checks": "Release build and release checks (${{ matrix.os }})",
@@ -2616,6 +2777,9 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
         # still start every runner, the macOS one included.
         docs_lane = ("needs.changed-paths.outputs.docs_only != 'true'"
                      " && github.event.pull_request.draft != true")
+        python_lane = ("needs.changed-paths.outputs.docs_only != 'true'"
+                       " && needs.changed-paths.outputs.python_only != 'true'"
+                       " && github.event.pull_request.draft != true")
         scoped_lane = ("needs.changed-paths.outputs.docs_only != 'true'"
                        " && (needs.changed-paths.outputs.test_scope == 'full'"
                        " || needs.changed-paths.outputs.test_scope == '')"
@@ -2627,7 +2791,7 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
                 conditions = re.findall(r"(?m)^    if: (.+)$", job)
                 self.assertNotRegex(job, r"(?m)^    if: [>|]",
                                     "CHECK_NAME_ADMISSION: no folded eligibility predicate")
-                self.assertIn(conditions, [[], ["always()"], [docs_lane], [f"always() && {docs_lane}"],
+                self.assertIn(conditions, [[], ["always()"], [docs_lane], [f"always() && {docs_lane}"], [python_lane],
                                            [scoped_lane], [f"always() && {scoped_lane}"]],
                               "CHECK_NAME_ADMISSION: eligibility belongs on steps")
                 if name == "dependency-review":
@@ -3428,7 +3592,7 @@ class DocsOnlyClassifierTests(unittest.TestCase):
                 self.assertEqual(
                     CiMatrixWorkflowTests().matrix_for("pull_request", "App/change", "ohdearquant/khive",
                                                        macos_required=required),
-                    CiMatrixWorkflowTests.UBUNTU + [{"os": "macos-latest", "shard": 1}],
+                    CiMatrixWorkflowTests.UBUNTU + [{"os": "macos-26", "shard": 1}],
                 )
 
     def test_macos_path_classifier_leaves_unprotected_app_changes_on_linux(self):
@@ -3476,10 +3640,10 @@ class DocsOnlyClassifierTests(unittest.TestCase):
                 required, log = self.macos_path_verdict("not-a-revision", event=event)
                 self.assertEqual(required, "false", log)
 
-    def test_job_own_codex_pull_request_with_crate_source_is_not_a_lane(self):
+    def test_job_own_work_pull_request_with_crate_source_is_not_a_lane(self):
         # The integration-only lane is retired (ADR-205 D7): the branch name changes nothing.
         head = self.merge_ref("crates/k/src/lib.rs", "pub fn h() {}\n")
-        verdict, log = self.classify_job("pull_request", head, head_ref="codex/change", head_repository="o/r")
+        verdict, log = self.classify_job("pull_request", head, head_ref="work/change", head_repository="o/r")
         self.assertEqual(verdict, "docs_only=false", log)
 
     def gh_listing(self, run_sha, shard_conclusion, conclusion="success", record="test-scope-full"):
@@ -3892,14 +4056,47 @@ class TestScopeClassifierTests(ScopeFixture):
         self.assertEqual(self.git("config", "--get", "maintenance.auto"), "false")
 
     def test_each_path_alone_under_the_path_rules(self):
-        # Every fixture path changed alone: crate source reaches the map, everything else is the full suite.
+        # A change to Python alone needs neither the map nor a Rust test shard.
         for path in sorted(self.TREE):
             with self.subTest(path=path):
                 verdict, reasons = self.scope(self.base, self.change(path), "--paths-only")
                 admitted = path in self.CRATE_SOURCE and path not in self.NAMED_ELSEWHERE
-                self.assertEqual(verdict, "map" if admitted else "full", reasons)
+                expected = "python" if path == "python/pkg/__init__.py" else "map" if admitted else "full"
+                self.assertEqual(verdict, expected, reasons)
                 self.assertNotIn("does not parse", reasons)
         self.assertEqual(self.calls(), [], "--paths-only never runs the binary")
+
+    def test_python_client_with_release_notes_and_readme_skips_only_unrelated_jobs(self):
+        self.write("scripts/tests/test_ci_workflows.py", 'self.write("CHANGELOG.md", "fixture")\n')
+        self.write("python/pyproject.toml", '[project]\nreadme = "README.md"\n')
+        base = self.commit("fixture references and package metadata")
+        for path in ("CHANGELOG.md", "python/README.md", "python/khive/client.py", "python/tests/test_client.py"):
+            self.write(path, "edit\n")
+        head = self.commit("Python client and docs")
+        scope, reasons = self.scope(base, head, "--paths-only")
+        self.assertEqual(scope, "python", reasons)
+        self.assertEqual(self.scope(base, head)[0], "full", "python must never become a Cargo package argument")
+        self.assertEqual(self.calls(), [])
+
+    def test_python_and_non_client_inputs_fail_closed(self):
+        for path in ("crates/k/src/lib.rs", "scripts/ci.sh", ".github/workflows/ci.yml", "python/Cargo.toml",
+                     "python/adapter.rs", "tests/contract.py", "apps/a/index.ts", "Makefile"):
+            with self.subTest(path=path):
+                head = self.change("python/pkg/__init__.py", path)
+                self.assertEqual(self.scope(self.base, head, "--paths-only")[0], "full")
+        self.assertEqual(self.calls(), [])
+
+    def test_python_inputs_named_by_rust_or_links_are_never_isolated(self):
+        self.write("crates/k/src/lib.rs", 'const P: &str = include_str!("../../../python/pkg/__init__.py");\n')
+        base = self.commit("Rust reads Python")
+        self.write("python/pkg/__init__.py", "value = 1\n")
+        self.assertEqual(self.scope(base, self.commit("edit an include"), "--paths-only")[0], "full")
+        (self.repo / "python/link.py").symlink_to("pkg/__init__.py")
+        before = self.commit("add symlink")
+        self.write("python/other.py", "value = 2\n")
+        after = self.commit("edit Python with link present")
+        for left, right in ((before, after), (after, before)):
+            self.assertEqual(self.scope(left, right, "--paths-only")[0], "full")
 
     def test_a_full_suite_path_never_reaches_the_binary(self):
         # ADR-205 D4 ordering arm: a manifest beside crate source prints its reason and no ingest line.
@@ -4173,6 +4370,131 @@ def lockfile(*packages, version=4):
             lines.append("dependencies = [\n" + "".join(f' "{d}",\n' for d in dependencies) + "]\n")
         blocks.append("".join(lines))
     return "\n".join(blocks)
+
+
+class PythonBuildReuseTests(ScopeFixture):
+    """Exercise the workflow helper with a real first-parent chain and no network."""
+
+    SCRIPT = "scripts/ci/python-kkernel.py"
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "scripts/ci").mkdir()
+        shutil.copyfile(REPO_ROOT / self.SCRIPT, self.repo / self.SCRIPT)
+        self.write("crates/Cargo.lock", "version = 4\n")
+        self.write(".cargo/config.toml", "[env]\n")
+        self.main = self.commit("integration build")
+        self.git("init", "-q", "--bare", str(self.root / "origin.git"))
+        self.git("remote", "add", "origin", str(self.root / "origin.git"))
+        self.git("push", "-q", "origin", "main")
+        self.output = self.root / "output"
+        self.artifact = self.root / "python-kkernel"
+        self.env.update(PATH=f"{self.fake}:{os.environ['PATH']}", RUNNER_TEMP=str(self.root),
+                        GITHUB_OUTPUT=str(self.output), GITHUB_REPOSITORY="o/r", GITHUB_SHA=self.main,
+                        RUNNER_OS="Linux", RUNNER_ARCH="X64", CARGO_PROFILE_DEV_DEBUG="line-tables-only",
+                        KKERNEL=str(self.fake / "kkernel"))
+        fingerprint = self.helper("publish").removeprefix("fingerprint=")
+        self.assertRegex(fingerprint, "^[0-9a-f]{64}$")
+        self.run_info = dict(id=7, head_sha=self.main, event="push", head_branch="main",
+                        conclusion="success", head_repository={"full_name": "o/r"})
+        self.env["ARTIFACT"] = json.dumps({"name": f"python-kkernel-{fingerprint}", "expired": False,
+                                           "workflow_run": {"id": 7}})
+        gh = self.fake / "gh"
+        gh.write_text("""#!/bin/bash
+case "$1 $2" in
+  "api "*"/artifacts?"*) echo "{\\"artifacts\\":[$ARTIFACT]}" ;;
+  "api "*"/ci.yml/runs?"*) echo "{\\"workflow_runs\\":[$RUN]}" ;;
+  "run download")
+    [[ "$3" == 7 ]] || exit 1
+    cp -P "$RUNNER_TEMP/python-kkernel/"* "${@: -1}/" ;;
+  *) exit 1 ;;
+esac
+""")
+        gh.chmod(0o755)
+
+    def helper(self, command="restore", **env):
+        self.output.write_text("")
+        result = subprocess.run(
+            [sys.executable, "-I", self.SCRIPT, command], cwd=self.repo, text=True,
+            env={**self.env, "RUN": json.dumps(getattr(self, "run_info", {})), **env},
+            capture_output=True, timeout=20, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.output.read_text().strip()
+
+    def test_hit_uses_a_private_copy_of_the_exact_program(self):
+        self.write("python/client.py", "pass\n")
+        self.commit("client only")
+        result = self.helper()
+        self.assertTrue(result.startswith("binary="), result)
+        binary = pathlib.Path(result.split("=", 1)[1])
+        self.assertTrue(binary.is_relative_to(self.root))
+        self.assertFalse(binary.is_relative_to(self.repo))
+        self.assertEqual(binary.read_bytes(), (self.fake / "kkernel").read_bytes())
+        self.assertEqual(self.calls(), [], "admission must not execute the artifact")
+
+    def test_build_inputs_must_match(self):
+        for path in ("crates/Cargo.lock", "crates/k/src/lib.rs", ".cargo/config.toml",
+                     ".github/workflows/ci.yml", "rust-toolchain.toml"):
+            with self.subTest(path=path):
+                self.git("checkout", "-q", "--detach", self.main)
+                self.write(path, "changed\n")
+                self.commit(path)
+                self.assertEqual(self.helper(), "")
+        self.git("checkout", "-q", "main")
+        self.assertEqual(self.helper(RUNNER_ARCH="ARM64"), "")
+
+    def test_miss_or_tampering_takes_the_source_build(self):
+        for run in ({"event": "pull_request"}, {"head_branch": "other"}, {"conclusion": "failure"},
+                    {"head_repository": {"full_name": "fork/r"}}, {"id": 9}):
+            with self.subTest(run=run):
+                self.assertEqual(self.helper(RUN=json.dumps({**self.run_info, **run})), "")
+        self.assertEqual(self.helper(ARTIFACT=""), "")
+        self.assertEqual(self.helper(ARTIFACT="broken"), "")
+        expired = {**json.loads(self.env["ARTIFACT"]), "expired": True}
+        self.assertEqual(self.helper(ARTIFACT=json.dumps(expired)), "")
+        (self.artifact / "kkernel").write_bytes(b"changed")
+        self.assertEqual(self.helper(), "")
+
+    def test_artifact_receipt_and_regular_files_are_required(self):
+        receipt = self.artifact / "receipt.json"
+        original = receipt.read_text()
+        for field in ("inputs", "source", "sha256"):
+            with self.subTest(field=field):
+                receipt.write_text(json.dumps({**json.loads(original), field: "0" * 64}))
+                self.assertEqual(self.helper(), "")
+        receipt.write_text(original)
+        binary = self.artifact / "kkernel"
+        binary.unlink()
+        self.assertEqual(self.helper(), "")
+        binary.symlink_to(self.fake / "kkernel")
+        self.assertEqual(self.helper(), "")
+
+    def test_even_a_merged_side_commit_is_ineligible(self):
+        self.git("checkout", "-q", "-b", "other", self.main)
+        self.write("python/other.py", "pass\n")
+        side = self.commit("other")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "other", "-m", "merge side")
+        self.git("push", "-q", "origin", "main")
+        receipt = self.artifact / "receipt.json"
+        receipt.write_text(json.dumps({**json.loads(receipt.read_text()), "source": side}))
+        self.assertEqual(self.helper(RUN=json.dumps({**self.run_info, "head_sha": side})), "")
+
+    def test_workflow_keeps_the_suite_and_source_fallback(self):
+        job = indented_block(workflow_text("ci.yml"), "khive-py", 2)
+        self.assertIn("github.event_name == 'pull_request' && needs.changed-paths.outputs.python_only == 'true'", job)
+        # The job reads artifacts with actions: read and then runs the pull request's tests.
+        self.assertIn("actions: read", job)
+        self.assertIn("persist-credentials: false", job.split("- name:", 1)[0])
+        self.assertEqual(job.count("github.event_name == 'push' && github.ref == 'refs/heads/main'"), 2)
+        self.assertIn("if: steps.python-kernel.outputs.binary == ''\n        run: cargo build --manifest-path "
+                      "crates/Cargo.toml --locked -p kkernel --bin kkernel --features full", job)
+        suite = job.split("- name: Install dependencies and run Python tests", 1)[1].split("- name:", 1)[0]
+        self.assertNotIn("if:", suite)
+        self.assertIn("steps.python-kernel.outputs.binary || env.KKERNEL", suite)
+        self.assertIn("pytest -rs python/tests", suite)
+        self.assertIn("python3 scripts/ci/python-skip-guard.py", suite)
 
 
 class ManifestAndLockfileScopeTests(ScopeFixture):
@@ -4520,7 +4842,8 @@ esac
         self.runner_temp.mkdir()
         self.gh_log = self.root / "gh.log"
 
-    def run_step(self, event_name, head, runs="201 202", artifact_runs="202", extra_env=None):
+    def run_step(self, event_name, head, runs="201 202", artifact_runs="202", extra_env=None,
+                 expect_python=False):
         step = indented_block(workflow_text("ci.yml"), "changed-paths", 2).split("- name: Scope\n", 1)[1]
         match = re.search(r"(?m)^        run: \|\n((?:          .*\n|\n)+)", step + "\n")
         self.assertIsNotNone(match)
@@ -4537,12 +4860,22 @@ esac
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         lines = output.read_text().splitlines()
+        if expect_python:
+            self.assertEqual(lines.pop(0), "python_only=true")
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("test_scope="), lines)
         return lines[0].split("=", 1)[1], completed.stdout + completed.stderr
 
     def gh_calls(self):
         return self.gh_log.read_text().splitlines() if self.gh_log.exists() else []
+
+    def test_python_lane_is_explicit_only_for_pull_requests(self):
+        head = self.change("python/pkg/__init__.py")
+        self.assertEqual(self.run_step("pull_request", head, expect_python=True)[0], "full")
+        self.assertEqual(self.run_step("push", head, extra_env={
+            "REF": "refs/heads/integration/rollup", "TESTED_BASE": self.base})[0], "full")
+        self.assertEqual(self.run_step("pull_request", head, extra_env={"DEFAULT_BRANCH": "missing"})[0], "full")
+        self.assertEqual(self.gh_calls(), [])
 
     def test_a_crate_source_pull_request_is_scoped_with_the_binary_from_main(self):
         scope, log = self.run_step("pull_request", self.change("crates/k/src/lib.rs"))
@@ -5099,10 +5432,10 @@ class InertDocumentationDataTests(unittest.TestCase):
 
 
 
-class OptionalWorkflowCodexSkipTests(unittest.TestCase):
-    """Optional pull-request workflows skip own codex/ pull requests and still run on the merged tree."""
+class OptionalWorkflowWorkSkipTests(unittest.TestCase):
+    """Optional pull-request workflows skip own work/ pull requests and still run on the merged tree."""
 
-    SKIP = ("${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') "
+    SKIP = ("${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'work/') "
             "&& github.event.pull_request.head.repo.full_name == github.repository) }}")
     JOBS = {
         "bench-pipeline.yml": "pipeline-gate",
@@ -5142,20 +5475,21 @@ class OptionalWorkflowCodexSkipTests(unittest.TestCase):
         return [line.strip() for line in indented_block(block, "paths", 4).splitlines()
                 if line.strip().startswith("- ")]
 
-    def test_each_optional_job_carries_the_codex_skip(self):
+    def test_each_optional_job_carries_the_work_skip(self):
         for workflow, job in self.JOBS.items():
             with self.subTest(workflow=workflow):
                 block = indented_block(workflow_text(workflow), job, 2)
                 self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [self.SKIP])
 
-    def test_the_skip_applies_to_own_codex_pull_requests_only(self):
-        self.assertFalse(self.evaluate("pull_request", "codex/change", "ohdearquant/khive"))
-        self.assertFalse(self.evaluate("pull_request", "Codex/change", "ohdearquant/khive"))
+    def test_the_skip_applies_to_own_work_pull_requests_only(self):
+        self.assertFalse(self.evaluate("pull_request", "work/change", "ohdearquant/khive"))
+        self.assertFalse(self.evaluate("pull_request", "Work/change", "ohdearquant/khive"))
         for event_name, head_ref, head_repo in (
-                ("pull_request", "codex/change", "contributor/khive"),
-                ("pull_request", "codex/change", None),
-                ("pull_request", "feature/codex/x", "ohdearquant/khive"),
+                ("pull_request", "work/change", "contributor/khive"),
+                ("pull_request", "work/change", None),
+                ("pull_request", "feature/work/x", "ohdearquant/khive"),
                 ("pull_request", "batch/1", "ohdearquant/khive"),
+                ("pull_request", "train/combined", "ohdearquant/khive"),
                 ("push", "", None), ("workflow_dispatch", "", None)):
             with self.subTest(event_name=event_name, head_ref=head_ref, head_repo=head_repo):
                 self.assertTrue(self.evaluate(event_name, head_ref, head_repo))
@@ -5189,6 +5523,48 @@ class OptionalWorkflowCodexSkipTests(unittest.TestCase):
                 self.assertIn(guard, condition.group(1))
         e2e = indented_block(indented_block(text, "jobs", 0), "e2e", 2)
         self.assertIn("!(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/integration/'))", e2e)
+
+
+class OptionalWorkflowDraftTests(unittest.TestCase):
+    """Optional pull-request workflows run nothing on a draft and start when the draft is marked ready."""
+
+    JOBS = {
+        "bench-pipeline.yml": "pipeline-gate",
+        "tz-database-audit.yml": "tz-database-audit",
+        "sqlite-capacity.yml": "sqlite-capacity",
+        "bench-1m.yml": "ann-ci-gate",
+        "bench-track.yml": "changes",
+    }
+    TYPES = "types: [opened, synchronize, reopened, ready_for_review]"
+    GATE = "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
+
+    def evaluate(self, event_name, draft):
+        expression = self.GATE.replace("github.event.pull_request.draft", "draft")
+        expression = expression.replace("github.event_name", "event_name").replace("||", " or ")
+        expression = expression.replace("true", "True")
+        self.assertNotRegex(expression, r"github\.|\||!=\s*true", "an unmapped name or operator is left in the expression")
+        return eval(expression, {"__builtins__": {}}, {"event_name": event_name, "draft": draft})
+
+    def test_a_draft_marked_ready_starts_each_optional_workflow(self):
+        for workflow in self.JOBS:
+            with self.subTest(workflow=workflow):
+                pull_request = indented_block(indented_block(workflow_text(workflow), "on", 0), "pull_request", 2)
+                self.assertEqual(re.findall(r"(?m)^    (types: .+)$", pull_request), [self.TYPES])
+
+    def test_each_optional_job_needs_the_draft_check(self):
+        for workflow, job in self.JOBS.items():
+            with self.subTest(workflow=workflow):
+                jobs = indented_block(workflow_text(workflow), "jobs", 0)
+                check = indented_block(jobs, "draft", 2)
+                self.assertEqual(re.findall(r"(?m)^    if: (.+)$", check), [self.GATE])
+                self.assertEqual(re.findall(r"(?m)^    needs: (.+)$", indented_block(jobs, job, 2)), ["draft"])
+
+    def test_the_draft_check_skips_drafts_only(self):
+        self.assertFalse(self.evaluate("pull_request", True))
+        for event_name, draft in (("pull_request", False), ("push", None), ("schedule", None),
+                                  ("workflow_dispatch", None)):
+            with self.subTest(event_name=event_name, draft=draft):
+                self.assertTrue(self.evaluate(event_name, draft))
 
 
 class PipelineGateCacheTests(unittest.TestCase):
@@ -5280,6 +5656,28 @@ class BenchmarkInventoryTests(unittest.TestCase):
                 "rlib-default", "library-example",
             })
             self.assertEqual(offenders, ["nested-default", "rlib-default"])
+
+
+class NoDefaultFeaturesPlacementTests(unittest.TestCase):
+    """The no-default-features Clippy build runs beside the test shards, on every OS the full suite uses."""
+
+    STEP = "No-default-features check"
+
+    def setUp(self):
+        self.workflow = workflow_text("ci.yml")
+        self.ci = indented_block(self.workflow, "ci", 2)
+        self.clippy = indented_block(self.workflow, "clippy-checks", 2)
+
+    def test_no_test_shard_runs_the_check(self):
+        self.assertIn("- name: Workspace tests (nextest shard", self.ci, "the ci job was read")
+        self.assertNotIn("ci.sh no-default-features", self.ci)
+
+    def test_the_clippy_job_runs_the_check_on_each_of_its_systems(self):
+        step = step_block(self.clippy, self.STEP)
+        self.assertIn("run: ../scripts/ci.sh no-default-features", step)
+        self.assertNotIn("if:", step)
+        self.assertIn('\'["ubuntu-26.04","macos-26"]\'', self.clippy)
+        self.assertEqual(self.workflow.count("ci.sh no-default-features"), 1)
 
 
 if __name__ == "__main__":

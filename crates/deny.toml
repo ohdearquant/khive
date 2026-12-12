@@ -40,15 +40,6 @@ ignore = [
     # either directly.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no fixed release; replacement tracked in #6754" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained with no fixed release; replacement tracked in #6754" },
-    # curve25519-dalek 4.1.3 (khive-channel): the advisory is a wrong result from
-    # the AVX-512 backend's scalar multiplication. In 4.0.0-4.1.3 that backend is
-    # selected only when the crate is compiled by a nightly rustc (its build.rs
-    # sets cfg(nightly) on the nightly channel alone), and the workspace builds
-    # on stable 1.95.0 everywhere. khive-channel also does no scalar
-    # multiplication: it calls decompress, compress and is_small_order, whose
-    # cofactor check is three point doublings. Remove this entry when
-    # khive-channel moves to curve25519-dalek 5.1.0 or later.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; 4.1.3 selects it on nightly rustc alone and the workspace builds on stable" },
 ]
 
 [licenses]

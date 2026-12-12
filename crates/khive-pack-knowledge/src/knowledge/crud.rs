@@ -1,6 +1,7 @@
 //! CRUD handlers: upsert_atoms, upsert_domains, get, list, delete_atoms, stats.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -10,6 +11,7 @@ use khive_runtime::{
     micros_to_iso, uuid_prefix_bounds, KhiveRuntime, NamespaceToken, RuntimeError,
 };
 use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::{SqlAccess, SqlDialect};
 
 use super::schema::{
     AtomWrite, DeleteAtomsParams, GetParams, ListParams, StatsParams, UpsertAtomsParams,
@@ -23,6 +25,7 @@ use super::util::{
     status_sql_clause, status_values, tags_to_json, validate_atom_content,
 };
 use super::KnowledgeHandlers;
+use crate::queries::{self, Query};
 
 #[path = "cursor_query.rs"]
 mod cursor_query;
@@ -62,21 +65,22 @@ const LIST_CURSOR_ORDER: &str = "created_at_asc_id_asc";
 const LIST_OFFSET_ORDER: &str = "created_at_desc_id_desc";
 
 fn invalidate_section_vectors_for_atom_rename(
+    dialect: SqlDialect,
     id: &str,
     namespace: &str,
     new_name: &str,
     now: i64,
 ) -> SqlStatement {
-    SqlStatement {
-        sql: khive_runtime::sql!("knowledge_sections_invalidate_atom_rename").into(),
-        params: vec![
+    queries::statement(
+        Query::SectionsInvalidateAtomRename,
+        dialect,
+        vec![
             SqlValue::Integer(now),
             SqlValue::Text(id.to_string()),
             SqlValue::Text(namespace.to_string()),
             SqlValue::Text(new_name.to_string()),
         ],
-        label: None,
-    }
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -223,16 +227,17 @@ fn project_list_row(
     Some(Value::Object(projected))
 }
 
-fn knowledge_get_prefix_statement(prefix: &str) -> Option<SqlStatement> {
+fn knowledge_get_prefix_statement(dialect: SqlDialect, prefix: &str) -> Option<SqlStatement> {
     let (lower, upper) = uuid_prefix_bounds(prefix)?;
-    Some(SqlStatement {
+    Some(queries::statement_labelled(
         // A domain's FTS mirror atom has the same UUID. UNION (rather than
         // UNION ALL) deduplicates that legitimate cross-table duplicate so
         // one domain is not reported as an ambiguous prefix.
-        sql: khive_runtime::sql!("knowledge_get_prefix").into(),
-        params: vec![SqlValue::Text(lower), SqlValue::Text(upper)],
-        label: Some("knowledge.get.resolve_prefix".into()),
-    })
+        Query::GetPrefix,
+        dialect,
+        vec![SqlValue::Text(lower), SqlValue::Text(upper)],
+        "knowledge.get.resolve_prefix",
+    ))
 }
 
 /// Match a chunk of ids-or-slugs against the live rows of one table, as one
@@ -246,7 +251,14 @@ fn knowledge_get_prefix_statement(prefix: &str) -> Option<SqlStatement> {
 /// whole live namespace. `head` is the statement up
 /// to `WHERE`; `lead` holds the binds before the keys, and its first entry is
 /// the namespace (`?1`).
-fn key_match_statements(head: &str, lead: Vec<SqlValue>, keys: &[String]) -> [SqlStatement; 2] {
+fn key_match_statements(
+    dialect: SqlDialect,
+    table: &str,
+    columns: &str,
+    head: &str,
+    lead: Vec<SqlValue>,
+    keys: &[String],
+) -> [SqlStatement; 2] {
     let first_key = lead.len() + 1;
     let placeholders = (first_key..first_key + keys.len())
         .map(|n| format!("?{n}"))
@@ -255,9 +267,11 @@ fn key_match_statements(head: &str, lead: Vec<SqlValue>, keys: &[String]) -> [Sq
     let mut params = lead;
     params.extend(keys.iter().cloned().map(SqlValue::Text));
     [("id", "+namespace"), ("slug", "namespace")].map(|(column, namespace)| SqlStatement {
-        sql: format!(
-            "{head} WHERE {column} IN ({placeholders}) AND {namespace} = ?1 AND +deleted_at IS NULL"
-        ),
+        sql: queries::delete_key_match_sql(dialect, table, columns, column, &placeholders, || {
+            format!(
+                "{head} WHERE {column} IN ({placeholders}) AND {namespace} = ?1 AND +deleted_at IS NULL"
+            )
+        }),
         params: params.clone(),
         label: None,
     })
@@ -267,6 +281,7 @@ fn key_match_statements(head: &str, lead: Vec<SqlValue>, keys: &[String]) -> [Sq
 // queries run again under the applying writer to guard concurrent changes.
 async fn preflight_atom_delete<R: khive_storage::SqlReader + ?Sized>(
     reader: &mut R,
+    dialect: SqlDialect,
     namespace: &str,
     keys: &[String],
 ) -> khive_storage::StorageResult<Result<HashSet<String>, String>> {
@@ -274,6 +289,9 @@ async fn preflight_atom_delete<R: khive_storage::SqlReader + ?Sized>(
     for chunk in keys.chunks(HYDRATION_ID_CHUNK) {
         let mut domains = HashSet::new();
         for statement in key_match_statements(
+            dialect,
+            "knowledge_domains",
+            "id, slug",
             "SELECT id, slug FROM knowledge_domains",
             vec![SqlValue::Text(namespace.to_string())],
             chunk,
@@ -285,6 +303,9 @@ async fn preflight_atom_delete<R: khive_storage::SqlReader + ?Sized>(
         }
         let mut mirrors = HashSet::new();
         for statement in key_match_statements(
+            dialect,
+            "knowledge_atoms",
+            "id, slug, tags",
             "SELECT id, slug, tags FROM knowledge_atoms",
             vec![SqlValue::Text(namespace.to_string())],
             chunk,
@@ -315,18 +336,26 @@ async fn preflight_atom_delete<R: khive_storage::SqlReader + ?Sized>(
 impl KnowledgeHandlers {
     /// Feedback accepts IDs from knowledge retrieval only; no KG table lookup
     /// and no slug fallback. Domain mirror atoms share the domain UUID.
+    #[allow(dead_code)]
     pub(crate) async fn resolve_feedback_target(
         runtime: &KhiveRuntime,
         input: &str,
     ) -> Result<(Uuid, &'static str), RuntimeError> {
-        let sql = runtime.sql();
+        Self::resolve_feedback_target_with_sql(&runtime.sql(), input).await
+    }
+
+    pub(crate) async fn resolve_feedback_target_with_sql(
+        sql: &Arc<dyn SqlAccess>,
+        input: &str,
+    ) -> Result<(Uuid, &'static str), RuntimeError> {
+        let dialect = sql.dialect();
         let mut reader = sql
             .reader()
             .await
             .map_err(|e| sql_err("feedback target reader", e))?;
         let id = if let Ok(id) = input.parse::<Uuid>() {
             id
-        } else if let Some(statement) = knowledge_get_prefix_statement(input) {
+        } else if let Some(statement) = knowledge_get_prefix_statement(dialect, input) {
             let rows = reader
                 .query_all(statement)
                 .await
@@ -363,9 +392,11 @@ impl KnowledgeHandlers {
         for (table, kind) in [("knowledge_domains", "domain"), ("knowledge_atoms", "atom")] {
             let row = reader
                 .query_row(SqlStatement {
-                    sql: format!(
-                        "SELECT id FROM {table} WHERE id = ?1 AND deleted_at IS NULL LIMIT 1"
-                    ),
+                    sql: queries::feedback_target_sql(dialect, table, || {
+                        format!(
+                            "SELECT id FROM {table} WHERE id = ?1 AND deleted_at IS NULL LIMIT 1"
+                        )
+                    }),
                     params: vec![SqlValue::Text(id.to_string())],
                     label: Some("knowledge.feedback.target".into()),
                 })
@@ -378,48 +409,44 @@ impl KnowledgeHandlers {
         Err(khive_types::KhiveError::not_found("knowledge target", input).into())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn upsert_atoms(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
-        Self::upsert_atoms_with_content_policy(runtime, token, params, false).await
+        Self::upsert_atoms_with_sql(runtime, token, params, false, runtime.sql()).await
     }
 
     /// Import has already validated the complete source document and must retain its
     /// boundary whitespace. The public upsert verb keeps its established trim behavior.
+    #[allow(dead_code)]
     pub(super) async fn upsert_import_atoms(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
-        Self::upsert_atoms_with_content_policy(runtime, token, params, true).await
+        Self::upsert_import_atoms_with_sql(runtime, token, params, runtime.sql()).await
     }
 
-    async fn upsert_atoms_with_content_policy(
+    pub(super) async fn upsert_import_atoms_with_sql(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
-        preserve_content_whitespace: bool,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
-        Self::upsert_atoms_with_sql(
-            runtime,
-            token,
-            params,
-            preserve_content_whitespace,
-            runtime.sql(),
-        )
-        .await
+        Self::upsert_atoms_with_sql(runtime, token, params, true, sql).await
     }
 
-    async fn upsert_atoms_with_sql(
+    pub(crate) async fn upsert_atoms_with_sql(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
         preserve_content_whitespace: bool,
-        sql: std::sync::Arc<dyn khive_storage::SqlAccess>,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
         use khive_runtime::error::{BatchAdmissionReport, BatchRefusal};
+        let dialect = sql.dialect();
         let prewrite = |error: RuntimeError| {
             if preserve_content_whitespace {
                 error
@@ -484,7 +511,7 @@ impl KnowledgeHandlers {
             }
             let atoms: Vec<_> = atoms.into_iter().flatten().collect();
             return super::atom_validation::dry_run(
-                runtime,
+                &sql,
                 token,
                 &atoms,
                 preserve_content_whitespace,
@@ -513,7 +540,15 @@ impl KnowledgeHandlers {
             }
         }
         if preserve_content_whitespace && failures.iter().any(Option::is_some) {
-            return Err(super::refusal::refuse_batch(runtime, token, &atoms, failures, true).await);
+            return Err(super::refusal::refuse_batch(
+                runtime,
+                sql.as_ref(),
+                token,
+                &atoms,
+                failures,
+                true,
+            )
+            .await);
         }
         let ns = token.namespace().as_str().to_owned();
         let now = now_us();
@@ -552,9 +587,15 @@ impl KnowledgeHandlers {
                     }
                 }
                 let target = if preserve_content_whitespace {
-                    super::atom_validation::target(reader.as_mut(), &ns, atom).await
+                    super::atom_validation::target(reader.as_mut(), dialect, &ns, atom).await
                 } else {
-                    super::atom_validation::target_for_admission(reader.as_mut(), &ns, atom).await
+                    super::atom_validation::target_for_admission(
+                        reader.as_mut(),
+                        dialect,
+                        &ns,
+                        atom,
+                    )
+                    .await
                 };
                 match target {
                     Ok(target) => {
@@ -598,7 +639,9 @@ impl KnowledgeHandlers {
         }
         if failures.iter().any(Option::is_some) {
             let admission = report(&checked, &refusals);
-            let error = super::refusal::refuse_batch(runtime, token, &atoms, failures, false).await;
+            let error =
+                super::refusal::refuse_batch(runtime, sql.as_ref(), token, &atoms, failures, false)
+                    .await;
             return Err(error.with_batch_admission(admission));
         }
         let p = UpsertAtomsParams {
@@ -621,9 +664,10 @@ impl KnowledgeHandlers {
             let atom_in = match atom_in {
                 AtomWrite::Upsert(atom_in) => atom_in,
                 AtomWrite::PropertiesOnly(atom_in) => {
-                    statements.push(SqlStatement {
-                        sql: khive_runtime::sql!("knowledge_atom_properties_update").into(),
-                        params: vec![
+                    statements.push(queries::statement(
+                        Query::AtomPropertiesUpdate,
+                        dialect,
+                        vec![
                             if atom_in.properties.is_null() {
                                 SqlValue::Null
                             } else {
@@ -632,8 +676,7 @@ impl KnowledgeHandlers {
                             SqlValue::Integer(now),
                             SqlValue::Text(id),
                         ],
-                        label: None,
-                    });
+                    ));
                     updated += 1;
                     continue;
                 }
@@ -672,9 +715,10 @@ impl KnowledgeHandlers {
             let finalized = atom_in.finalized.flatten().unwrap_or(false);
 
             if insert {
-                statements.push(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_atom_insert").into(),
-                    params: vec![
+                statements.push(queries::statement(
+                    Query::AtomInsert,
+                    dialect,
+                    vec![
                         SqlValue::Text(id),
                         SqlValue::Text(ns.clone()),
                         SqlValue::Text(slug.clone()),
@@ -693,23 +737,24 @@ impl KnowledgeHandlers {
                         SqlValue::Integer(now),
                         SqlValue::Integer(now),
                     ],
-                    label: None,
-                });
+                ));
                 created += 1;
             } else {
                 statements.push(invalidate_section_vectors_for_atom_rename(
+                    dialect,
                     &id,
                     &ns,
                     &atom_in.name,
                     now,
                 ));
-                statements.push(SqlStatement {
+                statements.push(queries::statement(
                     // Presence/value pairs distinguish omission from explicit JSON
                     // null. Finalized is non-nullable, so its null value is bound as
                     // false. Only true promotes draft -> reviewed; clearing the flag
                     // does not demote an independent lifecycle status.
-                    sql: khive_runtime::sql!("knowledge_atom_content_update").into(),
-                    params: vec![
+                    Query::AtomContentUpdate,
+                    dialect,
+                    vec![
                         SqlValue::Text(atom_in.name.clone()),
                         SqlValue::Text(content),
                         SqlValue::Text(tags_json),
@@ -724,8 +769,7 @@ impl KnowledgeHandlers {
                         SqlValue::Text(id.clone()),
                         SqlValue::Text(ns.clone()),
                     ],
-                    label: None,
-                });
+                ));
                 updated += 1;
             }
         }
@@ -751,10 +795,20 @@ impl KnowledgeHandlers {
         }))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn upsert_domains(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
+    ) -> Result<Value, RuntimeError> {
+        Self::upsert_domains_with_sql(runtime, token, params, runtime.sql()).await
+    }
+
+    pub(crate) async fn upsert_domains_with_sql(
+        _runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
         let p: UpsertDomainsParams = deser(params).map_err(RuntimeError::before_requested_write)?;
         if p.domains.is_empty() {
@@ -765,7 +819,7 @@ impl KnowledgeHandlers {
         }
 
         let ns = token.namespace().as_str().to_owned();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
         let now = now_us();
         let mut created = 0usize;
         let mut updated = 0usize;
@@ -840,11 +894,11 @@ impl KnowledgeHandlers {
             // that still owns the (namespace, slug) unique index is detected before
             // the insert path runs, instead of leaking a raw unique-constraint error.
             let existing = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_domain_slug_probe").into(),
-                    params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(slug.clone())],
-                    label: None,
-                })
+                .query_row(queries::statement(
+                    Query::DomainSlugProbe,
+                    dialect,
+                    vec![SqlValue::Text(ns.clone()), SqlValue::Text(slug.clone())],
+                ))
                 .await
                 .map_err(|e| sql_err("upsert_domains lookup", e))?;
             if let Some(row) = &existing {
@@ -869,11 +923,11 @@ impl KnowledgeHandlers {
             // id. This must run BEFORE any write so a collision never leaves a
             // partially-committed domain row behind.
             let atom_collision = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_atom_slug_probe").into(),
-                    params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(slug.clone())],
-                    label: None,
-                })
+                .query_row(queries::statement(
+                    Query::AtomSlugProbe,
+                    dialect,
+                    vec![SqlValue::Text(ns.clone()), SqlValue::Text(slug.clone())],
+                ))
                 .await
                 .map_err(|e| sql_err("upsert_domains atom collision check", e))?;
             if let Some(row) = &atom_collision {
@@ -890,9 +944,10 @@ impl KnowledgeHandlers {
             // Mirror write is keyed by id (shared with the domain), never by slug —
             // ON CONFLICT(namespace, slug) would blind-overwrite an unrelated atom
             // that merely happens to share this slug.
-            let mirror_stmt = SqlStatement {
-                sql: khive_runtime::sql!("knowledge_domain_mirror_upsert").into(),
-                params: vec![
+            let mirror_stmt = queries::statement(
+                Query::DomainMirrorUpsert,
+                dialect,
+                vec![
                     SqlValue::Text(id.clone()),
                     SqlValue::Text(ns.clone()),
                     SqlValue::Text(slug.clone()),
@@ -903,17 +958,17 @@ impl KnowledgeHandlers {
                     SqlValue::Integer(now),
                     SqlValue::Integer(now),
                 ],
-                label: None,
-            };
+            );
 
             let mut writer = sql
                 .writer()
                 .await
                 .map_err(|e| sql_err("upsert_domains writer", e))?;
             if existing.is_some() {
-                let domain_stmt = SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_domain_update").into(),
-                    params: vec![
+                let domain_stmt = queries::statement(
+                    Query::DomainUpdate,
+                    dialect,
+                    vec![
                         SqlValue::Text(name.clone()),
                         domain_in
                             .description
@@ -925,24 +980,24 @@ impl KnowledgeHandlers {
                         SqlValue::Text(id.clone()),
                         SqlValue::Text(ns.clone()),
                     ],
-                    label: None,
-                };
+                );
                 // Atomic: the canonical domain row and its FTS mirror atom are one
                 // logical record; a mirror-write failure must roll back the domain
                 // update too.
                 writer
                     .execute_batch(vec![
                         domain_stmt,
-                        invalidate_section_vectors_for_atom_rename(&id, &ns, &name, now),
+                        invalidate_section_vectors_for_atom_rename(dialect, &id, &ns, &name, now),
                         mirror_stmt,
                     ])
                     .await
                     .map_err(|e| sql_err("upsert_domains update batch", e))?;
                 updated += 1;
             } else {
-                let domain_stmt = SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_domain_insert").into(),
-                    params: vec![
+                let domain_stmt = queries::statement(
+                    Query::DomainInsert,
+                    dialect,
+                    vec![
                         SqlValue::Text(id.clone()),
                         SqlValue::Text(ns.clone()),
                         SqlValue::Text(slug.clone()),
@@ -956,14 +1011,13 @@ impl KnowledgeHandlers {
                         SqlValue::Integer(now),
                         SqlValue::Integer(now),
                     ],
-                    label: None,
-                };
+                );
                 // Atomic: a mirror-insert failure must roll back the domain insert
                 // too, so no domain row is ever left committed without its mirror.
                 writer
                     .execute_batch(vec![
                         domain_stmt,
-                        invalidate_section_vectors_for_atom_rename(&id, &ns, &name, now),
+                        invalidate_section_vectors_for_atom_rename(dialect, &id, &ns, &name, now),
                         mirror_stmt,
                     ])
                     .await
@@ -979,14 +1033,24 @@ impl KnowledgeHandlers {
         }))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn get(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
+        Self::get_with_sql(runtime, token, params, runtime.sql()).await
+    }
+
+    pub(crate) async fn get_with_sql(
+        _runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
         let p: GetParams = deser(params)?;
         let ns = token.namespace().as_str().to_owned();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
         let id = p.id.trim().to_string();
         let with_sections = p.include_sections.unwrap_or(false);
 
@@ -1005,11 +1069,12 @@ impl KnowledgeHandlers {
             // all-hex slug remains addressable. Domains are authoritative over
             // their same-slug mirror atoms.
             let row = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_domain_get_slug").into(),
-                    params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(id.clone())],
-                    label: Some("knowledge.get.domain_by_slug".into()),
-                })
+                .query_row(queries::statement_labelled(
+                    Query::DomainGetSlug,
+                    dialect,
+                    vec![SqlValue::Text(ns.clone()), SqlValue::Text(id.clone())],
+                    "knowledge.get.domain_by_slug",
+                ))
                 .await
                 .map_err(|e| sql_err("get domain by slug", e))?;
             if let Some(r) = row {
@@ -1019,11 +1084,12 @@ impl KnowledgeHandlers {
             }
 
             let row = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_atom_get_slug").into(),
-                    params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(id.clone())],
-                    label: Some("knowledge.get.atom_by_slug".into()),
-                })
+                .query_row(queries::statement_labelled(
+                    Query::AtomGetSlug,
+                    dialect,
+                    vec![SqlValue::Text(ns.clone()), SqlValue::Text(id.clone())],
+                    "knowledge.get.atom_by_slug",
+                ))
                 .await
                 .map_err(|e| sql_err("get atom by slug", e))?;
             if let Some(r) = row {
@@ -1032,13 +1098,13 @@ impl KnowledgeHandlers {
                 let atom_id = atom.id.to_string();
                 let mut out = atom_to_json(&atom);
                 if with_sections {
-                    out["sections"] = fetch_sections(runtime, &ns, &atom_id).await?;
+                    out["sections"] = fetch_sections(sql.as_ref(), &ns, &atom_id).await?;
                 }
                 return Ok(out);
             }
 
             if id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit()) {
-                let rows = if let Some(statement) = knowledge_get_prefix_statement(&id) {
+                let rows = if let Some(statement) = knowledge_get_prefix_statement(dialect, &id) {
                     reader
                         .query_all(statement)
                         .await
@@ -1076,11 +1142,12 @@ impl KnowledgeHandlers {
             // and prefer knowledge_domains — otherwise a domain UUID resolves to
             // its own mirror atom instead of the canonical domain record.
             let row = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_domain_get_id").into(),
-                    params: vec![SqlValue::Text(resolved_id.clone())],
-                    label: Some("knowledge.get.domain_by_id".into()),
-                })
+                .query_row(queries::statement_labelled(
+                    Query::DomainGetId,
+                    dialect,
+                    vec![SqlValue::Text(resolved_id.clone())],
+                    "knowledge.get.domain_by_id",
+                ))
                 .await
                 .map_err(|e| sql_err("get domain by id", e))?;
             if let Some(r) = row {
@@ -1089,11 +1156,12 @@ impl KnowledgeHandlers {
                     .ok_or_else(|| RuntimeError::Internal("domain row parse failed".into()));
             }
             let row = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_atom_get_id").into(),
-                    params: vec![SqlValue::Text(resolved_id)],
-                    label: Some("knowledge.get.atom_by_id".into()),
-                })
+                .query_row(queries::statement_labelled(
+                    Query::AtomGetId,
+                    dialect,
+                    vec![SqlValue::Text(resolved_id)],
+                    "knowledge.get.atom_by_id",
+                ))
                 .await
                 .map_err(|e| sql_err("get atom by id", e))?;
             if let Some(r) = row {
@@ -1103,7 +1171,8 @@ impl KnowledgeHandlers {
                 let atom_namespace = atom.namespace.clone();
                 let mut out = atom_to_json(&atom);
                 if with_sections {
-                    out["sections"] = fetch_sections(runtime, &atom_namespace, &atom_id).await?;
+                    out["sections"] =
+                        fetch_sections(sql.as_ref(), &atom_namespace, &atom_id).await?;
                 }
                 return Ok(out);
             }
@@ -1120,10 +1189,20 @@ impl KnowledgeHandlers {
         )))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn list(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
+    ) -> Result<Value, RuntimeError> {
+        Self::list_with_sql(runtime, token, params, runtime.sql()).await
+    }
+
+    pub(crate) async fn list_with_sql(
+        _runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
         let p: ListParams = deser(params)?;
         let kind = match p.kind.as_deref() {
@@ -1169,7 +1248,7 @@ impl KnowledgeHandlers {
         }
 
         let ns = token.namespace().as_str().to_owned();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
         let limit_usize = p.limit.unwrap_or(20).clamp(1, 500);
         let limit = limit_usize as i64;
         let offset = i64::try_from(p.offset.unwrap_or(0)).map_err(|_| {
@@ -1183,23 +1262,20 @@ impl KnowledgeHandlers {
         // allow a soft-deleted boundary to keep an in-flight walk resumable;
         // hard deletion, the wrong namespace, or the wrong list type fails.
         let cursor_key = if let Some(after_id) = after_id {
-            let cursor_sql = match kind {
-                KnowledgeListKind::Atom => {
-                    khive_runtime::sql!("knowledge_atom_cursor_key")
-                }
-                KnowledgeListKind::Domain => {
-                    khive_runtime::sql!("knowledge_domain_cursor_key")
-                }
+            let cursor_query_id = match kind {
+                KnowledgeListKind::Atom => Query::AtomCursorKey,
+                KnowledgeListKind::Domain => Query::DomainCursorKey,
             };
             let row = reader
-                .query_row(SqlStatement {
-                    sql: cursor_sql.into(),
-                    params: vec![
+                .query_row(queries::statement_labelled(
+                    cursor_query_id,
+                    dialect,
+                    vec![
                         SqlValue::Text(ns.clone()),
                         SqlValue::Text(after_id.to_string()),
                     ],
-                    label: Some(format!("knowledge.list.{}.cursor", kind.name())),
-                })
+                    format!("knowledge.list.{}.cursor", kind.name()),
+                ))
                 .await
                 .map_err(|e| sql_err("resolve list cursor", e))?
                 .ok_or_else(|| {
@@ -1226,7 +1302,14 @@ impl KnowledgeHandlers {
                     let fetch_limit = limit.saturating_add(1);
                     match cursor_key.as_ref() {
                         Some((created_at, id)) => (
-                            cursor_query("knowledge_domains", &select_columns, true, ""),
+                            queries::cursor_page_sql(
+                                dialect,
+                                "knowledge_domains",
+                                &select_columns,
+                                true,
+                                "",
+                                || cursor_query("knowledge_domains", &select_columns, true, ""),
+                            ),
                             vec![
                                 SqlValue::Text(ns.clone()),
                                 SqlValue::Integer(*created_at),
@@ -1235,18 +1318,27 @@ impl KnowledgeHandlers {
                             ],
                         ),
                         None => (
-                            cursor_query("knowledge_domains", &select_columns, false, ""),
+                            queries::cursor_page_sql(
+                                dialect,
+                                "knowledge_domains",
+                                &select_columns,
+                                false,
+                                "",
+                                || cursor_query("knowledge_domains", &select_columns, false, ""),
+                            ),
                             vec![SqlValue::Text(ns.clone()), SqlValue::Integer(fetch_limit)],
                         ),
                     }
                 } else {
                     (
                         // #1671: `id` tiebreak — deterministic total order for offset pages.
-                        format!(
-                            "SELECT {select_columns} FROM knowledge_domains \
-                             WHERE namespace = ?1 AND deleted_at IS NULL \
-                             ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3"
-                        ),
+                        queries::domain_offset_list_sql(dialect, &select_columns, || {
+                            format!(
+                                "SELECT {select_columns} FROM knowledge_domains \
+                                 WHERE namespace = ?1 AND deleted_at IS NULL \
+                                 ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+                            )
+                        }),
                         vec![
                             SqlValue::Text(ns.clone()),
                             SqlValue::Integer(limit),
@@ -1286,11 +1378,11 @@ impl KnowledgeHandlers {
                     }))
                 } else {
                     let total = reader
-                        .count(SqlStatement {
-                            sql: khive_runtime::sql!("knowledge_domain_count").into(),
-                            params: vec![SqlValue::Text(ns)],
-                            label: None,
-                        })
+                        .count(queries::statement(
+                            Query::DomainCount,
+                            dialect,
+                            vec![SqlValue::Text(ns)],
+                        ))
                         .await
                         .map_err(|e| sql_err("list domains count", e))?;
                     Ok(json!({
@@ -1327,11 +1419,20 @@ impl KnowledgeHandlers {
                             ];
                             row_params.extend(data_status_params);
                             (
-                                cursor_query(
+                                queries::cursor_page_sql(
+                                    dialect,
                                     "knowledge_atoms",
                                     &select_columns,
                                     true,
                                     &data_status_clause,
+                                    || {
+                                        cursor_query(
+                                            "knowledge_atoms",
+                                            &select_columns,
+                                            true,
+                                            &data_status_clause,
+                                        )
+                                    },
                                 ),
                                 row_params,
                             )
@@ -1343,11 +1444,20 @@ impl KnowledgeHandlers {
                                 vec![SqlValue::Text(ns.clone()), SqlValue::Integer(fetch_limit)];
                             row_params.extend(data_status_params);
                             (
-                                cursor_query(
+                                queries::cursor_page_sql(
+                                    dialect,
                                     "knowledge_atoms",
                                     &select_columns,
                                     false,
                                     &data_status_clause,
+                                    || {
+                                        cursor_query(
+                                            "knowledge_atoms",
+                                            &select_columns,
+                                            false,
+                                            &data_status_clause,
+                                        )
+                                    },
                                 ),
                                 row_params,
                             )
@@ -1363,20 +1473,29 @@ impl KnowledgeHandlers {
                     ];
                     row_params.extend(data_status_params);
                     (
-                        format!(
-                            "SELECT {select_columns} FROM knowledge_atoms \
-                             WHERE namespace = ?1 AND deleted_at IS NULL \
-                             AND NOT khive_tag_contains(tags, 'type:domain'){} \
-                             ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
-                            data_status_clause
+                        queries::atom_offset_list_sql(
+                            dialect,
+                            &select_columns,
+                            &data_status_clause,
+                            || {
+                                format!(
+                                    "SELECT {select_columns} FROM knowledge_atoms \
+                                     WHERE namespace = ?1 AND deleted_at IS NULL \
+                                     AND NOT khive_tag_contains(tags, 'type:domain'){} \
+                                     ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+                                    data_status_clause
+                                )
+                            },
                         ),
                         row_params,
                     )
                 };
-                let count_sql = format!(
-                    "SELECT COUNT(*) FROM knowledge_atoms WHERE namespace = ?1 AND deleted_at IS NULL AND NOT khive_tag_contains(tags, 'type:domain'){}",
-                    count_status_clause
-                );
+                let count_sql = queries::atom_count_sql(dialect, &count_status_clause, || {
+                    format!(
+                        "SELECT COUNT(*) FROM knowledge_atoms WHERE namespace = ?1 AND deleted_at IS NULL AND NOT khive_tag_contains(tags, 'type:domain'){}",
+                        count_status_clause
+                    )
+                });
 
                 let mut rows = reader
                     .query_all(SqlStatement {
@@ -1431,6 +1550,7 @@ impl KnowledgeHandlers {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn delete_atoms(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
@@ -1439,11 +1559,11 @@ impl KnowledgeHandlers {
         Self::delete_atoms_with_sql(runtime, token, params, runtime.sql()).await
     }
 
-    async fn delete_atoms_with_sql(
+    pub(crate) async fn delete_atoms_with_sql(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
-        sql: std::sync::Arc<dyn khive_storage::SqlAccess>,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
         let p: DeleteAtomsParams = deser(params)?;
         if p.cascade.is_some() {
@@ -1458,6 +1578,7 @@ impl KnowledgeHandlers {
         }
 
         let ns = token.namespace().as_str().to_owned();
+        let dialect = sql.dialect();
         let now = now_us();
         // Keys are matched a chunk at a time so the namespace bind plus the key
         // binds stay below SQLite's portable variable ceiling.
@@ -1470,7 +1591,7 @@ impl KnowledgeHandlers {
             .reader()
             .await
             .map_err(|e| sql_err("delete_atoms reader", e))?;
-        preflight_atom_delete(reader.as_mut(), &ns, &keys)
+        preflight_atom_delete(reader.as_mut(), dialect, &ns, &keys)
             .await
             .map_err(|e| sql_err("delete_atoms preflight", e))?
             .map_err(RuntimeError::InvalidInput)?;
@@ -1481,16 +1602,24 @@ impl KnowledgeHandlers {
         let requested = keys.len();
         let runtime = runtime.clone();
         let outcome = sql.atomic_unit(Box::new(move |writer| Box::pin(async move {
-            let atom_ids = match preflight_atom_delete(writer, &ns, &keys).await? {
+            let atom_ids = match preflight_atom_delete(writer, dialect, &ns, &keys).await? {
                 Ok(ids) => ids,
                 Err(message) => return Ok(Box::new(Err::<usize, String>(message)) as Box<dyn std::any::Any + Send>),
             };
             if atom_ids.is_empty() {
-                // Keep table validation on a no-op without scanning provenance.
-                khive_runtime::atomic_prepare::discover_vector_tables_in_writer(writer, &runtime).await?;
+                // Keep table validation on a no-op without scanning provenance (SQLite only).
+                if dialect == SqlDialect::Sqlite {
+                    khive_runtime::atomic_prepare::discover_vector_tables_in_writer(writer, &runtime).await?;
+                }
                 return Ok(Box::new(Ok::<usize, String>(0)) as Box<dyn std::any::Any + Send>);
             }
-            let purge = khive_runtime::atomic_prepare::FieldVectorPurge::prepare(writer, &runtime, &ns).await?;
+            // SQLite's FieldVectorPurge inspects main.sqlite_master for vec_* virtual tables,
+            // which do not exist on Postgres.
+            let purge = if dialect == SqlDialect::Sqlite {
+                Some(khive_runtime::atomic_prepare::FieldVectorPurge::prepare(writer, &runtime, &ns).await?)
+            } else {
+                None
+            };
             // Keep the exact stored spelling; parsing and re-serializing a UUID
             // could redirect cleanup away from a historical text key.
             let ids: Vec<String> = atom_ids.into_iter().collect();
@@ -1500,12 +1629,15 @@ impl KnowledgeHandlers {
                     .collect::<Vec<_>>().join(",");
                 let mut params = vec![SqlValue::Text(ns.clone()), SqlValue::Integer(now)];
                 params.extend(chunk.iter().cloned().map(SqlValue::Text));
-                let update_head = "UPDATE knowledge_atoms SET deleted_at = ?2";
-                deleted += writer.execute(SqlStatement::new(format!(
-                    "{update_head} WHERE id IN ({placeholders}) AND +namespace = ?1 AND +deleted_at IS NULL"), params,
-                )).await? as usize;
-                for statement in purge.statements(chunk, "knowledge.atom", "knowledge-delete-atoms")? {
-                    writer.execute(statement).await?;
+                let update_sql = queries::delete_atom_update_sql(dialect, &placeholders, || {
+                    let update_head = "UPDATE knowledge_atoms SET deleted_at = ?2";
+                    format!("{update_head} WHERE id IN ({placeholders}) AND +namespace = ?1 AND +deleted_at IS NULL")
+                });
+                deleted += writer.execute(SqlStatement::new(update_sql, params)).await? as usize;
+                if let Some(purge) = &purge {
+                    for statement in purge.statements(chunk, "knowledge.atom", "knowledge-delete-atoms")? {
+                        writer.execute(statement).await?;
+                    }
                 }
             }
             Ok(Box::new(Ok::<usize, String>(deleted)) as Box<dyn std::any::Any + Send>)
@@ -1521,14 +1653,24 @@ impl KnowledgeHandlers {
         }))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn stats(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
+        Self::stats_with_sql(runtime, token, params, runtime.sql()).await
+    }
+
+    pub(crate) async fn stats_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
         let _: StatsParams = deser(params)?;
         let ns = token.namespace().as_str().to_owned();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
         let mut reader = sql.reader().await.map_err(|e| sql_err("stats reader", e))?;
 
         // Atom totals and finalized coverage share the same expensive
@@ -1536,47 +1678,51 @@ impl KnowledgeHandlers {
         // large corpora pay for a single table pass and one request-deadline
         // slice rather than two sequential scans (#2218).
         let atom_stats = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_atom_stats").into(),
-                params: vec![SqlValue::Text(ns.clone())],
-                label: Some("knowledge.stats.atom_aggregates".into()),
-            })
+            .query_row(queries::statement_labelled(
+                Query::AtomStats,
+                dialect,
+                vec![SqlValue::Text(ns.clone())],
+                "knowledge.stats.atom_aggregates",
+            ))
             .await
             .map_err(|e| sql_err("stats atom aggregates", e))?;
 
         let total_domains = reader
-            .count(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_domain_count").into(),
-                params: vec![SqlValue::Text(ns.clone())],
-                label: None,
-            })
+            .count(queries::statement(
+                Query::DomainCount,
+                dialect,
+                vec![SqlValue::Text(ns.clone())],
+            ))
             .await
             .map_err(|e| sql_err("stats domains", e))?;
 
         let total_events = reader
-            .count(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_event_count").into(),
-                params: vec![SqlValue::Text(ns.clone())],
-                label: Some("knowledge.stats.event_count".into()),
-            })
+            .count(queries::statement_labelled(
+                Query::EventCount,
+                dialect,
+                vec![SqlValue::Text(ns.clone())],
+                "knowledge.stats.event_count",
+            ))
             .await
             .map_err(|e| sql_err("stats events", e))?;
 
         let retrieval_eval_run_count = reader
-            .count(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_eval_run_count").into(),
-                params: vec![SqlValue::Text(ns.clone())],
-                label: Some("knowledge.stats.eval_run_count".into()),
-            })
+            .count(queries::statement_labelled(
+                Query::EvalRunCount,
+                dialect,
+                vec![SqlValue::Text(ns.clone())],
+                "knowledge.stats.eval_run_count",
+            ))
             .await
             .map_err(|e| sql_err("stats eval run count", e))?;
 
         let latest_retrieval_eval = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_eval_latest").into(),
-                params: vec![SqlValue::Text(ns.clone())],
-                label: Some("knowledge.stats.latest_eval_run".into()),
-            })
+            .query_row(queries::statement_labelled(
+                Query::EvalLatest,
+                dialect,
+                vec![SqlValue::Text(ns.clone())],
+                "knowledge.stats.latest_eval_run",
+            ))
             .await
             .map_err(|e| sql_err("stats latest eval run", e))?;
 
@@ -1606,7 +1752,7 @@ impl KnowledgeHandlers {
         };
 
         let embedding_coverage =
-            compute_embedding_coverage(runtime, token, &ns, total_atoms).await?;
+            compute_embedding_coverage(runtime, sql.as_ref(), token, &ns, total_atoms).await?;
 
         Ok(json!({
             "total_atoms": total_atoms,
@@ -1627,25 +1773,25 @@ impl KnowledgeHandlers {
 /// Namespace isolation is preserved: `atom_id` was resolved under `ns` by the
 /// caller, and we additionally filter `knowledge_sections.namespace = ns`.
 async fn fetch_sections(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     ns: &str,
     atom_id: &str,
 ) -> Result<Value, RuntimeError> {
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = sql
         .reader()
         .await
         .map_err(|e| sql_err("get sections reader", e))?;
 
     let rows = reader
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("knowledge_sections_for_atom").into(),
-            params: vec![
+        .query_all(queries::statement(
+            Query::SectionsForAtom,
+            dialect,
+            vec![
                 SqlValue::Text(atom_id.to_owned()),
                 SqlValue::Text(ns.to_owned()),
             ],
-            label: None,
-        })
+        ))
         .await
         .map_err(|e| sql_err("get sections query", e))?;
 

@@ -450,3 +450,108 @@ async fn verb_filter_caps_the_array_at_64_names_and_matches_repeats_once() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn verb_error_class_grouping_dispatch_preserves_marginals_filters_and_empty_mode() {
+    let (runtime, registry) = fixture();
+    seed_two_verbs(&runtime).await;
+    for (verb, outcome, class, at) in [
+        ("search", EventOutcome::Error, None, SINCE + 20),
+        (
+            "search",
+            EventOutcome::Denied,
+            Some("future_class"),
+            SINCE + 21,
+        ),
+        ("recall", EventOutcome::Success, Some("storage"), SINCE + 22),
+    ] {
+        seed(&runtime, verb_audit(verb, outcome, class, at)).await;
+    }
+    let mut malformed = verb_audit("recall", EventOutcome::Error, None, SINCE + 23);
+    malformed.payload = json!({"error_class": 9});
+    seed(&runtime, malformed).await;
+    let mut non_audit = verb_audit("recall", EventOutcome::Error, Some("storage"), SINCE + 24);
+    non_audit.kind = EventKind::SearchExecuted;
+    seed(&runtime, non_audit).await;
+
+    let expected = json!({
+        "search":{"invalid_params":1,"internal":1,"unclassified":2},
+        "recall":{"invalid_params":1,"storage":1,"unclassified":1}
+    });
+    for exhaustive in [false, true] {
+        let mut args = window();
+        args["exhaustive"] = json!(exhaustive);
+        let baseline = registry
+            .dispatch("brain.event_counts", args.clone())
+            .await
+            .unwrap();
+        assert!(baseline.get("counts_by_verb_and_error_class").is_none());
+        args["group_by"] = json!(["verb", "error_class"]);
+        let mut grouped = registry
+            .dispatch("brain.event_counts", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(grouped["counts_by_verb_and_error_class"], expected);
+        assert!(grouped
+            .get("counts_by_verb_and_error_class_page_scoped")
+            .is_none());
+        let mut sums = BTreeMap::<String, u64>::new();
+        for row in grouped["counts_by_verb_and_error_class"]
+            .as_object()
+            .unwrap()
+            .values()
+        {
+            for (class, count) in row.as_object().unwrap() {
+                *sums.entry(class.clone()).or_default() += count.as_u64().unwrap();
+            }
+        }
+        assert_eq!(
+            sums.remove("unclassified"),
+            grouped["unclassified_error_count"].as_u64()
+        );
+        assert_eq!(json!(sums), grouped["counts_by_error_class"]);
+        grouped
+            .as_object_mut()
+            .unwrap()
+            .remove("counts_by_verb_and_error_class");
+        assert_eq!(
+            grouped, baseline,
+            "grouping preserves every existing response member"
+        );
+
+        args["verb"] = json!("search");
+        let search = registry
+            .dispatch("brain.event_counts", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            search["counts_by_verb_and_error_class"],
+            json!({"search": expected["search"]})
+        );
+        args["verb"] = json!("no.such_verb");
+        let empty = registry.dispatch("brain.event_counts", args).await.unwrap();
+        assert_eq!(
+            empty.get("counts_by_verb_and_error_class"),
+            Some(&json!({}))
+        );
+        assert!(empty.get("counts_by_error_class").is_none());
+        assert!(empty.get("unclassified_error_count").is_none());
+    }
+    for invalid in [
+        json!(["error_class", "verb"]),
+        json!(["verb", "error_class", "error_class"]),
+        json!(["error_class", "error_class"]),
+        json!(["verb", "future_class"]),
+    ] {
+        let mut args = window();
+        args["group_by"] = invalid;
+        let error = registry
+            .dispatch("brain.event_counts", args)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, khive_runtime::RuntimeError::InvalidInput(_)),
+            "{error:?}"
+        );
+    }
+}

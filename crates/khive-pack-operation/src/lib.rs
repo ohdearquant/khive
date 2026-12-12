@@ -10,7 +10,13 @@ mod frontier;
 mod graph;
 mod graph_write;
 mod pack;
+mod propose;
+mod replay;
 mod resolve;
 mod schema;
+mod trace;
 
 pub use pack::OperationPack;
+
+#[cfg(test)]
+mod placement_work_tests;

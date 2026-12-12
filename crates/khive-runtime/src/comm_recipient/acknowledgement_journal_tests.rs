@@ -113,6 +113,24 @@ async fn due_acknowledgement_retry_metadata_survives_the_runtime_read() {
 }
 
 #[tokio::test]
+async fn due_acknowledgements_for_recipient_reads_only_that_recipients_entries() {
+    let (runtime, _, local, binding) = fixture().await;
+    commit_stored(&runtime, &local, &binding).await;
+    let due = runtime
+        .due_acknowledgements_for_recipient(&binding.recipient_agent_id, i64::MAX, 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].delivery_attempt_id(), binding.delivery_attempt_id);
+    assert_eq!(due[0].binding(), &serde_json::to_value(&binding).unwrap());
+    assert!(runtime
+        .due_acknowledgements_for_recipient(&Uuid::new_v4().to_string(), i64::MAX, 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn retired_acknowledgement_is_terminal_and_keeps_the_committed_message() {
     let (runtime, token, local, binding) = fixture().await;
     let committed = commit_stored(&runtime, &local, &binding).await;

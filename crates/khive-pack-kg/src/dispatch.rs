@@ -3,6 +3,8 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use khive_runtime::pack::PackRuntime;
@@ -29,6 +31,24 @@ impl khive_runtime::PackFactory for KgPackFactory {
 }
 
 inventory::submit! { khive_runtime::PackRegistration(&KgPackFactory) }
+
+type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'a>>;
+
+/// Build the requested verb's handler future inside this function and box it.
+///
+/// An unoptimized build reserves room in an async function's poll frame for every
+/// future that function constructs. `dispatch` names a handler for every verb, so
+/// building each handler's future in its own body reserved room for all of them at
+/// once, on every call, below the whole request path. Each monomorphization of this
+/// function builds the future of the handler it is given, in a frame that returns
+/// before that handler is first polled.
+fn boxed_handler<'a, F, Fut>(build: F) -> HandlerFuture<'a>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Value, RuntimeError>> + Send + 'a,
+{
+    Box::pin(build())
+}
 
 // The supervisor outlives its control handle so cancellation can finalize telemetry.
 async fn run_kg_embedder_warm(
@@ -265,7 +285,7 @@ impl PackRuntime for KgPack {
         // The `verbs` introspection verb has no namespace side-effect and is routed
         // before graph dispatch.
         if verb == "verbs" {
-            return handle_verbs(params, registry).await;
+            return boxed_handler(|| handle_verbs(params, registry)).await;
         }
 
         if verb == "schema" {
@@ -297,14 +317,10 @@ impl PackRuntime for KgPack {
                 | "resource"
         );
 
-        match verb {
-            // Built and boxed outside this async body: the canonical apply future is large, and
-            // constructed here it would grow the stack frame of every dispatch, whichever verb is
-            // called.
-            "apply_changeset" => {
-                self.handle_apply_changeset_boxed(graph_token, params, registry)
-                    .await
-            }
+        // Every arm builds its handler future outside this async body (`boxed_handler`), so
+        // the frame that polls the chosen handler holds one pointer whichever verb is called.
+        let handler = match verb {
+            "apply_changeset" => self.handle_apply_changeset_boxed(graph_token, params, registry),
             // Kind-discriminated: override only for entity/edge kinds.
             "create" | "list" | "search" => {
                 let tok = if kind_is_entity_or_edge {
@@ -313,46 +329,50 @@ impl PackRuntime for KgPack {
                     token
                 };
                 match verb {
-                    "create" => self.handle_create(tok, params, registry).await,
-                    "list" => self.handle_list(tok, params, registry).await,
-                    _ => self.handle_search(tok, params, registry).await,
+                    "create" => boxed_handler(|| self.handle_create(tok, params, registry)),
+                    "list" => boxed_handler(|| self.handle_list(tok, params, registry)),
+                    _ => boxed_handler(|| self.handle_search(tok, params, registry)),
                 }
             }
             // Pure graph verbs: always use graph namespace.
-            "link" => self.handle_link(graph_token, params, registry).await,
-            "neighbors" => self.handle_neighbors(graph_token, params, registry).await,
-            "traverse" => self.handle_traverse(graph_token, params, registry).await,
-            "context" => self.handle_context(graph_token, params, registry).await,
-            "query" => self.handle_query(graph_token, params).await,
-            "propose" => self.handle_propose(graph_token, params, registry).await,
-            "review" => self.handle_review(graph_token, params, registry).await,
-            "withdraw" => self.handle_withdraw(graph_token, params).await,
-            "kg.proposal_cleanup" => self.handle_proposal_cleanup(graph_token, params).await,
-            "stats" => self.handle_stats(graph_token, params).await,
-            "count" => self.handle_count(token, params, registry).await,
-            "stream.append" => self.handle_stream_append(token, params, registry).await,
-            "stream.read" => self.handle_stream_read(token, params).await,
-            "stream.stat" => self.handle_stream_stat(token, params).await,
-            "stream.truncate" => self.handle_stream_truncate(token, params).await,
-            "stream.batch" => self.handle_stream_batch(token, params, registry).await,
-            "whoami" => self.handle_whoami(graph_token, params).await,
-            "scan" => self.handle_scan(graph_token, params).await,
-            "db_diagnostics" => {
-                self.handle_db_diagnostics(graph_token, params, registry)
-                    .await
+            "link" => boxed_handler(|| self.handle_link(graph_token, params, registry)),
+            "neighbors" => boxed_handler(|| self.handle_neighbors(graph_token, params, registry)),
+            "traverse" => boxed_handler(|| self.handle_traverse(graph_token, params, registry)),
+            "context" => boxed_handler(|| self.handle_context(graph_token, params, registry)),
+            "query" => boxed_handler(|| self.handle_query(graph_token, params)),
+            "propose" => boxed_handler(|| self.handle_propose(graph_token, params, registry)),
+            "review" => boxed_handler(|| self.handle_review(graph_token, params, registry)),
+            "withdraw" => boxed_handler(|| self.handle_withdraw(graph_token, params)),
+            "kg.proposal_cleanup" => {
+                boxed_handler(|| self.handle_proposal_cleanup(graph_token, params))
             }
-            "resolve" => self.handle_resolve(graph_token, params, registry).await,
-            "merge" => self.handle_merge(graph_token, params, registry).await,
+            "stats" => boxed_handler(|| self.handle_stats(graph_token, params)),
+            "count" => boxed_handler(|| self.handle_count(token, params, registry)),
+            "stream.append" => boxed_handler(|| self.handle_stream_append(token, params, registry)),
+            "stream.read" => boxed_handler(|| self.handle_stream_read(token, params)),
+            "stream.stat" => boxed_handler(|| self.handle_stream_stat(token, params)),
+            "stream.truncate" => boxed_handler(|| self.handle_stream_truncate(token, params)),
+            "stream.batch" => boxed_handler(|| self.handle_stream_batch(token, params, registry)),
+            "whoami" => boxed_handler(|| self.handle_whoami(graph_token, params)),
+            "scan" => boxed_handler(|| self.handle_scan(graph_token, params)),
+            "db_diagnostics" => {
+                boxed_handler(|| self.handle_db_diagnostics(graph_token, params, registry))
+            }
+            "resolve" => boxed_handler(|| self.handle_resolve(graph_token, params, registry)),
+            "merge" => boxed_handler(|| self.handle_merge(graph_token, params, registry)),
             // UUID-based: entities/edges use graph token, notes/events use caller token.
-            "get" => self.handle_get(token, graph_token, params, registry).await,
-            "attach" => self.handle_attach(token, params).await,
-            "update" => self.handle_update(graph_token, params, registry).await,
-            "delete" => self.handle_delete(graph_token, params, registry).await,
-            "restore" => self.handle_restore(graph_token, params, registry).await,
-            _ => Err(RuntimeError::InvalidInput(format!(
-                "kg pack does not handle verb {verb:?}"
-            ))),
-        }
+            "get" => boxed_handler(|| self.handle_get(token, graph_token, params, registry)),
+            "attach" => boxed_handler(|| self.handle_attach(token, params)),
+            "update" => boxed_handler(|| self.handle_update(graph_token, params, registry)),
+            "delete" => boxed_handler(|| self.handle_delete(graph_token, params, registry)),
+            "restore" => boxed_handler(|| self.handle_restore(graph_token, params, registry)),
+            _ => {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "kg pack does not handle verb {verb:?}"
+                )))
+            }
+        };
+        handler.await
     }
 }
 

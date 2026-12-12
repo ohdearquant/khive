@@ -1,11 +1,13 @@
 //! Index handler: embed atoms and build/persist the Vamana ANN index.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::types::{SqlStatement, SqlValue, VectorRecord};
+use khive_storage::SqlAccess;
 use khive_types::SubstrateKind;
 
 use super::schema::{Atom, IndexParams};
@@ -14,6 +16,7 @@ use super::util::{
 };
 use super::vamana;
 use super::KnowledgeHandlers;
+use crate::queries::{self, Query};
 
 enum IndexAtoms {
     Explicit(Vec<Atom>),
@@ -38,12 +41,23 @@ pub(super) struct CataloguePage {
 /// created, deleted or restored during traversal may or may not be visited. A
 /// namespace move counts as leaving or entering the namespace and has the same
 /// may-or-may-not guarantee.
+#[cfg(test)]
 pub(super) async fn read_catalogue_page(
     runtime: &KhiveRuntime,
     namespace: &str,
     batch_size: usize,
     cursor: Option<&IndexCursor>,
 ) -> Result<CataloguePage, RuntimeError> {
+    read_catalogue_page_with_sql(runtime.sql().as_ref(), namespace, batch_size, cursor).await
+}
+
+pub(super) async fn read_catalogue_page_with_sql(
+    sql: &dyn SqlAccess,
+    namespace: &str,
+    batch_size: usize,
+    cursor: Option<&IndexCursor>,
+) -> Result<CataloguePage, RuntimeError> {
+    let dialect = sql.dialect();
     let mut params = vec![
         SqlValue::Text(namespace.to_owned()),
         SqlValue::Integer(batch_size as i64),
@@ -51,21 +65,16 @@ pub(super) async fn read_catalogue_page(
     let query = if let Some(cursor) = cursor {
         params.push(SqlValue::Integer(cursor.created_at));
         params.push(SqlValue::Text(cursor.id.clone()));
-        khive_runtime::sql!("knowledge_index_atom_after")
+        Query::IndexAtomAfter
     } else {
-        khive_runtime::sql!("knowledge_index_atom_page")
+        Query::IndexAtomPage
     };
-    let sql = runtime.sql();
     let mut reader = sql
         .reader()
         .await
         .map_err(|e| sql_err("index page reader", e))?;
     let rows = reader
-        .query_all(SqlStatement {
-            sql: query.into(),
-            params,
-            label: None,
-        })
+        .query_all(queries::statement(query, dialect, params))
         .await
         .map_err(|e| sql_err("index page", e))?;
     drop(reader);
@@ -101,9 +110,21 @@ impl KnowledgeHandlers {
         ann: &vamana::SharedAnn,
         on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<Value, RuntimeError> {
+        Self::index_with_sql(runtime, token, params, ann, on_progress, runtime.sql()).await
+    }
+
+    pub(crate) async fn index_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        on_progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
         let p: IndexParams = deser(params)?;
         let rebuild_ann = p.rebuild_ann.unwrap_or(false);
         let ns = token.namespace().as_str().to_owned();
+        let dialect = sql.dialect();
 
         let default_model_name = runtime.default_embedder_name();
         if default_model_name.is_empty() {
@@ -115,7 +136,11 @@ impl KnowledgeHandlers {
                 "reason": "no embedding model configured",
             }));
         }
-        let sql = runtime.sql();
+        queries::refuse_unsupported_on_postgres(
+            dialect,
+            "knowledge.index",
+            "sqlite-vec atom vector tables and Vamana ANN snapshots are not available on Postgres",
+        )?;
         let batch_size = p.batch_size.unwrap_or(DEFAULT_EMBED_BATCH).clamp(1, 1000);
         // insert_only is accepted for API compatibility but no longer drives a
         // pre-delete loop: SqliteVecStore::insert atomically replaces via its own
@@ -127,14 +152,14 @@ impl KnowledgeHandlers {
             let mut reader = sql.reader().await.map_err(|e| sql_err("index reader", e))?;
             for id_or_slug in ids {
                 let row = reader
-                    .query_row(SqlStatement {
-                        sql: khive_runtime::sql!("knowledge_index_atom_target").into(),
-                        params: vec![
+                    .query_row(queries::statement(
+                        Query::IndexAtomTarget,
+                        dialect,
+                        vec![
                             SqlValue::Text(ns.clone()),
                             SqlValue::Text(id_or_slug.clone()),
                         ],
-                        label: None,
-                    })
+                    ))
                     .await
                     .map_err(|e| sql_err("index atom lookup", e))?;
                 if let Some(r) = row {
@@ -148,7 +173,9 @@ impl KnowledgeHandlers {
             let mut out = Vec::new();
             let mut cursor = None;
             loop {
-                let page = read_catalogue_page(runtime, &ns, batch_size, cursor.as_ref()).await?;
+                let page =
+                    read_catalogue_page_with_sql(sql.as_ref(), &ns, batch_size, cursor.as_ref())
+                        .await?;
                 // Only IDs survive this page; payloads are reloaded before embedding.
                 out.extend(page.ids);
                 if page.raw_len < batch_size {
@@ -189,14 +216,14 @@ impl KnowledgeHandlers {
                             .await
                             .map_err(|e| sql_err("index page reader", e))?;
                         reader
-                            .query_all(SqlStatement {
-                                sql: khive_runtime::sql!("knowledge_index_atom_batch").into(),
-                                params: vec![
+                            .query_all(queries::statement(
+                                Query::IndexAtomBatch,
+                                dialect,
+                                vec![
                                     SqlValue::Text(ns.clone()),
                                     SqlValue::Text(json!(&ids[start..end]).to_string()),
                                 ],
-                                label: None,
-                            })
+                            ))
                             .await
                             .map_err(|e| sql_err("index page", e))
                     }
@@ -351,9 +378,19 @@ impl KnowledgeHandlers {
 /// actually did — index names, wall time, and the integrity-check outcome —
 /// so that CLI path never has to promise a rebuild happened without evidence.
 pub(crate) async fn rebuild_fts_indexes(runtime: &KhiveRuntime) -> Result<Value, RuntimeError> {
+    rebuild_fts_indexes_with_sql(runtime.sql().as_ref()).await
+}
+
+pub(crate) async fn rebuild_fts_indexes_with_sql(
+    sql: &dyn SqlAccess,
+) -> Result<Value, RuntimeError> {
+    queries::refuse_unsupported_on_postgres(
+        sql.dialect(),
+        "knowledge.rebuild_fts_indexes",
+        "SQLite FTS5 external-content indexes (fts_knowledge, fts_sections) do not exist on Postgres",
+    )?;
     let start = std::time::Instant::now();
-    let mut writer = runtime
-        .sql()
+    let mut writer = sql
         .writer()
         .await
         .map_err(|e| sql_err("knowledge FTS rebuild writer", e))?;

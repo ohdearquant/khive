@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     classify_operation, Gate, GateDecision, GateError, GateRequest, GateValidationError,
-    OperationAccess, OPERATION_CLASSIFIER_VERSION,
+    NamespaceBindingMode, NamespaceBindings, OperationAccess, WouldRefuse, WouldRefuseById,
+    OPERATION_CLASSIFIER_VERSION,
 };
 
 /// Immutable caller-enrollment policy for the built-in configuration gate.
@@ -19,6 +20,8 @@ pub struct CallerEnrollmentGate {
     grant_unattributed: bool,
     deny_writes_for: BTreeSet<String>,
     invalid_write_policy: bool,
+    bindings: Option<NamespaceBindings>,
+    unservable_bindings: bool,
     configuration_fingerprint: String,
 }
 
@@ -40,8 +43,45 @@ impl CallerEnrollmentGate {
             grant_unattributed,
             deny_writes_for: BTreeSet::new(),
             invalid_write_policy: false,
+            bindings: None,
+            unservable_bindings: false,
             configuration_fingerprint,
         }
+    }
+
+    /// Attach a validated namespace binding table (ADR-007). `None`, a
+    /// deployment with no bindings, leaves the gate and its fingerprint as they
+    /// were. Observe mode never changes a decision: it reports through
+    /// [`Gate::would_refuse`] and [`Gate::would_refuse_by_id`]. Enforce mode
+    /// denies an enrolled caller's request a binding refuses, as
+    /// `namespace_not_bound`, and reports nothing through either.
+    pub fn with_namespace_bindings(mut self, bindings: Option<NamespaceBindings>) -> Self {
+        if let Some(bindings) = &bindings {
+            self.configuration_fingerprint = bindings.fingerprint(&self.configuration_fingerprint);
+        }
+        self.bindings = bindings;
+        self
+    }
+
+    /// Fail every check closed: bindings were configured for `enforce` and the
+    /// table cannot be built. A config loader refuses such a table before
+    /// startup; this covers a configuration that reaches the gate without that
+    /// check, which would otherwise serve with no binding at all.
+    pub fn with_unservable_namespace_bindings(mut self) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"khive.namespace-bindings.unservable.v1\0");
+        hasher.update((self.configuration_fingerprint.len() as u64).to_be_bytes());
+        hasher.update(self.configuration_fingerprint.as_bytes());
+        self.configuration_fingerprint = format!("sha256:{:x}", hasher.finalize());
+        self.unservable_bindings = true;
+        self
+    }
+
+    /// The binding table when it reports instead of refusing.
+    fn observed_bindings(&self) -> Option<&NamespaceBindings> {
+        self.bindings
+            .as_ref()
+            .filter(|bindings| bindings.mode() == NamespaceBindingMode::Observe)
     }
 
     /// Add whole-ID, case-sensitive write restrictions after enrollment.
@@ -129,6 +169,8 @@ impl fmt::Debug for CallerEnrollmentGate {
             .field("grant_unattributed", &self.grant_unattributed)
             .field("write_denial_pattern_count", &self.deny_writes_for.len())
             .field("invalid_write_policy", &self.invalid_write_policy)
+            .field("bindings", &self.bindings)
+            .field("unservable_bindings", &self.unservable_bindings)
             .finish_non_exhaustive()
     }
 }
@@ -138,6 +180,11 @@ impl Gate for CallerEnrollmentGate {
         if self.invalid_write_policy {
             return Err(GateError::Policy(
                 "invalid deny_writes_for configuration".into(),
+            ));
+        }
+        if self.unservable_bindings {
+            return Err(GateError::Policy(
+                "namespace_bindings configured for enforce cannot be served".into(),
             ));
         }
         if self.actor_is_granted(req) {
@@ -150,6 +197,13 @@ impl Gate for CallerEnrollmentGate {
                 return Ok(GateDecision::deny(
                     "[gate].deny_writes_for denies this operation",
                 ));
+            }
+            if let Some(reason) = self
+                .bindings
+                .as_ref()
+                .and_then(|bindings| bindings.refusal(req))
+            {
+                return Ok(GateDecision::deny(reason));
             }
             return Ok(GateDecision::allow());
         }
@@ -167,6 +221,22 @@ impl Gate for CallerEnrollmentGate {
 
     fn configuration_fingerprint(&self) -> Option<&str> {
         Some(&self.configuration_fingerprint)
+    }
+
+    fn would_refuse(&self, req: &GateRequest) -> Vec<WouldRefuse> {
+        self.observed_bindings()
+            .map(|bindings| bindings.would_refuse(req))
+            .unwrap_or_default()
+    }
+
+    fn would_refuse_by_id(
+        &self,
+        req: &GateRequest,
+        result: &serde_json::Value,
+    ) -> Vec<WouldRefuseById> {
+        self.observed_bindings()
+            .map(|bindings| bindings.would_refuse_by_id(req, result))
+            .unwrap_or_default()
     }
 }
 

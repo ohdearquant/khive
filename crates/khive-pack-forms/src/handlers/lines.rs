@@ -20,6 +20,8 @@ pub(super) struct TermSpec {
     pub(super) name: String,
     pub(super) definition: Option<String>,
     pub(super) aliases: Vec<String>,
+    pub(super) issuer_classes: Vec<String>,
+    pub(super) issuer_classes_declared: bool,
 }
 
 impl TermSpec {
@@ -30,6 +32,41 @@ impl TermSpec {
             .map(|w| normalize(w))
             .collect()
     }
+}
+
+/// The declarations retained on one form revision. Malformed stored data is never
+/// treated as an empty mapping.
+pub(super) fn role_issuer_classes(
+    value: &Value,
+) -> Result<Vec<(String, Vec<String>)>, RuntimeError> {
+    let rows = value
+        .as_array()
+        .ok_or_else(|| invalid("role_issuer_classes must be a list"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let row = params::entry(row, "role issuer declaration")?;
+        let role = row
+            .get("role")
+            .and_then(Value::as_str)
+            .filter(|role| !role.trim().is_empty())
+            .ok_or_else(|| invalid("role issuer declaration needs a non-empty role string"))?
+            .to_owned();
+        let classes = row
+            .get("issuer_classes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("role issuer declaration needs issuer_classes as a list"))?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|class| !class.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("each issuer class must be a non-empty string"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push((role, classes));
+    }
+    Ok(out)
 }
 
 /// The terms of a document's `terms` object, list by list, and the relations
@@ -43,22 +80,32 @@ pub(super) fn term_specs(doc: &Args) -> Result<(Vec<TermSpec>, Vec<String>), Run
         .find(|key| *key != "carrying_relations" && !TERM_LISTS.iter().any(|(name, _)| name == key))
     {
         return Err(invalid(format!(
-            "terms has no list \"{key}\"; its lists are kinds, roles, relations, purposes, counting_qualifiers and carrying_relations"
+            "terms has no list \"{key}\"; its lists are kinds, roles, relations, purposes, counting_qualifiers, channels and carrying_relations"
         )));
     }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (key, list) in TERM_LISTS {
         for entry in params::list(terms, key)? {
-            let (name, definition, aliases) = match entry {
+            let (name, definition, aliases, issuer_classes, issuer_classes_declared) = match entry {
                 Value::String(name) if !name.trim().is_empty() => {
-                    (name.trim().to_owned(), None, Vec::new())
+                    (name.trim().to_owned(), None, Vec::new(), Vec::new(), false)
                 }
-                Value::Object(obj) => (
-                    params::text(obj, "name")?,
-                    params::opt_text(obj, "definition")?,
-                    params::string_list(obj, "aliases")?,
-                ),
+                Value::Object(obj) => {
+                    if list != "role" && obj.contains_key("issuer_classes") {
+                        return Err(invalid("issuer_classes belongs only to a role term"));
+                    }
+                    if obj.contains_key("issuer_classes") && !obj["issuer_classes"].is_array() {
+                        return Err(invalid("issuer_classes must be a list"));
+                    }
+                    (
+                        params::text(obj, "name")?,
+                        params::opt_text(obj, "definition")?,
+                        params::string_list(obj, "aliases")?,
+                        params::string_list(obj, "issuer_classes")?,
+                        obj.contains_key("issuer_classes"),
+                    )
+                }
                 _ => {
                     return Err(invalid(format!(
                         "each entry of terms.{key} is a name or {{name, definition?, aliases?}}"
@@ -70,6 +117,8 @@ pub(super) fn term_specs(doc: &Args) -> Result<(Vec<TermSpec>, Vec<String>), Run
                 name,
                 definition,
                 aliases,
+                issuer_classes,
+                issuer_classes_declared,
             };
             for wording in spec.wordings() {
                 if !seen.insert((list, wording.clone())) {
@@ -240,7 +289,7 @@ pub(super) fn subject_props(spec: &SubjectSpec, form_key: &str) -> Map<String, V
 /// relation.
 #[derive(Clone)]
 pub(super) struct DeclaredSubject {
-    id: String,
+    pub(super) id: String,
     role: String,
     rows: Option<u64>,
     relations: Vec<(String, String)>,
@@ -384,8 +433,8 @@ pub(super) fn line_props(
     let asks = vocab::item_needs_field(item_kind);
     let requires = relation == "requires";
     // A line someone writes: one that asks for a field, or one that takes an
-    // attached document.
-    let written = (asks && relation != "states") || requires;
+    // attached document. A stating or computing line has no writer.
+    let written = (asks && relation != "states" && relation != "computes") || requires;
     let with_subjects = !declared.is_empty();
 
     let subject = |id: &str, role: &str| -> Result<DeclaredSubject, RuntimeError> {

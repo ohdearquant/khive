@@ -115,6 +115,20 @@ fn test_handler_def_remember_params_complete() {
         .find(|h| h.name == "memory.remember")
         .expect("remember handler must be registered");
 
+    for phrase in [
+        "immediately",
+        "fresh-tail",
+        "background",
+        "bounded",
+        "not guaranteed",
+    ] {
+        assert!(
+            remember_def.description.contains(phrase),
+            "remember description must explain vector visibility ({phrase}): {:?}",
+            remember_def.description
+        );
+    }
+
     let param_names: Vec<&str> = remember_def.params.iter().map(|p| p.name).collect();
     assert!(
         param_names.contains(&"embedding_model"),

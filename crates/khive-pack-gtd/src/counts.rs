@@ -235,7 +235,7 @@ impl GtdPack {
             }));
         }
 
-        let notes = self.runtime().notes(token)?;
+        let notes = self.runtime().notes_async(token).await?;
         let counts = notes
             .count_notes_filtered_in_snapshot(token.namespace().as_str(), &filters)
             .await

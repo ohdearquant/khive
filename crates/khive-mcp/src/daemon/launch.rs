@@ -1,30 +1,50 @@
 //! Daemon command construction, spawn-time log rotation and process launch.
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use khive_runtime::process_retry::{spawn_retrying_executable_busy, EXECUTABLE_BUSY_BACKOFF_MS};
 
+use crate::args::DaemonConfigSelection;
+
 /// Choose the configuration and database overrides for a newly spawned daemon.
 ///
-/// A discovered configuration must be retained when a concrete database
-/// override is redundant with a declared backend, since omitting that override
-/// would otherwise lose the database-directory discovery anchor in the child.
+/// This path-only form preserves the original API for callers supplying
+/// explicit configuration. Daemon launchers use the provenance-bearing form.
 pub fn select_daemon_spawn_overrides(
-    explicit_config: Option<&std::path::Path>,
+    explicit_config: Option<&Path>,
     raw_db: Option<&str>,
-    discovered_config: Option<&std::path::Path>,
+    discovered_config: Option<&Path>,
     has_declared_backends: bool,
-) -> (Option<std::path::PathBuf>, Option<String>) {
+) -> (Option<PathBuf>, Option<String>) {
+    let (config, db) = select_daemon_spawn_config(
+        explicit_config,
+        raw_db,
+        discovered_config,
+        has_declared_backends,
+    );
+    (config.map(DaemonConfigSelection::into_path), db)
+}
+
+/// Choose launch overrides and preserve how the configuration file was selected.
+pub fn select_daemon_spawn_config(
+    explicit_config: Option<&Path>,
+    raw_db: Option<&str>,
+    discovered_config: Option<&Path>,
+    has_declared_backends: bool,
+) -> (Option<DaemonConfigSelection>, Option<String>) {
     let spawn_db = match raw_db {
         Some(":memory:") => Some(":memory:".to_owned()),
         Some(concrete) if !has_declared_backends => Some(concrete.to_owned()),
         _ => None,
     };
     let spawn_config = explicit_config
-        .map(std::path::Path::to_path_buf)
+        .map(|path| DaemonConfigSelection::Explicit(path.to_owned()))
         .or_else(|| match raw_db {
+            // Withholding a redundant database override loses the child's
+            // discovery anchor. Forward the fixed path with its origin.
             Some(raw) if raw != ":memory:" && has_declared_backends => {
-                discovered_config.map(std::path::Path::to_path_buf)
+                discovered_config.map(|path| DaemonConfigSelection::Discovered(path.to_owned()))
             }
             _ => None,
         });
@@ -121,7 +141,7 @@ pub(super) fn spawn_daemon_with_exe(exe: &std::path::Path) -> std::io::Result<st
 
 pub(super) fn daemon_launch_command(
     exe: &std::path::Path,
-    config: Option<&std::path::Path>,
+    config: Option<&DaemonConfigSelection>,
     db: Option<&str>,
     packs: Option<&[String]>,
 ) -> std::process::Command {
@@ -136,8 +156,11 @@ pub(super) fn daemon_launch_command(
     // from an embedding process that happened to originate under supervision.
     #[cfg(unix)]
     cmd.env_remove(khive_runtime::daemon::SUPERVISOR_CLAIM_ENV);
-    if let Some(path) = config {
-        cmd.arg("--config").arg(path);
+    if let Some(selection) = config {
+        cmd.arg("--config").arg(selection.path());
+        if matches!(selection, DaemonConfigSelection::Discovered(_)) {
+            cmd.arg("--config-discovered");
+        }
     }
     // Forward whatever override the caller hands over — the caller owns the
     // decision of WHICH override a spawned daemon must be constructed with
@@ -179,8 +202,8 @@ pub(super) fn daemon_launch_command(
     cmd
 }
 
-pub(super) fn preflight_daemon_launch(
-    config: Option<&std::path::Path>,
+pub(super) fn preflight_daemon_launch_with_selection(
+    config: Option<&DaemonConfigSelection>,
     db: Option<&str>,
     packs: Option<&[String]>,
 ) -> anyhow::Result<()> {
@@ -195,9 +218,19 @@ pub(super) fn preflight_daemon_launch(
     crate::serve::preflight_daemon_configuration(&args)
 }
 
+#[cfg(test)]
+pub(super) fn preflight_daemon_launch(
+    config: Option<&Path>,
+    db: Option<&str>,
+    packs: Option<&[String]>,
+) -> anyhow::Result<()> {
+    let config = config.map(|path| DaemonConfigSelection::Explicit(path.to_owned()));
+    preflight_daemon_launch_with_selection(config.as_ref(), db, packs)
+}
+
 pub(super) fn spawn_daemon_with_exe_and_config(
     exe: &std::path::Path,
-    config: Option<&std::path::Path>,
+    config: Option<&DaemonConfigSelection>,
     db: Option<&str>,
     packs: Option<&[String]>,
 ) -> std::io::Result<std::process::Child> {

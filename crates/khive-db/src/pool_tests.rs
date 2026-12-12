@@ -105,7 +105,8 @@ async fn constructor_writer_observes_absolute_blocking_deadline() {
     })
     .unwrap();
     let held = pool.writer().unwrap();
-    let context = khive_storage::scope_request_read_deadline(Duration::from_millis(20), async {
+    let request_timeout = Duration::from_millis(20);
+    let context = khive_storage::scope_request_read_deadline(request_timeout, async {
         khive_storage::capture_request_read_context()
     })
     .await;
@@ -115,10 +116,10 @@ async fn constructor_writer_observes_absolute_blocking_deadline() {
         .writer_until_for_admitted_operation(|| context.blocking_stop_reason().is_some())
         .unwrap();
     assert!(stopped.is_none());
-    if let Some(bound) = timing::duration_bound(Duration::from_secs(1), None) {
+    if let Some(bound) = timing::duration_bound(request_timeout * 10, None) {
         assert!(
             started.elapsed() < bound,
-            "request deadline must beat pool timeout within {bound:?}"
+            "request deadline {request_timeout:?} must beat pool timeout within {bound:?}"
         );
     }
     assert_eq!(pool.writer_acquisition_snapshot(), before);

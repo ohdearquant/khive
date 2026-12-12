@@ -266,6 +266,20 @@ impl VerbRegistry {
             }),
         }
     }
+
+    /// [`Self::audit_success_row_action`], except that a row carrying what
+    /// observe mode recorded (ADR-007) is always kept.
+    pub(super) fn audit_success_row_action_observed(
+        &self,
+        verb: &str,
+        result: Option<&Value>,
+        observed: bool,
+    ) -> AuditSuccessRowAction {
+        if observed {
+            return AuditSuccessRowAction::KEEP;
+        }
+        self.audit_success_row_action(verb, result)
+    }
 }
 
 #[cfg(test)]

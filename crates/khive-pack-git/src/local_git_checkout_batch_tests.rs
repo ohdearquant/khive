@@ -225,6 +225,7 @@ async fn checkout_uses_one_batch_child_and_preserves_native_blob_bytes() {
             .await
             .unwrap();
         assert_eq!(result.commit, fixture.oid("HEAD"));
+        assert_eq!(result.git_tree, fixture.oid("HEAD^{tree}"));
         let entries = tree::load(&fixture.runtime, &result.tree).await.unwrap();
         assert_eq!(entries.len(), population);
         for entry in entries {

@@ -129,6 +129,7 @@ async fn poll_deliveries_preserves_overridden_page_and_checkpoint() {
 }
 
 include!("tests/delivery_receipt_validation_tests.rs");
+include!("tests/delivery_unknown_tests.rs");
 
 struct MockChannel {
     sent: Arc<Mutex<Vec<ChannelEnvelope>>>,

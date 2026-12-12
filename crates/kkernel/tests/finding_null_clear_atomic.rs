@@ -1,3 +1,5 @@
+#![cfg(feature = "pack-code")]
+
 //! Finding null-clear policy must reach the public CLI atomic preparation path.
 //! Persisted key membership distinguishes deletion from storing JSON null.
 

@@ -59,6 +59,7 @@ mod backend_batch_witnesses {
 
     #[tokio::test]
     #[serial(config_ledger)]
+    #[cfg(feature = "pack-comm")]
     async fn production_coordinator_boot_rejects_unloaded_search_coverage() {
         let base = RuntimeConfig {
             db_path: None,
@@ -179,9 +180,11 @@ mod backend_batch_witnesses {
         );
     }
 
+    #[cfg(feature = "pack-comm")]
     struct BatchEmbedder;
 
     #[async_trait::async_trait]
+    #[cfg(feature = "pack-comm")]
     impl lattice_embed::EmbeddingService for BatchEmbedder {
         async fn embed(
             &self,
@@ -204,6 +207,7 @@ mod backend_batch_witnesses {
     }
 
     #[async_trait::async_trait]
+    #[cfg(feature = "pack-comm")]
     impl khive_runtime::EmbedderProvider for BatchEmbedder {
         fn name(&self) -> &str {
             "all-minilm-l6-v2"
@@ -220,6 +224,7 @@ mod backend_batch_witnesses {
         }
     }
 
+    #[cfg(feature = "pack-comm")]
     async fn mixed_models_witness(extra_only: bool) {
         let model = lattice_embed::EmbeddingModel::AllMiniLmL6V2;
         let mut config = single_main_backend_config(BackendKind::Memory, None);
@@ -347,18 +352,21 @@ mod backend_batch_witnesses {
 
     #[tokio::test]
     #[serial(config_ledger)]
+    #[cfg(feature = "pack-comm")]
     async fn default_model_survives_text_first_shared_backend() {
         mixed_models_witness(false).await;
     }
 
     #[tokio::test]
     #[serial(config_ledger)]
+    #[cfg(feature = "pack-comm")]
     async fn extra_model_only_survives_text_first_shared_backend() {
         mixed_models_witness(true).await;
     }
 
     #[tokio::test]
     #[serial(config_ledger)]
+    #[cfg(feature = "pack-comm")]
     async fn all_opt_out_packs_remain_text_only() {
         let mut config = single_main_backend_config(BackendKind::Memory, None);
         for pack in ["comm", "kg"] {
@@ -420,5 +428,86 @@ mod backend_batch_witnesses {
         assert_eq!(hits.len(), 1, "all-opt-out retains actual text search");
         assert_eq!(hits[0].note_id, note.id);
         assert_ne!(hits[0].source, khive_runtime::SearchSource::Vector);
+    }
+}
+
+#[cfg(feature = "pack-comm")]
+mod automatic_embedding {
+    use super::*;
+
+    fn selected(path: &std::path::Path, automatic: bool) {
+        std::fs::write(
+            path,
+            format!(
+                "[runtime]\npacks=['kg','comm']\n[embed]\nauto_embed={automatic}\n\
+             [[engines]]\nname='unregistered-peer'\n\
+             [[backends]]\nname='main'\nkind='memory'\n\
+             [[backends]]\nname='secondary'\nkind='memory'\n\
+             [packs.comm]\nbackend='secondary'\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn actual_coordinator_boot_applies_the_serving_embedding_policy() {
+        if crate::test_process::run_in_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.toml");
+        selected(&path, false);
+        let args = <khive_mcp::args::Args as clap::Parser>::parse_from([
+            "mcp",
+            "--db",
+            ":memory:",
+            "--config",
+            path.to_str().unwrap(),
+            "--pack",
+            "kg",
+            "--pack",
+            "comm",
+        ]);
+        assert!(!args.no_embed);
+        let prepared = prepare_multi_backend_mcp_command(
+            &args,
+            &khive_mcp::serve::ServeRegistrations::default(),
+        )
+        .await
+        .unwrap()
+        .expect("two declared backends use the actual coordinator boot arm");
+        let raw = prepared
+            .server
+            .dispatch_request_local(khive_mcp::tools::request::RequestParams {
+                ops: r#"create(kind="observation", content="coordinator automatic fixture")"#
+                    .into(),
+                presentation: Some("verbose".into()),
+                format: Some("json".into()),
+                ..khive_mcp::tools::request::RequestParams::default()
+            })
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["summary"]["succeeded"], 1, "{reply}");
+        assert!(reply["results"][0]["result"]["id"].is_string(), "{reply}");
+        prepared.server.shutdown_audit_batch().await.unwrap();
+        drop(prepared);
+
+        selected(&path, true);
+        let error = match prepare_multi_backend_mcp_command(
+            &args,
+            &khive_mcp::serve::ServeRegistrations::default(),
+        )
+        .await
+        {
+            Ok(_) => {
+                panic!("enabled coordinator boot must still construct its configured provider")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("unregistered-peer"),
+            "{error:#}"
+        );
     }
 }

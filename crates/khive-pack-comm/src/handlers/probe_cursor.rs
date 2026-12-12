@@ -1,12 +1,19 @@
+use khive_storage::{SqlAccess, SqlDialect};
+
+use crate::queries::{self, Query};
+
 use super::{
     deser, json, validate_actor_label, CursorCommitParams, CursorGetParams, DateTime, KhiveRuntime,
     NamespaceToken, ProbeMessage, ProbeParams, ProbeResponse, RuntimeError, SqlValue, Utc, Value,
 };
 
-/// The page and bounded stale count share one SQL snapshot (ADR-D5). The
-/// stale-count index excludes read history and seeks directly below the cutoff.
-/// The shared bounded NoteStore counter cannot express that strict upper bound
-/// or join this statement's snapshot, so this count stays inside the probe.
+/// The page and bounded stale count share one SQL snapshot (ADR-D5). On SQLite,
+/// the stale-count index excludes read history and seeks directly below the
+/// cutoff; on Postgres, `new_rows` drives from `notes_seq_pkey` and `notes_pkey`
+/// while `stats` scans `notes` until core Postgres adds JSON-path indexes on
+/// `notes.properties`. The shared bounded NoteStore counter cannot express that
+/// strict upper bound or join this statement's snapshot, so this count stays
+/// inside the probe.
 /// `cursor_us`/`since_us` are keyed on `notes_seq.seq`, NOT `created_at` or
 /// SQLite `rowid` — both can regress/collide across concurrent writers, VACUUM,
 /// or hard-delete. Do not revert to either. See
@@ -17,9 +24,12 @@ pub const PROBE_SQL: &str = khive_runtime::sql!("probe_messages_select");
 
 /// `probe` — strictly read-only poll for new inbound message metadata and a
 /// stale-unread count capped at 1000 (ADR-D5). No read-flag mutation, no writes:
-/// the earliest unseen sequence page and stale count share one indexed statement.
-pub(crate) async fn handle_probe(
+/// the earliest unseen sequence page and stale count share one SQL snapshot
+/// (both branches indexed on SQLite; `new_rows` indexed via `notes_seq_pkey`
+/// and `notes_pkey` on Postgres).
+pub(crate) async fn handle_probe_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -36,7 +46,7 @@ pub(crate) async fn handle_probe(
     let stale_cutoff_us = now_us - p.stale_minutes * 60_000_000;
 
     let response = query_probe(
-        runtime,
+        sql,
         token.namespace().as_str(),
         &p.actor,
         p.since_us,
@@ -54,13 +64,15 @@ pub(crate) async fn handle_probe(
 /// cursor (#827). See crates/khive-pack-comm/docs/api/probe-cursor.md#handlersrsnotes_seq_high_water_mark
 async fn notes_seq_high_water_mark(
     reader: &mut Box<dyn khive_storage::sql::SqlReader>,
+    dialect: SqlDialect,
 ) -> Result<i64, RuntimeError> {
     let row = reader
-        .query_row(khive_storage::types::SqlStatement {
-            sql: khive_runtime::sql!("notes_seq_high_water_select").into(),
-            params: vec![],
-            label: Some("comm_probe_notes_seq_hwm".into()),
-        })
+        .query_row(queries::labeled_statement(
+            Query::NotesSeqHighWaterSelect,
+            dialect,
+            "comm_probe_notes_seq_hwm",
+            vec![],
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
 
@@ -71,16 +83,16 @@ async fn notes_seq_high_water_mark(
 }
 
 async fn query_probe(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     namespace: &str,
     actor: &str,
     since_us: Option<i64>,
     stale_cutoff_us: i64,
 ) -> Result<ProbeResponse, RuntimeError> {
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
 
-    let high_water_mark = notes_seq_high_water_mark(&mut reader).await?;
+    let high_water_mark = notes_seq_high_water_mark(&mut reader, dialect).await?;
 
     let effective_since = match since_us {
         Some(v) if v > high_water_mark => {
@@ -105,16 +117,17 @@ async fn query_probe(
         None => SqlValue::Null,
     };
 
-    let statement = khive_storage::types::SqlStatement {
-        sql: PROBE_SQL.to_string(),
-        params: vec![
+    let statement = queries::labeled_statement(
+        Query::ProbeMessagesSelect,
+        dialect,
+        "comm_probe",
+        vec![
             SqlValue::Text(namespace.to_string()),
             SqlValue::Text(actor.to_string()),
             since_param,
             SqlValue::Integer(stale_cutoff_us),
         ],
-        label: Some("comm_probe".into()),
-    };
+    );
 
     let rows = reader
         .query_all(statement)
@@ -182,8 +195,8 @@ async fn query_probe(
 /// `(channel_kind, channel_slug)` (issue #449). Subhandler. Returns JSON
 /// `null` when no row exists yet. Runs the pack-owned schema statement first
 /// (lazy pack-schema bootstrap for in-memory/test runtimes).
-pub(crate) async fn handle_cursor_get(
-    runtime: &KhiveRuntime,
+pub(crate) async fn handle_cursor_get_with_sql(
+    sql: &dyn SqlAccess,
     params: Value,
 ) -> Result<Value, RuntimeError> {
     let p: CursorGetParams = deser(params)?;
@@ -198,23 +211,33 @@ pub(crate) async fn handle_cursor_get(
         ));
     }
 
-    let sql = runtime.sql();
-    let mut w = sql.writer().await.map_err(RuntimeError::Storage)?;
-    w.execute_script(crate::vocab::COMM_CHANNEL_CURSOR_SCHEMA_STMT.to_string())
-        .await
-        .map_err(RuntimeError::Storage)?;
-
-    let row = w
-        .query_row(khive_storage::types::SqlStatement {
-            sql: khive_runtime::sql!("channel_cursor_select").into(),
-            params: vec![
-                SqlValue::Text(p.channel_kind.clone()),
-                SqlValue::Text(p.channel_slug.clone()),
-            ],
-            label: Some("comm_cursor_get".into()),
-        })
-        .await
-        .map_err(RuntimeError::Storage)?;
+    let dialect = sql.dialect();
+    let statement = queries::labeled_statement(
+        Query::ChannelCursorSelect,
+        dialect,
+        "comm_cursor_get",
+        vec![
+            SqlValue::Text(p.channel_kind.clone()),
+            SqlValue::Text(p.channel_slug.clone()),
+        ],
+    );
+    let row = match dialect {
+        SqlDialect::Sqlite => {
+            let mut w = sql.writer().await.map_err(RuntimeError::Storage)?;
+            w.execute_script(crate::vocab::COMM_CHANNEL_CURSOR_SCHEMA_STMT.to_string())
+                .await
+                .map_err(RuntimeError::Storage)?;
+            w.query_row(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+        SqlDialect::Postgres => {
+            let mut r = sql.reader().await.map_err(RuntimeError::Storage)?;
+            r.query_row(statement)
+                .await
+                .map_err(RuntimeError::Storage)?
+        }
+    };
 
     let Some(row) = row else {
         return Ok(Value::Null);
@@ -269,8 +292,8 @@ pub(crate) async fn handle_cursor_get(
 /// channel_slug)` (issue #449), replacing any prior row for that identity.
 /// Subhandler — only the daemon's channel poll loop calls this, and only
 /// after every envelope in the page has returned `Ok` from `comm.ingest`.
-pub(crate) async fn handle_cursor_commit(
-    runtime: &KhiveRuntime,
+pub(crate) async fn handle_cursor_commit_with_sql(
+    sql: &dyn SqlAccess,
     params: Value,
 ) -> Result<Value, RuntimeError> {
     let p: CursorCommitParams = deser(params)?;
@@ -304,15 +327,19 @@ pub(crate) async fn handle_cursor_commit(
 
     let now_us = Utc::now().timestamp_micros();
 
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut w = sql.writer().await.map_err(RuntimeError::Storage)?;
-    w.execute_script(crate::vocab::COMM_CHANNEL_CURSOR_SCHEMA_STMT.to_string())
-        .await
-        .map_err(RuntimeError::Storage)?;
+    if dialect == SqlDialect::Sqlite {
+        w.execute_script(crate::vocab::COMM_CHANNEL_CURSOR_SCHEMA_STMT.to_string())
+            .await
+            .map_err(RuntimeError::Storage)?;
+    }
 
-    w.execute(khive_storage::types::SqlStatement {
-        sql: khive_runtime::sql!("channel_cursor_upsert").into(),
-        params: vec![
+    w.execute(queries::labeled_statement(
+        Query::ChannelCursorUpsert,
+        dialect,
+        "comm_cursor_commit",
+        vec![
             SqlValue::Text(p.channel_kind.clone()),
             SqlValue::Text(p.channel_slug.clone()),
             SqlValue::Text(p.source.clone()),
@@ -323,8 +350,7 @@ pub(crate) async fn handle_cursor_commit(
             },
             SqlValue::Integer(now_us),
         ],
-        label: Some("comm_cursor_commit".into()),
-    })
+    ))
     .await
     .map_err(RuntimeError::Storage)?;
 

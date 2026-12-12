@@ -8,6 +8,10 @@
 //! each pair adding two versions), the database and write-ahead log sizes the
 //! closed store left, the database size after a checkpoint, and the row count of
 //! every ordinary table, which shows where a longer history lands.
+//! Revision text has a fixed-width number. Properties retain the numeric
+//! `measured_at_version` and add compensating padding, so both payload sizes
+//! stay constant across histories and samples. Startup assertions check decimal
+//! boundaries before opening a store; the header reports both byte sizes.
 //!
 //! Each N runs twice: once as built, and once with 10,000 more rows in the
 //! ANN write log before the timed updates (`ann_write_log_backlog` in the
@@ -54,6 +58,8 @@ const SMOKE_HISTORIES: [usize; 2] = [1, 2];
 const BACKLOGS: [usize; 2] = [0, 10_000];
 const SMOKE_BACKLOGS: [usize; 2] = [0, 3];
 const SAMPLES: usize = 5;
+// Every usize on supported 32/64-bit targets fits this many decimal digits.
+const REVISION_WIDTH: usize = 20;
 const BODY: &str = "The retrieval service keeps a curated note for each design decision, and \
     the note is revised as the decision changes. Each revision records what changed, why it \
     changed, which measurements support it, and which earlier statement it replaces. Readers \
@@ -116,9 +122,51 @@ impl EmbedderProvider for Stub {
 }
 
 /// The text of one version. Every version differs, so no version is served
-/// from the embedding cache.
+/// from the embedding cache. Padding keeps the text size independent of history.
 fn revision(version: usize) -> String {
-    format!("{BODY} Revision {version} of the measured note.")
+    format!("{BODY} Revision {version:0REVISION_WIDTH$} of the measured note.")
+}
+
+fn measured_properties(version: usize) -> Value {
+    json!({
+        "measured_at_version": version,
+        "revision_padding": "0".repeat(REVISION_WIDTH - version.to_string().len()),
+    })
+}
+
+/// Pure fixture control, shared by smoke and measured runs before any storage work.
+fn assert_fixture_sizes() {
+    let text_bytes = revision(1).len();
+    let properties_bytes = serde_json::to_vec(&measured_properties(1)).unwrap().len();
+    for version in [
+        1,
+        9,
+        10,
+        49,
+        50,
+        99,
+        100,
+        149,
+        150,
+        499,
+        500,
+        999,
+        1000,
+        usize::MAX,
+    ] {
+        assert_eq!(revision(version).len(), text_bytes, "revision {version}");
+        let properties = measured_properties(version);
+        assert_eq!(properties["measured_at_version"], json!(version));
+        assert_eq!(
+            serde_json::to_vec(&properties).unwrap().len(),
+            properties_bytes,
+            "properties at revision {version}",
+        );
+        if version != 1 {
+            assert_ne!(revision(version), revision(1));
+            assert_ne!(properties, measured_properties(1));
+        }
+    }
 }
 
 /// One store holding one note with a given number of versions.
@@ -246,11 +294,17 @@ impl VersionedNote {
             version += 1;
             let (elapsed, row) = self
                 .timed_update(
-                    json!({"id": self.id, "kind": "note", "properties": {"measured_at_version": version}}),
+                    json!({"id": self.id, "kind": "note", "properties": measured_properties(version)}),
                 )
                 .await;
             assert_eq!(row["version"], version, "{row}");
             assert_eq!(row["content"], text, "{row}");
+            assert_eq!(row["properties"], measured_properties(version), "{row}");
+            assert_eq!(
+                serde_json::to_vec(&row["properties"]).unwrap().len(),
+                serde_json::to_vec(&measured_properties(1)).unwrap().len(),
+                "stored properties must retain the fixed-size fixture",
+            );
             properties.push(elapsed);
         }
 
@@ -363,6 +417,7 @@ fn tree_bytes(path: &Path) -> u64 {
 }
 
 fn main() {
+    assert_fixture_sizes();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bench = args.iter().any(|arg| arg == "--bench");
     let embedder = if !bench || args.iter().any(|arg| arg == "--stub-embedder") {
@@ -392,6 +447,7 @@ fn main() {
             "embedding_engines": [MODEL],
             "embedder": embedder.label(),
             "text_bytes": revision(1).len(),
+            "properties_bytes": serde_json::to_vec(&measured_properties(1)).unwrap().len(),
             "histories": histories,
             "ann_write_log_backlogs": backlogs,
             "samples": samples,

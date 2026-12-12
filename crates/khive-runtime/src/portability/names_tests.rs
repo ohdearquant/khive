@@ -294,7 +294,7 @@ async fn held_entity_keys_lists_each_held_key_once_under_its_current_holder() {
     let first = keyed(&rt, &tok, "k:a", "First", &[]).await;
     let former = keyed(&rt, &tok, "k:moved", "Former holder", &[]).await;
     let dropped = keyed(&rt, &tok, "k:dropped", "Dropped", &[]).await;
-    keyed(&rt, &other, "k:elsewhere", "Elsewhere", &[]).await;
+    let elsewhere = keyed(&rt, &other, "k:elsewhere", "Elsewhere", &[]).await;
     assert!(rt.delete_entity(&tok, former.id, false).await.unwrap());
     assert!(rt.delete_entity(&tok, dropped.id, false).await.unwrap());
     let current = keyed(&rt, &tok, "k:moved", "Current holder", &[]).await;
@@ -318,6 +318,36 @@ async fn held_entity_keys_lists_each_held_key_once_under_its_current_holder() {
     let all = rt.namespace_keys(&tok).await.unwrap();
     assert_eq!(all.rows.values().map(Vec::len).sum::<usize>(), 5);
     assert_eq!(rt.held_entity_keys(&empty).await.unwrap(), Vec::new());
+
+    assert_eq!(
+        rt.held_entity_keys_for_ids(
+            &tok,
+            &[
+                current.id,
+                first.id,
+                former.id,
+                dropped.id,
+                elsewhere.id,
+                first.id
+            ],
+        )
+        .await
+        .unwrap(),
+        vec![held(first.id, "k:a"), held(current.id, "k:moved")],
+        "the selected read excludes other entities, released keys and other namespaces"
+    );
+    assert_eq!(
+        rt.held_entity_keys_for_ids(&tok, &[]).await.unwrap(),
+        Vec::new()
+    );
+
+    let mut ids: Vec<_> = (0..901).map(|_| Uuid::new_v4()).collect();
+    ids.extend([second.id, first.id, second.id]);
+    assert_eq!(
+        rt.held_entity_keys_for_ids(&tok, &ids).await.unwrap(),
+        vec![held(first.id, "k:a"), held(second.id, "k:b")],
+        "large lists preserve ordering and do not duplicate repeated ids"
+    );
 }
 
 #[tokio::test]

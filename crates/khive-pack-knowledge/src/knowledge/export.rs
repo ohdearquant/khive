@@ -1,13 +1,16 @@
 //! Deterministic corpus export from one read statement and its SQLite snapshot.
 
+use std::sync::Arc;
+
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
-use khive_storage::{SqlStatement, SqlValue};
+use khive_storage::{SqlAccess, SqlValue};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::schema::SectionType;
 use super::util::{deser, sql_err};
 use super::KnowledgeHandlers;
+use crate::queries::{self, Query};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,16 +27,26 @@ struct ExportParams {
 }
 
 impl KnowledgeHandlers {
+    #[allow(dead_code)]
     pub(crate) async fn export(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
+        Self::export_with_sql(runtime, token, params, runtime.sql()).await
+    }
+
+    pub(crate) async fn export_with_sql(
+        _runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
         let ExportParams {
             format: ExportFormat::Jsonl,
         } = deser(params)?;
         let namespace = token.namespace().as_str();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
         let mut reader = sql
             .reader()
             .await
@@ -41,11 +54,12 @@ impl KnowledgeHandlers {
         // One UNION statement keeps all three tables in the same read snapshot
         // without taking a writer or leaving a read transaction open.
         let rows = reader
-            .query_all(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_export").into(),
-                params: vec![SqlValue::Text(namespace.to_owned())],
-                label: Some("knowledge.export".into()),
-            })
+            .query_all(queries::statement_labelled(
+                Query::Export,
+                dialect,
+                vec![SqlValue::Text(namespace.to_owned())],
+                "knowledge.export",
+            ))
             .await
             .map_err(|e| sql_err("export corpus", e))?;
         drop(reader);

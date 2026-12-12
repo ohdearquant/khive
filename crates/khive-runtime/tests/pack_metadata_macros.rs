@@ -5,7 +5,8 @@ use khive_runtime as runtime;
 use khive_types::{
     EdgeEndpointRule, EdgeRelation, EndpointKind, EntityKind, EntityTypeDef, HandlerDef,
     NoteEmbeddingPolicy, NoteEmbeddingPolicySpec, NoteKindSpec, NoteLifecycleSpec, Pack,
-    PackColumnAddition, PackColumnAffinity, PackSchemaPlan, VerbCategory, Visibility,
+    PackColumnAddition, PackColumnAffinity, PackPostgresMigration, PackSchemaPlan, VerbCategory,
+    Visibility,
 };
 use runtime::{PackFactory, PackRuntime};
 use serde_json::Value;
@@ -53,6 +54,7 @@ impl Pack for DeclaredPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "declared",
         statements: &["fixture schema statement"],
+        postgres: &[],
     });
     const SCHEMA_COLUMN_ADDITIONS: &'static [PackColumnAddition] = &[PackColumnAddition {
         table: "declared_aux",
@@ -143,6 +145,54 @@ fn object_safe_metadata_preserves_every_declared_constant() {
     let expected = DeclaredPack::SCHEMA_PLAN.unwrap();
     assert_eq!(pack.schema_plan().pack, expected.pack);
     assert_eq!(pack.schema_plan().statements, expected.statements);
+    assert!(pack.schema_plan().postgres.is_empty());
+}
+
+struct PostgresDeclaredPack;
+
+const POSTGRES_DECLARED_MIGRATIONS: &[PackPostgresMigration] = &[PackPostgresMigration {
+    version: 1,
+    name: "init",
+    text: "CREATE TABLE {schema}.pg_declared_items (id TEXT PRIMARY KEY);",
+}];
+
+impl Pack for PostgresDeclaredPack {
+    const NAME: &'static str = "postgres_declared";
+    const NOTE_KINDS: &'static [&'static str] = &[];
+    const ENTITY_KINDS: &'static [&'static str] = &[];
+    const HANDLERS: &'static [HandlerDef] = &[];
+    const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
+        pack: "postgres_declared",
+        statements: &[],
+        postgres: POSTGRES_DECLARED_MIGRATIONS,
+    });
+}
+
+#[async_trait]
+impl PackRuntime for PostgresDeclaredPack {
+    runtime::pack_runtime_metadata!();
+
+    async fn dispatch(
+        &self,
+        _verb: &str,
+        _params: Value,
+        _registry: &runtime::VerbRegistry,
+        _token: &runtime::NamespaceToken,
+    ) -> Result<Value, runtime::RuntimeError> {
+        Ok(Value::Null)
+    }
+}
+
+#[test]
+fn pack_runtime_metadata_carries_postgres_migrations_into_schema_plan() {
+    let pack: &dyn PackRuntime = &PostgresDeclaredPack;
+    let plan = pack.schema_plan();
+    assert_eq!(plan.pack, "postgres_declared");
+    assert!(plan.statements.is_empty());
+    assert_eq!(plan.postgres, POSTGRES_DECLARED_MIGRATIONS);
+    assert!(!plan.is_empty());
+    plan.validate_postgres()
+        .expect("declared postgres migration must validate");
 }
 
 #[test]

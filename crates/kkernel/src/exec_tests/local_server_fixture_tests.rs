@@ -8,10 +8,13 @@ fn isolated_server(db_path: &str) -> KhiveMcpServer {
         embedding_model: None,
         additional_embedding_models: vec![],
         // Pin the pack list explicitly rather than inheriting `KHIVE_PACKS`
-        // from the ambient environment (#1276) — callers of this helper
-        // dispatch `kg` and `gtd.assign` verbs, so pin both rather than
-        // letting a wider ambient pack set a developer's shell exports.
-        packs: vec!["kg".to_string(), "gtd".to_string()],
+        // from the ambient environment (#1276). Include GTD when linked so its
+        // tests can dispatch task verbs while KG-only builds retain this fixture.
+        packs: if cfg!(feature = "pack-gtd") {
+            vec!["kg".to_string(), "gtd".to_string()]
+        } else {
+            vec!["kg".to_string()]
+        },
         ..Default::default()
     };
     let rt = KhiveRuntime::new(cfg).expect("runtime on temp db");

@@ -381,7 +381,7 @@ impl ShareBridge {
         let mut sent = Vec::with_capacity(files.len());
         for file in &files {
             let bytes = self.read(&root, file)?;
-            let digest = khive_pack_exec::tree::digest_hex(&bytes);
+            let digest = blake3::hash(&bytes).to_hex().to_string();
             upload(target, &bytes, &digest)
                 .await
                 .map_err(|failure| before_share(failure, None))?;

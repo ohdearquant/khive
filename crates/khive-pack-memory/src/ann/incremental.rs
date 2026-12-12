@@ -137,6 +137,9 @@ pub(super) async fn protected_tail(
     #[cfg(not(test))]
     let _ = ann;
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_incremental_protected_tail").to_string());
+    }
     let mut reader = sql.reader().await.map_err(|e| e.to_string())?;
     let result = fetch_protected_tail_on(reader.as_mut(), model, applied, max_delta).await;
     #[cfg(test)]

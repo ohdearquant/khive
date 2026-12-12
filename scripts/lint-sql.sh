@@ -20,7 +20,9 @@
 #                   resolves table and column names, so a typo in either fails
 #                   here rather than in a test run. Positional binds are filled
 #                   with NULL and the statement runs under EXPLAIN, so nothing is
-#                   evaluated and no row is touched. A file is classified by its
+#                   evaluated and no row is touched. A `{schema}.` table qualifier
+#                   is removed first, as the SQLite renderer removes it; any other
+#                   brace placeholder is refused. A file is classified by its
 #                   first keyword, except for actual registered core migrations,
 #                   which may begin with data reconciliation before their DDL.
 #   2. hygiene    — no trailing whitespace, no tabs.
@@ -118,6 +120,54 @@ def sql_parameter_surface(sql):
                 surface[index] = " "
         at = end
     return "".join(surface)
+
+SCHEMA_QUALIFIER = "{schema}."
+
+def render_sqlite(sql):
+    """Render a pack statement as render_sql renders it for SQLite: each `{schema}.` outside
+    quoted text and comments is removed. Any other brace there is a placeholder this lint does
+    not know, and is refused rather than prepared."""
+    surface = sql_parameter_surface(sql)
+    out, at = [], 0
+    while True:
+        brace = surface.find("{", at)
+        if brace < 0:
+            break
+        if not surface.startswith(SCHEMA_QUALIFIER, brace):
+            name = re.match(r"\{[^}\s]*\}?\.?", surface[brace:]).group()
+            raise ValueError(f"unknown placeholder {name!r} at character {brace}")
+        out.append(sql[at:brace])
+        at = brace + len(SCHEMA_QUALIFIER)
+    out.append(sql[at:])
+    return "".join(out)
+
+def check_render_controls():
+    """The rendering must not hide an error: a templated statement prepares, the same statement
+    with a syntax error still fails, and an unknown or unqualified placeholder is refused."""
+    con = lint_connection()
+    try:
+        con.execute("CREATE TABLE lint_render_control (id TEXT)")
+        good = "SELECT id FROM {schema}.lint_render_control WHERE id = ?1"
+        con.execute("EXPLAIN " + render_sqlite(good), [None])
+        broken = "SELEC id FROM {schema}.lint_render_control WHERE id = ?1"
+        try:
+            con.execute("EXPLAIN " + render_sqlite(broken), [None])
+        except sqlite3.Error:
+            pass
+        else:
+            raise ValueError("a templated statement with a syntax error prepared")
+        for unknown in ("SELECT id FROM {schema}lint_render_control",
+                        "SELECT id FROM {tenant}.lint_render_control"):
+            try:
+                render_sqlite(unknown)
+            except ValueError:
+                continue
+            raise ValueError(f"placeholder accepted: {unknown}")
+        quoted = "SELECT '{schema}.x' -- {schema}.\n"
+        if render_sqlite(quoted) != quoted:
+            raise ValueError("a placeholder inside quoted text or a comment was rendered")
+    finally:
+        con.close()
 
 def rust_tokens(source):
     """Read registration syntax without mistaking comments or strings for Rust."""
@@ -428,6 +478,11 @@ for directory in sorted(fragment_groups):
 # wrong: unbound parameters act as NULL and can mutate rows or fail constraints.
 # PREPARE instead against a database holding every table this tree declares.
 if query_files:
+    try:
+        check_render_controls()
+    except (sqlite3.Error, ValueError) as error:
+        print(f"SQL lint: the {{schema}} rendering control failed: {error}")
+        failed += 1
     con = lint_connection()
     try:
         # EXPLAIN resolves runtime function names and arity without evaluating
@@ -462,6 +517,12 @@ if query_files:
             for path in query_files:
                 with open(path) as fh:
                     sql = fh.read()
+                try:
+                    sql = render_sqlite(sql)
+                except ValueError as error:
+                    print(f"{path}: {error}")
+                    failed += 1
+                    continue
                 if sql.count(";") > 1 or (sql.count(";") == 1 and not sql.rstrip().endswith(";")):
                     print(f"{path}: more than one statement — one statement per file")
                     failed += 1

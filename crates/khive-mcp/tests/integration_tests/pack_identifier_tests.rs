@@ -28,6 +28,68 @@ async fn assign_then_next_then_complete() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn gtd_context_entity_id_round_trips_in_agent_mode() -> anyhow::Result<()> {
+    create_then_assign_with_context().await
+}
+
+/// Thread stack for `request_path_fits_a_reduced_stack`: three quarters of the
+/// 2 MiB a test thread gets by default.
+const REDUCED_REQUEST_STACK: usize = 1536 * 1024;
+
+/// Set in the child process `request_path_fits_a_reduced_stack` starts.
+const REDUCED_STACK_CHILD: &str = "KHIVE_MCP_REDUCED_STACK_CHILD";
+
+/// The request path's stack use in an unoptimized build, held below the default
+/// test thread stack with room to spare.
+///
+/// A stack overflow aborts the whole process, so the requests run in a child
+/// process of this test binary, on a thread with `REDUCED_REQUEST_STACK`, and
+/// this test reads the child's exit status. Growth of the request path then
+/// fails this one test by name instead of aborting every test in the binary.
+#[test]
+fn request_path_fits_a_reduced_stack() {
+    if std::env::var_os(REDUCED_STACK_CHILD).is_some() {
+        let requests = std::thread::Builder::new()
+            .name("reduced-stack-requests".into())
+            .stack_size(REDUCED_REQUEST_STACK)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build the child's runtime")
+                    .block_on(create_then_assign_with_context())
+            })
+            .expect("spawn the reduced-stack thread");
+        requests
+            .join()
+            .expect("the reduced-stack thread panicked")
+            .expect("the requests failed on the reduced-stack thread");
+        return;
+    }
+    let test_binary = std::env::current_exe().expect("path of this test binary");
+    let output = std::process::Command::new(test_binary)
+        .args(["--exact", "request_path_fits_a_reduced_stack", "--test-threads=1"])
+        .env(REDUCED_STACK_CHILD, "1")
+        .output()
+        .expect("run this test in a child process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "create and two gtd.assign requests did not complete on a {} KiB thread stack \
+         (child exit {:?}); the request path's stack use has grown toward the 2 MiB \
+         default.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        REDUCED_REQUEST_STACK / 1024,
+        output.status,
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "the child process ran no test, so the stack was not measured.\nstdout:\n{stdout}"
+    );
+}
+
+/// Create an entity, then assign two tasks in agent presentation that name it
+/// as their context, the second through the id the first response returned.
+async fn create_then_assign_with_context() -> anyhow::Result<()> {
     let client = connect().await?;
     let context = ok_one(&client, r#"create(kind="concept", name="Agent Context")"#).await?;
     let context_id = context["id"]

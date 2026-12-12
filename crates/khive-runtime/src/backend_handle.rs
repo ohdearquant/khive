@@ -6,7 +6,7 @@ use std::sync::Arc;
 use khive_db::StorageBackend;
 use khive_storage::{
     EntityStore, EventStore, GraphStore, NoteStore, SparseStore, SparseStoreFactory, SqlAccess,
-    StorageError, TextSearch, TextSearchFactory, VectorStore, VectorStoreFactory,
+    SqlDialect, StorageError, TextSearch, TextSearchFactory, VectorStore, VectorStoreFactory,
 };
 use thiserror::Error;
 
@@ -107,6 +107,11 @@ impl BackendHandle {
 
     pub fn sql(&self) -> &Arc<dyn SqlAccess> {
         &self.sql
+    }
+
+    /// The SQL dialect of the store behind [`Self::sql`].
+    pub fn dialect(&self) -> SqlDialect {
+        self.sql.dialect()
     }
 
     pub fn vector(

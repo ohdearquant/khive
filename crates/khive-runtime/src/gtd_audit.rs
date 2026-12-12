@@ -25,6 +25,8 @@ pub enum GtdWrite {
         to_status: String,
     },
     AssignmentReplay,
+    /// A canonical same-status note changes the record without moving the task.
+    Annotation,
     Transition {
         from_status: String,
         to_status: String,
@@ -47,6 +49,7 @@ impl GtdWrite {
         match self {
             Self::Assignment { .. } => ("gtd.assign", EventKind::NoteCreated),
             Self::AssignmentReplay => ("gtd.assign", EventKind::Audit),
+            Self::Annotation => ("gtd.transition", EventKind::NoteUpdated),
             Self::Transition { .. } => ("gtd.transition", EventKind::TaskTransitioned),
             Self::Completion { .. } => ("gtd.complete", EventKind::TaskTransitioned),
             Self::Revisit => ("gtd.revisit", EventKind::NoteUpdated),

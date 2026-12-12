@@ -848,8 +848,14 @@ async fn catalogue_cursor_empty_raw_and_all_invalid_pages_have_distinct_progress
 #[tokio::test]
 async fn catalogue_cursor_page_plans_use_cursor_index_and_range_bound() {
     let (runtime, _registry, _calls) = runtime();
-    let first_sql = khive_runtime::sql!("knowledge_index_atom_page");
-    let after_sql = khive_runtime::sql!("knowledge_index_atom_after");
+    let first_sql = crate::queries::select(
+        crate::queries::Query::IndexAtomPage,
+        khive_storage::SqlDialect::Sqlite,
+    );
+    let after_sql = crate::queries::select(
+        crate::queries::Query::IndexAtomAfter,
+        khive_storage::SqlDialect::Sqlite,
+    );
     let (first, after) = runtime
         .backend()
         .pool_arc()

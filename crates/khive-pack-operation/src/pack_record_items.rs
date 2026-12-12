@@ -9,6 +9,30 @@ use crate::frontier::{Payload, Placed};
 
 use super::{parse_identity, parse_time, Loaded, Params};
 
+/// The algorithms a document record's digest may name (ADR-222 A8.2), each with the number of hex
+/// digits of its full output.
+const DOCUMENT_DIGEST_ALGORITHMS: &[(&str, usize)] = &[
+    ("sha256", 64),
+    ("sha384", 96),
+    ("sha512", 128),
+    ("blake3", 64),
+];
+
+/// Whether `value` is `<algorithm>:<hex>`, the algorithm one of `DOCUMENT_DIGEST_ALGORITHMS` and the
+/// hex that algorithm's full output, both in lowercase. A record imported from a records document
+/// is not read through here, so a value held before the check keeps its form.
+fn is_document_digest(value: &str) -> bool {
+    let Some((algorithm, hex)) = value.split_once(':') else {
+        return false;
+    };
+    DOCUMENT_DIGEST_ALGORITHMS
+        .iter()
+        .any(|(name, digits)| *name == algorithm && hex.len() == *digits)
+        && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub(super) struct Prepared {
     pub(super) key: String,
     pub(super) payload: Payload,
@@ -49,6 +73,7 @@ const ITEM_FIELDS_OBSERVATION: &[&str] = &[
     "word",
     "producer",
     "identity",
+    "by",
     "check",
     "text",
     "about",
@@ -66,7 +91,14 @@ const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "revision",
 ];
 const ITEM_FIELDS_GOAL: &[&str] = &["kind", "key", "observed_at", "goal"];
-const LATER_KINDS: &[&str] = &["typing"];
+const ITEM_FIELDS_TYPING: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "type",
+    "version",
+    "type_namespace",
+];
 
 /// Encode an item: its payload bytes and the digest a retry of the same item matches. A
 /// `change` key is written into the payload's bytes beside its fields, and left out when
@@ -139,15 +171,10 @@ pub(super) fn parse_item(
         "observation" => ITEM_FIELDS_OBSERVATION,
         "document" => ITEM_FIELDS_DOCUMENT,
         "goal" => ITEM_FIELDS_GOAL,
-        later if LATER_KINDS.contains(&later) => {
-            return Err(params.refused(Refusal::new(
-                "kind_not_available",
-                format!("items[{index}]: {later} records are not taken yet"),
-            )))
-        }
+        "typing" => ITEM_FIELDS_TYPING,
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact, act, observation, document, variant or goal, got {other:?}"
+                "items[{index}].kind must be binding, fact, act, observation, document, variant, goal or typing, got {other:?}"
             )))
         }
     };
@@ -203,6 +230,26 @@ pub(super) fn parse_item(
         },
         "goal" => Payload::Goal {
             goal: name("goal")?,
+        },
+        // The namespace and digest are resolved in `record`, against the published version and
+        // its approvals, before the item is prepared again (A15.9).
+        "typing" => Payload::Typing {
+            namespace: optional_name("type_namespace")?.unwrap_or_default(),
+            type_id: name("type")?,
+            version: match object.get("version") {
+                Some(Value::Number(number)) => number
+                    .as_i64()
+                    .filter(|version| *version >= 1)
+                    .ok_or_else(|| {
+                        params.invalid(format!("items[{index}].version must be 1 or more"))
+                    })?,
+                _ => {
+                    return Err(params.invalid(format!(
+                        "items[{index}]: a typing needs version, an integer of 1 or more"
+                    )))
+                }
+            },
+            digest: String::new(),
         },
         "fact" => {
             let field = name("field")?;
@@ -284,7 +331,16 @@ pub(super) fn parse_item(
                     )))
                 }
             };
+            let by = match object.get("by") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(parse_identity(
+                    params,
+                    &format!("items[{index}].by"),
+                    value,
+                )?),
+            };
             Payload::Observation {
+                by,
                 word: name("word")?,
                 producer: name("producer")?,
                 identity,
@@ -313,10 +369,24 @@ pub(super) fn parse_item(
                     "items[{index}].revision is the revision of a form, so it is given only with form"
                 )));
             }
+            let document_digest = name("digest")?;
+            if !is_document_digest(&document_digest) {
+                return Err(params.refused(Refusal::new(
+                    "digest_shape",
+                    format!(
+                        "items[{index}].digest {document_digest:?} is not written <algorithm>:<hex>: the algorithm is one of {} in lowercase, and the hex is that algorithm's full output in lowercase",
+                        DOCUMENT_DIGEST_ALGORITHMS
+                            .iter()
+                            .map(|(algorithm, _)| *algorithm)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )));
+            }
             Payload::Document {
                 document_type: name("document_type")?,
                 reference: name("reference")?,
-                digest: name("digest")?,
+                digest: document_digest,
                 issued_by,
                 issued_on,
                 form,
@@ -571,6 +641,22 @@ pub(super) fn check_item(
         // A goal is read against the goal list of the operation's namespace in `record`,
         // before the unit opens, as `open` reads its goals.
         Payload::Goal { .. } => {}
+        // An operation of a type is not typed again; the typing record that typed it replays
+        // (A15.9).
+        Payload::Typing { .. } => {
+            if loaded.typed_by.as_ref().map(|typed| typed.key.as_str()) != Some(item.key.as_str()) {
+                return Err(params.refused(Refusal::new(
+                    "operation_typed",
+                    format!(
+                        "{}: operation {} is already of type {} v{}",
+                        item.key,
+                        loaded.operation_id,
+                        loaded.definition.id,
+                        loaded.definition.version
+                    ),
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -602,6 +688,7 @@ pub(super) fn check_untyped_item(params: &Params, item: &Prepared) -> Result<(),
         | Payload::Fact { .. }
         | Payload::Observation { .. }
         | Payload::Document { .. }
-        | Payload::Goal { .. } => Ok(()),
+        | Payload::Goal { .. }
+        | Payload::Typing { .. } => Ok(()),
     }
 }

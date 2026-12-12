@@ -68,6 +68,12 @@ struct GetParams {
     content_ref: String,
     #[serde(default, deserialize_with = "deserialize_range")]
     range: Option<RangeParams>,
+    #[serde(rename = "as")]
+    format: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_line_range")]
+    line_range: Option<RangeParams>,
+    #[serde(default, deserialize_with = "deserialize_char_range")]
+    char_range: Option<RangeParams>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +114,25 @@ fn deserialize_range_length<'de, D: serde::Deserializer<'de>>(
 fn deserialize_range<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<RangeParams>, D::Error> {
+    deserialize_named_range(deserializer, "range")
+}
+
+fn deserialize_line_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RangeParams>, D::Error> {
+    deserialize_named_range(deserializer, "line_range")
+}
+
+fn deserialize_char_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RangeParams>, D::Error> {
+    deserialize_named_range(deserializer, "char_range")
+}
+
+fn deserialize_named_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    name: &str,
+) -> Result<Option<RangeParams>, D::Error> {
     let value = Option::<Value>::deserialize(deserializer)?;
     value
         .map(|value| {
@@ -115,10 +140,12 @@ fn deserialize_range<'de, D: serde::Deserializer<'de>>(
                 let serialized = value.to_string();
                 let shown = mask_for_redaction_surface(RedactionSurface::GateProbe, &serialized);
                 return Err(serde::de::Error::custom(format!(
-                    "range must be a JSON object with optional offset/length; got {shown}"
+                    "{name} must be a JSON object with optional offset/length; got {shown}"
                 )));
             }
-            serde_json::from_value(value).map_err(serde::de::Error::custom)
+            serde_json::from_value(value).map_err(|error| {
+                serde::de::Error::custom(error.to_string().replace("range.", &format!("{name}.")))
+            })
         })
         .transpose()
 }
@@ -303,24 +330,41 @@ pub(crate) async fn handle_put(
     Ok(json!({ "content_ref": content_ref.to_string(), "size": size }))
 }
 
-/// `blob.get` — fetch an object by `content_ref`, base64-encoded in the
-/// response, with an optional `{offset, length}` `range`. The range is
-/// applied to the fully fetched object: `BlobStore` has no partial-read
-/// capability today, so this is a slice, not a streamed range read — bounded
-/// by `MAX_OBJECT_BYTES`, so any object this verb surface can store, it can
-/// also retrieve.
-///
-/// Two bounds apply before any bytes are hydrated: the requested slice
-/// (computed from `size()` when no range is given, or the range length
-/// otherwise) must fit under the daemon's `MAX_FRAME_BYTES` IPC cap once
-/// base64-encoded (`max_returnable_raw_bytes`), and complete-object hydration
-/// enters the runtime's shared weighted raw-byte admission.
+/// `blob.get` returns base64 bytes or UTF-8 text. Ranges are applied after
+/// verified whole-object hydration. Byte responses are checked against the
+/// frame limit before hydration; text responses are checked after selection,
+/// accounting for JSON escaping.
 pub(crate) async fn handle_get(
     runtime: &KhiveRuntime,
     _token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
-    let GetParams { content_ref, range } = parse_params(params, "blob.get")?;
+    let GetParams {
+        content_ref,
+        range,
+        format,
+        line_range,
+        char_range,
+    } = parse_params(params, "blob.get")?;
+    let text_mode = match format.as_deref() {
+        None => false,
+        Some("text") => true,
+        Some(_) => {
+            return Err(RuntimeError::InvalidInput(
+                "blob.get: as must be text when provided".into(),
+            ));
+        }
+    };
+    if text_mode && range.is_some() {
+        return Err(RuntimeError::InvalidInput(
+            "blob.get: range cannot be used with as=text; use line_range or char_range".into(),
+        ));
+    }
+    if !text_mode && (line_range.is_some() || char_range.is_some()) {
+        return Err(RuntimeError::InvalidInput(
+            "blob.get: line_range and char_range require as=text".into(),
+        ));
+    }
     let content_ref = parse_content_ref(&content_ref, "blob.get")?;
     let range = range.map(|range| (range.offset, range.length));
     let store = runtime.require_blob_store()?;
@@ -352,7 +396,7 @@ pub(crate) async fn handle_get(
         },
     };
     let max_returnable = max_returnable_raw_bytes();
-    if requested_len > max_returnable {
+    if !text_mode && requested_len > max_returnable {
         return Err(RuntimeError::InvalidInput(format!(
             "blob.get: requested slice of {requested_len} bytes would base64-encode to a \
              response exceeding the {MAX_FRAME_BYTES}-byte daemon frame cap ({max_returnable} \
@@ -366,6 +410,63 @@ pub(crate) async fn handle_get(
     let verified = hydrator.hydrate_verified(&content_ref, size).await?;
     let bytes = verified.bytes();
     let total_len = bytes.len();
+    if text_mode {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            RuntimeError::InvalidInput(format!(
+                "blob.get: object under {content_ref} is not valid UTF-8: {error}"
+            ))
+        })?;
+        let (text, line_range_out) = match line_range {
+            Some(range) => {
+                let (selected, actual) = select_text_range(
+                    text,
+                    text.split_inclusive('\n').map(str::len),
+                    range,
+                    "line_range",
+                )?;
+                (selected, Some(actual))
+            }
+            None => (text, None),
+        };
+        let (text, char_range_out) = match char_range {
+            Some(range) => {
+                let (selected, actual) =
+                    select_text_range(text, text.chars().map(char::len_utf8), range, "char_range")?;
+                (selected, Some(actual))
+            }
+            None => (text, None),
+        };
+        // The frame contains a JSON result string, so its text is escaped twice.
+        let json_len = text.chars().try_fold(2u64, |length, character| {
+            let encoded = match character {
+                '"' | '\\' => 4,
+                '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 3,
+                '\u{00}'..='\u{1f}' => 7,
+                _ => character.len_utf8() as u64,
+            };
+            let length = length.saturating_add(encoded);
+            (length <= (MAX_FRAME_BYTES as u64).saturating_sub(RESPONSE_ENVELOPE_RESERVE_BYTES))
+                .then_some(length)
+        });
+        if json_len.is_none() {
+            return Err(RuntimeError::InvalidInput(format!(
+                "blob.get: text response exceeds the {MAX_FRAME_BYTES}-byte daemon frame cap; \
+                 pass a smaller line_range or char_range"
+            )));
+        }
+        let mut out = json!({
+            "content_ref": content_ref.to_string(),
+            "text": text,
+            "size": total_len,
+        });
+        if let Some(actual) = line_range_out {
+            out["line_range"] = actual;
+        }
+        if let Some(actual) = char_range_out {
+            out["char_range"] = actual;
+        }
+        return Ok(out);
+    }
     let (slice, range_out) = match range {
         None => (bytes, None),
         Some((offset, length)) => {
@@ -404,6 +505,44 @@ pub(crate) async fn handle_get(
         out["range"] = range_out;
     }
     Ok(out)
+}
+
+fn select_text_range<'a>(
+    text: &'a str,
+    lengths: impl Iterator<Item = usize>,
+    range: RangeParams,
+    name: &str,
+) -> Result<(&'a str, Value), RuntimeError> {
+    let end_index = range
+        .length
+        .map(|length| range.offset.saturating_add(length));
+    let mut count = 0u64;
+    let mut byte_offset = 0usize;
+    let mut start = None;
+    let mut end = None;
+    for length in lengths {
+        if count == range.offset {
+            start = Some(byte_offset);
+        }
+        if Some(count) == end_index {
+            end = Some(byte_offset);
+        }
+        byte_offset += length;
+        count += 1;
+    }
+    if range.offset > count {
+        return Err(RuntimeError::InvalidInput(format!(
+            "blob.get: {name} offset {} exceeds available length {count}",
+            range.offset
+        )));
+    }
+    let start = start.unwrap_or(byte_offset);
+    let end = end.unwrap_or(byte_offset);
+    let actual_length = end_index.unwrap_or(count).min(count) - range.offset;
+    Ok((
+        &text[start..end],
+        json!({ "offset": range.offset, "length": actual_length }),
+    ))
 }
 
 /// `blob.stat` — existence and size only, answered by `BlobStore::size` with

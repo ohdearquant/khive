@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use khive_runtime::{KhiveRuntime, RuntimeError};
+use khive_runtime::RuntimeError;
 use khive_score::vector::cosine_similarity;
 use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::SqlAccess;
 
 use super::util::{row_str, sql_err, SERVABLE_SECTION};
+use crate::queries;
 
 // ─── section record (load result) ────────────────────────────────────────────
 
@@ -64,8 +66,8 @@ pub(super) struct ComposeSectionResult {
 
 // ─── DB load ─────────────────────────────────────────────────────────────────
 
-pub(super) async fn load_sections(
-    runtime: &KhiveRuntime,
+pub(super) async fn load_sections_with_sql(
+    sql: &dyn SqlAccess,
     ns: &str,
     atom_ids: &[String],
 ) -> Result<HashMap<String, Vec<ScoredSection>>, RuntimeError> {
@@ -83,7 +85,7 @@ pub(super) async fn load_sections(
     let mut params: Vec<SqlValue> = vec![SqlValue::Text(ns.to_owned())];
     params.extend(atom_ids.iter().cloned().map(SqlValue::Text));
 
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = sql
         .reader()
         .await
@@ -91,13 +93,15 @@ pub(super) async fn load_sections(
 
     let rows = reader
         .query_all(SqlStatement {
-            sql: format!(
-                "SELECT id, atom_id, section_type, heading, content, embedding \
-                 FROM knowledge_sections \
-                 WHERE namespace = ?1 \
-                   AND atom_id IN ({placeholders}) \
-                   AND {SERVABLE_SECTION}"
-            ),
+            sql: queries::compose_section_window_sql(dialect, &placeholders, || {
+                format!(
+                    "SELECT id, atom_id, section_type, heading, content, embedding \
+                     FROM knowledge_sections \
+                     WHERE namespace = ?1 \
+                       AND atom_id IN ({placeholders}) \
+                       AND {SERVABLE_SECTION}"
+                )
+            }),
             params,
             label: None,
         })

@@ -209,6 +209,7 @@ mod tests {
     fn a_lock_held_elsewhere_times_out_after_the_wait() {
         let temp = tempfile::tempdir().unwrap();
         let retention = DirectoryRetention::open(temp.path(), 1024).unwrap();
+        drop(retention.lock().expect("an uncontended lock is acquired"));
         // A read-only handle is enough to hold the lock.
         let holder = File::open(temp.path().join(LOCK_FILE_NAME)).unwrap();
         holder.lock().unwrap();

@@ -33,6 +33,7 @@ impl Pack for FormalPack {
         Some(khive_runtime::PackSchemaPlan {
             pack: "formal",
             statements: &[],
+            postgres: &[],
         });
 }
 

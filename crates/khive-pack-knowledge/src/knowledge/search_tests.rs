@@ -2557,6 +2557,71 @@ async fn missing_ann_hydration_is_dropped_and_reported() {
     assert!(response.get("degraded").is_none());
 }
 
+#[tokio::test]
+async fn sqlite_hydration_read_refusal_remains_degraded() {
+    use khive_db::test_hooks::TestHooks;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = KhiveRuntime::memory().expect("in-memory runtime");
+    let read_was_refused = Arc::new(AtomicBool::new(false));
+    {
+        let observed = Arc::clone(&read_was_refused);
+        runtime
+            .backend()
+            .pool()
+            .writer()
+            .unwrap()
+            .autocommit(|conn| {
+                conn.test_authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Read {
+                            table_name: "knowledge_atoms",
+                            column_name: "slug",
+                        }
+                    ) {
+                        observed.store(true, Ordering::Relaxed);
+                        return Authorization::Deny;
+                    }
+                    Authorization::Allow
+                }))
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let mut shell = make_ann_hit("00000000-0000-0000-0000-000000006209", None, 0.8);
+    shell.slug.clear();
+    let mut hits = vec![shell.clone()];
+    let failures = hydrate_empty_hits(&runtime, "local", &mut hits).await;
+    assert!(read_was_refused.load(Ordering::Relaxed));
+    assert!(hits.is_empty());
+    let mut response = json!({"degraded": {"mode": "ann_candidates_degraded"}});
+    attach_hydration_degradation(&mut response, failures);
+    assert_eq!(response["degraded"]["hydration_failures"], 1);
+    assert_eq!(response["degraded"]["mode"], "ann_candidates_degraded");
+
+    runtime
+        .backend()
+        .pool()
+        .writer()
+        .unwrap()
+        .autocommit(|conn| {
+            conn.test_authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let mut hits = vec![shell];
+    assert_eq!(hydrate_empty_hits(&runtime, "local", &mut hits).await, 0);
+    assert!(
+        hits.is_empty(),
+        "a successful read proves the absent ID is stale"
+    );
+}
+
 #[test]
 fn zero_hydration_failures_do_not_change_the_response() {
     let mut response = json!({"results": [], "total": 0});

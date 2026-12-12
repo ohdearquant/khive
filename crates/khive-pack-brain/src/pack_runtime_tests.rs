@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Preventive coverage: today's concrete BrainPack still shares the omitted defaults.
 use super::BrainPackRuntime;
 use khive_runtime::mounted_verb::MountedVerb;
@@ -245,6 +246,22 @@ impl PackRuntime for Probe<'_> {
             _ => None,
         }
     }
+    fn write_namespace(
+        &self,
+        verb: &str,
+        params: &Value,
+        token: &NamespaceToken,
+    ) -> Option<Namespace> {
+        self.hit("write_namespace");
+        assert!(std::ptr::eq(token, self.token));
+        assert_eq!(params, &json!({"argument": 7}));
+        (verb == "probe.elsewhere").then(|| Namespace::parse("probe-elsewhere").unwrap())
+    }
+    fn reads_default_read_set(&self, verb: &str, params: &Value) -> bool {
+        self.hit("reads_default_read_set");
+        assert_eq!(params, &json!({"argument": 7}));
+        verb == "probe.elsewhere"
+    }
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn khive_runtime::KindHook>> {
         self.hit("kind_hook");
         assert_eq!(kind, "probe-kind");
@@ -262,6 +279,7 @@ impl PackRuntime for Probe<'_> {
         khive_runtime::SchemaPlan {
             pack: "probe",
             statements: &["probe ddl"],
+            postgres: &[],
         }
     }
     fn register_entity_type_validator_with_types(
@@ -323,6 +341,92 @@ impl PackRuntime for Probe<'_> {
         Ok(json!({"dispatch": "probe"}))
     }
 }
+const ELSEWHERE_VERB: &str = "scope.elsewhere";
+const SCOPE_HANDLERS: &[khive_runtime::HandlerDef] = &[khive_runtime::HandlerDef {
+    name: ELSEWHERE_VERB,
+    description: "wrapped write namespace probe",
+    visibility: khive_types::Visibility::Verb,
+    category: khive_types::VerbCategory::Assertive,
+    params: &[],
+}];
+
+/// An inner pack that writes somewhere other than the token's namespace.
+struct ScopeInner;
+
+#[async_trait::async_trait]
+impl PackRuntime for ScopeInner {
+    fn name(&self) -> &str {
+        "scope"
+    }
+    fn note_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn entity_kinds(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn handlers(&self) -> &'static [khive_runtime::HandlerDef] {
+        SCOPE_HANDLERS
+    }
+    fn write_namespace(&self, verb: &str, _: &Value, _: &NamespaceToken) -> Option<Namespace> {
+        (verb == ELSEWHERE_VERB).then(|| Namespace::parse("scope-elsewhere").unwrap())
+    }
+    async fn dispatch(
+        &self,
+        _: &str,
+        _: Value,
+        _: &VerbRegistry,
+        _: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        Ok(json!({}))
+    }
+}
+
+impl khive_types::Pack for BrainPackRuntime<ScopeInner> {
+    const NAME: &'static str = "scope";
+    const NOTE_KINDS: &'static [&'static str] = &[];
+    const ENTITY_KINDS: &'static [&'static str] = &[];
+    const HANDLERS: &'static [khive_runtime::HandlerDef] = SCOPE_HANDLERS;
+}
+
+/// Records the write namespace of every Gate request.
+#[derive(Debug, Default)]
+struct WriteNamespaceGate(Mutex<Vec<(String, Option<String>)>>);
+
+impl khive_runtime::Gate for WriteNamespaceGate {
+    fn check(
+        &self,
+        req: &khive_runtime::GateRequest,
+    ) -> Result<khive_runtime::GateDecision, khive_runtime::GateError> {
+        self.0.lock().unwrap().push((
+            req.verb.clone(),
+            req.write_namespace
+                .as_ref()
+                .map(|ns| ns.as_str().to_owned()),
+        ));
+        Ok(khive_runtime::GateDecision::allow())
+    }
+}
+
+#[tokio::test]
+async fn a_wrapped_pack_names_its_write_namespace_to_the_gate() {
+    let gate = Arc::new(WriteNamespaceGate::default());
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_gate(gate.clone());
+    builder.register(BrainPackRuntime(Arc::new(ScopeInner)));
+    let registry = builder.build().expect("registry");
+    registry
+        .dispatch(ELSEWHERE_VERB, json!({}))
+        .await
+        .expect("dispatch");
+    assert_eq!(
+        std::mem::take(&mut *gate.0.lock().unwrap()),
+        vec![(
+            ELSEWHERE_VERB.to_owned(),
+            Some("scope-elsewhere".to_owned())
+        )]
+    );
+}
+
 fn mounted() -> MountedVerb {
     MountedVerb {
         name: "probe.verb".into(),
@@ -464,6 +568,27 @@ async fn forwards_every_runtime_method_to_the_same_inner_instance() {
     assert!(std::ptr::eq(policies, &PROBE_PROPERTY_POLICIES[..]));
     assert!(called!(note_embedding_policies, wrapper.note_embedding_policies()).is_empty());
     assert!(called!(kind_hook, wrapper.kind_hook("probe-kind")).is_none());
+    let elsewhere = called!(
+        write_namespace,
+        wrapper.write_namespace("probe.elsewhere", &json!({"argument": 7}), &token)
+    );
+    assert_eq!(
+        elsewhere.as_ref().map(Namespace::as_str),
+        Some("probe-elsewhere")
+    );
+    assert!(called!(
+        write_namespace,
+        wrapper.write_namespace("probe.verb", &json!({"argument": 7}), &token)
+    )
+    .is_none());
+    assert!(called!(
+        reads_default_read_set,
+        wrapper.reads_default_read_set("probe.elsewhere", &json!({"argument": 7}))
+    ));
+    assert!(!called!(
+        reads_default_read_set,
+        wrapper.reads_default_read_set("probe.verb", &json!({"argument": 7}))
+    ));
     let capability = called!(context_contributor, wrapper.context_contributor())
         .expect("the wrapper preserves the inner Some capability");
     assert!(Arc::ptr_eq(&capability, &stored_capability));

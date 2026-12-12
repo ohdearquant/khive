@@ -11,8 +11,10 @@ pub mod coordinator;
 pub mod daemon;
 mod legacy_quarantine;
 pub mod pack;
+#[cfg(feature = "pack-schedule")]
 pub mod pending_events;
 mod request_policy;
+pub mod request_text;
 pub mod save_sink;
 pub mod serve;
 pub mod server;

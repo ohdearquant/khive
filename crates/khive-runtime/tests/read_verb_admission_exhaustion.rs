@@ -1343,7 +1343,7 @@ async fn policy_decision_receipts_stay_strict_under_audit_admission_exhaustion()
         }
     }
     static TOOL_HANDLERS: [HandlerDef; 2] = [handler("tool.check"), handler("tool.describe")];
-    static GIT_HANDLERS: [HandlerDef; 8] = [
+    static GIT_HANDLERS: [HandlerDef; 9] = [
         handler("git.receipts"),
         handler("git.gates"),
         handler("git.status"),
@@ -1352,6 +1352,7 @@ async fn policy_decision_receipts_stay_strict_under_audit_admission_exhaustion()
         handler("git.pr_list"),
         handler("git.issue"),
         handler("git.issue_list"),
+        handler("git.check_runs"),
     ];
 
     let store = Arc::new(MemoryEventStore::default());
@@ -1414,6 +1415,7 @@ async fn policy_decision_receipts_stay_strict_under_audit_admission_exhaustion()
         ("git", "git.pr_list"),
         ("git", "git.issue"),
         ("git", "git.issue_list"),
+        ("git", "git.check_runs"),
     ] {
         assert_eq!(audit_batch.test_snapshot().pending_rows, 1);
         let error = registry

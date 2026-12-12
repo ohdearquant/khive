@@ -31,7 +31,7 @@ env:
 jobs:
   criterion:
     name: Criterion quick profile
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: ${{ inputs.timeout_minutes }}
 
     steps:

@@ -388,9 +388,12 @@ pub async fn create_notes_atomic_with_extra_statements(
                 failure,
             },
             _,
-        )) => Err(RuntimeError::Internal(format!(
-            "atomic multi-note write rolled back at op {failed_op_index}: {failure}"
-        ))),
+        )) => match failure.note_supersede_refusal() {
+            Some(message) => Err(RuntimeError::InvalidInput(message.into())),
+            None => Err(RuntimeError::Internal(format!(
+                "atomic multi-note write rolled back at op {failed_op_index}: {failure}"
+            ))),
+        },
         Err(e) => Err(RuntimeError::Storage(e.0)),
     }
 }
@@ -533,6 +536,7 @@ pub(crate) async fn prepare_atomic_note_requests(
     // ---- 1. Validate + build Note objects (all pre-write checks, same as
     // create_note_inner, before any embedding or DML is attempted). ----
     let mut notes: Vec<Note> = Vec::with_capacity(requests.len());
+    let mut supersede_targets = Vec::with_capacity(requests.len());
     for (index, request) in requests.iter().enumerate() {
         let spec = &request.spec;
         let options = &request.options;
@@ -580,6 +584,12 @@ pub(crate) async fn prepare_atomic_note_requests(
         if let Some(p) = properties {
             note = note.with_properties(p);
         }
+        supersede_targets.push(crate::note_write::NoteSupersedeTarget::prepare_create(
+            spec.token,
+            &note.kind,
+            &note.namespace,
+            note.properties.as_ref(),
+        )?);
         notes.push(note);
     }
 
@@ -891,7 +901,7 @@ pub(crate) async fn prepare_atomic_note_requests(
                 target_id: note.id,
                 expected_version: None,
                 fence: requests[note_idx].options.fence.cloned(),
-                supersede_target: None,
+                supersede_target: supersede_targets[note_idx].take(),
                 create_key: note
                     .key
                     .as_ref()

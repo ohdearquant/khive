@@ -139,6 +139,7 @@ async fn strict_mode_rejects_before_daemon_forward_when_comm_and_no_actor() {
 /// IS configured — the daemon fast-path must remain available in that case.
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-comm")]
 async fn strict_mode_allows_exec_when_comm_and_actor_configured() {
     if crate::test_process::run_in_child() {
         return;
@@ -190,6 +191,7 @@ async fn strict_mode_allows_exec_when_comm_and_actor_configured() {
 /// run_exec_inline must NOT reject even with comm + no actor (OSS default path).
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-comm")]
 async fn strict_mode_off_exec_inline_passes_with_comm_no_actor() {
     if crate::test_process::run_in_child() {
         return;

@@ -247,6 +247,7 @@ pub(crate) struct MergeParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchParams {
+    pub(crate) rerank: Option<bool>,
     /// Required, but kept `Option` at the wire boundary so a caller who omits
     /// it entirely gets the enumerated-valid-kinds error from
     /// `missing_kind_error` instead of a raw serde "missing field" message.

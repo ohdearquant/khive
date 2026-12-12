@@ -145,8 +145,9 @@ fn fold_thread_note(
 /// `properties.thread_id` equals the root UUID. The root ID is validated: it
 /// must exist in the caller namespace and its `kind` must be `"message"`.
 /// See crates/khive-pack-comm/docs/api/message-lifecycle.md#handlersrshandle_thread
-pub(crate) async fn handle_thread(
+pub(crate) async fn handle_thread_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn khive_storage::SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -159,7 +160,9 @@ pub(crate) async fn handle_thread(
     )?;
     validate_message_projection_fields("thread", p.fields.as_deref())?;
     // A forum topic is read as a whole, in number order, by a current participant.
-    if let Some(topic) = super::topic::topic_thread(runtime, token, &p, view.delegated).await? {
+    if let Some(topic) =
+        super::topic::topic_thread_with_sql(runtime, sql, token, &p, view.delegated).await?
+    {
         return Ok(topic);
     }
     let limit = p.limit.unwrap_or(100).clamp(1, 500) as usize;
@@ -182,7 +185,7 @@ pub(crate) async fn handle_thread(
         .ok_or_else(|| RuntimeError::NotFound("thread: message not found".into()))?;
 
     let (canonical_thread_id, selected_raw_thread_id, root_note): (String, Option<String>, Note) = {
-        let store = runtime.notes(token)?;
+        let store = runtime.notes_async(token).await?;
         let note = store
             .get_note(passed_uuid)
             .await
@@ -227,7 +230,7 @@ pub(crate) async fn handle_thread(
     // Push every exact pre-v1 UUID spelling into one indexed IN predicate. This
     // keeps a mixed legacy/v1 conversation whole regardless of whether lookup
     // starts from its canonical root, a new v1 child, or a legacy child.
-    let thread_store = runtime.notes(token)?;
+    let thread_store = runtime.notes_async(token).await?;
     const PAGE_SIZE: u32 = 200;
     let mut canonical_order: Vec<Uuid> = Vec::new();
     let mut canonical: HashMap<Uuid, ThreadRow> = HashMap::new();
@@ -344,7 +347,7 @@ pub(crate) async fn handle_thread(
                 let cursor_uuid = resolve_thread_id(runtime, token, raw)
                     .await?
                     .ok_or_else(|| invalid_after_cursor(raw))?;
-                let cursor_store = runtime.notes(token)?;
+                let cursor_store = runtime.notes_async(token).await?;
                 let cursor_note = cursor_store
                     .get_note(cursor_uuid)
                     .await

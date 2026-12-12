@@ -30,7 +30,7 @@ fn validate_args(args: &ExecArgs) -> Result<&str> {
 #[cfg(unix)]
 pub(super) async fn run(args: &ExecArgs) -> Result<Value> {
     use khive_mcp::serve::{
-        normalize_redundant_db_override_with_source, resolve_runtime_config_with_db_anchor,
+        normalize_redundant_db_override_with_source, resolve_serving_runtime_config_with_db_anchor,
         validate_declared_backend_access_modes, validate_wal_ceiling_topology, RuntimeConfigInputs,
     };
     use khive_mcp::server::{compute_config_id, compute_config_id_with_storage_mode};
@@ -45,7 +45,7 @@ pub(super) async fn run(args: &ExecArgs) -> Result<Value> {
     const { assert!(PROTOCOL_VERSION >= 5) };
 
     let ops = validate_args(args)?;
-    let (mut cfg, anchor) = resolve_runtime_config_with_db_anchor(RuntimeConfigInputs {
+    let (mut cfg, anchor) = resolve_serving_runtime_config_with_db_anchor(RuntimeConfigInputs {
         db: args.db.as_deref(),
         config: args.config.as_deref(),
         namespace: Namespace::local(),
@@ -135,3 +135,7 @@ pub(super) async fn run(args: &ExecArgs) -> Result<Value> {
     validate_args(args)?;
     anyhow::bail!("--plan requires a platform with Unix daemon sockets")
 }
+
+#[cfg(all(test, unix))]
+#[path = "plan_auto_embed_tests.rs"]
+mod automatic_embedding;

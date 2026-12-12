@@ -156,6 +156,26 @@ fn a_whole_check_reply_is_read() {
 }
 
 #[test]
+fn a_check_reply_with_a_finding_without_a_kind_is_refused() {
+    for finding in [
+        json!({"lines": [{"id": "line-1"}]}),
+        json!({"kind": null}),
+        json!({"kind": 1}),
+        json!("missing"),
+    ] {
+        let mut reply = whole_reply();
+        reply["findings"]
+            .as_array_mut()
+            .expect("the findings are a list")
+            .push(finding);
+        assert_eq!(
+            read(&reply).map(|_| ()),
+            Err(format!("{OF} listed a finding with no `kind`"))
+        );
+    }
+}
+
+#[test]
 fn a_check_reply_with_no_findings_list_is_refused() {
     for findings in [None, Some(json!({})), Some(json!("none"))] {
         assert_eq!(

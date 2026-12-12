@@ -319,6 +319,9 @@ impl PackRegistry {
         // claimable: a host that needs it claimed it before this call.
         runtime.seal_ingress_authority();
 
+        // Every pack answers to the core-store binding of the runtime it is built over.
+        let binding = runtime.core_store_binding().cloned();
+
         // Register every requested pack; VerbRegistryBuilder::build()
         // performs the topo-sort, so insertion order here does not matter.
         for name in names {
@@ -333,6 +336,9 @@ impl PackRegistry {
             builder
                 .pack_versions
                 .insert(install.runtime.name().to_owned(), factory.version());
+            builder
+                .pack_core_stores
+                .insert(install.runtime.name().to_owned(), binding.clone());
             builder.register_boxed(install.runtime);
             if let Some(resolver) = install.resolver {
                 builder.register_resolver(name.clone(), resolver);
@@ -486,6 +492,8 @@ impl PackRegistry {
                 .get(name.as_str())
                 .cloned()
                 .unwrap_or_else(|| default_runtime.clone());
+            // The pack answers to the core-store binding of the runtime it is built over.
+            let binding = runtime.core_store_binding().cloned();
             let install = factory.create_install(runtime);
             check_pack_has_public_verbs(factory, &install, name)?;
             if CHANNEL_INGEST_CAPABLE_PACKS.contains(&name.as_str()) {
@@ -496,6 +504,9 @@ impl PackRegistry {
             builder
                 .pack_versions
                 .insert(install.runtime.name().to_owned(), factory.version());
+            builder
+                .pack_core_stores
+                .insert(install.runtime.name().to_owned(), binding);
             builder.register_boxed(install.runtime);
             if let Some(resolver) = install.resolver {
                 builder.register_resolver(name.clone(), resolver);

@@ -328,7 +328,7 @@ fn scan_candidate(
             crate::secret_gate::check_at(description, &context.record, "description")?;
         }
         if let Some(properties) = &entity.properties {
-            crate::secret_gate::check_json_at(properties, &context.record, "properties")?;
+            crate::secret_gate::check_json_path_at(properties, &context.record, "properties")?;
         }
         crate::secret_gate::check_tags_at(&entity.tags, &context.record, "tags")?;
         return Ok(None);
@@ -418,12 +418,13 @@ fn scan_properties(
                 digest_to_hex(scanned.atom.digest()),
                 &meta.overridden_detector,
             )?;
-        } else if let Some(matched) = scanned.matches.into_iter().next() {
-            return crate::secret_gate::locate(
-                Err(RuntimeError::SecretDetected(matched)),
-                &context.record,
-                "properties",
-            );
+        } else if let Some(mut matched) = scanned.matches.into_iter().next() {
+            matched.location = Some(format!(
+                "{}.properties{}",
+                context.record,
+                crate::secret_gate::property_context::json_path(scanned.atom)
+            ));
+            return Err(RuntimeError::SecretDetected(matched));
         }
     }
     Ok(())

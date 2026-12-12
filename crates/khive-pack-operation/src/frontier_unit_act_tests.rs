@@ -27,9 +27,9 @@ fn signed(held: &[(Option<&str>, i64, bool)]) -> State {
 }
 
 fn matched(state: &State, unit: Option<&str>, repeats: bool) -> Option<i64> {
-    let unit = unit.map(|key| person(key).reference());
+    let unit = unit.map(|key| person(key).identity_key());
     state
-        .unit_act("sign", unit.as_deref(), repeats)
+        .unit_act("sign", unit.as_ref(), repeats)
         .map(|act| act.sequence)
 }
 
@@ -77,4 +77,51 @@ fn a_voided_act_is_never_taken() {
     assert_eq!(matched(&state, Some("a"), true), Some(3));
     assert_eq!(matched(&state, Some("a"), false), Some(3));
     assert_eq!(matched(&state, None, false), Some(3));
+}
+
+#[test]
+fn same_field_facts_use_the_identity_pair_and_ignore_metadata() {
+    let legacy = Identity {
+        kind: "person:dept".into(),
+        key: "boss".into(),
+        label: None,
+        entity_id: None,
+    };
+    let modern = Identity {
+        kind: "person".into(),
+        key: "dept:boss".into(),
+        label: None,
+        entity_id: None,
+    };
+    let mut modern_with_metadata = modern.clone();
+    modern_with_metadata.label = Some("renamed".into());
+    modern_with_metadata.entity_id = Some(uuid::Uuid::new_v4().to_string());
+    let fact = |sequence, who: Identity, value| Applied {
+        sequence,
+        observed_us: sequence,
+        key: format!("fact-{sequence}"),
+        recorded_by: None,
+        payload: Payload::Fact {
+            field: "status".into(),
+            value: serde_json::json!(value),
+            identity: Some(who),
+        },
+    };
+    let state = State::apply(
+        &[
+            fact(1, legacy.clone(), "legacy"),
+            fact(2, modern.clone(), "modern old"),
+            fact(3, modern_with_metadata, "modern current"),
+        ],
+        &BTreeMap::new(),
+    );
+    assert_eq!(state.facts.len(), 2);
+    assert_eq!(
+        state.facts[&("status".into(), Some(legacy.identity_key()))].value,
+        "legacy"
+    );
+    assert_eq!(
+        state.facts[&("status".into(), Some(modern.identity_key()))].value,
+        "modern current"
+    );
 }

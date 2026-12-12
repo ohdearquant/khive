@@ -6,6 +6,7 @@
 /// fields for `link`, and the transition/completion shape for the two
 /// gtd verbs.
 #[tokio::test]
+#[cfg(feature = "pack-gtd")]
 async fn atomic_success_results_carry_canonical_shaped_result_per_op() {
     if crate::test_process::run_in_child() {
         return;

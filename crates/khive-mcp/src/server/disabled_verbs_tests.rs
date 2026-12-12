@@ -27,6 +27,7 @@ fn disabled_verbs_config(policy: &str) -> khive_runtime::KhiveConfig {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn disabled_verbs_hide_capabilities_refuse_dispatch_and_keep_operator_metadata() {
     use khive_runtime::{DomainDisposition, InterceptedDispatchResult, RequestIdentity};
     let config = disabled_verbs_config("[packs.memory]\nverbs_disabled = ['memory.remember']\n");
@@ -185,6 +186,7 @@ async fn disabled_verbs_hide_capabilities_refuse_dispatch_and_keep_operator_meta
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn disabled_verbs_reject_unloaded_foreign_and_unknown_handlers_at_boot() {
     for (policy, expected) in [
         (
@@ -250,6 +252,7 @@ fn disabled_verbs_config_id_tracks_the_sorted_effective_policy() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn disabled_verbs_apply_to_implicit_main_and_its_daemon_identity() {
     let config: khive_runtime::KhiveConfig =
         toml::from_str("[packs.memory]\nverbs_disabled = ['memory.remember']\n").unwrap();

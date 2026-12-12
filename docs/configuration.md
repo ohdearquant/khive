@@ -80,13 +80,23 @@ through `RuntimeConfig::gate` when `[gate]` is absent.
 `load_with_roots`, `crates/khive-runtime/src/engine_config.rs`, the `load`
 family starting around line 298.)
 
-The `[gate]` keys decide who may call and who may write. None of them names a
-namespace: an enrolled caller reads any namespace it names in a request, and a
+The `[gate]` keys decide who may call and who may write. Apart from the
+namespace bindings below, none of them names a namespace: an enrolled caller reads any namespace it names in a request, and a
 read by id finds a record in any namespace. To keep actor A from reading actor
 B's records, give each actor its own store (its own database file and daemon,
 or its own backend through the multi-backend mounts), or install a programmatic
 `Gate` that refuses by namespace. See
 [Namespace is not isolation](multi-backend.md#namespace-is-not-isolation).
+
+`[[gate.namespace_bindings]]` rows name, for each bound namespace, the exact
+actors that may read it and write it. With `namespace_binding_mode = "observe"`
+a binding refuses nothing: it records on each request's audit row the reads and
+writes it would have refused. With `"enforce"` it refuses them as
+`namespace_not_bound`. In either mode a read or write that names a record by id
+is not checked by a binding. The keys, their validation and the audit fields are
+in the khive-gate
+[README](../crates/khive-gate/README.md#namespace-bindings) and
+[audit events](../crates/khive-gate/docs/api/audit-events.md#namespace-binding-observations).
 
 ### Brain read scope
 
@@ -217,8 +227,23 @@ model (which packs default to `main`, how a custom pack binds a backend, the
 `main`-backend requirement, canonical-path deduplication, and cross-backend
 operation limits) are documented in full in [docs/multi-backend.md](multi-backend.md)
 and annotated inline in [docs/khive-config-example.toml](khive-config-example.toml).
-This page does not repeat that material. Read those two for anything beyond
-the `--db` interaction below.
+Read those two for details beyond the routing guidance and `--db` interaction
+below.
+
+For communication storage, `comm` can use a separate backend: its message
+operations use that backend. Attachment-bearing writes have separate
+requirements because attachment ownership belongs to `main`. For forms and
+operations that need to share graph records and links with `main`, keep both
+`forms` and `operation` on `main`. Their graph
+writes are atomic within their assigned backend and cannot include records on
+another backend in the same write. Routing either pack away can therefore make
+links or references needed by those writes unavailable.
+
+An individual cross-backend `link` can still be made when the serving process
+uses the multi-backend coordinator; it stores the edge on the source backend.
+This does not make a pack's own atomic graph writes cross-backend. Traversal
+and incoming-neighbor reads also have the limits described in the
+[multi-backend guide](multi-backend.md#cross-backend-link-and-federated-search).
 
 ---
 
@@ -634,6 +659,28 @@ forwarded to the daemon, and callbacks cannot be forwarded to another process. T
 that configures `RuntimeConfig` before constructing its server can pass only its
 channels and residents to that prebuilt entrypoint; the same local-dispatch rule applies when
 that server's runtime carries validators or send routes.
+
+---
+
+## Workspace mirror
+
+Enable the Workspace pack in a persistent daemon with a writable main backend.
+Set both environment variables to enable the mirror.
+
+- `KHIVE_MIRROR_WORKSPACE_ROOT` names the absolute project directory to scan.
+- `KHIVE_MIRROR_WORKSPACE_NAMESPACE` names the authorized write namespace for
+  mirrored documents. The daemon's configured actor must have write access.
+
+Leave both unset to disable the mirror. Setting only one variable, using a
+relative or unreadable root, or supplying an invalid namespace or poll interval
+disables the mirror and produces a daemon log entry. The daemon continues
+serving. Read-only and demand daemons leave the mirror off.
+
+`KHIVE_MIRROR_WORKSPACE_POLL_SECS` defaults to two seconds and accepts a positive
+integer. The Workspace include, exclude, and file-size settings also apply to
+scheduled passes. Files are read from the root and versioned as graph documents.
+The [workspace model](../crates/khive-pack-workspace/docs/workspace-model.md)
+describes path selection, versioning, and file admission.
 
 ---
 

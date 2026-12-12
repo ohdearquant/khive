@@ -41,6 +41,7 @@ impl Pack for ExecPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: PACK_NAME,
         statements: &EXEC_SCHEMA_PLAN_STMTS,
+        postgres: &[],
     });
 }
 

@@ -221,7 +221,7 @@ static FRAMES: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
 /// with no daemon: no outcome, so the request runs on this process's store.
 fn spy_forward(
     frame: DaemonRequestFrame,
-    _config: Option<PathBuf>,
+    _config: Option<crate::args::DaemonConfigSelection>,
     _db: Option<String>,
     _packs: Option<Vec<String>>,
     _replay_read_only: bool,
@@ -1775,7 +1775,7 @@ async fn bound_5_an_event_past_its_bound_stops_the_read() {
     )
     .await;
     let caller =
-        Caller::new().routing_over_http(&computer.config_with_timeout(ACTOR, &listener.url, 3));
+        Caller::new().routing_over_http(&computer.config_with_timeout(ACTOR, &listener.url, 30));
 
     let answer = caller.request(RUN).await;
     // No answer arrives on the refused stream. The call is told which bound

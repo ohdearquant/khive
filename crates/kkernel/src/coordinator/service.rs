@@ -205,7 +205,7 @@ impl SubstrateCoordinatorService {
                     };
                     let authorized = rt.authorize(namespace.clone()).map_err(contextualize)?;
                     let token = caller.cloned().unwrap_or(authorized);
-                    let store = rt.notes(&token).map_err(contextualize)?;
+                    let store = rt.notes_async(&token).await.map_err(contextualize)?;
                     #[cfg(test)]
                     super::before_search_metadata_read(
                         super::SearchMetadataPhase::Hydrate,

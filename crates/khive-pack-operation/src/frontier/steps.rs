@@ -10,6 +10,7 @@ pub(super) fn evaluate_step(
     evals: &mut HashMap<String, StepEval>,
     name: &str,
     selection: &variants::Selection,
+    inference: &inference::Index,
 ) -> Result<(), String> {
     let step = definition
         .steps
@@ -76,14 +77,21 @@ pub(super) fn evaluate_step(
             } else {
                 (Asked::NotActivated, None)
             };
-            let reference = identity.as_ref().map(Identity::reference);
+            let reference = identity.as_ref().map(Identity::identity_key);
             let act = state
-                .unit_act(name, reference.as_deref(), slot.repeats)
+                .unit_act(name, reference.as_ref(), slot.repeats)
                 .map(|act| act.sequence);
+            let inferred = if act.is_none() && asked == Asked::Yes {
+                inference.for_unit(name, &step_type.by, reference.as_ref(), slot.repeats)
+            } else {
+                None
+            };
+            let act = act.or_else(|| inferred.as_ref().map(|evidence| evidence.sequence));
             Unit {
                 identity,
                 asked,
                 act,
+                inferred,
                 activation,
             }
         })

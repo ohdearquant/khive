@@ -263,10 +263,12 @@ fn memory_runtime() -> Arc<KhiveRuntime> {
     ))
 }
 
+#[cfg(feature = "pack-memory")]
 use crate::receipt_credentials as config_lock_runtime_receipt_credentials;
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn actual_runtime_config_producers_are_observed_once_per_runtime() {
     if crate::test_process::run_in_child() {
         return;

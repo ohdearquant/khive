@@ -12,7 +12,8 @@
 use std::collections::BTreeSet;
 
 use khive_runtime::pack::PackRegistry;
-use khive_runtime::RuntimeConfig;
+#[path = "support/linked_packs.rs"]
+mod linked_packs;
 // Keep kkernel's production force-link anchors, including feature-gated packs.
 use kkernel as _;
 
@@ -49,43 +50,21 @@ fn feature(manifest: &toml::Table, name: &str) -> Vec<String> {
 
 #[test]
 fn discovered_packs_include_the_default_and_explicitly_selected_packs() {
-    let mut expected: BTreeSet<String> = RuntimeConfig::built_in_packs().into_iter().collect();
-    assert!(
-        !expected.contains("charter"),
-        "the schema-only pack is opt-in"
-    );
-    expected.insert("charter".to_string());
-    assert!(
-        !expected.contains("forms"),
-        "the forms pack is selected by name"
-    );
-    expected.insert("forms".to_string());
-    assert!(
-        !expected.contains("operation"),
-        "the operation pack is selected by name"
-    );
-    expected.insert("operation".to_string());
-    assert!(
-        !expected.contains("projects"),
-        "the projects pack is selected by name"
-    );
-    expected.insert("projects".to_string());
-    for (name, linked) in OPTIONAL_PACKS {
-        if linked {
-            expected.insert(name.to_string());
-        }
-    }
-    if cfg!(feature = "pack-formal") {
-        expected.insert("formal".to_string());
-    }
-    if cfg!(feature = "pack-moodboard") {
-        expected.insert("moodboard".to_string());
-    }
     assert_eq!(
         discovered(),
-        expected,
-        "the linked packs must include charter, forms, operation, projects and the packs whose feature is on"
+        linked_packs::linked_packs(),
+        "the linked packs must match the enabled features"
     );
+}
+
+#[test]
+fn default_pack_selection_contains_linked_packs_except_telemetry() {
+    let mut expected = linked_packs::linked_packs();
+    expected.remove("telemetry");
+    let actual: BTreeSet<String> = khive_runtime::RuntimeConfig::built_in_packs()
+        .into_iter()
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 #[test]

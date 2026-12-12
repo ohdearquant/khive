@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedReadHalf;
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use uuid::Uuid;
 
 const HELPER: &str = "daemon::notes_repair_responsiveness_tests::notes_repair_daemon_child";

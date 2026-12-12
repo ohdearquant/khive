@@ -103,3 +103,116 @@ fn pending_index_entity_key_is_unique_across_namespaces() {
     assert!(conn.execute_batch("INSERT INTO pending_entity_indexes(entity_id, namespace, source_version, generation, first_pending_at, targets_json) VALUES ('subject', 'other', 1, 'second-generation', 20, '[]');").is_err());
     assert_eq!(pending_count(&conn), 1);
 }
+
+#[test]
+fn v71_preserves_v63_writers_and_seeks_later_recovery_pages() {
+    let mut upgraded = open_memory();
+    migrate_through(&mut upgraded, 70);
+    insert_entity(&upgraded);
+    insert_pending(&upgraded);
+    let before: String = upgraded
+        .query_row(
+            "SELECT targets_json FROM pending_entity_indexes WHERE entity_id='subject'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        run_migrations(&mut upgraded).unwrap(),
+        latest_schema_version()
+    );
+    let after: String = upgraded
+        .query_row(
+            "SELECT targets_json FROM pending_entity_indexes WHERE entity_id='subject'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(before, after);
+    let mut fresh = open_memory();
+    run_migrations(&mut fresh).unwrap();
+    let index = |conn: &Connection| {
+        conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='idx_pending_entity_indexes_order'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(index(&upgraded), index(&fresh));
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.name == "pending_entity_index_order")
+        .unwrap();
+    assert_eq!(migration.version, 71);
+    let changes = upgraded.total_changes();
+    run_migrations(&mut upgraded).unwrap();
+    assert_eq!(upgraded.total_changes(), changes);
+
+    let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        upgraded
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n")
+    };
+    let first = plan(
+        include_str!("../../sql/pending-entity-index-page-first.sql"),
+        &[&17],
+    );
+    assert!(
+        first.contains("idx_pending_entity_indexes_order"),
+        "{first}"
+    );
+    assert!(!first.contains("TEMP B-TREE"), "{first}");
+    let later = plan(
+        include_str!("../../sql/pending-entity-index-page-after.sql"),
+        &[&10, &"subject", &17],
+    );
+    assert!(
+        later.contains("SEARCH") && later.contains("idx_pending_entity_indexes_order"),
+        "{later}"
+    );
+    assert!(!later.contains("TEMP B-TREE"), "{later}");
+
+    // The exact V63 writer parameter shapes still work after the forward index.
+    let old_insert = include_str!("../../sql/pending-entity-index-insert.sql");
+    let old_replace = include_str!("../../sql/pending-entity-index-replace.sql");
+    let targets = r#"[{"kind":{"kind":"fts"},"done":false,"attempts":0,"last_error":null,"next_eligible_at":20}]"#;
+    upgraded
+        .execute(
+            old_insert,
+            rusqlite::params!["another", "other", 1, "generation-2", 20, targets],
+        )
+        .unwrap();
+    assert_eq!(
+        upgraded
+            .execute(
+                old_replace,
+                rusqlite::params![
+                    "another",
+                    "moved",
+                    2,
+                    "generation-3",
+                    20,
+                    targets,
+                    "generation-2"
+                ]
+            )
+            .unwrap(),
+        1
+    );
+    let due = include_str!("../../sql/pending-entity-index-read-due.sql");
+    let bytes:i64=upgraded.query_row("SELECT octet_length(entity_id)+octet_length(namespace)+octet_length(generation)+octet_length(targets_json)+16 FROM pending_entity_indexes WHERE entity_id='another'",[],|row|row.get(0)).unwrap();
+    for (at, expected) in [(19, false), (20, true)] {
+        let found = upgraded
+            .prepare(due)
+            .unwrap()
+            .exists(rusqlite::params!["another", "generation-3", bytes, at])
+            .unwrap();
+        assert_eq!(found, expected);
+    }
+}

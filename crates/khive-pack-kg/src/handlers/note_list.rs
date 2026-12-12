@@ -230,7 +230,8 @@ pub(super) async fn list_keyed_notes(
     let raw_more = loop {
         let scan_limit = (MAX_SCAN - scanned).min(200);
         let (page, next) = runtime
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_keyed_notes(
                 token.namespace().as_str(),
                 &filter,

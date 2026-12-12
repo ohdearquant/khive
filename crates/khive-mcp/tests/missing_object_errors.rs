@@ -66,3 +66,55 @@ async fn absent_blob_entity_and_tree_share_not_found_envelope() {
         assert_eq!(entry["error"]["kind"], "runtime_error", "{entry}");
     }
 }
+
+#[tokio::test]
+async fn blob_text_read_through_request_accepts_dsl_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: Some(dir.path().join("records.db")),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let store =
+        Arc::new(khive_db::stores::blob::FsBlobStore::new(dir.path().join("blobs"), 0).unwrap());
+    let content_ref = store
+        .put("first\ncafé 🦊\n".as_bytes().to_vec())
+        .await
+        .unwrap();
+    runtime.install_blob_store(store).unwrap();
+    let server = KhiveMcpServer::with_packs(runtime, &["kg".into(), "blob".into()]).unwrap();
+
+    let ops = format!(
+        r#"blob.get(content_ref="{content_ref}", as="text", line_range={{"offset":1,"length":1}}, char_range={{"offset":3,"length":3}})"#
+    );
+    let response = server
+        .dispatch_request_local(RequestParams {
+            ops,
+            presentation: Some("verbose".into()),
+            format: Some("json".into()),
+            ..RequestParams::default()
+        })
+        .await
+        .unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
+    let result = &response["results"][0];
+    assert_eq!(result["ok"], true, "{response}");
+    assert_eq!(result["result"]["text"], "é 🦊");
+    assert_eq!(
+        result["result"]["line_range"],
+        json!({"offset": 1, "length": 1})
+    );
+    assert_eq!(
+        result["result"]["char_range"],
+        json!({"offset": 3, "length": 3})
+    );
+
+    let result = request(
+        &server,
+        "blob.get",
+        json!({"content_ref": content_ref.to_string(), "as": "text", "line_range": {"offset": 1}}),
+    )
+    .await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["result"]["text"], "café 🦊\n");
+}

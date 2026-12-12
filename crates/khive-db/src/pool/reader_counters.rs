@@ -22,13 +22,15 @@ pub(crate) enum StandaloneReaderPurpose {
     /// An operator diagnostic that requires a physically independent
     /// snapshot. Kept separate from request traffic in diagnostics.
     DiagnosticsIndependentSnapshot,
+    /// ADR-100 (2026-10-24): deadline-bounded, named database copy.
+    DatabaseCopy,
 }
 
 impl StandaloneReaderPurpose {
     fn is_infrastructure(self) -> bool {
         matches!(
             self,
-            Self::BootSchemaProbe | Self::DiagnosticsIndependentSnapshot
+            Self::BootSchemaProbe | Self::DiagnosticsIndependentSnapshot | Self::DatabaseCopy
         )
     }
 }
@@ -56,7 +58,7 @@ pub struct ReaderAcquisitionSnapshot {
     /// Successful request-path standalone opens from the closed exception
     /// list (currently explicit raw-SQL deferred transactions only).
     pub standalone_opens: u64,
-    /// Successful boot/diagnostic standalone opens, attributed separately so
+    /// Successful boot/diagnostic/database-copy standalone opens, attributed separately so
     /// request traffic cannot be inferred from infrastructure activity.
     pub infrastructure_standalone_opens: u64,
     /// Reader-admission waits that exhausted `checkout_timeout` before any

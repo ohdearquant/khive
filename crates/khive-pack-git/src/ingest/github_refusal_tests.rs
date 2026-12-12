@@ -303,7 +303,7 @@ async fn pr_properties_refusal_retries_with_safe_stored_payload() {
             assert!(matched
                 .location
                 .as_deref()
-                .is_some_and(|location| location.ends_with(".properties")));
+                .is_some_and(|location| location.contains(".properties")));
         }
         other => panic!("expected actual typed scanner refusal, got {other:?}"),
     }

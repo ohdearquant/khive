@@ -15,10 +15,21 @@ pre-actor-aware callers could never match.
 
 ## `GateRequest`
 
-The serialized fields `actor`, `namespace`, `verb`, `args`, and `context` are policy input and are a
-public compatibility contract. `verb` must be non-empty; `actor` and `namespace` enforce their own
+The serialized fields `actor`, `namespace`, `verb`, `args`, `context`, `write_namespace` and
+`read_set` are policy input and are a public compatibility contract. `verb` must be non-empty; `actor` and `namespace` enforce their own
 invariants. `try_new` returns `GateValidationError`, `new` panics for trusted inputs, and
 `with_context` attaches session, timestamp, and transport-source metadata.
+
+Two scope fields describe the namespaces the call touches (ADR-007). `write_namespace` is the
+namespace the call's token writes, and is absent for a check that authorizes a read only, such as
+the per-namespace check `authorize_with_visibility` makes for each extra visible namespace.
+`read_set` lists the namespaces the call's token reads. The runtime mints that token before it asks
+the gate and fills both fields from it, on a dispatched call, on a nested dispatch and on every check
+a handler makes with the caller's token; a call that names a namespace reads that namespace alone
+unless the verb is declared to keep the default read set beside it. Both fields are omitted from the
+serialized form when unset, and a request without them parses with `write_namespace` absent and
+`read_set` empty. `context.declared_default_read` says whether the verb is so declared; it is
+serialized only when true.
 
 `args` is the submitted value at the dispatch boundary, before handler canonicalization and
 kind hooks. A gate may inspect it, but it is not a promise of the effective value that the

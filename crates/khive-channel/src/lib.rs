@@ -622,6 +622,11 @@ pub enum ChannelError {
     /// cannot help (for example SMTP 5xx or a Telegram client-error response).
     #[error("permanent transport error: {0}")]
     PermanentTransport(String),
+    /// A body delivery was attempted but no definitive final outcome was established.
+    /// Automatic retry may duplicate delivery; the coordinator must persist an
+    /// uncertainty hold rather than treating this as a known rejection (ADR-122 A5).
+    #[error("delivery outcome unknown: {0}")]
+    DeliveryUnknown(String),
     /// Authentication failure (TLS, credentials, etc.).
     #[error("authentication error: {0}")]
     Auth(String),
@@ -636,18 +641,23 @@ pub enum ChannelError {
     InvalidEnvelope(String),
 }
 
-/// Whether an outbound delivery error should remain pending or terminate the
-/// message. Attempt count never changes this classification.
+/// Whether an outbound delivery error is retryable, a definitive rejection,
+/// or an uncertain result requiring a hold. Attempt count never changes this
+/// classification; it does not itself persist delivery state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryFailureClass {
     Transient,
     Permanent,
+    /// Delivery may have happened. Hold for attention without scheduling a retry
+    /// or recording a definitive delivered/failed result (ADR-122 A5).
+    Unknown,
 }
 
 impl ChannelError {
     /// Classify this error for durable outbound-note delivery state.
     pub fn delivery_failure_class(&self) -> DeliveryFailureClass {
         match self {
+            Self::DeliveryUnknown(_) => DeliveryFailureClass::Unknown,
             Self::Transport(_) | Self::RetryableAuth(_) | Self::RateLimited { .. } => {
                 DeliveryFailureClass::Transient
             }

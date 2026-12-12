@@ -1,11 +1,16 @@
 //! Duplicate judgments share the ordinary lifecycle decision and guarded write.
 
+use std::sync::Arc;
+
 use super::{CompleteDecision, DependencyOptions, TransitionDecision, TransitionEdit};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::Note;
 use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::{SqlAccess, SqlDialect};
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::queries::{select, Query};
 
 async fn partner(
     runtime: &KhiveRuntime,
@@ -29,7 +34,8 @@ async fn partner(
         ));
     }
     let note = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .get_note(id)
         .await?
         .filter(|note| note.deleted_at.is_none())
@@ -57,8 +63,19 @@ pub async fn prepare_transition(
     duplicate_of: Option<&str>,
     expected_version: Option<i64>,
 ) -> Result<(TransitionDecision, Option<Uuid>), RuntimeError> {
-    let mut decision =
+    let decision =
         super::prepare_transition(runtime, token, raw_id, raw_status, edit, options).await?;
+    guard_transition(runtime, token, decision, duplicate_of, expected_version).await
+}
+
+/// Check the original decision before a canonical annotation can change properties.
+pub(super) async fn guard_transition(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    mut decision: TransitionDecision,
+    duplicate_of: Option<&str>,
+    expected_version: Option<i64>,
+) -> Result<(TransitionDecision, Option<Uuid>), RuntimeError> {
     let (note, target) = match &decision {
         TransitionDecision::NoOp { note, target, .. }
         | TransitionDecision::Write { note, target, .. } => (note, target),
@@ -155,16 +172,35 @@ pub fn transition_statement(
         super::gtd_transition_statement(snapshot, expected_current, target, new_props, updated_at)?;
     if let Some(id) = duplicate_of {
         validate_judgment(snapshot, target, new_props, id)?;
-    }
-    // Every lifecycle write is fenced on the snapshot's version as well as its
-    // update time, so a version checked at preparation still holds at the write
-    // even when a concurrent change left updated_at where it was.
-    let param = statement.params.len() + 1;
-    statement.sql.push_str(&format!(" AND version = ?{param}"));
-    statement.params.push(SqlValue::Integer(snapshot.version));
-    if let Some(id) = duplicate_of {
         require_partner(&mut statement, id);
     }
+    Ok(statement)
+}
+
+/// Dialect-aware counterpart of [`transition_statement`].
+pub fn transition_statement_for_dialect(
+    snapshot: &Note,
+    expected_current: &str,
+    target: &str,
+    new_props: &Value,
+    updated_at: i64,
+    duplicate_of: Option<Uuid>,
+    dialect: SqlDialect,
+) -> Result<SqlStatement, RuntimeError> {
+    let mut statement = transition_statement(
+        snapshot,
+        expected_current,
+        target,
+        new_props,
+        updated_at,
+        duplicate_of,
+    )?;
+    let query = if duplicate_of.is_some() {
+        Query::TaskTransitionUpdateDuplicate
+    } else {
+        Query::TaskTransitionUpdate
+    };
+    statement.sql = select(query, dialect).into_owned();
     Ok(statement)
 }
 
@@ -190,15 +226,33 @@ pub fn noop_assertion_statement(
     Ok(statement)
 }
 
+/// Dialect-aware counterpart of [`noop_assertion_statement`].
+pub fn noop_assertion_statement_for_dialect(
+    snapshot: &Note,
+    expected_current: &str,
+    duplicate_of: Option<Uuid>,
+    dialect: SqlDialect,
+) -> Result<SqlStatement, RuntimeError> {
+    let mut statement = noop_assertion_statement(snapshot, expected_current, duplicate_of)?;
+    let query = if duplicate_of.is_some() {
+        Query::TaskNoopAssertionDuplicate
+    } else {
+        Query::TaskNoopAssertion
+    };
+    statement.sql = select(query, dialect).into_owned();
+    Ok(statement)
+}
+
 pub(super) async fn assert_noop(
-    runtime: &KhiveRuntime,
+    sql: &Arc<dyn SqlAccess>,
     snapshot: &Note,
     current: &str,
     duplicate_of: Option<Uuid>,
 ) -> Result<(), RuntimeError> {
     if duplicate_of.is_some() {
-        let statement = noop_assertion_statement(snapshot, current, duplicate_of)?;
-        let rows = runtime.sql().reader().await?.query_all(statement).await?;
+        let statement =
+            noop_assertion_statement_for_dialect(snapshot, current, duplicate_of, sql.dialect())?;
+        let rows = sql.reader().await?.query_all(statement).await?;
         if rows.len() != 1 {
             return Err(RuntimeError::InvalidInput(
                 "duplicate cancellation assertion changed after preparation".into(),

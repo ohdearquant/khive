@@ -62,10 +62,11 @@ jobs; `CI gate` reports the scope it took. The dependents come from the workspac
 `scripts/ci.sh`), a `Cargo.toml` or `Cargo.lock`, cargo and toolchain configuration, or any path
 outside crate source runs the full suite, and so does every push to `main`.
 
-Pull requests from this repository's own `codex/` branches are built and tested on a dedicated host
-before review, and reach `main` through an `integration/**` branch whose push run executes every CI
-job on the merged tree. The optional benchmark and audit workflows skip every pull request from those
-branches and run on the integration push instead (the benchmark trend workflow on `main`).
+Pull requests from this repository's own `work/` branches are built and tested on a dedicated host
+before review. Related changes can be combined in a `train/` pull request, which runs the ordinary
+pull-request checks on the proposed merged tree. The optional benchmark and audit workflows skip
+same-repository `work/` pull requests and run for `train/` pull requests. Existing integration push
+triggers and post-merge `main` checks remain in place.
 
 ## Pull Request Workflow
 

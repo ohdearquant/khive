@@ -65,5 +65,10 @@ Rationale for 2000 specifically:
 - cheap to override per invocation (`kkernel exec --atomic --atomic-max-ops
   N`) without touching this default
 
+A pack whose write is one unit by its own contract may prepare it under its own
+maximum with `khive_runtime::prepare_canonical_changeset_within` (ADR-099
+Amendment 9). The forms pack passes 16,000; every other caller of
+`prepare_canonical_changeset` keeps this default.
+
 Revisit once the load-harness (ADR-067 Component A) has real
 per-op-count latency data under contention.

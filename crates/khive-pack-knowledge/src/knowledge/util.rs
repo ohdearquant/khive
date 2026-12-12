@@ -6,8 +6,10 @@ use uuid::Uuid;
 
 use khive_runtime::{micros_to_iso, KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::SqlAccess;
 
 use super::schema::{Atom, Domain};
+use crate::queries::{self, Query};
 
 // ─── TF-IDF weight defaults ───────────────────────────────────────────────────
 
@@ -345,11 +347,11 @@ pub(super) fn atom_embed_text_fields(name: &str, content: &str, tags: &str) -> S
 // ─── atom id resolver ─────────────────────────────────────────────────────────
 
 pub(super) async fn resolve_atom_id(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     ns: &str,
     id_or_slug: &str,
 ) -> Result<String, RuntimeError> {
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = sql
         .reader()
         .await
@@ -359,23 +361,23 @@ pub(super) async fn resolve_atom_id(
         // Atom ids are stored as lowercase hyphenated text, so bind the parsed
         // value's canonical form, not the spelling the caller used.
         reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_atom_resolve_id").into(),
-                params: vec![
+            .query_row(queries::statement(
+                Query::AtomResolveId,
+                dialect,
+                vec![
                     SqlValue::Text(uuid.as_hyphenated().to_string()),
                     SqlValue::Text(ns.to_owned()),
                 ],
-                label: None,
-            })
+            ))
             .await
             .map_err(|e| sql_err("resolve_atom_id by id", e))?
     } else {
         reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_atom_resolve_slug").into(),
-                params: vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
-                label: None,
-            })
+            .query_row(queries::statement(
+                Query::AtomResolveSlug,
+                dialect,
+                vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
+            ))
             .await
             .map_err(|e| sql_err("resolve_atom_id by slug", e))?
     };
@@ -387,6 +389,7 @@ pub(super) async fn resolve_atom_id(
 
 pub(super) async fn compute_embedding_coverage(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     ns: &str,
     total_atoms: i64,
@@ -394,6 +397,11 @@ pub(super) async fn compute_embedding_coverage(
     if total_atoms <= 0 || runtime.default_embedder_name().is_empty() {
         return Ok(0.0);
     }
+    queries::refuse_unsupported_on_postgres(
+        sql.dialect(),
+        "knowledge.stats.embedding_coverage",
+        "sqlite-vec atom vector tables are not available on Postgres",
+    )?;
 
     match runtime.vectors(token) {
         Ok(_) => {}
@@ -403,7 +411,6 @@ pub(super) async fn compute_embedding_coverage(
 
     let model = runtime.default_embedder_name().to_owned();
     let table_name = format!("vec_{}", super::vamana::sanitize_model_key(&model));
-    let sql = runtime.sql();
     let mut reader = sql
         .reader()
         .await

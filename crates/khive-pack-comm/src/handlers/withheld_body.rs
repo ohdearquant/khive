@@ -162,7 +162,7 @@ pub(crate) async fn handle_withheld_body(
         }
         Err(error) => return Err(error),
     };
-    let note = match runtime.notes(token)?.get_note(id).await? {
+    let note = match runtime.notes_async(token).await?.get_note(id).await? {
         Some(note) if note.namespace == token.namespace().as_str() => note,
         _ => {
             audit_outcome(runtime, token, Some(id), OUTCOME_NOT_FOUND).await?;

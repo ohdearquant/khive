@@ -1,15 +1,18 @@
 //! Core message primitives: ID helpers and the dual-write delivery function.
 
+use khive_runtime::error::RequestedWritePhase;
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use khive_runtime::{micros_to_iso, KhiveRuntime, Namespace, NamespaceToken, RuntimeError};
-use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::types::SqlValue;
 #[cfg(test)]
 use khive_storage::StorageError;
-use khive_storage::{note::Note, WriterTaskRequestState};
+use khive_storage::{note::Note, SqlAccess, WriterTaskRequestState};
 use khive_types::{Details, KhiveError};
+
+use crate::queries::{self, Query};
 
 pub(crate) const COMM_SCHEMA_VERSION: u64 = 1;
 pub(crate) const COMM_STABLE_PROPERTY_KEYS: &[&str] = &[
@@ -144,6 +147,40 @@ fn attach_outbound_id_to_ambiguous_write(outbound_id: Uuid, error: RuntimeError)
         }
         other => other,
     }
+}
+
+fn message_write_phase(
+    verb: &str,
+    from_actor: Option<&str>,
+    to_actor: Option<&str>,
+    attachments: &[khive_storage::NewAttachment],
+    transport: Option<&khive_runtime::comm_transport::SenderEnvelope>,
+) -> RequestedWritePhase {
+    // Attached and node sends are outside this operation-local sole-write proof.
+    if verb == "comm.send" {
+        let recipient = to_actor.map(crate::node_route::classify_recipient);
+        if !attachments.is_empty()
+            || transport.is_some()
+            || recipient.is_some_and(|form| form != crate::node_route::RecipientForm::Local)
+        {
+            RequestedWritePhase::AfterPossibleWrite
+        } else if from_actor.is_some() && recipient == Some(crate::node_route::RecipientForm::Local)
+        {
+            RequestedWritePhase::SoleAtomicWrite
+        } else {
+            RequestedWritePhase::Unproven
+        }
+    } else {
+        RequestedWritePhase::Unproven
+    }
+}
+
+fn message_write_failure(
+    outbound_id: Uuid,
+    phase: RequestedWritePhase,
+    error: RuntimeError,
+) -> RuntimeError {
+    attach_outbound_id_to_ambiguous_write(outbound_id, error).with_requested_write_phase(phase)
 }
 
 pub(crate) fn note_to_message_json(note: &Note) -> Value {
@@ -296,23 +333,21 @@ pub(crate) struct MessageWrite {
 }
 
 async fn recent_external_outbound_count(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     policy: &khive_runtime::OutboundEmailPolicy,
 ) -> Result<u64, RuntimeError> {
     const DAY_MICROS: i64 = 24 * 60 * 60 * 1_000_000;
     let now = chrono::Utc::now().timestamp_micros();
     let since = now.saturating_sub(DAY_MICROS);
-    let mut reader = runtime
-        .sql()
-        .reader()
-        .await
-        .map_err(RuntimeError::Storage)?;
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
     let rows = reader
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("comm_external_outbound_email_recipients_since").into(),
-            params: vec![SqlValue::Integer(since), SqlValue::Integer(now)],
-            label: Some("comm_external_outbound_email_recipients_since".into()),
-        })
+        .query_all(queries::labeled_statement(
+            Query::CommExternalOutboundEmailRecipientsSince,
+            dialect,
+            "comm_external_outbound_email_recipients_since",
+            vec![SqlValue::Integer(since), SqlValue::Integer(now)],
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
     rows.iter().try_fold(0u64, |count, row| {
@@ -344,6 +379,7 @@ fn external_email_denied(verb: &str, condition: &str) -> RuntimeError {
 /// Write the outbound/inbound pair for one message with no transport row. See
 /// [`dual_write_message_with_transport`] for the variant that commits a sender transport row
 /// in the same transaction.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dual_write_message_with_identity(
     runtime: &KhiveRuntime,
@@ -364,8 +400,53 @@ pub(crate) async fn dual_write_message_with_identity(
     attachments: &[khive_storage::NewAttachment],
     identity: Option<&crate::idempotency::MessageIdentity>,
 ) -> Result<MessageWrite, RuntimeError> {
-    dual_write_message_with_transport(
+    dual_write_message_with_identity_and_sql(
         runtime,
+        runtime.sql().as_ref(),
+        caller_token,
+        verb,
+        from,
+        to,
+        subject,
+        content,
+        thread_id,
+        sent_at,
+        sent_by_process,
+        from_actor,
+        to_actor,
+        in_reply_to_message_id,
+        references_chain,
+        tags,
+        attachments,
+        identity,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dual_write_message_with_identity_and_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
+    caller_token: &NamespaceToken,
+    verb: &str,
+    from: &str,
+    to: &str,
+    subject: Option<&str>,
+    content: &str,
+    thread_id: Option<&str>,
+    sent_at: &str,
+    sent_by_process: Option<&str>,
+    from_actor: Option<&str>,
+    to_actor: Option<&str>,
+    in_reply_to_message_id: Option<&str>,
+    references_chain: Option<&str>,
+    tags: Option<&[String]>,
+    attachments: &[khive_storage::NewAttachment],
+    identity: Option<&crate::idempotency::MessageIdentity>,
+) -> Result<MessageWrite, RuntimeError> {
+    dual_write_message_with_transport_and_sql(
+        runtime,
+        sql,
         caller_token,
         verb,
         from,
@@ -391,6 +472,7 @@ pub(crate) async fn dual_write_message_with_identity(
 /// transport row is committed in the same transaction as the notes: either the pair and the row
 /// all exist afterwards, or none of them do. The envelope's `outbound_note_id` is set here to the
 /// outbound note this call creates.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dual_write_message_with_transport(
     runtime: &KhiveRuntime,
@@ -412,6 +494,54 @@ pub(crate) async fn dual_write_message_with_transport(
     identity: Option<&crate::idempotency::MessageIdentity>,
     transport: Option<khive_runtime::comm_transport::SenderEnvelope>,
 ) -> Result<MessageWrite, RuntimeError> {
+    dual_write_message_with_transport_and_sql(
+        runtime,
+        runtime.sql().as_ref(),
+        caller_token,
+        verb,
+        from,
+        to,
+        subject,
+        content,
+        thread_id,
+        sent_at,
+        sent_by_process,
+        from_actor,
+        to_actor,
+        in_reply_to_message_id,
+        references_chain,
+        tags,
+        attachments,
+        identity,
+        transport,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dual_write_message_with_transport_and_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
+    caller_token: &NamespaceToken,
+    verb: &str,
+    from: &str,
+    to: &str,
+    subject: Option<&str>,
+    content: &str,
+    thread_id: Option<&str>,
+    sent_at: &str,
+    sent_by_process: Option<&str>,
+    from_actor: Option<&str>,
+    to_actor: Option<&str>,
+    in_reply_to_message_id: Option<&str>,
+    references_chain: Option<&str>,
+    tags: Option<&[String]>,
+    attachments: &[khive_storage::NewAttachment],
+    identity: Option<&crate::idempotency::MessageIdentity>,
+    transport: Option<khive_runtime::comm_transport::SenderEnvelope>,
+) -> Result<MessageWrite, RuntimeError> {
+    let write_phase =
+        message_write_phase(verb, from_actor, to_actor, attachments, transport.as_ref());
     let recipient_ns_str = to.trim();
     if from != recipient_ns_str {
         // When actor labels are provided this is an actor-addressed local send;
@@ -520,7 +650,7 @@ pub(crate) async fn dual_write_message_with_transport(
             }
             let normalized = khive_types::email_address::normalize_email_recipient(recipient)
                 .ok_or_else(|| external_email_denied(verb, "recipient address is invalid"))?;
-            let suppressions = crate::handlers::load_outbound_email_suppressions(runtime)
+            let suppressions = crate::handlers::load_outbound_email_suppressions_with_sql(sql)
                 .await
                 .map_err(|_| external_email_denied(verb, "suppression check is unavailable"))?;
             let recipient_key = policy.recipient_key(&normalized);
@@ -534,7 +664,7 @@ pub(crate) async fn dual_write_message_with_transport(
             let cap = policy
                 .external_daily_cap()
                 .ok_or_else(|| external_email_denied(verb, "daily external cap is unavailable"))?;
-            let recent_count = recent_external_outbound_count(runtime, policy)
+            let recent_count = recent_external_outbound_count(sql, policy)
                 .await
                 .map_err(|_| {
                     external_email_denied(verb, "daily external cap check is unavailable")
@@ -556,7 +686,7 @@ pub(crate) async fn dual_write_message_with_transport(
             // no network I/O), and a refresh older than the configured maximum age refuses, so
             // a long mirror outage stops new external messages from queueing behind it.
             if let Some(mirror) = policy.suppression_mirror() {
-                let last_refresh = crate::handlers::suppression_mirror_last_refresh(runtime)
+                let last_refresh = crate::handlers::suppression_mirror_last_refresh_with_sql(sql)
                     .await
                     .map_err(|_| {
                         external_email_denied(verb, "suppression mirror check is unavailable")
@@ -715,7 +845,7 @@ pub(crate) async fn dual_write_message_with_transport(
             extra_statements,
         )
         .await
-        .map_err(|error| attach_outbound_id_to_ambiguous_write(outbound_id, error))?
+        .map_err(|error| message_write_failure(outbound_id, write_phase, error))?
         {
             khive_runtime::keyed_message::KeyedMessageWrite::Created {
                 notes,
@@ -739,7 +869,7 @@ pub(crate) async fn dual_write_message_with_transport(
             extra_statements,
         )
         .await
-        .map_err(|error| attach_outbound_id_to_ambiguous_write(outbound_id, error))?
+        .map_err(|error| message_write_failure(outbound_id, write_phase, error))?
     };
     drop(external_admission_guard);
     Ok(MessageWrite {

@@ -1,5 +1,7 @@
 // Included in daemon::tests::handover to reuse its isolated socket fixtures.
 
+use tokio::net::UnixStream;
+
 async fn real_response(server: crate::server::KhiveMcpServer, request_bytes: &[u8]) -> Vec<u8> {
     let (mut client, peer) = UnixStream::pair().unwrap();
     let task = tokio::spawn(khive_runtime::daemon::serve_connection_for_test(

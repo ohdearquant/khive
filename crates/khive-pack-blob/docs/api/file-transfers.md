@@ -31,8 +31,8 @@ existing destination must be a regular file rather than a symlink or directory.
 Both verbs require the canonical import and export roots to be disjoint at
 each call. Equal roots and nesting in either direction refuse both operations.
 Both operator and wire calls use confinement. Both verbs are classified as
-write operations and refuse on a read-only runtime. `blob.get` retains its
-existing base64 and frame limits.
+write operations and refuse on a read-only runtime. `blob.get` supports base64
+and UTF-8 text reads subject to its response frame limit.
 
 These paths refer to the server filesystem. Multitenant deployments must not
 expose `blob.import` or `blob.export`. There is no automatic hosted-surface

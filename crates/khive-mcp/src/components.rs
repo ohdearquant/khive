@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::server::KhiveMcpServer;
 
 mod backoff;
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-blob", feature = "pack-schedule"))]
 use backoff::restart_delay_ms;
 use backoff::Backoff;
 
@@ -495,11 +495,16 @@ impl From<&'static DaemonComponentRegistration> for ComponentRegistration {
 const SCHEDULE_COMPONENT_NAME: &str = "schedule-tick";
 pub(crate) const EMAIL_OUTBOUND_COMPONENT_NAME: &str = "email-outbound";
 pub(crate) const TELEGRAM_OUTBOUND_COMPONENT_NAME: &str = "telegram-outbound";
+#[cfg(feature = "pack-schedule")]
 const SCHEDULE_MAX_RESTARTS: u32 = 5;
+#[cfg(feature = "pack-schedule")]
 const SCHEDULE_BACKOFF_INITIAL_MS: u64 = 1_000;
+#[cfg(feature = "pack-schedule")]
 const SCHEDULE_BACKOFF_MAX_MS: u64 = 60_000;
+#[cfg(feature = "pack-schedule")]
 const SCHEDULE_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
 
+#[cfg(feature = "pack-schedule")]
 fn schedule_component_registration(
     runtime: khive_runtime::KhiveRuntime,
     interval: Duration,
@@ -530,6 +535,9 @@ pub(crate) fn idle_retirement_obligations(server: &KhiveMcpServer) -> Vec<String
     let mut obligations: Vec<String> = inventory::iter::<DaemonComponentRegistration>()
         .map(|registration| format!("unclassified_component:{}", registration.name))
         .collect();
+    #[cfg(not(feature = "pack-blob"))]
+    let _ = server;
+    #[cfg(feature = "pack-blob")]
     if server.blob_upload_manager().is_some() {
         obligations.push(format!("service_obligation:{BLOB_UPLOAD_COMPONENT_NAME}"));
     }
@@ -538,6 +546,7 @@ pub(crate) fn idle_retirement_obligations(server: &KhiveMcpServer) -> Vec<String
     obligations
 }
 
+#[cfg(feature = "pack-blob")]
 fn blob_upload_component_registration(
     manager: Arc<khive_pack_blob::uploads::UploadManager>,
 ) -> ComponentRegistration {
@@ -552,6 +561,7 @@ fn blob_upload_component_registration(
     }
 }
 
+#[cfg(feature = "pack-blob")]
 async fn blob_upload_sweep_loop(
     manager: Arc<khive_pack_blob::uploads::UploadManager>,
     ctx: HostContext,
@@ -784,7 +794,10 @@ pub(crate) fn start_daemon_components_with_schedule(
     server: &KhiveMcpServer,
     schedule_runtime: Option<khive_runtime::KhiveRuntime>,
 ) -> usize {
+    #[cfg(feature = "pack-blob")]
     let regs = component_registrations(schedule_runtime, server.blob_upload_manager());
+    #[cfg(not(feature = "pack-blob"))]
+    let regs = component_registrations(schedule_runtime);
     start_component_registrations(
         regs,
         server,
@@ -795,30 +808,38 @@ pub(crate) fn start_daemon_components_with_schedule(
 
 fn component_registrations(
     schedule_runtime: Option<khive_runtime::KhiveRuntime>,
-    upload_manager: Option<Arc<khive_pack_blob::uploads::UploadManager>>,
+    #[cfg(feature = "pack-blob")] upload_manager: Option<
+        Arc<khive_pack_blob::uploads::UploadManager>,
+    >,
 ) -> Vec<ComponentRegistration> {
     let linked: Vec<&'static DaemonComponentRegistration> =
         inventory::iter::<DaemonComponentRegistration>().collect();
-    let mut regs: Vec<ComponentRegistration> = linked
+    let regs: Vec<ComponentRegistration> = linked
         .into_iter()
         .map(ComponentRegistration::from)
         .collect();
+    #[cfg(any(feature = "pack-schedule", feature = "pack-blob"))]
+    let mut regs = regs;
     // Defense in depth for callers outside the normal serve constructor: the
     // schedule loop begins every tick with stale-claim reclaim DML, so a
     // read-only assigned runtime must never become a supervised component.
+    #[cfg(not(feature = "pack-schedule"))]
+    let _ = schedule_runtime;
+    #[cfg(feature = "pack-schedule")]
     if let Some(runtime) = schedule_runtime.filter(|runtime| !runtime.is_read_only()) {
         regs.push(schedule_component_registration(
             runtime,
             crate::pending_events::tick_interval_from_env(),
         ));
     }
+    #[cfg(feature = "pack-blob")]
     if let Some(manager) = upload_manager {
         regs.push(blob_upload_component_registration(manager));
     }
     regs
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-blob", feature = "pack-schedule"))]
 fn start_components(
     regs: &[&'static DaemonComponentRegistration],
     server: &KhiveMcpServer,
@@ -1088,7 +1109,7 @@ async fn supervise(
 #[path = "components_outbox_tests.rs"]
 mod outbox_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-blob", feature = "pack-schedule"))]
 #[path = "components_tests.rs"]
 mod tests;
 

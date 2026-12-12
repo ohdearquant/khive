@@ -342,15 +342,41 @@ impl NoteSupersedeTarget {
         else {
             return Ok(None);
         };
+        Self::prepare_value(token, &snapshot.namespace, proposed).map(Some)
+    }
+
+    pub(crate) fn prepare_create(
+        token: &NamespaceToken,
+        kind: &str,
+        namespace: &str,
+        properties: Option<&serde_json::Value>,
+    ) -> RuntimeResult<Option<Box<Self>>> {
+        if kind != "memory" {
+            return Ok(None);
+        }
+        let Some(proposed) = properties
+            .and_then(|properties| properties.get("supersedes"))
+            .filter(|value| !value.is_null())
+        else {
+            return Ok(None);
+        };
+        Self::prepare_value(token, namespace, proposed).map(Some)
+    }
+
+    fn prepare_value(
+        token: &NamespaceToken,
+        namespace: &str,
+        proposed: &serde_json::Value,
+    ) -> RuntimeResult<Box<Self>> {
         let id = proposed
             .as_str()
             .and_then(|value| Uuid::parse_str(value).ok())
             .ok_or_else(|| RuntimeError::InvalidInput(Self::INVALID_TARGET.into()))?;
-        Ok(Some(Box::new(Self {
+        Ok(Box::new(Self {
             id,
-            carrier_namespace: snapshot.namespace.clone(),
+            carrier_namespace: namespace.to_owned(),
             scope: token.clone(),
-        })))
+        }))
     }
 
     pub(crate) async fn refusal(
@@ -371,6 +397,13 @@ impl NoteSupersedeTarget {
             None => return Ok(Some(Self::INVALID_TARGET.into())),
             Some(_) => return Err(StorageError::Internal("invalid memory namespace".into())),
         };
+        if KhiveRuntime::supersede_target_is_hidden(
+            &self.scope,
+            &self.carrier_namespace,
+            &namespace,
+        ) {
+            return Ok(Some(Self::INVALID_TARGET.into()));
+        }
         Ok(KhiveRuntime::supersede_target_namespace_refusal(
             &self.scope,
             &self.carrier_namespace,
@@ -1438,9 +1471,14 @@ impl KhiveRuntime {
                     failure: AtomicOpFailure::NoteConflict(conflict),
                     ..
                 }) => Err(conflict.into_error().into()),
-                Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(RuntimeError::Internal(
-                    format!("note creation rolled back: {failure}"),
-                )),
+                Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
+                    match failure.note_supersede_refusal() {
+                        Some(message) => Err(RuntimeError::InvalidInput(message.into())),
+                        None => Err(RuntimeError::Internal(format!(
+                            "note creation rolled back: {failure}"
+                        ))),
+                    }
+                }
                 Err(error) if gtd_assignment => Err(crate::gtd_audit::gtd_writer_failure(error.0)),
                 Err(error) => Err(RuntimeError::Storage(error.0)),
             };
@@ -1550,9 +1588,14 @@ impl KhiveRuntime {
                         failure: AtomicOpFailure::NoteConflict(conflict),
                         ..
                     }) => Err(conflict.into_error().into()),
-                    Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(
-                        RuntimeError::Internal(format!("note creation rolled back: {failure}")),
-                    ),
+                    Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
+                        match failure.note_supersede_refusal() {
+                            Some(message) => Err(RuntimeError::InvalidInput(message.into())),
+                            None => Err(RuntimeError::Internal(format!(
+                                "note creation rolled back: {failure}"
+                            ))),
+                        }
+                    }
                     Err(error) if gtd_assignment => {
                         Err(crate::gtd_audit::gtd_writer_failure(error.0))
                     }

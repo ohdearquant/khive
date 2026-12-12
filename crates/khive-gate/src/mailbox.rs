@@ -203,6 +203,18 @@ impl Gate for MailboxReadGate {
     fn configuration_fingerprint(&self) -> Option<&str> {
         Some(&self.fingerprint)
     }
+
+    fn would_refuse(&self, req: &GateRequest) -> Vec<crate::WouldRefuse> {
+        self.inner.would_refuse(req)
+    }
+
+    fn would_refuse_by_id(
+        &self,
+        req: &GateRequest,
+        result: &serde_json::Value,
+    ) -> Vec<crate::WouldRefuseById> {
+        self.inner.would_refuse_by_id(req, result)
+    }
 }
 
 #[cfg(test)]

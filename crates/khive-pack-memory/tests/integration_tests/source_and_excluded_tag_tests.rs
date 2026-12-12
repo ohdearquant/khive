@@ -151,3 +151,117 @@ async fn recall_include_source_id_reads_the_annotates_edge() {
         "unsourced memory carries null, not absence"
     );
 }
+
+/// A source the caller reads keeps its id when the source and the memory sit in
+/// different namespaces, including when the recall names the memory's namespace;
+/// a source outside the caller's read set reads null, with no error and nothing
+/// on the hit or the response that counts what was withheld.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn recall_source_id_follows_the_callers_whole_read_set() {
+    let rt = make_runtime();
+    let writer = st_registry(
+        rt.clone(),
+        "source-writer",
+        &["fixture-kg", "fixture-memory", "fixture-elsewhere"],
+        &[],
+    );
+    let reader = st_registry(
+        rt,
+        "source-reader",
+        &["fixture-kg", "fixture-memory"],
+        &[],
+    );
+
+    let mut sources = Vec::new();
+    for (name, namespace) in [
+        ("Readable provenance source", "fixture-kg"),
+        ("Unreadable provenance source", "fixture-elsewhere"),
+    ] {
+        let created = writer
+            .dispatch(
+                "create",
+                json!({"kind": "concept", "name": name, "namespace": namespace, "skip_dedup_check": true}),
+            )
+            .await
+            .expect("create source entity");
+        sources.push(created["id"].as_str().unwrap().to_owned());
+    }
+    let mut memories = Vec::new();
+    for (content, source) in [
+        ("read set provenance alpha", &sources[0]),
+        ("read set provenance beta", &sources[1]),
+    ] {
+        let stored = writer
+            .dispatch(
+                "memory.remember",
+                json!({"content": content, "salience": 0.9, "source_id": source, "namespace": "fixture-memory"}),
+            )
+            .await
+            .expect("remember with source");
+        assert!(stored["edge_id"].is_string(), "annotates edge written: {stored}");
+        memories.push(stored["id"].as_str().unwrap().to_owned());
+    }
+
+    async fn recall_sources(
+        registry: &khive_runtime::VerbRegistry,
+        namespace: Option<&str>,
+    ) -> std::collections::HashMap<String, Value> {
+        let mut args = json!({
+            "query": "read set provenance",
+            "limit": 20,
+            "include_source_id": true,
+            "fusion_strategy": "keyword_only",
+            "config": {"scoring": {"mmr_penalty": 0.0}}
+        });
+        if let Some(namespace) = namespace {
+            args["namespace"] = json!(namespace);
+        }
+        let hits = registry
+            .dispatch("memory.recall", args)
+            .await
+            .expect("recall with source ids");
+        hits.as_array()
+            .expect("recall returns a bare array, with no envelope beside the hits")
+            .iter()
+            .map(|h| (h["id"].as_str().unwrap().to_owned(), h.clone()))
+            .collect()
+    }
+    fn keys(hit: Option<&Value>) -> Vec<String> {
+        let mut keys: Vec<String> = hit
+            .and_then(Value::as_object)
+            .expect("hit present")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    // Control: a caller that reads all three namespaces sees both sources, so the
+    // edge to the unreadable source exists and only the read set hides it.
+    let wide = recall_sources(&writer, None).await;
+    assert_eq!(wide[&memories[0]]["source_id"], json!(sources[0]));
+    assert_eq!(wide[&memories[1]]["source_id"], json!(sources[1]));
+
+    for namespace in [Some("fixture-memory"), None] {
+        let by_id = recall_sources(&reader, namespace).await;
+        assert_eq!(
+            by_id.get(&memories[0]).map(|h| &h["source_id"]),
+            Some(&json!(sources[0])),
+            "a source in the caller's read set is named (namespace {namespace:?})"
+        );
+        assert_eq!(
+            by_id.get(&memories[1]).map(|h| &h["source_id"]),
+            Some(&Value::Null),
+            "a source outside the caller's read set is null (namespace {namespace:?})"
+        );
+        // The null hit carries exactly the keys the named hit does: nothing
+        // marks or counts what was withheld.
+        assert_eq!(
+            keys(by_id.get(&memories[1])),
+            keys(by_id.get(&memories[0])),
+            "namespace {namespace:?}"
+        );
+    }
+}

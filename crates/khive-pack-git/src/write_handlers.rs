@@ -203,6 +203,34 @@ fn run_git(program: &Path, repo: &Path, argv: &[String]) -> Result<String, Runti
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Read optional metadata only after `git commit` has reported success. Do not
+/// infer a commit id from localized stdout or retry a mutation to fill a field.
+fn committed_paths_result(program: &Path, repo: &Path, branch: &str) -> Value {
+    let mut result = json!({"repo": repo.display().to_string()});
+    let sha = match run_git(program, repo, &["rev-parse".into(), "HEAD".into()]) {
+        Ok(sha) if crate::local_git::validate_oid(sha.trim(), "commit").is_ok() => {
+            sha.trim().to_string()
+        }
+        _ => {
+            result["disposition"] = json!("committed");
+            result["unavailable"] = json!({
+                "sha": "head_read_failed", "git_tree": "sha_unavailable"
+            });
+            result["branch"] = json!(branch);
+            return result;
+        }
+    };
+    result["sha"] = json!(sha);
+    match crate::local_git::commit_root_tree(program, repo, &sha) {
+        Ok(tree) => result["git_tree"] = json!(tree),
+        Err(_) => {
+            result["disposition"] = json!("committed");
+            result["unavailable"] = json!({"git_tree": "tree_read_failed"});
+        }
+    }
+    result
+}
+
 /// Reads the repo's currently checked-out branch via `git symbolic-ref`.
 /// `git.commit` has no explicit branch argument — the branch it actually
 /// writes to is whatever is checked out — so this is what
@@ -477,37 +505,32 @@ impl GitPack {
             }
         };
 
-        let exec: Result<String, RuntimeError> = (|| {
+        let exec: Result<(), RuntimeError> = (|| {
             if let Some(add_argv) = &add_argv {
                 run_git(program, &canonical_repo, add_argv)?;
             }
             run_git(program, &canonical_repo, &commit_argv)?;
-            let sha = run_git(
-                program,
-                &canonical_repo,
-                &["rev-parse".to_string(), "HEAD".to_string()],
-            )?
-            .trim()
-            .to_string();
-            Ok(sha)
+            Ok(())
         })();
 
         match exec {
-            Ok(sha) => {
-                self.emit_write_audit(
+            Ok(()) => {
+                // The successful commit process establishes the write. A later
+                // metadata read cannot turn it into a failed mutation (#7371).
+                let result = committed_paths_result(program, &canonical_repo, &branch);
+                self.emit_write_result_audit_with_unavailable(
                     token,
                     "git.commit",
                     &canonical_repo,
                     Some(&branch),
                     "allow",
                     EventOutcome::Success,
-                    Some(&sha),
+                    result.get("sha").and_then(Value::as_str),
+                    result.get("git_tree").and_then(Value::as_str),
+                    result.get("unavailable"),
                 )
                 .await;
-                Ok(json!({
-                    "repo": canonical_repo.display().to_string(),
-                    "sha": sha,
-                }))
+                Ok(result)
             }
             Err(e) => {
                 self.emit_write_audit(
@@ -589,6 +612,41 @@ impl GitPack {
         outcome: EventOutcome,
         sha: Option<&str>,
     ) {
+        self.emit_write_result_audit(token, verb, repo, branch, decision, outcome, sha, None)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn emit_write_result_audit(
+        &self,
+        token: &NamespaceToken,
+        verb: &str,
+        repo: &Path,
+        branch: Option<&str>,
+        decision: &str,
+        outcome: EventOutcome,
+        sha: Option<&str>,
+        git_tree: Option<&str>,
+    ) {
+        self.emit_write_result_audit_with_unavailable(
+            token, verb, repo, branch, decision, outcome, sha, git_tree, None,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_write_result_audit_with_unavailable(
+        &self,
+        token: &NamespaceToken,
+        verb: &str,
+        repo: &Path,
+        branch: Option<&str>,
+        decision: &str,
+        outcome: EventOutcome,
+        sha: Option<&str>,
+        git_tree: Option<&str>,
+        unavailable: Option<&Value>,
+    ) {
         if outcome == EventOutcome::Success
             && self.runtime().config().git_write.contract_faults
             && self.runtime().config().git_write.fault.as_deref()
@@ -609,6 +667,13 @@ impl GitPack {
         }
         if let Some(s) = sha {
             payload["sha"] = json!(s);
+        }
+        if let Some(tree) = git_tree {
+            payload["git_tree"] = json!(tree);
+        }
+        if let Some(unavailable) = unavailable {
+            payload["disposition"] = json!("committed");
+            payload["unavailable"] = unavailable.clone();
         }
         let event = Event::new(
             token.namespace().as_str(),

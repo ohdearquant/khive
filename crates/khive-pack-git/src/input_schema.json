@@ -656,6 +656,33 @@
     ],
     "additionalProperties": false
   },
+  "git.pr_update_branch": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "expected_head"
+    ],
+    "additionalProperties": false
+  },
   "git.check_log": {
     "type": "object",
     "properties": {
@@ -677,6 +704,45 @@
     "required": [
       "repo",
       "check_run"
+    ],
+    "additionalProperties": false
+  },
+  "git.check_runs": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "commit": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "branch": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255
+      },
+      "conclusions": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "action_required",
+            "cancelled",
+            "failure",
+            "neutral",
+            "success",
+            "skipped",
+            "stale",
+            "timed_out"
+          ]
+        },
+        "minItems": 1
+      }
+    },
+    "required": [
+      "repo"
     ],
     "additionalProperties": false
   },
@@ -736,6 +802,11 @@
         "minimum": 1,
         "maximum": 1000,
         "default": 100
+      },
+      "head": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255
       }
     },
     "required": [
@@ -786,6 +857,11 @@
         "minimum": 1,
         "maximum": 1000,
         "default": 100
+      },
+      "label": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
       }
     },
     "required": [
@@ -838,6 +914,9 @@
       "path": {
         "type": "string",
         "minLength": 1
+      },
+      "body": {
+        "type": "boolean"
       }
     },
     "required": [
@@ -911,6 +990,78 @@
       "repo",
       "title",
       "body"
+    ],
+    "additionalProperties": false
+  },
+  "git.issue_comment": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "body": {
+        "type": "string",
+        "minLength": 1
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "body"
+    ],
+    "additionalProperties": false
+  },
+  "git.issue_close": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number"
+    ],
+    "additionalProperties": false
+  },
+  "git.is_ancestor": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "base": {
+        "type": "string",
+        "minLength": 1
+      },
+      "head": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "base",
+      "head"
     ],
     "additionalProperties": false
   }

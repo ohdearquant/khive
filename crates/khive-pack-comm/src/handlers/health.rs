@@ -6,7 +6,10 @@ use serde_json::{json, Value};
 use khive_runtime::resource_admission::{quiet_status, QuietStatus};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::{Note, NoteFilter};
-use khive_storage::types::{PageRequest, SqlStatement, SqlValue};
+use khive_storage::types::{PageRequest, SqlValue};
+use khive_storage::SqlAccess;
+
+use crate::queries::{self, Query};
 
 /// A channel is schedule-stale after three complete nominal poll intervals.
 /// The grace avoids flagging a live poller during ordinary tick and I/O jitter.
@@ -156,6 +159,9 @@ fn outbox_health_to_json(props: &Value, as_of: &DateTime<Utc>) -> Option<Value> 
         "pending_rows_limit",
         "oldest_pending_created_at",
         "backlog_observed_at",
+        "held_external_id_unverifiable_rows",
+        "held_delivery_unknown_rows",
+        "unrecorded_delivery_unknown_results",
         "undelivered_rows",
         "backoff_rows",
         "oldest_undelivered_created_at",
@@ -194,20 +200,18 @@ struct QuarantineCounts {
 /// email-specific encoding. Rows lacking a complete transport identity remain
 /// visible in `unattributed` and are never guessed onto a heartbeat.
 async fn load_quarantine_counts(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
 ) -> Result<QuarantineCounts, RuntimeError> {
-    let mut reader = runtime
-        .sql()
-        .reader()
-        .await
-        .map_err(RuntimeError::Storage)?;
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
     let rows = reader
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("quarantine_counts_select").into(),
-            params: vec![SqlValue::Text(token.namespace().as_str().to_string())],
-            label: Some("comm_health_quarantined_counts".into()),
-        })
+        .query_all(queries::labeled_statement(
+            Query::QuarantineCountsSelect,
+            dialect,
+            "comm_health_quarantined_counts",
+            vec![SqlValue::Text(token.namespace().as_str().to_string())],
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
 
@@ -284,6 +288,10 @@ fn quarantine_only_channel_to_json(
 #[path = "outbox_health_tests.rs"]
 mod outbox_health_tests;
 
+#[cfg(test)]
+#[path = "outbox_hold_health_tests.rs"]
+mod outbox_hold_health_tests;
+
 /// `health` — read-only per-channel health snapshot (khive #606). Reads
 /// `channel_health` rows from `token.namespace()` (khive #877 namespace
 /// scoping), then unions exact channel identities found on live quarantine
@@ -301,8 +309,18 @@ mod outbox_health_tests;
 /// null while the independent current reading may still be available.
 /// `active_phases` is always present and empty when nothing is in flight — raw observations
 /// only, same "no computed healthy bool" rule as the rest of this verb.
+#[cfg(test)]
 pub(crate) async fn handle_health(
     runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    handle_health_with_sql(runtime, runtime.sql().as_ref(), token, params).await
+}
+
+pub(crate) async fn handle_health_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -316,7 +334,7 @@ pub(crate) async fn handle_health(
         ));
     }
 
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     const MAX_CHANNELS: usize = 200;
     let filter = NoteFilter {
         kind: Some("channel_health".to_string()),
@@ -342,7 +360,7 @@ pub(crate) async fn handle_health(
     }
 
     let now = Utc::now();
-    let mut quarantine_counts = load_quarantine_counts(runtime, token).await?;
+    let mut quarantine_counts = load_quarantine_counts(sql, token).await?;
     let has_heartbeat_state = !page.items.is_empty();
     let mut channels: Vec<Value> = page
         .items

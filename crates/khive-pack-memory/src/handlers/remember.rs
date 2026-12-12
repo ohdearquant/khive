@@ -208,16 +208,40 @@ pub(super) fn check_remember_fields<'a>(
     Ok((memory_type, extra_properties))
 }
 
-/// The namespace a caller's own writes land in: the namespace spelled by the
-/// actor id. `memory.apply_batch` uses it to look up keyed rows and to write
+/// The namespace a caller's own writes land in: the request scope's write
+/// namespace when the call carries one (ADR-007), else the namespace spelled by
+/// the actor id. `memory.apply_batch` uses it to look up keyed rows and to write
 /// edges where `memory.remember` writes the rows.
-pub(super) fn actor_namespace(token: &NamespaceToken) -> Result<Namespace, RuntimeError> {
+pub(crate) fn actor_namespace(token: &NamespaceToken) -> Result<Namespace, RuntimeError> {
+    if let Some(request_scope) = token.request_scope() {
+        return Ok(request_scope.write().clone());
+    }
     let actor_id = token.actor().id.as_str();
     Namespace::parse(actor_id).map_err(|e| {
         RuntimeError::InvalidInput(format!(
             "actor id {actor_id:?} is not a valid namespace: {e}"
         ))
     })
+}
+
+/// Where `memory.remember` writes when no internal target is set: the named
+/// namespace, else the request scope's write namespace when the call carries one,
+/// else the actor's own namespace for an attributed caller, else `None`, the
+/// token's own namespace. Dispatch gives the Gate the same answer as the call's
+/// write namespace (ADR-007).
+pub(crate) fn remember_write_namespace(
+    token: &NamespaceToken,
+    named: Option<&str>,
+) -> Result<Option<Namespace>, RuntimeError> {
+    if let Some(ns_str) = named {
+        return Namespace::parse(ns_str)
+            .map(Some)
+            .map_err(|e| RuntimeError::InvalidInput(format!("invalid namespace {ns_str:?}: {e}")));
+    }
+    if token.actor().is_anonymous() && token.request_scope().is_none() {
+        return Ok(None);
+    }
+    actor_namespace(token).map(Some)
 }
 
 impl MemoryPack {
@@ -321,15 +345,9 @@ impl MemoryPack {
             // The internal batch target is already resolved and takes precedence
             // over serialized parameters. Ordinary remember calls pass None.
             Some(token.with_namespace(namespace.clone()))
-        } else if let Some(ns_str) = p.namespace.as_deref() {
-            let ns = Namespace::parse(ns_str).map_err(|e| {
-                RuntimeError::InvalidInput(format!("invalid namespace {ns_str:?}: {e}"))
-            })?;
-            Some(token.with_namespace(ns))
-        } else if unresolved_attribution {
-            None
         } else {
-            Some(token.with_namespace(actor_namespace(token)?))
+            remember_write_namespace(token, p.namespace.as_deref())?
+                .map(|namespace| token.with_namespace(namespace))
         };
         let write_token: &NamespaceToken = write_token_owned.as_ref().unwrap_or(token);
 
@@ -403,7 +421,7 @@ impl MemoryPack {
             self.runtime.resolve_embedding_model(Some(model_name))?;
         }
 
-        self.runtime.notes(write_token)?;
+        self.runtime.notes_async(write_token).await?;
         let sealing = self.runtime.ensure_visibility_receipt_key_if_configured()?;
 
         let annotates_target = annotates.first().copied();

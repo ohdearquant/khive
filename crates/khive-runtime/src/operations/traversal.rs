@@ -1,8 +1,8 @@
 use super::{
     direction_sort_rank, normalize_symmetric_direction, DirectedNeighborHit, Direction,
-    EdgeRelation, Entity, FromStr, GraphPath, HashMap, KhiveRuntime, NamespaceToken,
-    NeighborCursor, NeighborHit, NeighborQuery, Note, RuntimeError, RuntimeResult, SqlStatement,
-    SqlValue, TraversalRequest, Uuid,
+    EdgeRelation, Entity, GraphPath, HashMap, KhiveRuntime, NamespaceToken, NeighborCursor,
+    NeighborHit, NeighborQuery, Note, RuntimeError, RuntimeResult, SqlStatement, SqlValue,
+    TraversalRequest, Uuid,
 };
 
 /// What one neighbor-node screen read found for a set of ids.
@@ -322,31 +322,13 @@ impl KhiveRuntime {
             .map(|window| window.hits)
     }
 
-    /// Expand a resolved origin and return visible live entity-kind hints for
-    /// mailbox endpoint checks. Lightweight projections obtain these hints in
-    /// the existing deletion-screen read, without enriching the returned hits.
-    /// Missing hints still require the owning message-note backend's policy read.
-    ///
-    /// The window also reports how many hits were read before records
-    /// outside the read scope were dropped, and which hit ids this backend
-    /// holds no record for, so the caller can screen those on other backends.
-    pub async fn neighbors_for_resolved_kg_read_with_entity_kinds(
-        &self,
-        token: &NamespaceToken,
-        node_id: Uuid,
-        options: crate::KgNeighborRead,
-    ) -> RuntimeResult<crate::KgNeighborWindow> {
-        self.neighbors_for_resolved_kg_window(token, node_id, options, true)
-            .await
-    }
-
     pub(crate) async fn neighbors_for_resolved_kg_window(
         &self,
         token: &NamespaceToken,
         node_id: Uuid,
         options: crate::KgNeighborRead,
         with_entity_kinds: bool,
-    ) -> RuntimeResult<crate::KgNeighborWindow> {
+    ) -> RuntimeResult<crate::kg_read::RawKgNeighborWindow> {
         let crate::KgNeighborRead {
             mut query,
             after,
@@ -355,15 +337,38 @@ impl KhiveRuntime {
             namespace,
         } = options;
         let namespaces = crate::kg_read::neighbor_read_namespaces(token, namespace.as_ref())?;
+        if query.limit == Some(0) {
+            return Err(RuntimeError::InvalidInput(
+                "neighbor scan limit must be positive".into(),
+            ));
+        }
         query.direction =
             normalize_symmetric_direction(query.direction, query.relations.as_deref());
         let mut hits = Vec::new();
+        let mut scan_boundary: Option<NeighborCursor> = None;
         for ns in namespaces {
             let temp = NamespaceToken::for_namespace(ns.clone());
             let mut ns_hits = self
                 .graph(&temp)?
                 .neighbors_page(node_id, query.clone(), after, neighbor_kinds.clone())
                 .await?;
+            if query
+                .limit
+                .is_some_and(|limit| ns_hits.len() >= limit as usize)
+            {
+                if let Some(last) = ns_hits.last() {
+                    let candidate = NeighborCursor {
+                        weight: last.weight,
+                        node_id: last.node_id,
+                        edge_id: last.edge_id,
+                    };
+                    if scan_boundary.as_ref().is_none_or(|current| {
+                        crate::neighbor_cursor::compare_cursors(&candidate, current).is_lt()
+                    }) {
+                        scan_boundary = Some(candidate);
+                    }
+                }
+            }
             hits.append(&mut ns_hits);
         }
         hits.sort_by_key(|h| (h.node_id, h.edge_id));
@@ -408,10 +413,11 @@ impl KhiveRuntime {
                 .then(a.node_id.cmp(&b.node_id))
                 .then(a.edge_id.cmp(&b.edge_id))
         });
-        Ok(crate::KgNeighborWindow {
+        Ok(crate::kg_read::RawKgNeighborWindow {
             hits,
             entity_kinds: screen.entity_kinds,
             scanned,
+            scan_boundary,
             unresolved,
         })
     }
@@ -427,55 +433,13 @@ impl KhiveRuntime {
         &self,
         target_id: Uuid,
     ) -> RuntimeResult<Vec<NeighborHit>> {
-        let mut reader = self.sql().reader().await?;
-        let rows = reader
-            .query_all(SqlStatement {
-                sql: "SELECT source_id, id, weight FROM graph_edges \
-                      WHERE target_id = ?1 AND relation = ?2 AND deleted_at IS NULL \
-                      ORDER BY weight DESC, source_id ASC"
-                    .to_string(),
-                params: vec![
-                    SqlValue::Text(target_id.to_string()),
-                    SqlValue::Text(EdgeRelation::Annotates.to_string()),
-                ],
-                label: Some("annotations.by_target_id_unfiltered".into()),
-            })
-            .await?;
-
-        rows.into_iter()
-            .map(|row| {
-                let parse_uuid = |name: &str| match row.get(name) {
-                    Some(SqlValue::Text(value)) => Uuid::from_str(value).map_err(|error| {
-                        RuntimeError::Internal(format!("graph_edges.{name} is not a UUID: {error}"))
-                    }),
-                    Some(value) => Err(RuntimeError::Internal(format!(
-                        "graph_edges.{name} has unexpected SQL value {value:?}"
-                    ))),
-                    None => Err(RuntimeError::Internal(format!(
-                        "graph_edges row missing {name}"
-                    ))),
-                };
-                let weight = match row.get("weight") {
-                    Some(SqlValue::Float(value)) => Ok(*value),
-                    Some(value) => Err(RuntimeError::Internal(format!(
-                        "graph_edges.weight has unexpected SQL value {value:?}"
-                    ))),
-                    None => Err(RuntimeError::Internal(
-                        "graph_edges row missing weight".into(),
-                    )),
-                }?;
-
-                Ok(NeighborHit {
-                    node_id: parse_uuid("source_id")?,
-                    edge_id: parse_uuid("id")?,
-                    relation: EdgeRelation::Annotates,
-                    weight,
-                    name: None,
-                    kind: None,
-                    entity_type: None,
-                })
-            })
-            .collect()
+        Ok(match self.core_store_binding() {
+            Some(binding) => binding.stores().annotating_edges(target_id).await?,
+            None => {
+                crate::core_stores::annotating_edges_over_sql(self.sql().as_ref(), target_id)
+                    .await?
+            }
+        })
     }
 
     /// Get both-direction neighbors, each tagged with the direction (`Out`/
@@ -724,13 +688,59 @@ impl KhiveRuntime {
             return Ok(screen);
         }
         let wide = kind_token.is_some() || scope.is_some();
-        let id_strs: Vec<String> = ids.iter().map(|u| u.to_string()).collect();
-        let n = id_strs.len();
-        // Each UNION half gets its OWN numbered-placeholder block (?1..?n for
-        // entities, ?(n+1)..?(2n) for notes) — numbered SQLite params bind by
-        // index, so reusing the same numbers across halves would silently
-        // collapse to a single shared block instead of binding the full list
-        // twice.
+        let records = match self.core_store_binding() {
+            Some(binding) => binding.stores().records_by_id(&ids).await?,
+            None if wide => {
+                crate::core_stores::records_by_id_over_sql(self.sql().as_ref(), &ids).await?
+            }
+            None => {
+                screen.deleted = self.deleted_node_ids(&ids).await?;
+                return Ok(screen);
+            }
+        };
+        let mut seen = std::collections::HashSet::new();
+        for record in records {
+            if !wide {
+                if record.deleted {
+                    screen.deleted.insert(record.id);
+                }
+                continue;
+            }
+            seen.insert(record.id);
+            if record.deleted {
+                screen.deleted.insert(record.id);
+                continue;
+            }
+            let in_scope = |visible: &[crate::Namespace]| {
+                visible
+                    .iter()
+                    .any(|ns| ns.as_str() == record.namespace.as_str())
+            };
+            if scope.is_some_and(|scope| !in_scope(scope)) {
+                screen.outside.insert(record.id);
+            }
+            if let (Some(token), Some(kind)) = (kind_token, record.entity_kind.as_ref()) {
+                if in_scope(token.visible_namespaces()) {
+                    screen.entity_kinds.insert(record.id, kind.clone());
+                }
+            }
+        }
+        if wide {
+            screen.unresolved = ids.into_iter().filter(|id| !seen.contains(id)).collect();
+        }
+        Ok(screen)
+    }
+
+    /// The ids in `ids` with a soft-deleted entity or note row, read over the runtime's SQL.
+    async fn deleted_node_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> RuntimeResult<std::collections::HashSet<Uuid>> {
+        let n = ids.len();
+        // Each UNION half gets its own numbered-placeholder block (?1..?n for entities,
+        // ?(n+1)..?(2n) for notes): numbered SQLite params bind by index, so reusing the same
+        // numbers across halves would collapse to one shared block instead of binding the full
+        // list twice.
         let entities_placeholders = (0..n)
             .map(|i| format!("?{}", i + 1))
             .collect::<Vec<_>>()
@@ -739,79 +749,30 @@ impl KhiveRuntime {
             .map(|i| format!("?{}", n + i + 1))
             .collect::<Vec<_>>()
             .join(",");
-        let sql_str = if wide {
-            format!(
-                "SELECT id, kind, namespace, deleted_at IS NOT NULL AS is_deleted \
-                 FROM entities WHERE id IN ({entities_placeholders}) \
-                 UNION ALL \
-                 SELECT id, NULL, namespace, deleted_at IS NOT NULL AS is_deleted \
-                 FROM notes WHERE id IN ({notes_placeholders})"
-            )
-        } else {
-            format!(
+        let params: Vec<SqlValue> = ids
+            .iter()
+            .chain(ids.iter())
+            .map(|id| SqlValue::Text(id.to_string()))
+            .collect();
+        let stmt = SqlStatement {
+            sql: format!(
                 "SELECT id FROM entities WHERE id IN ({entities_placeholders}) AND deleted_at IS NOT NULL \
                  UNION \
                  SELECT id FROM notes WHERE id IN ({notes_placeholders}) AND deleted_at IS NOT NULL"
-            )
-        };
-        // Same id list bound twice — once per UNION arm's independent placeholder block.
-        let params: Vec<SqlValue> = id_strs
-            .iter()
-            .chain(id_strs.iter())
-            .cloned()
-            .map(SqlValue::Text)
-            .collect();
-        let stmt = SqlStatement {
-            sql: sql_str,
+            ),
             params,
             label: Some("deleted_entity_ids".into()),
         };
-        let mut seen = std::collections::HashSet::new();
         let sql = self.sql();
         let mut reader = sql.reader().await?;
         let rows = reader.query_all(stmt).await?;
-        for row in rows {
-            let Some(SqlValue::Text(s)) = row.columns.first().map(|col| &col.value) else {
-                continue;
-            };
-            let Ok(u) = s.parse::<Uuid>() else {
-                continue;
-            };
-            if !wide {
-                screen.deleted.insert(u);
-                continue;
-            }
-            seen.insert(u);
-            match row.columns.get(3).map(|col| &col.value) {
-                Some(SqlValue::Integer(1)) => {
-                    screen.deleted.insert(u);
-                }
-                Some(SqlValue::Integer(0)) => {
-                    let Some(SqlValue::Text(namespace)) = row.columns.get(2).map(|col| &col.value)
-                    else {
-                        continue;
-                    };
-                    let in_scope = |visible: &[crate::Namespace]| {
-                        visible.iter().any(|ns| ns.as_str() == namespace.as_str())
-                    };
-                    if scope.is_some_and(|scope| !in_scope(scope)) {
-                        screen.outside.insert(u);
-                    }
-                    if let (Some(token), Some(SqlValue::Text(kind))) =
-                        (kind_token, row.columns.get(1).map(|col| &col.value))
-                    {
-                        if in_scope(token.visible_namespaces()) {
-                            screen.entity_kinds.insert(u, kind.clone());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if wide {
-            screen.unresolved = ids.into_iter().filter(|id| !seen.contains(id)).collect();
-        }
-        Ok(screen)
+        Ok(rows
+            .iter()
+            .filter_map(|row| match row.columns.first().map(|col| &col.value) {
+                Some(SqlValue::Text(id)) => id.parse::<Uuid>().ok(),
+                _ => None,
+            })
+            .collect())
     }
 
     /// Populate `name` and `kind` on each `NeighborHit` from the corresponding

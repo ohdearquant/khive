@@ -85,7 +85,7 @@ kkernel mcp --db ~/.khive/khive.db
 # restrict this stdio client to reviewed reads, including when it shares a warm daemon
 kkernel mcp --read-only
 
-# pick packs explicitly (default loads all 14 production packs)
+# pick linked packs explicitly (the default build links kg)
 kkernel mcp --pack kg --pack gtd --pack knowledge
 
 # warm Unix-socket daemon (owns ANN indexes; stdio clients auto-spawn + forward to it)
@@ -411,6 +411,13 @@ the JSON result on stdout unchanged.
 pass (namespace-scoped — run once per namespace your data spans). Progress prints
 to stderr; the JSON/`--human` report goes to stdout.
 
+After an entity and note pass, a running process can detect memory index changes
+during a subsequent vector recall. The check is best effort and runs at most once
+every five seconds per model. A process able to build indexes can rebuild in the
+background while the existing index serves; there is no guaranteed completion
+time. The command reports this on stderr after it records the completion signal.
+A failed completion signal is reported as a reindex failure.
+
 ```bash
 kkernel reindex --db ~/.khive/khive.db --namespace local   # entities + notes + knowledge
 kkernel reindex --db ~/.khive/khive.db --namespace khive
@@ -560,6 +567,8 @@ kkernel db move-namespace --source local --route note:observation=team --route e
 backends `db check` addresses, one transaction per backend. It stops at the first backend that
 refuses or fails and exits nonzero; running the same command again resumes. The operator guide
 (`docs/operations.md`) describes the route classes, the refusals and the report.
+Sources holding operation or charter rows are refused before writing, with the pack and row
+count; earlier builds could leave those rows behind.
 
 The consolidated baseline is a single migration (V1, from `khive-db/sql/schema.sql`).
 Both commands load an explicit `--config`/`KHIVE_CONFIG` or use normal khive
@@ -589,10 +598,18 @@ of pages that later writes can reuse but that stay in the file until a `VACUUM`.
 every row it returns, with no row limit (`["ok"]` for a sound file); it reads
 every page, so its time grows with the file. With `--strict`, an integrity
 problem fails the command the same way a behind schema does. These fields are
-`null` for an absent file or a memory backend. The read-only open refuses a WAL
-database whose `-shm` is writable, which is the case whenever a daemon or any
-other writer holds it open, so `db check` reads a stopped database or a frozen
-copy that includes its read-only `-wal` and `-shm`.
+`null` for an absent file or a memory backend. `db check` can read committed
+live-WAL schema state through a read-only connection. It reports
+`inspection_mode: "wal_reader"` for that access mode. The database and WAL stay
+read-only. SQLite may update shared-memory reader slots.
+
+A nonempty WAL without usable shared memory is reported as `recovery_required`.
+Other inspection failures are `unavailable`. An unreadable backend has null
+`current_version` and `pending`, plus an `inspection_error`. Every selected backend is reported in JSON and `--human`
+output. An incomplete inspection sets JSON `complete: false` and exits nonzero
+after printing the report, even without `--strict`. A genuinely absent database
+keeps its V0 report without being created. Frozen-snapshot inspection remains
+available for a complete copy of the database and its sidecars.
 
 Before either command opens a database, the planner rejects physical SQLite
 aliases that disagree on `read_only`; a named target cannot bypass that topology

@@ -112,6 +112,13 @@ class StdioMcpTransportTests(unittest.TestCase):
         self.assertEqual(sent[0]["params"]["arguments"], {"ops": "stats()", "request_id": 770_003})
         self.assertNotIn("request_id", sent[1]["params"]["arguments"])
 
+    def test_call_verb_can_request_unshortened_receipts(self):
+        full_id = "195bc608-e9ce-489b-95cf-f3be632d407b"
+        body = {"results": [{"ok": True, "result": {"id": full_id}}]}
+        proc = _FakeProc([{"result": {"content": [{"text": json.dumps(body)}]}}])
+        self.assertEqual(mbc.call_verb(proc, "update", {}, presentation="verbose")["id"], full_id)
+        self.assertEqual(proc.written_requests()[0]["params"]["arguments"]["presentation"], "verbose")
+
     def test_call_verb_raises_on_failed_op(self):
         body = {"results": [{"ok": False, "error": "invalid kind"}]}
         proc = _FakeProc([
@@ -119,6 +126,21 @@ class StdioMcpTransportTests(unittest.TestCase):
         ])
         with self.assertRaises(RuntimeError):
             mbc.call_verb(proc, "create", {"kind": "bogus"})
+
+    def test_call_verb_exposes_the_error_in_an_all_failed_mcp_envelope(self):
+        error = {"code": "writer_queue_saturated", "retryable": True, "timeout_ms": 100}
+        body = {"results": [{"ok": False, "tool": "update", "error": error}],
+                "summary": {"total": 1, "succeeded": 0, "failed": 1, "aborted": 0}}
+        proc = _FakeProc([{"result": {"isError": True, "content": [{"text": json.dumps(body)}]}}])
+        with self.assertRaises(mbc.VerbFailure) as raised:
+            mbc.call_verb(proc, "update", {"id": "fixture"})
+        self.assertEqual(raised.exception.error, error)
+
+    def test_call_verb_does_not_treat_an_mcp_protocol_error_as_a_store_reply(self):
+        proc = _FakeProc([{"result": {"isError": True, "content": [{"text": '{"error":"bad ops"}'}]}}])
+        with self.assertRaisesRegex(RuntimeError, "request returned protocol error") as raised:
+            mbc.call_verb(proc, "update", {})
+        self.assertNotIsInstance(raised.exception, mbc.VerbFailure)
 
 
 # ── Percentile ────────────────────────────────────────────────────────────────

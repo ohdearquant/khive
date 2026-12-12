@@ -147,3 +147,12 @@ END;
 -- by `StorageBackend::notes_for_namespace`, gated to run at most once per
 -- backend/pool for the process's lifetime via an atomic counter on
 -- `StorageBackend`.
+
+-- Fresh/direct-store counterparts of migration 072.
+CREATE INDEX IF NOT EXISTS idx_memory_census_live
+ON notes(namespace, id)
+WHERE kind = 'memory' AND deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_memory_census_targets
+ON notes(id)
+WHERE kind = 'memory';

@@ -1298,6 +1298,8 @@ affected, because the edge or property sits outside its visible set.
    carrier with two listed targets prints two lines. A source or target namespace the caller
    cannot read is printed as `unreadable`, never by name, the same split as Delta 3 rule 1 and rule 1 above give
    refusals. The supersede is still listed, because the owner of the readable namespace that stores it can remove it.
+   The dry run also reports an edge whose target is on another backend as `remote_target` and an edge whose target id
+   names no stored row as `local_dangling`, giving only the edge id and stored edge namespace for either finding.
 
    It reads in id order and returns a cursor. A page is at most 1,000 rows read, counting every edge and memory row it
    examines, whether or not it is listed, so a page can list nothing and still return a cursor. One call's cost is
@@ -1398,6 +1400,43 @@ run is what lists it.
 - A fixture edge stored in a readable namespace whose target row is in a namespace the caller cannot read is listed
   with target namespace `unreadable`, and the unreadable namespace's name appears nowhere in the output.
 - A page over a fixture with more than 1,000 rows and no listed supersede returns no rows and a cursor.
+
+#### Amendment to Delta 4: memory references copied by a merge (2026-12-06)
+
+**Status**: Accepted 2026-12-06 (Proposed 2026-12-06), to be implemented by #7494.
+
+This amendment supersedes the merge exemption in rule 2 for `properties.supersedes` on memory rows.
+The merge's property-selection rules determine which value it would write. A non-null reference the merge
+newly writes onto the survivor must pass the same check as a caller-supplied value in `update`, evaluated
+against the state the merge would leave behind. The reference must be a complete UUID naming a live memory
+row and pass rule 1 for the survivor's namespace. A reference newly copied from the loser to a row this
+merge would tombstone therefore refuses the merge. Null or absence carries no reference.
+
+A reference the survivor already carries and retains preserves its exact stored value, including a reference
+to the row this merge tombstones. The retained reference has the same effect as after deleting that row.
+A newly copied reference to the survivor itself refuses the merge.
+
+A refusal leaves the store unchanged and names the UUID of the existing carrier whose value the merge
+would copy and the field `properties.supersedes`. The reply omits the stored value. The caller can correct
+or clear the carrier's property with `update`, then retry the same merge. The incident-edge rule in Delta 4
+still applies, including preservation of each moved edge's stored namespace.
+
+**Validation.**
+
+- Copy a complete UUID referring to a live memory row that satisfies rule 1. Verify the survivor stores
+  that reference. Cover the survivor's namespace, shared `local` and a permitted declared-owned namespace.
+- Refuse a copied malformed value, legacy prefix, missing target, soft-deleted target, non-memory target
+  or target outside the rule 1 write scope. Verify the refusal identifies the carrier UUID and field and
+  omits the property value. Verify both notes, their revisions and their incident edges are unchanged.
+- Refuse a copied reference to the row the merge would tombstone. An `update` that sets a new reference
+  to that row once it is soft-deleted refuses the same value.
+- Merge a loser already superseded by the survivor and preserve the survivor's existing reference.
+  Refuse a copied reference from the loser to the survivor itself. An existing reference kept on the
+  survivor also retains its exact value when the referenced row is unaffected by the merge.
+- Select a legacy prefix for copying from the loser and verify the merge refuses. Use `update` to replace
+  it with an admitted complete UUID or clear it, then repeat the same merge and verify it succeeds.
+  Retain the census control that reports exactly one `Unreadable` finding for a carrier with a legacy prefix,
+  however many hidden rows match the prefix.
 
 ### Amendment: opt-in structural memory-list filtering (2026-11-13)
 

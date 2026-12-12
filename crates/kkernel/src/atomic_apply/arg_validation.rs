@@ -49,7 +49,9 @@ pub(super) fn validate_atomic_args(tool: &str, args: &Value) -> anyhow::Result<(
         "delete" => reject::<khive_pack_kg::handlers::DeleteParams>(args),
         "link" => reject::<khive_pack_kg::handlers::LinkParams>(args),
         // gtd verbs.
+        #[cfg(feature = "pack-gtd")]
         "gtd.transition" => reject::<khive_pack_gtd::handlers::TransitionParams>(args),
+        #[cfg(feature = "pack-gtd")]
         "gtd.complete" => reject::<khive_pack_gtd::handlers::CompleteParams>(args),
         _ => Ok(()),
     }

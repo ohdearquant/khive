@@ -23,7 +23,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
 ring = "=0.17.14"
-curve25519-dalek = { version = "=4.1.3", default-features = false }
+curve25519-dalek = { version = "=5.1.0", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

@@ -1,1 +1,1 @@
-DELETE FROM knowledge_atoms WHERE id = ?1
+DELETE FROM {schema}.knowledge_atoms WHERE id = ?1

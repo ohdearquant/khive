@@ -7,7 +7,6 @@
 //! cancellation races and request deadlines. Write closures never register.
 
 use std::cell::RefCell;
-#[cfg(any(test, feature = "test-support"))]
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -20,6 +19,21 @@ use khive_storage::types::StorageResult;
 use khive_storage::{
     capture_request_read_context, RequestReadContext, RequestReadStopReason, StorageCapability,
 };
+
+tokio::task_local! {
+    static READ_WORKER_SETTLEMENT: ();
+}
+
+/// Keep an interrupted SQLite read joined until its backing worker has actually settled.
+///
+/// This opt-in applies only to reads polled within `future`. It changes the final hard-cap
+/// detachment boundary, not interruption, cancellation or admitted-write completion. Hosts that
+/// own an admission lease must keep this future in their worker supervisor after its outer waiter
+/// leaves. Dropping this future itself cannot stop a running blocking worker. New Tokio tasks do
+/// not inherit the marker; scope their read work explicitly when settlement is required.
+pub async fn scope_read_worker_settlement<F: Future>(future: F) -> F::Output {
+    READ_WORKER_SETTLEMENT.scope((), future).await
+}
 
 /// Post-deadline window for interrupted read tasks to finalize SQLite and
 /// return their connection before a coordinator escalates async cancellation.
@@ -43,9 +57,9 @@ pub fn sqlite_interrupt_grace_from_env() -> Duration {
 /// worker settling. `spawn_blocking` cannot be force-aborted, so the only
 /// way to prove pool admission was actually released before a caller is
 /// told so is to keep joining the real worker up to this bound. Only a
-/// worker that still has not settled after grace *and* this cap is detached
-/// with admission left unrecovered (see the post-grace branch in
-/// [`run_interruptible_read_inner`]).
+/// unscoped worker that still has not settled after grace *and* this cap is detached
+/// with admission left unrecovered. [`scope_read_worker_settlement`] instead keeps joining
+/// after this cap (see the post-grace branch in [`run_interruptible_read_inner`]).
 pub const DEFAULT_SQLITE_INTERRUPT_HARD_CAP_MS: u64 = 5_000;
 
 /// Resolve the validated hard cap on post-grace join waiting.
@@ -71,6 +85,8 @@ struct DbReadTestContext {
     settlement_bounds: Option<(Duration, Duration)>,
     #[cfg(test)]
     bounded_wait_probe: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
+    hard_cap_probe: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     diagnostic_graph_probe: Option<Arc<DiagnosticGraphTestProbe>>,
 }
@@ -209,6 +225,8 @@ struct ReadControl {
     #[cfg(test)]
     bounded_wait_probe: Option<Arc<AtomicBool>>,
     #[cfg(test)]
+    hard_cap_probe: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
     diagnostic_graph_probe: Option<Arc<DiagnosticGraphTestProbe>>,
 }
 
@@ -244,6 +262,8 @@ impl ReadControl {
             fail_progress_clear: test_context.fail_progress_clear,
             #[cfg(test)]
             bounded_wait_probe: test_context.bounded_wait_probe,
+            #[cfg(test)]
+            hard_cap_probe: test_context.hard_cap_probe,
             #[cfg(test)]
             diagnostic_graph_probe: test_context.diagnostic_graph_probe,
         });
@@ -901,6 +921,7 @@ where
     R: Send + 'static,
     F: FnOnce(&InterruptibleReadScope) -> StorageResult<R> + Send + 'static,
 {
+    let settle_worker = READ_WORKER_SETTLEMENT.try_with(|_| true).unwrap_or(false);
     let context = capture_request_read_context();
     let control = ReadControl::new(&context, operation);
     let worker_control = Arc::clone(&control);
@@ -986,6 +1007,10 @@ where
                                 })?
                             }
                             Err(_) => {
+                                #[cfg(test)]
+                                if let Some(probe) = &control.hard_cap_probe {
+                                    probe.store(true, Ordering::Release);
+                                }
                                 if !control.authorize_detach_if_uncommitted() {
                                     tracing::warn!(
                                         operation,
@@ -995,6 +1020,24 @@ where
                                     worker.await.map_err(|error| {
                                         StorageError::driver(capability, operation, error)
                                     })?
+                                } else if settle_worker {
+                                    // The write-admission gate is now closed. A supervisor
+                                    // retaining a higher-level lease must not mistake this
+                                    // timeout for the end of its backing SQLite read work.
+                                    tracing::warn!(
+                                        operation,
+                                        "interrupted SQLite read exceeded the hard cap; \
+                                         retaining scoped worker settlement"
+                                    );
+                                    if let Err(error) = worker.await {
+                                        tracing::error!(
+                                            operation,
+                                            panicked = error.is_panic(),
+                                            cancelled = error.is_cancelled(),
+                                            "scoped SQLite worker ended abnormally after timeout"
+                                        );
+                                    }
+                                    Err(control.timeout_error())
                                 } else {
                                 // Truly did not settle. Detach: the worker
                                 // still owns its connection and admission
@@ -1356,3 +1399,7 @@ mod tests {
 #[cfg(test)]
 #[path = "read_cancellation_identity_tests.rs"]
 mod identity_tests;
+
+#[cfg(test)]
+#[path = "read_worker_settlement_tests.rs"]
+mod worker_settlement_tests;

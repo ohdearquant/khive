@@ -13,3 +13,6 @@ on a UTF-8 character boundary. A final newline does not add an empty line.
 Zero omits `tail`; `log`, check-run metadata and the byte/completeness fields remain. It still
 reads and stores the log. The log's byte cap (`KHIVE_GIT_CHECK_LOG_MAX_BYTES`, 8 MiB by default)
 and the 16 KiB inline cap are unchanged by `tail_lines`.
+
+[Platform refusals](platform-refusals.md), including log redirects and downloads,
+include the HTTP status and available cleaned message. They write no operation receipt.

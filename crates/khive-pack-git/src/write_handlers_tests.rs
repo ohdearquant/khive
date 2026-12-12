@@ -1054,6 +1054,16 @@ async fn commit_audit_captures_resolved_branch_and_sha() {
         audit.payload.get("sha").and_then(|v| v.as_str()),
         Some(sha.as_str())
     );
+    let native = git_command(repo.path())
+        .args(["rev-parse", &format!("{sha}^{{tree}}")])
+        .output()
+        .expect("native root tree");
+    assert!(native.status.success());
+    assert_eq!(
+        result["git_tree"],
+        String::from_utf8(native.stdout).unwrap().trim()
+    );
+    assert_eq!(audit.payload["git_tree"], result["git_tree"]);
 }
 
 /// A handler-allowlist denial must itself emit a `deny` decision audit
@@ -1123,3 +1133,7 @@ async fn detached_head_commit_failure_emits_error_audit() {
     assert_eq!(audit.payload["decision"], "deny");
     assert!(audit.payload.get("branch").is_none());
 }
+
+#[cfg(unix)]
+#[path = "commit_readback_tests.rs"]
+mod commit_readback_tests;

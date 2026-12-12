@@ -232,7 +232,8 @@ pub(super) async fn message_neighbor_permitted(
     }
     let note_runtime = registry.kg_note_read_runtime_for_kind(runtime, "message");
     Ok(note_runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .get_note_including_deleted(hit.node_id)
         .await?
         .is_none_or(|note| view.permits_message_note(token, &note)))

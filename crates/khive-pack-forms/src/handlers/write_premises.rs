@@ -1,7 +1,7 @@
 //! Parse and resolve grouped premises without changing legacy unscoped lists.
 
 use super::*;
-use crate::handlers::lines::Declared;
+use crate::handlers::lines::{Declared, KnownTerms};
 use crate::handlers::premises::{self, Groups, Leaf, Pending, MAX_GROUPS, MAX_LEAVES};
 
 pub(super) struct Built {
@@ -22,9 +22,11 @@ pub(super) fn build(
     obj: &Args,
     text: &str,
     fields: &HashMap<String, Slot>,
+    value_types: &HashMap<Uuid, String>,
     graph: &Graph,
     blocked: &HashMap<String, String>,
     declared: &Declared,
+    known: &KnownTerms,
     warnings: &mut Vec<String>,
 ) -> Result<Built, RuntimeError> {
     let when = obj.get("when");
@@ -32,9 +34,13 @@ pub(super) fn build(
         return Err(invalid("a rule takes depends_on or when, not both"));
     }
     let legacy = params::list(obj, "depends_on")?;
-    let scoped = legacy
-        .iter()
-        .any(|leaf| leaf.get("subject").is_some_and(|s| !s.is_null()));
+    // A subject, a channel (ADR-223 A13.3) or a compared yes/no answer (A14.2) needs the
+    // grouped representation.
+    let scoped = legacy.iter().any(|leaf| {
+        leaf.get("subject").is_some_and(|s| !s.is_null())
+            || leaf.get("channel").is_some()
+            || leaf.get("value").is_some_and(Value::is_boolean)
+    });
     let grouped = when.is_some() || scoped;
     let raw: Vec<&[Value]> = if let Some(when) = when {
         let when = params::entry(when, "when")?;
@@ -75,7 +81,40 @@ pub(super) fn build(
         for raw_leaf in group {
             let input = params::entry(raw_leaf, "premise")?;
             if grouped {
-                only(input, &["field", "value", "subject"], "premise")?;
+                only(input, &["field", "value", "subject", "channel"], "premise")?;
+            }
+            if let Some(channel) = input.get("channel") {
+                if ["field", "value", "subject"]
+                    .iter()
+                    .any(|key| input.contains_key(*key))
+                {
+                    return Err(invalid(format!(
+                        "rule {text:?} has a premise that names a channel beside a field, value or subject; a channel leaf names the channel alone"
+                    )));
+                }
+                let name = channel
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "rule {text:?} names a channel that is not a non-empty string"
+                        ))
+                    })?;
+                let canonical = known
+                    .get(&("channel".to_owned(), normalize(name)))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "rule {text:?} names channel {name:?}, which is not a loaded channel; list it under terms.channels"
+                        ))
+                    })?;
+                leaves.push(Leaf {
+                    target: None,
+                    pending: None,
+                    subject: None,
+                    channel: Some(canonical.clone()),
+                    answer: None,
+                });
+                continue;
             }
             let subject = match input.get("subject") {
                 None | Some(Value::Null) => None,
@@ -93,9 +132,30 @@ pub(super) fn build(
                 }
             };
             let field_name = params::text(input, "field")?;
-            let value_name = params::opt_text(input, "value")?;
+            // A JSON boolean compares a yes/no answer (ADR-223 A14.2); any other value names a
+            // choice value by its text.
+            let (value_name, answer) = match input.get("value") {
+                Some(Value::Bool(answer)) => (None, Some(*answer)),
+                _ => (params::opt_text(input, "value")?, None),
+            };
             let resolved = document_field(fields, graph, &field_name)?;
             let leaf = if let Some((field, values)) = resolved {
+                let value_type = value_types
+                    .get(&field)
+                    .cloned()
+                    .or_else(|| graph.get(field).and_then(|f| prop_text(f, "value_type")));
+                let boolean = value_type.as_deref() == Some("boolean");
+                if let (Some(answer), false) = (answer, boolean) {
+                    return Err(invalid(format!(
+                        "rule {text:?} compares field {field_name:?} with {answer}, but its value_type is {}; true or false is given only for a boolean field, and a choice value is named by its text",
+                        value_type.as_deref().unwrap_or("unknown")
+                    )));
+                }
+                if let (Some(value), true) = (&value_name, boolean) {
+                    return Err(invalid(format!(
+                        "rule {text:?} names value {value:?} of boolean field {field_name:?}; compare its answer with the JSON value true or false"
+                    )));
+                }
                 let target = match value_name {
                     Some(value) => *values.get(&normalize(&value)).ok_or_else(|| invalid(format!(
                         "rule {text:?} names value {value:?}, which field {field_name:?} does not list")))?,
@@ -106,6 +166,8 @@ pub(super) fn build(
                     target: Some(target.to_string()),
                     pending: None,
                     subject,
+                    channel: None,
+                    answer,
                 }
             } else {
                 let field = blocked
@@ -117,14 +179,18 @@ pub(super) fn build(
                 } else {
                     format!("rule {text:?} is not checked until {field:?} is decided")
                 });
-                pending.push(pending_premise(&field, value_name.as_deref()));
+                let waiting = Pending {
+                    field,
+                    value: value_name,
+                    answer,
+                };
+                pending.push(json!(waiting));
                 Leaf {
                     target: None,
-                    pending: Some(Pending {
-                        field,
-                        value: value_name,
-                    }),
+                    pending: Some(waiting),
                     subject,
+                    channel: None,
+                    answer: None,
                 }
             };
             leaves.push(leaf);
@@ -147,6 +213,7 @@ pub(super) fn settle(
     folded: &str,
     field: Uuid,
     values: &HashMap<String, Uuid>,
+    value_type: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<String>, RuntimeError> {
     let Some(mut groups) = premises::of(rule)? else {
@@ -165,6 +232,15 @@ pub(super) fn settle(
         if normalize(&pending.field) != folded {
             continue;
         }
+        let answer = pending.answer;
+        if answer.is_some() && value_type != Some("boolean") {
+            warnings.push(format!(
+                "rule {text:?} compares {:?} with a true or false answer, and the decided field's value_type is {}; the rule stays unchecked",
+                pending.field,
+                value_type.unwrap_or("unknown")
+            ));
+            continue;
+        }
         let target = match &pending.value {
             None => field,
             Some(value) => match values.get(&normalize(value)) {
@@ -177,6 +253,7 @@ pub(super) fn settle(
         };
         leaf.target = Some(target.to_string());
         leaf.pending = None;
+        leaf.answer = answer;
         changed = true;
         if linked.insert(target) {
             writes.link(rule.id, EdgeRelation::DependsOn, target);

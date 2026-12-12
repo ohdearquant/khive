@@ -521,7 +521,8 @@ async fn readable_notes(
     }
     let local = reader
         .runtime
-        .notes(reader.token)?
+        .notes_async(reader.token)
+        .await?
         .get_notes_batch(ids)
         .await
         .map_err(RuntimeError::Storage)?;
@@ -774,6 +775,16 @@ impl KgPack {
             return Err(RuntimeError::InvalidInput(
                 "context requires at least one of `query` or `entity_ids`".into(),
             ));
+        }
+        if has_query {
+            if let Some(binding) = self.runtime.core_store_binding() {
+                return Err(RuntimeError::ShapeUnserved {
+                    backend: binding.backend().to_owned(),
+                    verb: "context",
+                    shape: "query",
+                    needs: "text search",
+                });
+            }
         }
 
         let hops = p.hops.unwrap_or(DEFAULT_HOPS).clamp(MIN_HOPS, MAX_HOPS);
@@ -1071,7 +1082,8 @@ impl KgPack {
             .collect();
         let local_notes = self
             .runtime
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_notes_batch(&unresolved)
             .await
             .map_err(RuntimeError::Storage)?;

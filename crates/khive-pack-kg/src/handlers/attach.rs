@@ -69,6 +69,20 @@ impl KgPack {
         mut record: Value,
         hydrate: &[String],
     ) -> Result<Value, RuntimeError> {
+        if let Some(binding) = self.runtime.core_store_binding() {
+            // Attachments belong to the main backend's blob store, which a bound core store
+            // does not hold, so a record read through the binding has none. Asking for
+            // attachment bytes refuses by name.
+            if !hydrate.is_empty() {
+                return Err(RuntimeError::ShapeUnserved {
+                    backend: binding.backend().to_owned(),
+                    verb: "get",
+                    shape: "hydrate",
+                    needs: "attachment store",
+                });
+            }
+            return Ok(record);
+        }
         let core = self.runtime.core();
         let attachments = core.attachments()?.list_attachments(id).await?;
         for role in hydrate {

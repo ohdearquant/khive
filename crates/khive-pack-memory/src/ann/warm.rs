@@ -757,6 +757,9 @@ pub(super) async fn compute_memory_fingerprint(
     let info = store.info().await.ok()?;
     let table_name = format!("vec_{}", sanitize_model_key(model));
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return None;
+    }
     let mut reader = sql.reader().await.ok()?;
     let rows = reader
         .query_all(memory_corpus().fingerprint(&table_name, model, "memory_ann_fingerprint"))
@@ -821,6 +824,9 @@ pub(super) async fn load_and_build_from_vector_store_with_context<C: AnnBuildCon
     let table_name = format!("vec_{model_key}");
 
     let sql = rt.sql();
+    if sql.dialect() == SqlDialect::Postgres {
+        return Err(unsupported_on_postgres("memory_ann_corpus_scan").into());
+    }
     let mut reader = sql.reader().await?;
 
     let corpus = corpus_consumer::scan(

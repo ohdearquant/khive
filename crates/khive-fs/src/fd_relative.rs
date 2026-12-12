@@ -257,19 +257,20 @@ pub fn open_dir_at(parent: &File, name: &OsStr) -> io::Result<File> {
 }
 
 /// Open flag for a directory handle that only resolves the next component. On Apple
-/// targets `O_SEARCH` needs search permission alone, so a directory the caller may pass
-/// through but not list still opens. Other targets keep the read-only open
-/// [`open_dir_at`] uses.
+/// targets use `O_SEARCH` and Linux uses `O_PATH`, so traversal does not need the
+/// right to list ancestors. Other targets keep the read-only open [`open_dir_at`] uses.
 #[cfg(target_vendor = "apple")]
 const SEARCH_ONLY: libc::c_int = libc::O_SEARCH;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "linux")]
+const SEARCH_ONLY: libc::c_int = libc::O_PATH;
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
 const SEARCH_ONLY: libc::c_int = libc::O_RDONLY;
 
 /// Open `name` relative to `parent` as a search-only directory handle, refusing a
 /// symlink at the final component.
 ///
 /// The handle serves as the directory of a later descriptor-relative call and for
-/// `fstat`; on Apple targets it cannot list the directory. It is close-on-exec.
+/// `fstat`; on Apple targets and Linux it cannot list the directory. It is close-on-exec.
 pub fn open_search_dir_at(parent: &File, name: &OsStr) -> io::Result<File> {
     let name = c_name(name)?;
     // SAFETY: `parent` is a live descriptor and `name` is NUL-terminated for the call.
@@ -290,10 +291,18 @@ pub fn open_search_dir_at(parent: &File, name: &OsStr) -> io::Result<File> {
 /// The filesystem root as a search-only directory handle, the start of a walk made
 /// with [`open_search_dir_at`].
 pub fn open_search_root() -> io::Result<File> {
-    // SAFETY: the path is a NUL-terminated literal.
+    open_search_anchor(c"/")
+}
+
+pub(crate) fn open_search_cwd() -> io::Result<File> {
+    open_search_anchor(c".")
+}
+
+fn open_search_anchor(path: &std::ffi::CStr) -> io::Result<File> {
+    // SAFETY: path points to a NUL-terminated C string for the duration of the call.
     let fd = unsafe {
         libc::open(
-            c"/".as_ptr(),
+            path.as_ptr(),
             SEARCH_ONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };

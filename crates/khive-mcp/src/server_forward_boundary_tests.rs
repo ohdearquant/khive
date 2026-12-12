@@ -123,7 +123,7 @@ async fn in_memory_request_skips_forward_and_dispatches_locally() {
     static FORWARD_CALLS: AtomicUsize = AtomicUsize::new(0);
     fn spy_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -160,11 +160,11 @@ async fn in_memory_request_skips_forward_and_dispatches_locally() {
 #[serial_test::serial(config_ledger)]
 async fn file_backed_request_reaches_forward_seam() {
     static FORWARD_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static CAPTURED: std::sync::Mutex<Option<(Option<std::path::PathBuf>, Option<String>)>> =
+    static CAPTURED: std::sync::Mutex<Option<(Option<crate::args::DaemonConfigSelection>, Option<String>)>> =
         std::sync::Mutex::new(None);
     fn spy_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        config: Option<std::path::PathBuf>,
+        config: Option<crate::args::DaemonConfigSelection>,
         db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -178,7 +178,7 @@ async fn file_backed_request_reaches_forward_seam() {
     let dir = tempfile::tempdir().expect("forwarding fixture directory");
     let runtime = forward_test_runtime(Some(dir.path().join("main.db")), &["kg"]);
     assert!(runtime.backend().is_file_backed());
-    let config = dir.path().join("explicit.toml");
+    let config = crate::args::DaemonConfigSelection::Explicit(dir.path().join("explicit.toml"));
     let db = dir
         .path()
         .join("explicit.db")

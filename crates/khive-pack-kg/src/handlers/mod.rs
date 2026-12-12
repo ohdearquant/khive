@@ -20,6 +20,7 @@ mod redirect;
 mod resolve;
 mod scan;
 mod search;
+mod search_rerank;
 mod stats;
 mod stream;
 mod update;
@@ -43,6 +44,7 @@ pub use common::{
     resolve_uuid_unfiltered_including_deleted, KindSpec,
 };
 pub use search::{search_rank_fields, SearchOrder, SearchSubstrate, ValidatedSearchRequest};
+pub use search_rerank::rerank_entity_candidates;
 
 #[cfg(test)]
 pub(crate) use common::{

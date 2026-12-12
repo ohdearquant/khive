@@ -86,7 +86,8 @@ pub(crate) async fn handle_delivered(
         ..Default::default()
     };
     let counts = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .count_notes_filtered_in_snapshot(token.namespace().as_str(), &[filter])
         .await
         .map_err(RuntimeError::Storage)?;

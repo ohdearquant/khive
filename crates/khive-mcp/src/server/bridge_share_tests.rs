@@ -197,7 +197,7 @@ impl ServerHandler for Recorder {
 /// No daemon answers, so the target's request runs on its own store.
 fn on_own_store(
     _frame: DaemonRequestFrame,
-    _config: Option<PathBuf>,
+    _config: Option<crate::args::DaemonConfigSelection>,
     _db: Option<String>,
     _packs: Option<Vec<String>>,
     _replay_read_only: bool,
@@ -327,7 +327,7 @@ static FRAMES: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
 
 fn spy_forward(
     frame: DaemonRequestFrame,
-    _config: Option<PathBuf>,
+    _config: Option<crate::args::DaemonConfigSelection>,
     _db: Option<String>,
     _packs: Option<Vec<String>>,
     _replay_read_only: bool,

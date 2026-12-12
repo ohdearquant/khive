@@ -35,7 +35,7 @@ env:
 jobs:
   resolve:
     name: Resolve commit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.rev.outputs.sha }}
@@ -66,9 +66,9 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-26
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -83,7 +83,7 @@ jobs:
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
       - name: Build kkernel
         working-directory: crates
-        run: cargo build --release --locked --target ${{ matrix.target }} -p kkernel --features pack-formal
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kkernel --features full,pack-formal
       - name: Stage binary and digest
         shell: bash
         env:
@@ -110,7 +110,7 @@ jobs:
   prerelease:
     name: Attach to prerelease
     needs: [resolve, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
@@ -135,5 +135,5 @@ jobs:
               --target "$SHA" \
               --prerelease \
               --title "$RELEASE" \
-              --notes "kkernel serving build of ${SHA} (features: pack-formal). Verify a download with: sha256sum -c kkernel-<target>.sha256"
+              --notes "kkernel serving build of ${SHA} (features: full, pack-formal). Verify a download with: sha256sum -c kkernel-<target>.sha256"
           fi

@@ -165,6 +165,15 @@ fn registration_keeps_the_packs_own_public_verbs_listed_once() {
     assert_eq!(registry.default_read_verbs(), vec![DECLARED, NESTED]);
 }
 
+#[test]
+fn a_disabled_verb_is_not_listed_as_declared() {
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_disabled_verbs("probe", &[DECLARED.to_string()]);
+    builder.register_boxed(Box::new(PROBE));
+    let registry = builder.build().expect("registry");
+    assert_eq!(registry.default_read_verbs(), vec![NESTED]);
+}
+
 #[tokio::test]
 async fn a_declared_verb_named_with_a_namespace_writes_it_and_reads_the_default_set_beside_it() {
     let gate = Arc::new(SeenGate::default());

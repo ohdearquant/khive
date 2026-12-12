@@ -139,7 +139,7 @@ impl KgPack {
             ),
             None => None,
         };
-        let notes = self.runtime.notes(token)?;
+        let notes = self.runtime.notes_async(token).await?;
         if anchor.is_some() {
             // The anchor filter reads the graph's edge table in the notes
             // database; opening the graph store creates it when this store has

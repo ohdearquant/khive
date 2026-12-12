@@ -24,16 +24,23 @@ verbs: `blob.put`, `blob.get`, `blob.stat`, `blob.begin`, `blob.put_part`, `blob
 ## Verb contracts
 
 Each verb deserializes a closed typed argument object before accessing blob or upload state.
-Unknown fields are rejected by name with the allowed fields. The optional `blob.get` range
-is also closed: only `offset` and `length` are accepted. An omitted offset defaults to zero;
-an explicit null offset is invalid. An omitted or null range means the whole object, and an
-omitted or null length means through the end. Existing size, base64 and capability checks
-still apply after argument parsing.
+Unknown fields are rejected by name with the allowed fields. The optional `blob.get` ranges
+are also closed: only `offset` and `length` are accepted. An omitted offset defaults to zero;
+an explicit null offset is invalid. An omitted or null range means the whole selection, and an
+omitted or null length means through the end. Existing size and capability checks still apply
+after argument parsing.
 
 - `blob.put(bytes)` decodes base64, stores the bytes, and returns `{content_ref, size}`. Content
   addressing makes identical puts idempotent.
-- `blob.get(content_ref, range?)` verifies and hydrates the complete object through the runtime's
-  shared admission controller, then optionally slices it and returns base64 bytes.
+- `blob.get(content_ref, range?, as?, line_range?, char_range?)` verifies and hydrates the
+  complete object through the runtime's shared admission controller. By default it returns
+  base64 bytes, optionally sliced by byte `range`. With `as="text"` it decodes the complete
+  object as UTF-8 and returns `text` instead of `bytes`; invalid UTF-8 is refused. The store
+  does not retain an object media type. Text ranges use zero-based offsets and optional lengths;
+  `line_range` selects lines first and `char_range` then selects Unicode scalar values. Lines
+  retain newline terminators, empty text has no lines, and a final newline adds no empty line.
+  Byte `range` cannot be combined with text mode, and text ranges require text mode. Supplied
+  ranges are returned with their actual selected lengths; `size` remains the full byte count.
 - `blob.stat(content_ref)` reports existence and size through metadata only; it neither hydrates
   bytes nor implies a lease or reservation.
 - `blob.begin(size, content_ref?)` opens staging and returns `{upload_id, part_limit, next_index}`,
@@ -54,9 +61,8 @@ still apply after argument parsing.
   operator-configured import and export roots; multitenant deployments must not expose them.
 - Put and whole-object hydration share ADR-111's 64 MiB object ceiling, giving filesystem and S3
   backends the same externally visible acceptance limit.
-- A `blob.get` response must also fit the daemon frame limit after base64 expansion. Callers use a
-  smaller range when a whole object cannot fit on the wire, even though range slicing currently
-  happens after full verified hydration.
+- A `blob.get` response must fit the daemon frame limit. Callers use a smaller range when a whole
+  object cannot fit on the wire, even though range slicing happens after full verified hydration.
 - `blob.get` uses digest-verified hydration; `blob.stat` deliberately does not claim digest
   verification because it never reads the content.
 - `blob.put` and the four upload verbs are unavailable on a read-only runtime. Reads remain

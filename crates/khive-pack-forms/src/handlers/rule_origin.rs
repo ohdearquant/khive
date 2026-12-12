@@ -6,6 +6,7 @@ use khive_runtime::RuntimeError;
 use khive_storage::Entity;
 use serde_json::{json, Map, Value};
 
+use super::document_format;
 use super::params::{self, Args};
 use crate::store::{invalid, prop, props};
 use crate::vocab::{FORM, FORM_RULE};
@@ -101,6 +102,7 @@ pub(super) fn valid_evidence(rule: &Entity) -> bool {
 
 /// Validate all new semantics before replay stages any records. Old printed rows are unchanged.
 pub(super) fn replay(doc: &Args) -> Result<(), RuntimeError> {
+    let format = params::text(doc, "format")?;
     let nodes = params::list(doc, "nodes")?;
     let mut forms = HashSet::new();
     for node in nodes {
@@ -110,6 +112,7 @@ pub(super) fn replay(doc: &Args) -> Result<(), RuntimeError> {
         }
     }
     for node in nodes {
+        document_format::check_node(&format, node)?;
         let node = params::entry(node, "node")?;
         if params::text(node, "type")? != FORM_RULE {
             continue;
@@ -118,11 +121,6 @@ pub(super) fn replay(doc: &Args) -> Result<(), RuntimeError> {
             .ok_or_else(|| invalid("a replayed rule needs properties"))?;
         stored(properties)?;
         if origin(properties)? == "learned" {
-            if params::text(doc, "format")? != "khive.forms/2" {
-                return Err(invalid(
-                    "learned rules require document format khive.forms/2",
-                ));
-            }
             let owner = properties.get("form_key").and_then(Value::as_str);
             if !owner.is_some_and(|key| forms.contains(key)) {
                 return Err(invalid("a replayed learned rule needs its owning form"));

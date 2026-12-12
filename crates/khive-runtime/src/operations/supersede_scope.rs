@@ -1,10 +1,9 @@
 use khive_storage::{Note, SqlAccess, SqlStatement, SqlValue, StorageError, StorageResult};
-use uuid::Uuid;
 
 use super::{KhiveRuntime, NamespaceToken, RuntimeError};
 use crate::atomic_runner::{
-    apply_plan, run_atomic_unit, run_prepared_atomic_unit, AtomicOpFailure, AtomicOpPlan,
-    AtomicRunOutcome, PreparedAtomicError, PreparedAtomicOp, PreparedAtomicOutcome,
+    apply_plan_preserving_storage, run_atomic_unit, run_prepared_atomic_unit, AtomicOpFailure,
+    AtomicOpPlan, AtomicRunOutcome, PreparedAtomicError, PreparedAtomicOp, PreparedAtomicOutcome,
 };
 
 const STORED_SUPERSEDE_TEXT: &str = "CASE WHEN json_valid(properties) THEN
@@ -37,29 +36,19 @@ fn prepare_check(token: &NamespaceToken, note: &Note) -> Option<(SqlStatement, &
         return None;
     }
     let reference = stored_reference(note)?;
-    let (target, mut params, description) = if let Ok(id) = reference.parse::<Uuid>() {
-        (
-            "target.id = ?",
-            vec![SqlValue::Text(id.to_string())],
-            "the stored supersedes UUID names",
-        )
-    } else if (8..=36).contains(&reference.len())
-        && reference
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'))
-    {
-        let (prefix, last_byte) = reference.split_at(reference.len() - 1);
-        // The UTF-8 bytes here are ASCII. Incrementing the last one gives
-        // the exclusive upper bound in the UUID index's BINARY order.
-        let end = format!("{prefix}{}", char::from(last_byte.as_bytes()[0] + 1));
-        (
-            "target.id >= ? AND target.id < ?",
-            vec![SqlValue::Text(reference.to_owned()), SqlValue::Text(end)],
-            "the stored supersedes prefix can name",
-        )
-    } else {
-        return None;
-    };
+    let (target, mut params, description) =
+        match crate::supersede_reference::SupersedeReference::parse(reference)? {
+            crate::supersede_reference::SupersedeReference::Exact(id) => (
+                "target.id = ?",
+                vec![SqlValue::Text(id.to_string())],
+                "the stored supersedes UUID names",
+            ),
+            crate::supersede_reference::SupersedeReference::Prefix { start, end } => (
+                "target.id >= ? AND target.id < ?",
+                vec![SqlValue::Text(start), SqlValue::Text(end)],
+                "the stored supersedes prefix can name",
+            ),
+        };
 
     let allowed: Vec<_> =
         KhiveRuntime::supersede_allowed_target_namespaces(token, &note.namespace).collect();
@@ -99,6 +88,9 @@ pub(super) enum NoteRestoreRefusal {
     Supersede(RuntimeError),
 }
 
+// Retain only genuine storage causes until the transaction owner confirms rollback.
+type CheckedNoteRestoreFailure = (NoteRestoreRefusal, Option<AtomicOpFailure>);
+
 pub(super) async fn apply_note_restore(
     access: &dyn SqlAccess,
     token: &NamespaceToken,
@@ -121,7 +113,7 @@ pub(super) async fn apply_note_restore(
     };
     let token = token.clone();
     let namespace = note.namespace.clone();
-    let operation: PreparedAtomicOp<(), NoteRestoreRefusal> = Box::new(move |writer| {
+    let operation: PreparedAtomicOp<(), CheckedNoteRestoreFailure> = Box::new(move |writer| {
         Box::pin(async move {
             match writer.query_scalar(statement).await? {
                 Some(SqlValue::Text(target_namespace)) => {
@@ -142,7 +134,7 @@ pub(super) async fn apply_note_restore(
                          namespace local, or in a namespace the caller owns, as memory.apply_batch requires"
                     ));
                     return Err(PreparedAtomicError::Refused {
-                        failure: NoteRestoreRefusal::Supersede(error),
+                        failure: (NoteRestoreRefusal::Supersede(error), None),
                         message: "note restore supersede namespace refused".into(),
                     });
                 }
@@ -154,16 +146,43 @@ pub(super) async fn apply_note_restore(
                     .into());
                 }
             }
-            let applied = apply_plan(writer, &plan, false).await.map_err(|failure| {
-                PreparedAtomicError::Refused {
-                    failure: NoteRestoreRefusal::Apply(failure),
-                    message: "note restore plan refused".into(),
-                }
-            })?;
+            let applied = apply_plan_preserving_storage(writer, &plan, false)
+                .await
+                .map_err(|failure| {
+                    let (failure, storage_failure) = match failure {
+                        crate::atomic_runner::PlanExecutionFailure::Operation(failure) => {
+                            (failure, None)
+                        }
+                        crate::atomic_runner::PlanExecutionFailure::Storage {
+                            statement_label,
+                            source,
+                        } => {
+                            let failure = AtomicOpFailure::SqlError {
+                                statement_label,
+                                message: source.to_string(),
+                            };
+                            (failure.clone(), Some(failure))
+                        }
+                    };
+                    PreparedAtomicError::Refused {
+                        failure: (NoteRestoreRefusal::Apply(failure), storage_failure),
+                        message: "note restore plan refused".into(),
+                    }
+                })?;
             Ok(((), applied.effect.into_iter().collect()))
         })
     });
-    run_prepared_atomic_unit(access, operation).await
+    match run_prepared_atomic_unit(access, operation).await? {
+        PreparedAtomicOutcome::Committed { value, post_commit } => {
+            Ok(PreparedAtomicOutcome::Committed { value, post_commit })
+        }
+        PreparedAtomicOutcome::RolledBack((refusal, storage_failure)) => {
+            if let Some(failure) = storage_failure {
+                tracing::warn!(failed_op_index = 0, failure = ?failure, "atomic unit rolled back");
+            }
+            Ok(PreparedAtomicOutcome::RolledBack(refusal))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +190,7 @@ mod tests {
     use super::*;
     use crate::Namespace;
     use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn supersede_scope_distinguishes_ownership_and_read_visibility() {
@@ -234,9 +254,24 @@ mod tests {
                     None,
                     "Later journal entry.",
                     None,
-                    Some(properties.clone()),
+                    None,
                     vec![],
                 )
+                .await
+                .unwrap();
+            // Creation refuses these targets; seed them as stored legacy values.
+            runtime
+                .sql()
+                .writer()
+                .await
+                .unwrap()
+                .execute(SqlStatement::new(
+                    "UPDATE notes SET properties=?1 WHERE id=?2",
+                    vec![
+                        SqlValue::Text(properties.to_string()),
+                        SqlValue::Text(note.id.to_string()),
+                    ],
+                ))
                 .await
                 .unwrap();
             assert!(runtime.delete_note(&token, note.id, false).await.unwrap());

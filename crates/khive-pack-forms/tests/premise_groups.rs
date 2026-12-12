@@ -774,3 +774,251 @@ async fn legacy_conjunction_and_empty_premise_forms_keep_their_existing_behavior
         assert_eq!(replayed["consistent"], both["consistent"]);
     }
 }
+
+#[tokio::test]
+async fn a_rule_can_require_a_line_only_when_its_premise_holds() {
+    let source = Store::new();
+    let mut doc = document(false);
+    doc["rules"] = json!([{"text":"Give the detail when yes","page":1,
+        "depends_on":[{"field":"A","value":"yes"}],
+        "enables":[{"item":"Detail"}],"necessity":"required"}]);
+    source.load(doc).await;
+
+    let missing_detail = |check: &Value| {
+        check["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["kind"] == "missing" && finding["field"] == "Detail")
+            .count()
+    };
+    assert_eq!(
+        missing_detail(&source.check(json!(["F"]), json!({"A":"no"})).await),
+        0
+    );
+    let open = source.check(json!(["F"]), json!({"A":"yes"})).await;
+    assert_eq!(missing_detail(&open), 1, "{open}");
+    let filled = source
+        .check(json!(["F"]), json!({"A":"yes","Detail":"given"}))
+        .await;
+    assert_eq!(missing_detail(&filled), 0, "{filled}");
+
+    let export = source.export().await;
+    assert_eq!(rule_node(&export)["properties"]["necessity"], "required");
+    let restored = Store::new();
+    restored
+        .call("forms.replay", json!({"document":export}))
+        .await;
+    assert_eq!(restored.export().await, export);
+    assert_eq!(
+        missing_detail(&restored.check(json!(["F"]), json!({"A":"no"})).await),
+        0
+    );
+    assert_eq!(
+        missing_detail(&restored.check(json!(["F"]), json!({"A":"yes"})).await),
+        1
+    );
+}
+
+#[tokio::test]
+async fn missing_findings_report_effective_necessity() {
+    for (stored, effective, count) in [
+        ("optional", "required", 2),
+        ("required", "at_least_one_row", 1),
+        ("one_of", "one_of", 1),
+    ] {
+        let store = Store::new();
+        let mut doc = document(false);
+        doc["items"][3]["necessity"] = json!(stored);
+        doc["items"][3]["repeats"] = json!(2);
+        if stored == "one_of" {
+            doc["items"][3]["group"] = json!("detail");
+        }
+        doc["rules"] = json!([{"text":"Give the detail when yes","page":1,
+            "depends_on":[{"field":"A","value":"yes"}],
+            "enables":[{"item":"Detail"}],"necessity":effective}]);
+        store.load(doc).await;
+        let check = store.check(json!(["F"]), json!({"A":"yes"})).await;
+        let missing: Vec<&Value> = check["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["kind"] == "missing")
+            .collect();
+        assert_eq!(missing.len(), count, "{check}");
+        for finding in missing {
+            assert_eq!(finding["necessity"], effective, "{check}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rule_necessity_overrides_the_line_and_active_rules_choose_the_strongest() {
+    for reverse in [false, true] {
+        let store = Store::new();
+        let mut doc = document(false);
+        doc["items"][3]["necessity"] = json!("required");
+        let optional = json!({"text":"Detail may be given when yes","page":1,
+            "depends_on":[{"field":"A","value":"yes"}],
+            "enables":[{"item":"Detail"}],"necessity":"optional"});
+        let required = json!({"text":"Detail must be given when B is supplied","page":1,
+            "depends_on":[{"field":"B"}],
+            "enables":[{"item":"Detail"}],"necessity":"required"});
+        let unstated = json!({"text":"Give the detail when C is supplied","page":1,
+            "depends_on":[{"field":"C"}],"enables":[{"item":"Detail"}]});
+        doc["rules"] = if reverse {
+            json!([required, optional, unstated])
+        } else {
+            json!([optional, required, unstated])
+        };
+        store.load(doc).await;
+        for (answers, expected) in [
+            (json!({}), 0),
+            (json!({"A":"yes"}), 0),
+            (json!({"B":"given"}), 1),
+            (json!({"A":"yes","B":"given"}), 1),
+            (json!({"C":"given"}), 1),
+            (json!({"A":"yes","C":"given"}), 0),
+        ] {
+            let check = store.check(json!(["F"]), answers.clone()).await;
+            let missing = check["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|finding| finding["kind"] == "missing" && finding["field"] == "Detail")
+                .count();
+            assert_eq!(missing, expected, "{answers}: {check}");
+            if answers == json!({"A":"yes"}) {
+                assert!(
+                    check["findings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|finding| finding["kind"] != "rule_unmet"),
+                    "{check}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_line_without_rule_necessity_keeps_its_own_necessity() {
+    let store = Store::new();
+    let mut doc = document(false);
+    doc["items"][1]["necessity"] = json!("required");
+    doc["items"][3]["necessity"] = json!("required");
+    doc["rules"] = json!([{"text":"Give the detail when yes","page":1,
+        "depends_on":[{"field":"A","value":"yes"}],"enables":[{"item":"Detail"}]}]);
+    store.load(doc).await;
+    for (answers, expected) in [
+        (json!({"A":"no"}), vec!["B"]),
+        (json!({"A":"yes"}), vec!["B", "Detail"]),
+    ] {
+        let check = store.check(json!(["F"]), answers).await;
+        let mut missing: Vec<&str> = check["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["kind"] == "missing")
+            .filter_map(|finding| finding["field"].as_str())
+            .collect();
+        missing.sort_unstable();
+        assert_eq!(missing, expected, "{check}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_rule_necessity_is_refused_on_load_and_replay_without_writes() {
+    let source = Store::new();
+    let mut doc = document(false);
+    let valid = json!({"text":"Give the detail","page":1,"depends_on":[{"field":"A"}],
+        "enables":[{"item":"Detail"}],"necessity":"required"});
+    for invalid in [json!("unknown"), json!(7), json!([])] {
+        let mut bad = doc.clone();
+        let mut rule = valid.clone();
+        rule["necessity"] = invalid;
+        bad["rules"] = json!([rule]);
+        let before = source.export().await;
+        source.refused("forms.load", json!({"document":bad})).await;
+        assert_eq!(source.export().await, before);
+    }
+    doc["rules"] = json!([valid]);
+    source.load(doc).await;
+    let export = source.export().await;
+    for invalid in [json!("unknown"), json!(7), json!([])] {
+        let mut bad = export.clone();
+        rule_node_mut(&mut bad)["properties"]["necessity"] = invalid;
+        let target = Store::new();
+        let before = target.export().await;
+        target
+            .refused("forms.replay", json!({"document":bad}))
+            .await;
+        assert_eq!(target.export().await, before);
+    }
+}
+
+#[tokio::test]
+async fn rule_necessities_survive_export_and_replay_and_require_version_two() {
+    for necessity in [
+        "required",
+        "at_least_one_row",
+        "one_of",
+        "not_stated",
+        "optional",
+    ] {
+        let source = Store::new();
+        let mut doc = document(false);
+        if necessity == "one_of" {
+            doc["items"][3]["necessity"] = json!("one_of");
+            doc["items"][3]["group"] = json!("evidence");
+        }
+        if necessity == "at_least_one_row" {
+            doc["items"][3]["repeats"] = json!(2);
+        }
+        doc["rules"] = json!([{"text":"Give the detail when yes","page":1,
+            "depends_on":[{"field":"A","value":"yes"}],
+            "enables":[{"item":"Detail"}],"necessity":necessity}]);
+        source.load(doc).await;
+        let export = source.export().await;
+        assert_eq!(export["format"], "khive.forms/2", "{necessity}");
+        assert_eq!(rule_node(&export)["properties"]["necessity"], necessity);
+        let restored = Store::new();
+        restored
+            .call("forms.replay", json!({"document":export}))
+            .await;
+        assert_eq!(restored.export().await, export, "{necessity}");
+        let mut old = export.clone();
+        old["format"] = json!("khive.forms/1");
+        let target = Store::new();
+        let before = target.export().await;
+        target
+            .refused("forms.replay", json!({"document":old}))
+            .await;
+        assert_eq!(target.export().await, before, "{necessity}");
+    }
+}
+
+#[tokio::test]
+async fn null_rule_necessity_falls_back_to_the_line() {
+    let store = Store::new();
+    let mut doc = document(false);
+    doc["items"][3]["necessity"] = json!("required");
+    doc["rules"] = json!([{"text":"Give the detail when yes","page":1,
+        "depends_on":[{"field":"A","value":"yes"}],
+        "enables":[{"item":"Detail"}],"necessity":null}]);
+    store.load(doc).await;
+    let export = store.export().await;
+    assert_eq!(export["format"], "khive.forms/1");
+    assert!(rule_node(&export)["properties"].get("necessity").is_none());
+    for (value, expected) in [("no", 0), ("yes", 1)] {
+        let check = store.check(json!(["F"]), json!({"A":value})).await;
+        let missing = check["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["kind"] == "missing" && finding["field"] == "Detail")
+            .count();
+        assert_eq!(missing, expected, "{check}");
+    }
+}

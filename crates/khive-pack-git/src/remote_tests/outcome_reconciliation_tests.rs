@@ -45,6 +45,11 @@ async fn pr_open_and_review_reconcile_return_unknown_without_platform_evidence()
             "git.pr_ready",
             json!({"number":1,"expected_head":f.head}),
         ),
+        (
+            &f.actor,
+            "git.pr_update_branch",
+            json!({"number":1,"expected_head":f.head}),
+        ),
     ] {
         let mut prior = Receipt::new(
             "local",

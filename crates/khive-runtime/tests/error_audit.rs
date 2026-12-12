@@ -163,6 +163,7 @@ async fn every_handler_class_is_recorded_on_ordinary_and_intercepted_dispatch() 
             let row = event(&store, "audit_probe.run").await;
             assert_eq!(row.outcome, EventOutcome::Error);
             assert_eq!(row.payload["error_class"], expected);
+            assert!(row.payload.get("policy").is_none());
             assert!(!row.payload.to_string().contains("private-error-text"));
             assert!(row.payload["resource"].get("cost_unit").is_none());
         }
@@ -205,6 +206,7 @@ async fn registry_denials_are_distinct_from_handler_policy_refusals() {
         let row = event(&store, "audit_probe.run").await;
         assert_eq!(row.outcome, EventOutcome::Denied);
         assert_eq!(row.payload["error_class"], "gate_refusal");
+        assert!(row.payload.get("policy").is_none());
     }
 }
 

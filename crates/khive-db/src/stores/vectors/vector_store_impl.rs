@@ -5,14 +5,15 @@ use super::{
     delete_vector_provenance, delete_vector_statement, delete_vector_subjects_dml,
     log_vector_deletes, map_err, non_finite_index, non_finite_vector_error, orphan_sweep_dml,
     provenance_read_sql, provenance_sidecar_exists, replace_vector_row_dml, sqlite_cosine_score,
-    vec_upsert_atomic_dml, BatchWriteSummary, ContentRef, DateTime, HashSet, IndexRebuildScope,
-    OnceLock, OptionalExtension, OrphanSweepConfig, OrphanSweepResult, SqliteVecStore,
-    StorageCapability, StorageError, StorageResult, SubstrateKind, Utc, Uuid, VectorIndexKind,
-    VectorProvenance, VectorRecord, VectorRowRef, VectorSearchHit, VectorSearchRequest,
-    VectorStore, VectorStoreCapabilities, VectorStoreInfo,
+    vec_upsert_atomic_dml, BatchWriteSummary, HashSet, IndexRebuildScope, OnceLock,
+    OptionalExtension, OrphanSweepConfig, OrphanSweepResult, SqliteVecStore, StorageCapability,
+    StorageError, StorageResult, SubstrateKind, Uuid, VectorIndexKind, VectorProvenance,
+    VectorRecord, VectorRowRef, VectorSearchHit, VectorSearchRequest, VectorStore,
+    VectorStoreCapabilities, VectorStoreInfo,
 };
 use khive_storage::{
-    decode_f32_native, encode_f32_native, VectorScanEntry, VectorScanPage, VectorScanRequest,
+    decode_f32_native, encode_f32_native, VectorMetadataFilter, VectorScanEntry, VectorScanPage,
+    VectorScanRequest,
 };
 
 /// sqlite-vec's ceiling on `k` in a vec0 KNN query (`SQLITE_VEC_VEC0_K_MAX`).
@@ -26,6 +27,7 @@ struct TieSearchTrace {
     tie_widenings: u32,
     scalar_fallback: &'static str,
     outcome: &'static str,
+    entity: Option<super::entity_filter::Metrics>,
 }
 
 impl Drop for TieSearchTrace {
@@ -38,24 +40,31 @@ impl Drop for TieSearchTrace {
             outcome = self.outcome,
             "sqlite vector search kernel finished"
         );
+        if let Some(metrics) = &self.entity {
+            metrics.emit(self.knn_attempts, self.scalar_fallback, self.outcome);
+        }
     }
 }
 
 impl SqliteVecStore {
     /// Prepare the existing single-query kernel without acquiring a reader.
-    fn prepare_search(
+    pub(super) fn prepare_search(
         &self,
         request: VectorSearchRequest,
     ) -> StorageResult<
         impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<Vec<VectorSearchHit>> + Send + 'static,
     > {
-        if request.filter.as_ref().is_some_and(|f| !f.is_empty()) {
-            return Err(StorageError::Unsupported {
-                capability: StorageCapability::Vectors,
-                operation: "vec_search".into(),
-                message: "use search_with_filter for filtered queries".into(),
-            });
-        }
+        self.prepare_search_with_filter(request, &VectorMetadataFilter::default())
+    }
+
+    fn prepare_search_with_filter(
+        &self,
+        request: VectorSearchRequest,
+        explicit: &VectorMetadataFilter,
+    ) -> StorageResult<
+        impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<Vec<VectorSearchHit>> + Send + 'static,
+    > {
+        let entity_filter = super::entity_filter::EntityFilter::prepare(self, &request, explicit)?;
         if request.query_vectors.len() != 1 {
             return Err(StorageError::Unsupported {
                 capability: StorageCapability::Vectors,
@@ -98,17 +107,35 @@ impl SqliteVecStore {
         }
 
         Ok(move |conn: &rusqlite::Connection| {
+            let started = std::time::Instant::now();
             let mut trace = TieSearchTrace {
                 knn_attempts: 0,
                 tie_widenings: 0,
                 scalar_fallback: "none",
                 outcome: "not_completed",
+                entity: None,
             };
             if query_embedding.len() != dims {
                 return Err(rusqlite::Error::InvalidParameterCount(
                     query_embedding.len(),
                     dims,
                 ));
+            }
+
+            let population = entity_filter
+                .as_ref()
+                .map(|filter| filter.population(conn, &table))
+                .transpose()?;
+            if let Some(population) = &population {
+                trace.entity = Some(super::entity_filter::Metrics {
+                    physical_vectors: population.physical_vectors,
+                    eligible_entities: population.eligible_entities,
+                    eligible_vectors: population.eligible_vectors,
+                    eligibility_micros: population.eligibility_micros,
+                    dimensions: dims,
+                    started,
+                    search_started: std::time::Instant::now(),
+                });
             }
 
             // MATCH applies namespace, model and kind inside sqlite-vec before its
@@ -130,6 +157,8 @@ impl SqliteVecStore {
             } else {
                 ""
             };
+            let entity_field_clause =
+                super::entity_filter::row_clause(entity_field_clause, population.is_some());
             let match_sql = format!(
                 "SELECT subject_id, distance \
                  FROM {t} \
@@ -165,7 +194,20 @@ impl SqliteVecStore {
                 let read_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, f64)> {
                     Ok((row.get(0)?, row.get(1)?))
                 };
-                if let Some(ref kind_str) = kind_filter {
+                if let Some(population) = &population {
+                    stmt.query_map(
+                        rusqlite::params![
+                            query_blob,
+                            limit,
+                            &namespace,
+                            &effective_model,
+                            &kind_filter,
+                            &population.ids_json
+                        ],
+                        read_row,
+                    )?
+                    .collect()
+                } else if let Some(ref kind_str) = kind_filter {
                     stmt.query_map(
                         rusqlite::params![
                             query_blob,
@@ -365,59 +407,48 @@ impl VectorStore for SqliteVecStore {
             } else {
                 &without_sidecar
             };
-            conn.query_row(&sql, params, |row| {
-                let embedding_model = row.get(0)?;
-                let field = row.get(1)?;
-                let live_embedding: Vec<u8> = row.get(2)?;
-                let stored_digest: Option<String> = row.get(3)?;
-                if !super::provenance::matches_embedding_digest(
-                    &live_embedding,
-                    stored_digest.as_deref(),
-                ) {
-                    return Ok(VectorProvenance {
-                        embedding_model,
-                        field,
-                        text_fingerprint: None,
-                        updated_at: None,
-                    });
+            conn.query_row(&sql, params, super::provenance::read_row)
+                .optional()
+        })
+        .await
+    }
+
+    async fn provenance_batch(
+        &self,
+        ids: &[Uuid],
+    ) -> StorageResult<std::collections::HashMap<Uuid, VectorProvenance>> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut seen = HashSet::with_capacity(ids.len());
+        let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let table = self.table_name.clone();
+        let model_key = self.model_key.clone();
+        let namespace = self.namespace.clone();
+        self.with_reader("vec_provenance_batch", move |conn| {
+            // Keep vec0's indexed point plan, with one sidecar probe and one
+            // prepared statement for the complete caller-supplied ID group.
+            let has_sidecar = provenance_sidecar_exists(conn)?;
+            let sql = provenance_read_sql(&table, has_sidecar);
+            let mut statement = conn.prepare(&sql)?;
+            let mut found = std::collections::HashMap::new();
+            for id in ids {
+                let subject_id = id.to_string();
+                let with_sidecar: [&dyn rusqlite::ToSql; 3] = [&model_key, &subject_id, &namespace];
+                let without_sidecar: [&dyn rusqlite::ToSql; 2] = [&subject_id, &namespace];
+                let params: &[&dyn rusqlite::ToSql] = if has_sidecar {
+                    &with_sidecar
+                } else {
+                    &without_sidecar
+                };
+                if let Some(provenance) = statement
+                    .query_row(params, super::provenance::read_row)
+                    .optional()?
+                {
+                    found.insert(id, provenance);
                 }
-                let fingerprint: Option<String> = row.get(4)?;
-                let text_fingerprint = fingerprint
-                    .map(|raw| {
-                        ContentRef::from_hex(raw).map_err(|message| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                4,
-                                rusqlite::types::Type::Text,
-                                Box::new(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    message,
-                                )),
-                            )
-                        })
-                    })
-                    .transpose()?;
-                let timestamp: Option<String> = row.get(5)?;
-                let updated_at = timestamp
-                    .map(|raw| {
-                        DateTime::parse_from_rfc3339(&raw)
-                            .map(|value| value.with_timezone(&Utc))
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    5,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })
-                    })
-                    .transpose()?;
-                Ok(VectorProvenance {
-                    embedding_model,
-                    field,
-                    text_fingerprint,
-                    updated_at,
-                })
-            })
-            .optional()
+            }
+            Ok(found)
         })
         .await
     }
@@ -571,8 +602,51 @@ impl VectorStore for SqliteVecStore {
         &self,
         request: VectorSearchRequest,
     ) -> Result<Vec<VectorSearchHit>, StorageError> {
-        self.with_reader("vec_search", self.prepare_search(request)?)
+        if request
+            .filter
+            .as_ref()
+            .is_none_or(VectorMetadataFilter::is_empty)
+        {
+            return self
+                .with_reader("vec_search", self.prepare_search(request)?)
+                .await;
+        }
+        self.search_with_filter(&request, &VectorMetadataFilter::default())
             .await
+    }
+
+    async fn search_with_filter(
+        &self,
+        request: &VectorSearchRequest,
+        filter: &VectorMetadataFilter,
+    ) -> StorageResult<Vec<VectorSearchHit>> {
+        let filtered = !filter.is_empty()
+            || request
+                .filter
+                .as_ref()
+                .is_some_and(|filter| !filter.is_empty());
+        let query = self.prepare_search_with_filter(request.clone(), filter)?;
+        if !filtered {
+            return self.with_reader("vec_search", query).await;
+        }
+        super::super::run_stateful_pooled_store_read(
+            std::sync::Arc::clone(&self.pool),
+            StorageCapability::Vectors,
+            "vec_search",
+            move |conn| {
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Deferred,
+                )
+                .map_err(|error| map_err(error, "vec_search"))?;
+                let hits = query(&transaction).map_err(|error| map_err(error, "vec_search"))?;
+                transaction
+                    .commit()
+                    .map_err(|error| map_err(error, "vec_search"))?;
+                Ok(hits)
+            },
+        )
+        .await
     }
 
     async fn search_batch(
@@ -965,6 +1039,7 @@ impl VectorStore for SqliteVecStore {
         static SQLITE_VEC_CAPABILITIES: OnceLock<VectorStoreCapabilities> = OnceLock::new();
         SQLITE_VEC_CAPABILITIES.get_or_init(|| VectorStoreCapabilities {
             supports_filter: false,
+            supports_entity_filter: true,
             supports_batch_search: true,
             supports_quantization: false,
             supports_update: false,

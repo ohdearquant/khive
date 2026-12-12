@@ -9306,7 +9306,7 @@ async fn run_note_merge_with_limits(
         guard.transaction(|conn| {
             merge_note_sql(
                 conn,
-                "local".to_string(),
+                NamespaceToken::local(),
                 "fts_notes".to_string(),
                 Vec::new(),
                 into_id,

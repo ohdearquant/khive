@@ -1008,3 +1008,63 @@ budget. The 48-byte names used 18,057,288 extra bytes and the 128-byte names use
 27,041,760. At 8,192 tuples both ordered plans stayed within budget. The larger
 increase was 13,582,032 bytes, with a paired increase of 11,933,440 bytes. Longer
 names and different plans can exceed 16 MiB below the tuple cap.
+
+## Amendment 5: Order ordinary traversal results by their metrics (2026-12-05)
+
+**Status:** Proposed. Dependent implementation requires hash sign-off.
+
+An ordinary GQL projection of a variable-length path already returns `_depth` and
+`_total_weight`. Callers can read those values and need a way to order by them before
+paging. This amendment extends the `ORDER BY` grammar of Amendment 1 and the output
+rules of Amendment 3 for those two exact bare names.
+
+**Eligible results.** A result must already carry the ordinary implicit traversal
+metrics. This includes single variable segments and mixed paths containing a variable
+segment. Explicit `RETURN DISTINCT`, grouping or any `count(variable)`, and
+fixed-only matches refuse a bare metric term during query validation. Existing
+variable-qualified references, including a bound variable named `_depth`, use the
+ordinary field and path rules. The two terms are available only in the GQL ordering
+clause. Other bare names, aliases and expressions remain outside its grammar.
+
+**Ordering.** Each metric term takes optional `ASC` or `DESC`, with `ASC` by default.
+Terms are applied in written order, including when properties and metrics are mixed.
+The existing deterministic tie order follows the requested terms. Sorting precedes
+`SKIP` and `LIMIT`. For a mixed path, `_depth` sums the variable-segment hop counts
+and `_total_weight` sums the variable-segment weights, following Amendment 3. Fixed
+steps contribute neither metric and a zero-hop segment contributes zero. Existing
+output columns, bounds and SPARQL behavior retain their current contracts.
+
+### Examples
+
+```text
+MATCH (a)-[e:contains*1..2]->(b)
+RETURN b.id ORDER BY _total_weight DESC, _depth ASC SKIP 2 LIMIT 4
+
+MATCH (a)-[e:contains]->(b)
+RETURN b.id ORDER BY b.id
+
+MATCH (a)-[e:contains*1..2]->(b)
+RETURN DISTINCT b.id ORDER BY b.id
+
+MATCH (a)-[e:contains*1..2]->(b)
+RETURN b.id, count(b) ORDER BY b.id
+```
+
+The first query orders the ordinary rows by weight and then depth. The three control
+queries keep their existing fixed result, distinct endpoint set and grouped counts,
+respectively. Substituting a bare metric in any control's order clause is refused
+before SQL execution.
+
+### Acceptance
+
+1. From one stored graph, assert different orders for one-hop and two-hop results
+   under `ASC` and `DESC`. Give the shorter path a lower weight so that descending
+   weight and ascending depth differ. Check existing tie order and reconstruct
+   the metric-ordered sequence from consecutive `SKIP`/`LIMIT` pages.
+2. Exercise mixed paths with two variable segments, a weighted fixed step and
+   a zero-hop segment. Assert existing metric sums and ordering, and mix a
+   qualified property term with a metric in both orders.
+3. Verify all three control queries and their metric substitutions, a count-only
+   refusal, an unknown bare name, and a qualified property of a binding named
+   `_depth`. Existing requests with no ordering or with only supported property
+   ordering retain their SQL parameters and returned rows.

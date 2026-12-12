@@ -11,10 +11,8 @@ mod vector_filter_contract {
     use khive_types::SubstrateKind;
     use uuid::Uuid;
 
-    /// Regression (ADR-044 §4): `search()` must return `StorageError::Unsupported`
-    /// when the request carries a non-empty `VectorMetadataFilter`. This guards
-    /// callers from silently ignoring filter predicates on backends that do not
-    /// implement pushdown.
+    /// The narrow entity capability cannot admit a nonempty filter when the
+    /// request has not selected Entity. Generic filter support remains false.
     #[tokio::test]
     async fn search_with_non_empty_filter_returns_unsupported() {
         let backend = StorageBackend::memory().expect("in-memory backend");
@@ -44,8 +42,7 @@ mod vector_filter_contract {
             embedding_model: None,
             filter: Some(VectorMetadataFilter {
                 namespaces: vec!["local".into()],
-                kinds: vec![],
-                property_filters: vec![],
+                ..Default::default()
             }),
             backend_hints: None,
         };
@@ -62,8 +59,8 @@ mod vector_filter_contract {
         );
     }
 
-    /// Regression (ADR-044 §4): `search_with_filter()` default impl must delegate
-    /// to `search()` when the filter is empty, and return `Unsupported` otherwise.
+    /// The empty-filter path retains ordinary search, while a nonempty filter
+    /// without the required Entity request kind remains unsupported.
     #[tokio::test]
     async fn search_with_filter_empty_delegates_and_non_empty_rejects() {
         let backend = StorageBackend::memory().expect("in-memory backend");
@@ -104,13 +101,12 @@ mod vector_filter_contract {
         // Non-empty filter: must return Unsupported.
         let non_empty = VectorMetadataFilter {
             namespaces: vec!["local".into()],
-            kinds: vec![],
-            property_filters: vec![],
+            ..Default::default()
         };
         let err = store
             .search_with_filter(&req, &non_empty)
             .await
-            .expect_err("non-empty filter must fail on SqliteVecStore");
+            .expect_err("non-empty filter without Entity kind must fail");
         assert!(
             matches!(err, khive_storage::error::StorageError::Unsupported { .. }),
             "expected StorageError::Unsupported, got {err:?}"

@@ -130,7 +130,7 @@ pub enum SymmetricEdgeUpdateOutcome {
 
 /// Directed edge CRUD and graph traversal over the knowledge graph.
 #[async_trait]
-pub trait GraphStore: Send + Sync + 'static {
+pub trait GraphStore: Send + Sync {
     /// Return the newest live note of `kind` carrying the exact string `tag`
     /// in its properties.tags array and connected to `node_id` by a live
     /// incoming `annotates` edge in this store's namespace. Returns its UUID

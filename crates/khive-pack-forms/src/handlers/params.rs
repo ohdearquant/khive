@@ -7,6 +7,18 @@ use crate::store::{invalid, scalar};
 
 pub(crate) type Args = Map<String, Value>;
 
+/// Printed form identifiers retain their exact text, including an empty string.
+pub(crate) fn validate_printed_identifiers(args: &Args) -> Result<(), RuntimeError> {
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = args.get(key) {
+            if !value.is_null() && !value.is_string() {
+                return Err(invalid(format!("{key} must be a string")));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn args(params: Value) -> Result<Args, RuntimeError> {
     match params {
         Value::Object(map) => Ok(map),

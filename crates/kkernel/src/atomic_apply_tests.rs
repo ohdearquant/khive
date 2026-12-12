@@ -39,6 +39,112 @@ use khive_types::Namespace;
 
 include!("atomic_apply/test_runtime.rs");
 
+#[tokio::test(flavor = "current_thread")]
+async fn atomic_storage_failure_replies_with_the_label_and_logs_the_cause() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
+    const CAUSE: &str = "forced atomic update storage fault";
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RuntimeConfig {
+        db_path: Some(dir.path().join("atomic.db")),
+        packs: vec!["kg".into()],
+        ..RuntimeConfig::no_embeddings()
+    };
+    let (first, second) = {
+        let runtime = KhiveRuntime::new(cfg.clone()).unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        let first = runtime
+            .create_note(
+                &token,
+                "observation",
+                None,
+                "before first",
+                None,
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        let second = runtime
+            .create_note(
+                &token,
+                "observation",
+                None,
+                "before second",
+                None,
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        (first, second)
+    };
+    let log = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().unwrap())
+            .finish(),
+    );
+    let outcome = execute_atomic_ops_file_with_runtime_setup(
+        [(first.id, "after first"), (second.id, "after second")]
+            .into_iter()
+            .map(|(id, content)| OpsFileEntry {
+                tool: "update".into(),
+                args: json!({"id": id, "content": content}),
+            })
+            .collect(),
+        cfg.clone(),
+        &KhiveConfig::default(),
+        khive_types::pack::ATOMIC_MAX_OPS_DEFAULT,
+        |runtime| {
+            runtime
+                .backend()
+                .pool()
+                .writer()
+                .unwrap()
+                .autocommit(|conn| {
+                    conn.execute_batch(&format!(
+                        "CREATE TRIGGER reject_second_atomic_update BEFORE UPDATE OF content ON notes \
+                         WHEN NEW.content = 'after second' \
+                         BEGIN SELECT RAISE(ABORT, '{CAUSE}'); END"
+                    ))?;
+                    Ok(())
+                })
+                .unwrap();
+        },
+    )
+    .await
+    .expect("the settled rollback has an atomic reply");
+    drop(guard);
+
+    assert_eq!(outcome["atomic"]["committed"], false);
+    assert_eq!(outcome["atomic"]["rolled_back"], true);
+    assert_eq!(outcome["atomic"]["failed_op_index"], 1);
+    let message = "note-replace-if-unchanged failed in storage";
+    assert_eq!(outcome["atomic"]["error"], message);
+    assert_eq!(outcome["results"][1]["error"], message);
+    assert!(!outcome.to_string().contains(CAUSE));
+    let logged = std::fs::read_to_string(log.path()).unwrap();
+    let failures = logged
+        .lines()
+        .filter(|line| line.contains("atomic unit rolled back") && line.contains(CAUSE))
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1, "{logged}");
+    assert!(failures[0].contains("failed_op_index=1"), "{logged}");
+
+    let runtime = KhiveRuntime::new(cfg).unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let notes = runtime.notes(&token).unwrap();
+    for before in [first, second] {
+        let stored = notes.get_note(before.id).await.unwrap().unwrap();
+        assert_eq!(stored, before);
+    }
+}
+
 #[cfg(feature = "pack-telemetry")]
 #[test]
 fn atomic_preparation_keeps_discovered_hooks_without_activating_unrequested_telemetry() {

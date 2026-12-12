@@ -116,11 +116,10 @@ semantics are required.
 
 Transition validation lives in the `transition` verb handler. Illegal jumps (e.g.,
 `done → inbox`) return `RuntimeError::InvalidInput` with the allowed-set message.
-Same-status transitions are idempotent no-ops; the response carries `transitioned:
-false` with an explanatory `note` field. Canonical dispatch may still persist a
-caller-supplied transition note as the explicitly documented note-event exception;
-ADR-099 atomic v1 carries a guarded no-effect assertion that revalidates the exact
-prepare snapshot at commit, but does not persist the caller note or an audit row.
+A same-status request returns `transitioned: false`, the explanation under `reason`, and a
+`note_recorded` flag. Omitted, null, empty or whitespace-only notes leave a guarded read
+assertion. Canonical dispatch records a nonblank note as described below. Atomic v1 refuses
+a nonblank note under ADR-099.
 
 `gtd.complete` uses this same table, with a target of `done` by default or
 `cancelled` when requested. It does not add a narrower "actionable only" gate:
@@ -501,14 +500,14 @@ the blocker-resolution read required to classify dependency state.
 }
 ```
 
-Same-status transitions return `{"transitioned": false, "note": "already in target
-status"}` so callers can audit the no-op. They do not carry `audit_persisted` when no
-audit append was attempted. On canonical dispatch, a same-status call that carries a
-note persists that note, appends a same-status audit row, and reports the append with
-`note_recorded` and `audit_persisted`. Atomic v1 represents the same-status case with a
-guarded, mutation-free snapshot assertion even when `note` was supplied, so stale
-multi-op assumptions roll back while neither side effect is persisted; it returns only
-the base no-op shape.
+For the current status, canonical dispatch stores a nonblank note in
+`properties.transition_note` under the same task snapshot, expected version and duplicate
+partner guards as a transition. Only the general note version and `updated_at` advance.
+Status, lifecycle timestamps, transition history, completion and revisit data stay
+unchanged. The receipt reports `transitioned: false`, `reason: "already in target status"`,
+`note_recorded: true` and the new version. A separate same-status lifecycle audit append is
+best effort. Only an attempted append adds `audit_persisted`. A bare assertion returns
+`note_recorded: false` and writes nothing.
 
 ### Config-driven loading
 
@@ -1224,6 +1223,12 @@ assignment replay and a same-status assertion produce no lifecycle evidence.
 A historical repair records its own kind, `repair`, and the status facts the
 writer can establish. A date-only edit does not produce a transition.
 
+The canonical same-status annotation commits exactly one `GtdWrite::Annotation` as
+`NoteUpdated` under `gtd.transition` with the ordinary task and actor evidence in the same
+transaction as the note. It carries neither a status pair nor the supplied text and
+contributes neither a transition nor a missing-evidence count. Failure to commit this event
+rolls back the annotation.
+
 **Commit boundary.** For a canonical write, capture the typed evidence and a
 stable event link in the same writer transaction as the task mutation. A
 failure rolls back both. For an admitted atomic unit, bind each real change
@@ -1303,3 +1308,19 @@ items before offset and limit. Compute it from the same page selection and discl
 that a count can require visiting all matches. Omitting both arguments preserves the
 default response and cost specified in Amendment 8, including the existing `gtd.next`
 behavior described there. A mandatory envelope and always-on total remain an open question.
+
+## Amendment 12 (2026-12-05): context entity resolves within the read set (#7406)
+
+**Status**: Accepted 2026-12-06. Issue [#7406](https://github.com/ohdearquant/khive/issues/7406).
+
+`context_entity_id` is taken by `gtd.assign`, by `create(kind="note", note_kind="task")` and by the task update path. It names the KG entity a task is about. Until this amendment it resolved in the caller's primary namespace only, so a caller whose entities live in a namespace it reads but does not write (a visible namespace under ADR-007 Rule 3b, or one a TenantGate mints into the read set) could not attach any of them to a task.
+
+1. The value is a full UUID, as before. A short prefix, a malformed UUID and a non-string value are refused as invalid input, unchanged.
+2. The id resolves within the call's namespace together with the set the same caller reads with no namespace named: the set ADR-007 Rule 3b assembles, or the set a host mints into the request's identity. It is accepted only when it names a live KG entity whose namespace is in that set. Naming a namespace does not narrow this one parameter: the caller reaches the same entity by leaving the namespace off, so narrowing would only refuse a reference, not protect a read.
+3. An id that names a record outside the read set and an id that names nothing are refused alike, as not found, with the message `context_entity_id <id> is not a readable entity`. The refusal names no kind, namespace or merge target, so it does not tell the caller whether such a record exists. A soft-deleted or merged entity is refused the same way.
+4. A record inside the read set that is not a KG entity (a note, an event, a pack record) keeps its existing invalid-input refusal naming what it is, since the caller can already read it.
+5. The task stores the canonical UUID string in `properties.context_entity_id` and, on create, an `annotates` edge from the task to the entity, written in the task's namespace like any edge the call writes. Nothing else is copied from the entity. Storing the reference changes no reader's access to the entity: a reader of the task holds an id, and what it can do with that id is what ADR-007 Rule 9 allows for any id.
+6. The stored reference is not checked again on read. An entity deleted later, or one that leaves the caller's read set, stays referenced; the Amendment 3 filter keeps comparing stored strings.
+7. `depends_on` is unchanged and stays scoped to the primary namespace (Decision, `depends_on` as both property and edge): a task depends only on tasks in the namespace it is written to.
+
+Acceptance: an entity in the primary namespace is accepted; an entity in a visible non-primary namespace is accepted, and the stored id and the edge both name it; under a request identity whose visible set holds two namespaces, a task write in the first takes an entity from the second, whether or not the call names the first; an entity in a namespace outside the read set and a random UUID give the same refusal text apart from the id; a note in the read set keeps its kind refusal; `depends_on` naming a visible-only task is still refused.

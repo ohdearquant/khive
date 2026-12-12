@@ -22,6 +22,8 @@ const CASE: &str = "case number";
 const NAME: &str = "legal name";
 const FEE: &str = "fee amount";
 const FLAGS: &str = "flags";
+const APPROVED: &str = "approved";
+const CONDITIONS: &str = "conditions";
 
 const D1: &str = "2030-01-01T09:00:00Z";
 const D2: &str = "2030-01-02T09:00:00Z";
@@ -123,6 +125,8 @@ impl Store {
             (NAME, "text"),
             (FEE, "amount"),
             (FLAGS, "text"),
+            (APPROVED, "boolean"),
+            (CONDITIONS, "list"),
         ];
         let items: Vec<Value> = fields
             .iter()
@@ -472,6 +476,100 @@ async fn each_json_type_is_taken_with_a_matching_value_and_refused_with_another(
         .await;
     assert!(null.contains("fact_json_type_mismatch"), "{null}");
     assert!(null.contains("the value given is null"), "{null}");
+}
+
+#[tokio::test]
+async fn boolean_and_list_fields_match_step_requirements_and_declared_facts() {
+    let store = Store::new().await;
+    let document = |field: &str, value_type: &str, json_type: &str| {
+        json!({"operation_types": [{
+            "id": "typed-carrier",
+            "version": 1,
+            "slots": [{"name": "clerk"}],
+            "steps": [{"name": "issue", "by": "clerk", "outcome": true,
+                "requires": [{"field": field, "value_type": value_type}]}],
+            "facts": [{"field": field, "json_type": json_type}]
+        }]})
+    };
+
+    for (field, required, held, json_type) in [
+        (LIEN, "boolean", "text", "boolean"),
+        (APPROVED, "text", "boolean", "boolean"),
+        (CONDITIONS, "boolean", "list", "array"),
+    ] {
+        let refused = store
+            .define_refused(document(field, required, json_type))
+            .await;
+        assert!(refused.contains("value_type_mismatch"), "{refused}");
+        assert!(
+            refused.contains(&format!(
+                "requires {field} as {required}, but the field holds {held}"
+            )),
+            "{refused}"
+        );
+    }
+
+    store
+        .define(json!({"operation_types": [{
+            "id": "typed-carrier",
+            "version": 1,
+            "slots": [{"name": "clerk"}],
+            "steps": [{"name": "issue", "by": "clerk", "outcome": true,
+                "requires": [
+                    {"field": APPROVED, "value_type": "boolean"},
+                    {"field": CONDITIONS, "value_type": "list"}
+                ]}],
+            "facts": [
+                {"field": APPROVED, "json_type": "boolean"},
+                {"field": CONDITIONS, "json_type": "array"}
+            ]
+        }]}))
+        .await;
+    let operation = store
+        .open("typed-carrier", json!({"clerk": person(CLERK)}))
+        .await;
+    let before = store.frontier(&operation, D2).await;
+    let missing: Vec<_> = before["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["kind"] == "input_missing")
+        .collect();
+    assert_eq!(missing.len(), 2, "{before}");
+    for (field, value_type) in [(APPROVED, "boolean"), (CONDITIONS, "list")] {
+        assert!(
+            missing
+                .iter()
+                .any(|item| item["field"] == field && item["value_type"] == value_type),
+            "{before}"
+        );
+    }
+    let reply = store
+        .record(
+            &operation,
+            json!([
+                fact("approved", APPROVED, json!(false), None),
+                fact("conditions", CONDITIONS, json!([]), None)
+            ]),
+        )
+        .await;
+    assert_eq!(replayed(&reply), vec![false, false], "{reply}");
+    let after = store.frontier(&operation, D2).await;
+    assert!(
+        after["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|item| item["kind"] != "input_missing"),
+        "{after}"
+    );
+
+    for (field, value) in [(APPROVED, json!("false")), (CONDITIONS, json!({}))] {
+        let refused = store
+            .record_refused(&operation, json!([fact("wrong", field, value, None)]))
+            .await;
+        assert!(refused.contains("fact_json_type_mismatch"), "{refused}");
+    }
 }
 
 #[tokio::test]

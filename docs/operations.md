@@ -619,6 +619,12 @@ vectors match the currently configured engine set, `reindex.rs:543-556`); and to
 Vamana ANN snapshot rebuild, since reindex explicitly invalidates ANN snapshots so the next
 warm-load rebuilds against the freshly re-embedded vectors (`reindex.rs:699-703`).
 
+After an entity and note pass, a running process can detect the memory index change during a
+subsequent vector recall. The check is best effort and runs at most once every five seconds per
+model. A process able to build indexes can rebuild in the background while the existing index
+serves; there is no guaranteed completion time. The command reports this on stderr after recording
+the completion signal.
+
 ### `kkernel engine`: inspection, and retiring dropped engines
 
 `engine list [--human] [--db <path>]` and `engine status <name> [--human] [--db <path>]` are the
@@ -905,6 +911,8 @@ takes precedence over `edge` for that relation. Every class with rows in the sou
 needs a route: a class with rows and no route is refused by name, and a class routed with no rows
 moves nothing and reports zero. A note that belongs to a stream, or a row that would take an
 identity already held in the target namespace, also refuses the move before anything is written.
+The move also refuses before writing when operation or charter rows remain in the source,
+naming the pack, table and row count. Earlier builds could leave those rows behind.
 
 The command addresses backends as `db check` does: the configured topology, the one `--backend`
 names, or the implicit `main` at `--db`. It applies the same map to each backend in turn, inside

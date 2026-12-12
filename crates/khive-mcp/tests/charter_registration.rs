@@ -1,3 +1,5 @@
+#![cfg(feature = "pack-charter")]
+
 use khive_mcp as _;
 use khive_runtime::{
     KhiveRuntime, PackRegistry, RuntimeConfig, VerbRegistryBuilder, WalCeilingSource,
@@ -6,7 +8,7 @@ use khive_runtime::{
 #[test]
 fn charter_is_linked_for_explicit_selection_and_exposes_its_verbs() {
     assert!(PackRegistry::discovered_names().contains(&"charter"));
-    assert!(!RuntimeConfig::built_in_packs().contains(&"charter".to_string()));
+    assert!(RuntimeConfig::built_in_packs().contains(&"charter".to_string()));
     let packs = vec!["charter".to_string()];
     PackRegistry::validate_pack_selection(&packs).expect("explicit charter selection");
     let runtime = KhiveRuntime::new(RuntimeConfig {

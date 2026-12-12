@@ -169,7 +169,7 @@ async fn context_update_canonicalizes_and_preserves_omit_and_clear_semantics() {
 }
 
 #[tokio::test]
-async fn context_update_rejects_visible_only_entity_at_the_shared_hook_seam() {
+async fn context_update_accepts_visible_only_entity_at_the_shared_hook_seam() {
     let runtime = rt();
     let fixture = pack(runtime.clone());
     let foreign = context(&fixture, "visible foreign anchor", "foreign").await;
@@ -192,12 +192,12 @@ async fn context_update_rejects_visible_only_entity_at_the_shared_hook_seam() {
         .unwrap();
     let mut args: Value =
         json!({"id": id.to_string(), "properties": {"context_entity_id": foreign}});
-    let error = fixture
+    fixture
         .registry
         .prepare_note_update_hook(&runtime, &token, &note, &mut args)
         .await
-        .unwrap_err();
-    assert!(matches!(error, RuntimeError::NotFound(_)), "{error}");
+        .unwrap();
+    assert_eq!(args["properties"]["context_entity_id"], foreign);
     assert_eq!(
         runtime
             .notes(&token)

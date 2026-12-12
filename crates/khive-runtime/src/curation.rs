@@ -48,7 +48,7 @@ mod outbound_health;
 mod outbound_messages;
 
 pub use note_merge_guard::{GuardedNoteMerge, MergeAssertion, NoteMergeGuard};
-pub use outbound_health::OutboundHealthSummary;
+pub use outbound_health::{OutboundChannelHealth, OutboundHealthSummary, OutboundHoldCounts};
 
 /// Restrict an outbox scan before its SQL page bound is applied. A held row
 /// for another or unconfigured channel must not consume a channel's page.
@@ -98,6 +98,11 @@ mod entity_curation;
 pub use entity_curation::{UnitCheck, UnitCheckDecision};
 mod entity_pending_index;
 pub use entity_pending_index::{EntityIndexFailure, EntityIndexReport, EntityUpdateReport};
+mod entity_index_recovery;
+pub use entity_index_recovery::{
+    EntityIndexAuthorityDecision, EntityIndexMaintenanceAuthority, EntityIndexRecoveryLimits,
+    EntityIndexRecoveryReport, EntityIndexStoreIdentity,
+};
 mod merge_edges;
 
 use merge_edges::{

@@ -146,6 +146,71 @@ fn the_policy_is_told_when_the_link_is_the_last_component() {
     assert_eq!(identity(handles.last().unwrap()), identity(&real));
 }
 
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn directory_walk_can_write_and_read_below_a_search_only_ancestor() {
+    use khive_fs::fd_relative::{open_at, open_file_at, Create, OpenFileOptions};
+    use std::ffi::OsStr;
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+
+    // SAFETY: geteuid has no arguments and only reads the effective user ID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let scratch = Scratch::new("walk-search-only");
+    let passage = scratch.base().join("passage");
+    let segment = passage.join("segment");
+    std::fs::create_dir_all(&segment).unwrap();
+    std::fs::set_permissions(&passage, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let direct = File::open(&passage);
+    let final_dir = walk_to_directory(&passage, &mut Refusing, 0);
+    let walked = walk_to_directory(&segment, &mut Refusing, 0);
+    std::fs::set_permissions(&passage, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(direct.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        final_dir.unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let dirs = walked.expect("only the final directory needs listing permission");
+    let segment_dir = dirs.last().unwrap();
+    let name = OsStr::new("segment.bin");
+    open_file_at(
+        segment_dir.as_fd(),
+        name,
+        OpenFileOptions {
+            read_write: false,
+            create: Create::Exclusive,
+            nonblock: false,
+            mode: 0o600,
+        },
+    )
+    .unwrap()
+    .write_all(b"segment contents")
+    .unwrap();
+    let mut recovered = Vec::new();
+    open_at(segment_dir, name, false)
+        .unwrap()
+        .read_to_end(&mut recovered)
+        .unwrap();
+    assert_eq!(recovered, b"segment contents");
+}
+
+#[test]
+fn a_terminal_link_to_dot_keeps_the_directory_as_the_destination() {
+    let scratch = Scratch::new("walk-link-dot");
+    let base = scratch.base();
+    symlink(".", base.join("link")).unwrap();
+    let mut policy = Recording::default();
+    let handles = walk_to_directory(&base.join("link"), &mut policy, 8).unwrap();
+    assert_eq!(
+        identity(handles.last().unwrap()),
+        identity(&File::open(base).unwrap())
+    );
+    assert_eq!(policy.before, [(OsString::from("link"), true)]);
+}
+
 #[test]
 fn a_refusing_policy_error_is_returned_unchanged() {
     let scratch = Scratch::new("walk-refused");

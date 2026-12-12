@@ -92,6 +92,36 @@ pub(super) const SQL_CONSTANT_EVIDENCE: &str = "SQL constant ";
 // spelling it cannot read is a route it cannot inventory.
 pub(super) const UNCLASSIFIED_SQL: &str = "UNCLASSIFIED guarded-table SQL write";
 
+/// Whether a source path belongs to a storage crate. A storage crate's entity
+/// and note statements run behind the `EntityStore` and `NoteStore` methods,
+/// and the census counts each call of those methods at its caller, so the
+/// statements themselves are not route sites. `check_storage_write_reach`
+/// holds the Postgres crate to that at source.
+pub(super) fn below_gate_storage(path: &str) -> bool {
+    path.starts_with("khive-db/") || path.starts_with("khive-db-postgres/")
+}
+
+/// The two restore imports, the only storage functions that write entities and
+/// notes outside the store traits: each is admitted because it refuses a store
+/// holding any row before its first insert and no production code outside the
+/// storage crates calls it (`check_restore_import_reach`), so it can fill an
+/// empty store and never rewrite a live one. The Postgres entry is the private
+/// function holding the statements; the free `import_ndjson` and the
+/// `PostgresStores` method are its two callers, both named `import_ndjson`.
+pub(super) const RESTORE_IMPORTS: &[&str] = &[
+    "khive-db/src/transfer.rs::import_ndjson",
+    "khive-db-postgres/src/transfer.rs::import_ndjson_claimed",
+];
+
+/// The name the restore imports and the `TransferStore` method share; a call
+/// of it outside the storage crates is a reach into a restore import.
+pub(super) const RESTORE_IMPORT_NAME: &str = "import_ndjson";
+
+/// Production functions outside the storage crates allowed to call a restore
+/// import, as `path::function` or `path::Owner::function`. An operator command
+/// is added here by name; a verb handler never is.
+pub(super) const RESTORE_IMPORT_CALLERS: &[&str] = &[];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DetectedClass {
     WholeObject,

@@ -616,3 +616,240 @@ async fn remote_lists_refuse_a_repository_answering_under_another_name_after_one
         f.call(&f.actor, verb, json!({})).await.unwrap();
     }
 }
+
+fn headed_pull_request(number: u64, branch: &str) -> Value {
+    let mut row = listed_pull_request(number, "Selected pull request");
+    row["head"]["ref"] = json!(branch);
+    row["head"]["repo"] = json!({"full_name": SLUG});
+    row
+}
+
+fn labelled_issue(number: u64, label: &str, is_pull_request: bool) -> Value {
+    let mut row = listed_issue(number, "Selected issue", Some("author"), is_pull_request);
+    row["labels"] = json!([{"name": "other"}, {"name": label}]);
+    row
+}
+
+fn selected_path(resource: &str, selector: &str, per_page: u64, page: u64) -> String {
+    format!(
+        "repos/{SLUG}/{resource}?state=open{selector}&sort=created&direction=desc&per_page={per_page}&page={page}"
+    )
+}
+
+fn one_argument(name: &str, value: Value) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert(name.to_owned(), value);
+    Value::Object(params)
+}
+
+const TOPIC_HEAD: &str = "&head=fixture:work%2Ftopic-a";
+
+#[tokio::test]
+async fn remote_lists_select_a_head_branch_and_a_label_at_the_platform() {
+    let f = Fixture::new(true, None).await;
+    let label = "needs review \u{2713}";
+    {
+        let mut state = f.remote.state.lock().unwrap();
+        state.pull_request_list_reply = Some(json!([
+            headed_pull_request(9, "work/topic-a"),
+            headed_pull_request(4, "work/topic-a")
+        ]));
+        state.issue_list_reply = Some(json!([
+            labelled_issue(7, label, false),
+            labelled_issue(6, label, true),
+            labelled_issue(5, "Needs Review \u{2713}", false)
+        ]));
+    }
+    f.policy(&f.actor, "git.pr_list", "allow").await;
+    f.policy(&f.actor, "git.issue_list", "allow").await;
+    let writes_before = f.remote.writes();
+    let calls_before = state_calls(&f).len();
+
+    let pulls = f
+        .call(&f.actor, "git.pr_list", json!({"head":"work/topic-a"}))
+        .await
+        .unwrap();
+    assert_eq!(pulls["head"], "work/topic-a");
+    let rows = pulls["pull_requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["head_ref"] == "work/topic-a"));
+    assert_eq!(pulls["truncated"], false);
+
+    let issues = f
+        .call(&f.actor, "git.issue_list", json!({"label":label}))
+        .await
+        .unwrap();
+    assert_eq!(issues["label"], label);
+    let rows = issues["issues"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["number"], 7);
+    assert_eq!(rows[1]["number"], 5);
+    assert_eq!(issues["pull_requests_omitted"], 1);
+
+    let calls = state_calls(&f)[calls_before..].to_vec();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[1]["path"], selected_path("pulls", TOPIC_HEAD, 100, 1));
+    assert_eq!(
+        calls[3]["path"],
+        selected_path("issues", "&labels=needs%20review%20%E2%9C%93", 100, 1)
+    );
+
+    // Control: without a selector the request and the reply are the old ones exactly.
+    let pulls = f.call(&f.actor, "git.pr_list", json!({})).await.unwrap();
+    let issues = f.call(&f.actor, "git.issue_list", json!({})).await.unwrap();
+    assert!(pulls.get("head").is_none());
+    assert!(issues.get("label").is_none());
+    let calls = state_calls(&f)[calls_before..].to_vec();
+    assert_eq!(calls.len(), 8);
+    assert_eq!(calls[5]["path"], list_path("pulls", "open", 100, 1));
+    assert_eq!(calls[7]["path"], list_path("issues", "open", 100, 1));
+    assert_eq!(f.remote.writes(), writes_before);
+}
+
+#[tokio::test]
+async fn remote_list_selectors_ride_every_page_and_the_peek() {
+    let f = Fixture::new(true, None).await;
+    let rows: Vec<_> = (1..=150)
+        .rev()
+        .map(|number| headed_pull_request(number, "work/topic-a"))
+        .collect();
+    f.remote.state.lock().unwrap().pull_request_list_reply = Some(json!(rows));
+    f.policy(&f.actor, "git.pr_list", "allow").await;
+
+    let calls_before = state_calls(&f).len();
+    let result = f
+        .call(
+            &f.actor,
+            "git.pr_list",
+            json!({"head":"work/topic-a","limit":1000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["pull_requests"].as_array().unwrap().len(), 150);
+    assert_eq!(result["truncated"], false);
+    let calls = state_calls(&f)[calls_before..].to_vec();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1]["path"], selected_path("pulls", TOPIC_HEAD, 100, 1));
+    assert_eq!(calls[2]["path"], selected_path("pulls", TOPIC_HEAD, 100, 2));
+
+    let calls_before = state_calls(&f).len();
+    let result = f
+        .call(
+            &f.actor,
+            "git.pr_list",
+            json!({"head":"work/topic-a","limit":100}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["pull_requests"].as_array().unwrap().len(), 100);
+    assert_eq!(result["truncated"], true);
+    let calls = state_calls(&f)[calls_before..].to_vec();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["path"], selected_path("pulls", TOPIC_HEAD, 1, 101));
+}
+
+#[tokio::test]
+async fn remote_list_selectors_refuse_rows_the_platform_did_not_select() {
+    let f = Fixture::new(true, None).await;
+    f.policy(&f.actor, "git.pr_list", "allow").await;
+    f.policy(&f.actor, "git.issue_list", "allow").await;
+
+    let mut fork = headed_pull_request(3, "work/topic-a");
+    fork["head"]["repo"] = json!({"full_name": "someone/project"});
+    let mut gone = headed_pull_request(2, "work/topic-a");
+    gone["head"]["repo"] = Value::Null;
+    for other in [headed_pull_request(5, "work/topic-b"), fork, gone] {
+        let reply = json!([headed_pull_request(9, "work/topic-a"), other]);
+        f.remote.state.lock().unwrap().pull_request_list_reply = Some(reply);
+        let error = f
+            .call(&f.actor, "git.pr_list", json!({"head":"work/topic-a"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote_response"), "{error}");
+        // Control: the same reply is a plain listing when no head is asked for.
+        f.call(&f.actor, "git.pr_list", json!({})).await.unwrap();
+    }
+
+    for other in [
+        labelled_issue(5, "bug", false),
+        labelled_issue(4, "needs reviews", true),
+    ] {
+        let reply = json!([labelled_issue(9, "needs review", false), other]);
+        f.remote.state.lock().unwrap().issue_list_reply = Some(reply);
+        let error = f
+            .call(&f.actor, "git.issue_list", json!({"label":"needs review"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote_response"), "{error}");
+        f.call(&f.actor, "git.issue_list", json!({})).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn remote_list_selectors_refuse_bad_values_before_reading() {
+    let f = Fixture::new(true, None).await;
+    f.policy(&f.actor, "git.pr_list", "allow").await;
+    f.policy(&f.actor, "git.issue_list", "allow").await;
+    let calls_before = state_calls(&f).len();
+
+    for head in [
+        json!(""),
+        Value::Null,
+        json!(5),
+        json!("fixture:work"),
+        json!("https://github.com/fixture/project/tree/work"),
+        json!("w\u{f6}rk"),
+        json!("a".repeat(256)),
+        json!("work..topic"),
+        json!("-work"),
+    ] {
+        let error = f
+            .call(&f.actor, "git.pr_list", one_argument("head", head.clone()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid_params"), "{head}: {error}");
+    }
+    for label in [
+        json!(""),
+        Value::Null,
+        json!(["bug"]),
+        json!("bug,docs"),
+        json!("bug\u{0}"),
+        json!("\u{e9}".repeat(129)),
+    ] {
+        let error = f
+            .call(&f.actor, "git.issue_list", one_argument("label", label.clone()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid_params"), "{label}: {error}");
+    }
+    for (verb, other) in [("git.pr_list", "label"), ("git.issue_list", "head")] {
+        let error = f
+            .call(&f.actor, verb, one_argument(other, json!("work")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unknown field `{other}`")),
+            "{verb}: {error}"
+        );
+    }
+    assert_eq!(state_calls(&f).len(), calls_before);
+
+    // Control: the bounds themselves are admitted and reach the platform.
+    f.call(&f.actor, "git.pr_list", json!({"head": "a".repeat(255)}))
+        .await
+        .unwrap();
+    f.call(
+        &f.actor,
+        "git.issue_list",
+        json!({"label": "\u{e9}".repeat(128)}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state_calls(&f).len() - calls_before, 4);
+}

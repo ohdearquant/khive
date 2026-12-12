@@ -5,6 +5,7 @@
 pub mod engine;
 pub mod lang;
 mod pack;
+pub mod queries;
 mod schema;
 pub mod transition;
 

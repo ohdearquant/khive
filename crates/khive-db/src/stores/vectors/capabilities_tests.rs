@@ -25,7 +25,11 @@ fn sqlite_vec_store_capabilities_are_correct() {
 
     assert!(
         !caps.supports_filter,
-        "sqlite-vec does not support filter pushdown"
+        "sqlite-vec does not support the complete generic filter contract"
+    );
+    assert!(
+        caps.supports_entity_filter,
+        "narrow entity support is independent of instance binding"
     );
     assert!(
         caps.supports_batch_search,

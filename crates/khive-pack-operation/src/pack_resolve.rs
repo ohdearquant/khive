@@ -14,7 +14,7 @@ use super::{
 };
 use crate::resolve::{resolve_bindings, BoundSlot};
 
-/// A form's `forms.subjects` reply (the revision loaded last unless one is named), the
+/// A form's `forms.subjects` reply (the current revision unless one is named), the
 /// namespace's terms, and the subjects the reply declares, as operation.resolve reads them.
 async fn form_subjects(
     registry: &VerbRegistry,
@@ -450,7 +450,7 @@ impl OperationPack {
                 return Err(params.refused(Refusal::new(
                     "operation_typed",
                     format!(
-                        "operation {operation} was opened with type {} v{}, published in {}; resolve by that type, giving type, version and type_namespace",
+                        "operation {operation} is typed by {} v{}, published in {}; resolve by that type, giving type, version and type_namespace",
                         loaded.definition.id, loaded.definition.version, loaded.type_namespace
                     ),
                 )));
@@ -649,7 +649,7 @@ impl OperationPack {
                 Ok(boxed(json!(supersedes)))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         let supersedes = unit_value(out, &verb)?;
         Ok(json!({
             "decision": {

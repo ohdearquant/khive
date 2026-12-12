@@ -320,6 +320,10 @@ pub(super) fn require_email_delivery_policy(
 /// The SQL scan applies these constraints before its page bound; an ineligible
 /// row cannot keep a later eligible row out of a finite delivery pass.
 /// No producer changes are required; selection precedes any external-id claim or send.
+///
+/// A test's single pass, with an empty set of unrecorded unknown results; the loops call
+/// [`outbox_pass`] with the set they keep.
+#[cfg(test)]
 pub(super) async fn outbox_once(
     channels: OutboxChannels<'_>,
     policy: OutboxPolicy<'_>,
@@ -327,6 +331,36 @@ pub(super) async fn outbox_once(
     namespace: &khive_runtime::Namespace,
     cancellation: &tokio_util::sync::CancellationToken,
     pause_until: &mut Option<tokio::time::Instant>,
+) -> Result<(), crate::components::ComponentError> {
+    outbox_pass(
+        channels,
+        policy,
+        runtime,
+        namespace,
+        cancellation,
+        pause_until,
+        &mut UnrecordedUnknownHolds::default(),
+    )
+    .await
+}
+
+/// Ids of messages whose send ended in an unknown result and whose delivery-unknown hold could
+/// not be written. Such a row stays pending in the store, so the loop that owns this set skips
+/// it for the rest of the process instead of sending it again, and channel health reports how
+/// many the set holds. The set lives in memory only: a restart clears it, and the first pass
+/// after a restart can send such a message again.
+pub(super) type UnrecordedUnknownHolds = std::collections::HashSet<uuid::Uuid>;
+
+/// One delivery pass under the routing rules above, skipping every message in `unrecorded`
+/// and adding each one whose unknown result it could not hold.
+pub(super) async fn outbox_pass(
+    channels: OutboxChannels<'_>,
+    policy: OutboxPolicy<'_>,
+    runtime: &KhiveRuntime,
+    namespace: &khive_runtime::Namespace,
+    cancellation: &tokio_util::sync::CancellationToken,
+    pause_until: &mut Option<tokio::time::Instant>,
+    unrecorded: &mut UnrecordedUnknownHolds,
 ) -> Result<(), crate::components::ComponentError> {
     use crate::components::ComponentError;
     #[cfg(feature = "channel-email")]
@@ -361,30 +395,43 @@ pub(super) async fn outbox_once(
             SCAN_PAGE_LIMIT,
         )
         .await;
-    let outcome = match &scan_result {
+    let (outcome, holds) = match &scan_result {
         Ok(notes) => match runtime
-            .outbound_health_for_channel(&token, policy.prefix(), &channel_slug, include_legacy)
+            .outbound_channel_health(&token, policy.prefix(), &channel_slug, include_legacy)
             .await
         {
-            Ok(backlog) => khive_pack_comm::OutboxScanOutcome::Success {
-                pending_rows_seen: notes.len() as u64,
-                pending_rows_limit: SCAN_PAGE_LIMIT,
-                oldest_pending_created_at: notes
-                    .iter()
-                    .map(|note| note.created_at)
-                    .min()
-                    .and_then(chrono::DateTime::from_timestamp_micros),
-                backlog,
-            },
-            Err(error) => khive_pack_comm::OutboxScanOutcome::Failure {
+            Ok(health) => (
+                khive_pack_comm::OutboxScanOutcome::Success {
+                    pending_rows_seen: notes.len() as u64,
+                    pending_rows_limit: SCAN_PAGE_LIMIT,
+                    oldest_pending_created_at: notes
+                        .iter()
+                        .map(|note| note.created_at)
+                        .min()
+                        .and_then(chrono::DateTime::from_timestamp_micros),
+                    backlog: health.backlog,
+                },
+                Some({
+                    let mut holds = health.holds;
+                    holds.unrecorded_delivery_unknown = unrecorded.len() as u64;
+                    holds
+                }),
+            ),
+            Err(error) => (
+                khive_pack_comm::OutboxScanOutcome::Failure {
+                    error_message: error.to_string(),
+                },
+                None,
+            ),
+        },
+        Err(error) => (
+            khive_pack_comm::OutboxScanOutcome::Failure {
                 error_message: error.to_string(),
             },
-        },
-        Err(error) => khive_pack_comm::OutboxScanOutcome::Failure {
-            error_message: error.to_string(),
-        },
+            None,
+        ),
     };
-    if let Err(error) = khive_pack_comm::record_outbox_scan(
+    if let Err(error) = khive_pack_comm::record_outbox_scan_with_holds(
         runtime,
         &token,
         policy.kind(),
@@ -394,6 +441,7 @@ pub(super) async fn outbox_once(
             interval_secs: OUTBOUND_RETRY_BASE.as_secs(),
             outcome,
         },
+        holds,
     )
     .await
     {
@@ -421,6 +469,7 @@ pub(super) async fn outbox_once(
             || props
                 .get("delivery_hold")
                 .is_some_and(|value| !value.is_null())
+            || unrecorded.contains(&note.id)
         {
             continue;
         }
@@ -476,6 +525,14 @@ pub(super) async fn outbox_once(
                     _ => false,
                 };
                 let result = record_outbound_send_failure(runtime, &token, note.id, &error).await;
+                if result.is_err()
+                    && matches!(
+                        error.delivery_failure_class(),
+                        khive_channel::DeliveryFailureClass::Unknown
+                    )
+                {
+                    unrecorded.insert(note.id);
+                }
                 policy.failed(note.id, attempt_count, &error, result);
                 if rate_limit {
                     return Ok(());

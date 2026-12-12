@@ -10,17 +10,24 @@ use khive_runtime::pack::PackRuntime;
 use khive_runtime::{
     KhiveRuntime, KindHook, NamespaceToken, PackSchemaPlan, RuntimeError, VerbRegistry,
 };
+use khive_storage::{SqlAccess, SqlDialect};
 use khive_types::{HandlerDef, IdResolutionMode, Pack, ParamDef, VerbCategory, Visibility};
 
 use khive_brain_core::BalancedRecallState;
 
-use crate::ann::{new_shared_for_role, SharedAnn, MEMORY_SCHEMA_PLAN_STMTS};
+use crate::ann::{
+    new_shared_for_role, SharedAnn, MEMORY_POSTGRES_MIGRATIONS, MEMORY_SCHEMA_PLAN_STMTS,
+};
 use crate::config::RecallConfig;
 use crate::query_cache::QueryEmbeddingCache;
 
 /// Pack implementation providing `memory.remember` and `memory.recall` verbs.
 pub struct MemoryPack {
     pub(crate) runtime: KhiveRuntime,
+    pub(crate) sql: Arc<dyn SqlAccess>,
+    /// True when `sql` was constructed directly from `runtime.sql()` via `new` /
+    /// `new_with_index_role`, rather than supplied externally through `with_sql`.
+    sql_from_runtime: bool,
     /// Active recall config.
     pub(crate) config: Mutex<RecallConfig>,
     /// Per-`(namespace, model)` warm ANN indexes.
@@ -46,6 +53,12 @@ impl MemoryPack {
         Self::new_with_index_role(runtime, true)
     }
 
+    /// Construct a memory pack backed by an explicit [`SqlAccess`] handle for its SQL statements
+    /// while retaining `runtime` for cross-pack reads and writes.
+    pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
+        Self::with_sql_and_index_role(runtime, sql, true, false)
+    }
+
     /// As [`Self::new`], but states whether this process may build the memory
     /// index from the full corpus. The serving factory passes the daemon role:
     /// a corpus build is minutes of CPU and a segment rewrite every other reader
@@ -54,15 +67,58 @@ impl MemoryPack {
     /// admin reindex, benches, tests — build, because building is what they are
     /// for.
     pub fn new_with_index_role(runtime: KhiveRuntime, builds_corpus_indexes: bool) -> Self {
+        let sql = runtime.sql();
+        Self::with_sql_and_index_role(runtime, sql, builds_corpus_indexes, true)
+    }
+
+    fn with_sql_and_index_role(
+        runtime: KhiveRuntime,
+        sql: Arc<dyn SqlAccess>,
+        builds_corpus_indexes: bool,
+        sql_from_runtime: bool,
+    ) -> Self {
         let brain_profile = runtime.config().brain_profile.clone();
         let config = initial_recall_config(runtime.config().memory.fusion_strategy.as_deref());
         Self {
             runtime,
+            sql,
+            sql_from_runtime,
             config: Mutex::new(config),
             ann: new_shared_for_role(builds_corpus_indexes),
             query_cache: QueryEmbeddingCache::with_default_capacity(),
             recall_state: Mutex::new(BalancedRecallState::new(10_000)),
             brain_profile,
+        }
+    }
+
+    pub(crate) fn dialect(&self) -> SqlDialect {
+        self.sql.dialect()
+    }
+
+    /// True when `self.sql` is known to be `self.runtime`'s own SQL store.
+    ///
+    /// `new` / `new_with_index_role` always bind `self.sql` directly from `runtime.sql()`.
+    /// When `with_sql` supplies an external handle, the only identity `SqlAccess` exposes is
+    /// `dialect()` and `database_path()` (and `Arc::ptr_eq` catches a shared handle when a
+    /// runtime caches it). A handle supplied through `with_sql` therefore counts as the
+    /// runtime's store only when both name the same database file; every other pairing is
+    /// treated as a split, including two stores that have no path.
+    pub(crate) fn sql_matches_runtime(&self) -> bool {
+        if self.sql_from_runtime {
+            return true;
+        }
+        let runtime_sql = self.runtime.sql();
+        if Arc::ptr_eq(&self.sql, &runtime_sql) {
+            return true;
+        }
+        // Two handles with no path (in-memory SQLite, or any Postgres store) cannot be told
+        // apart from here, so they are treated as different stores: a split goes unproven
+        // only when both sides name the same database file.
+        match (self.sql.database_path(), runtime_sql.database_path()) {
+            (Some(pack_path), Some(runtime_path)) => {
+                self.sql.dialect() == runtime_sql.dialect() && pack_path == runtime_path
+            }
+            _ => false,
         }
     }
 
@@ -101,17 +157,31 @@ impl Pack for MemoryPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "memory",
         statements: &MEMORY_SCHEMA_PLAN_STMTS,
+        postgres: &MEMORY_POSTGRES_MIGRATIONS,
     });
 }
 
 // Illocutionary classification (Searle 1976):
 //   Commissive — commits caller to a persistent change
 //   Assertive  — retrieves/presents state of affairs
-static MEMORY_HANDLERS: [HandlerDef; 11] = [
+static MEMORY_HANDLERS: [HandlerDef; 12] = [
+    HandlerDef {
+        name: "memory.supersede_census",
+        description: "Read one page of stored supersedes whose local target namespace differs from the edge or carrier namespace and local, including declared owned namespaces. Examines at most 1000 rows across all work; an empty findings page may still have a cursor. Reads only the caller's visible edge/carrier namespaces and changes no domain records. Remote targets and dangling local edges are reported without endpoint details.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[ParamDef {
+            name: "cursor",
+            param_type: "string",
+            required: false,
+            description: "Opaque continuation from the preceding page, valid for the same process, backend and effective read scope. Omit to start; restart without it when unavailable or when its source changed.",
+            resolution_mode: IdResolutionMode::NotApplicable,
+        }],
+    },
     // Commissive: commits a memory to the namespace
     HandlerDef {
         name: "memory.remember",
-        description: "Create a memory note with salience and decay",
+        description: "Create a memory note with salience and decay. When an embedding is written, recall can include the new vector immediately through its fresh-tail scan; a process able to build indexes can update the index in the background. The scan can be disabled or unavailable, and without a serving index it covers only a bounded recent tail, so immediate vector visibility is not guaranteed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -405,6 +475,13 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
+                name: "exclude_ids",
+                param_type: "array",
+                required: false,
+                description: "Exclude full memory UUIDs before fusion, ranking and limit. Prefixes and names are refused; IDs are not resolved or looked up. Empty or omitted means no exclusions. Candidate windows widen for excluded hits within the existing round, candidate and deadline bounds.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
                 name: "prefer_tags",
                 param_type: "array",
                 required: false,
@@ -415,7 +492,7 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 name: "include_source_id",
                 param_type: "boolean",
                 required: false,
-                description: "When true every hit carries source_id: the UUID the memory annotates (its source_id at remember time), or null when it has none. Default false.",
+                description: "When true every hit carries source_id: the UUID of the record the memory annotates (its source_id at remember time). source_id is null when the memory annotates nothing, or when that record is deleted or stored outside every namespace the caller can read (an explicit namespace argument does not narrow that set). Default false.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -543,7 +620,7 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 name: "rows",
                 param_type: "array",
                 required: true,
-                description: "1 to 200 rows, each an object {id?, part = 1, action, content?, memory_type?, salience?, properties?, tags?}; unknown fields are refused. Each create row without id needs a distinct part within the call. Omitted part defaults to 1, so multiple creates that omit it share a key and all rows with that key are refused as duplicate-key, even if their content differs. action is one of: supersede (id is the full id of the old row; writes a new memory and a supersedes edge from it to the old row, and leaves the old row unchanged), create (no id; writes a new memory with no edge), skip (id; writes nothing), delete-candidate (id; writes nothing and lists the row). Rows are written in the caller's own namespace through the memory.remember path. supersede and create rows need content and properties.who; a stored salience above 0.4 needs properties.verified (true, or a non-empty string naming what was checked), and a semantic row that gives no salience is stored at its default 0.5; a supersede row whose old row is in the shared namespace needs properties.source_ids; properties may not contain batch, supersedes or batch_row, which the verb adds (batch_row is the SHA-256 of the row's canonical JSON). The old row must be a memory in the caller's namespace or the shared one. The result has one entry per row in input order, {id, part, action, outcome, old_namespace, new_id, reason}, with outcome one of planned, written, deduped, skipped, listed, refused, failed, and counts per outcome. A refused row carries reason {code, message} and never stops the others; codes: invalid-row, id-missing, id-not-allowed, old-unresolved, old-not-memory, old-namespace, content-invalid, salience-range, salience-unverified, who-missing, source-ids-missing, reserved-property, duplicate-key (all rows sharing a key in this call are refused), duplicate-payload (a new supersede row matches another row's complete typed payload apart from part; existing keyed replays are preserved, otherwise the earliest matching new row is kept; the reason names the matched row's zero-based index and part), secret-detected (the key, content, properties or tags hold credential-shaped text; the same scans the write runs), dedupe-name-taken (the key is taken by a row with a different batch_row). A row whose write was refused by the store after passing every check is failed with code write-failed or link-failed and can be re-run. A key already taken by an identical row is deduped and its supersedes edge is asserted again.",
+                description: "1 to 200 rows, each an object {id?, part = 1, action, content?, memory_type?, salience?, properties?, tags?}; unknown fields are refused. Each create row without id needs a distinct part within the call. Omitted part defaults to 1, so multiple creates that omit it share a key and all rows with that key are refused as duplicate-key, even if their content differs. action is one of: supersede (id is the full id of the old row; writes a new memory and a supersedes edge from it to the old row, and leaves the old row unchanged), create (no id; writes a new memory with no edge), skip (id; writes nothing), delete-candidate (id; writes nothing and lists the row). Rows are written in the caller's own namespace through the memory.remember path. supersede and create rows need content and properties.who; a stored salience above 0.4 needs properties.verified (true, or a non-empty string naming what was checked), and a semantic row that gives no salience is stored at its default 0.5; a supersede row whose old row is in the shared namespace needs properties.source_ids; properties may not contain batch, supersedes or batch_row, which the verb adds (batch_row is the SHA-256 of the row's canonical JSON). The old row must be a memory in the caller's namespace, the shared namespace, or a declared owned namespace. An unreadable target outside these namespaces is reported as old-unresolved. The result has one entry per row in input order, {id, part, action, outcome, old_namespace, new_id, reason}, with outcome one of planned, written, deduped, skipped, listed, refused, failed, and counts per outcome. A refused row carries reason {code, message} and never stops the others; codes: invalid-row, id-missing, id-not-allowed, old-unresolved, old-not-memory, old-namespace, content-invalid, salience-range, salience-unverified, who-missing, source-ids-missing, reserved-property, duplicate-key (all rows sharing a key in this call are refused), duplicate-payload (a new supersede row matches another row's complete typed payload apart from part; existing keyed replays are preserved, otherwise the earliest matching new row is kept; the reason names the matched row's zero-based index and part), secret-detected (the key, content, properties or tags hold credential-shaped text; the same scans the write runs), dedupe-name-taken (the key is taken by a row with a different batch_row). A row whose write was refused by the store after passing every check is failed with code write-failed or link-failed and can be re-run. A key already taken by an identical row is deduped and its supersedes edge is asserted again.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -585,6 +662,35 @@ impl PackRuntime for MemoryPack {
         Ok(())
     }
 
+    /// `memory.remember` and `memory.apply_batch` write the caller's own namespace
+    /// rather than the dispatch token's; each handler finds its target through the
+    /// function answered with here.
+    fn write_namespace(
+        &self,
+        verb: &str,
+        params: &Value,
+        token: &NamespaceToken,
+    ) -> Option<khive_runtime::Namespace> {
+        match verb {
+            "memory.remember" => crate::handlers::remember_write_namespace(
+                token,
+                params.get("namespace").and_then(Value::as_str),
+            )
+            .ok()
+            .flatten(),
+            "memory.apply_batch" => crate::handlers::actor_namespace(token).ok(),
+            _ => None,
+        }
+    }
+
+    /// `memory.recall` with `include_source_id` names a hit's source when the
+    /// source is stored anywhere in the caller's whole read set, the default
+    /// read set beside a named namespace included, so that is the set it reads.
+    fn reads_default_read_set(&self, verb: &str, params: &Value) -> bool {
+        verb == "memory.recall"
+            && params.get("include_source_id").and_then(Value::as_bool) == Some(true)
+    }
+
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn KindHook>> {
         match kind {
             "memory" => Some(Arc::new(crate::hook::MemoryHook)),
@@ -597,11 +703,14 @@ impl PackRuntime for MemoryPack {
         // registered as pending, and a cold/stale segment can checkpoint and
         // compact. Snapshot inspection must not enter that lifecycle. The FTS
         // population check below is genuinely load-only and remains useful.
-        if !self.runtime.is_read_only() {
+        if !self.runtime.is_read_only()
+            && self.dialect() == SqlDialect::Sqlite
+            && self.sql_matches_runtime()
+        {
             crate::ann::warm_existing_memory_indexes(&self.runtime, &self.ann).await;
             crate::ann::start_rotation_watcher(&self.runtime, &self.ann);
         }
-        fts_population_guard(&self.runtime).await;
+        fts_population_guard_on(self.sql.as_ref()).await;
     }
 
     /// Report registered models for remember's dispatch resource accounting.
@@ -660,6 +769,7 @@ impl PackRuntime for MemoryPack {
     ) -> Result<Value, RuntimeError> {
         match verb {
             "memory.remember" => self.handle_remember(token, params).await,
+            "memory.supersede_census" => self.handle_supersede_census(token, params).await,
             "memory.feedback" => self.handle_feedback(token, params, registry).await,
             "memory.recall" => {
                 self.handle_recall_with_deadline(token, params, registry)
@@ -797,23 +907,29 @@ pub(crate) fn recall_deadline_ms(runtime: &khive_runtime::KhiveRuntime) -> u64 {
 
 /// Warn when a nontrivial base table has less than half its rows represented in FTS.
 /// Never fail boot for an empty, fresh, or partially migrated database.
-async fn fts_population_guard(rt: &KhiveRuntime) {
+async fn fts_population_guard_on(sql: &dyn SqlAccess) {
     use khive_storage::types::{SqlStatement, SqlValue};
 
-    let sql = rt.sql();
+    use crate::queries::{self, Query};
+
+    let dialect = sql.dialect();
+    if dialect == SqlDialect::Postgres {
+        // Postgres stores do not carry SQLite FTS5 shadow tables (`fts_notes`, `fts_entities`);
+        // text search is served by the store's own search surface (ADR-228 R3).
+        return;
+    }
 
     let Ok(mut reader) = sql.reader().await else {
         tracing::warn!("fts_population_guard: could not open SQL reader — skipping check");
         return;
     };
 
-    for (base_table, fts_table) in [("notes", "fts_notes"), ("entities", "fts_entities")] {
+    for (base_table, base_query, fts_table) in [
+        ("notes", Query::FtsGuardLiveNotesCount, "fts_notes"),
+        ("entities", Query::FtsGuardLiveEntitiesCount, "fts_entities"),
+    ] {
         let base_row = reader
-            .query_row(SqlStatement {
-                sql: format!("SELECT COUNT(*) AS cnt FROM {base_table} WHERE deleted_at IS NULL"),
-                params: vec![],
-                label: None,
-            })
+            .query_row(queries::statement(base_query, dialect, vec![]))
             .await;
 
         let base_count: u64 = match base_row {

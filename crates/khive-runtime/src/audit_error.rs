@@ -73,6 +73,7 @@ impl RuntimeError {
             | Self::LintFix { source, .. } => source.audit_error_class(),
             Self::RefusedWithEvents { context } => context.source.audit_error_class(),
             Self::BatchWrite { context } => context.source.audit_error_class(),
+            Self::AfterPossibleDomainWrite { source } => source.audit_error_class(),
             Self::WithResolution { context } => context.source.audit_error_class(),
             Self::SearchRead { context } => context.source().audit_error_class(),
             Self::Storage(error) => storage_class(error),
@@ -87,6 +88,7 @@ impl RuntimeError {
             | Self::NamespaceMismatch { .. }
             | Self::RemoteCacheMissing { .. } => C::NotFoundOrNotAddressed,
             Self::InvalidInput(_)
+            | Self::StaleRecipientIngress(_)
             | Self::UnknownVerb(_)
             | Self::UnknownModel(_)
             | Self::Ambiguous(_)
@@ -104,7 +106,10 @@ impl RuntimeError {
             | Self::ReservedEnvelopeParam { .. }
             | Self::AttachmentCutoverRequired { .. } => C::Configuration,
             Self::CanonicalUnsupportedOperation { .. }
-            | Self::CrossBackendMergeUnsupported { .. } => C::Unsupported,
+            | Self::CrossBackendMergeUnsupported { .. }
+            | Self::BackendUnserved { .. }
+            | Self::BackendTouched { .. }
+            | Self::ShapeUnserved { .. } => C::Unsupported,
             Self::PermissionDenied { .. }
             | Self::SecretDetected(_)
             | Self::CrossNamespaceWrite { .. }

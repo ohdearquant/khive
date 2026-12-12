@@ -137,7 +137,7 @@ pub(crate) async fn diagnose_tasks(
         }));
     }
 
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let ids: Vec<Uuid> = dependency_ids.iter().copied().collect();
     let mut notes_by_id: HashMap<Uuid, DependencyNote> = store
         .get_notes_batch(&ids)
@@ -281,7 +281,7 @@ pub(crate) async fn validate_property_update(
             "depends_on cycle validation exceeded the {DEPENDENCY_WALK_MAX_NODES}-edge safety bound"
         )));
     }
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     for dependency in dependencies {
         let raw = dependency.as_str().ok_or_else(|| {
             RuntimeError::InvalidInput(
@@ -356,7 +356,7 @@ async fn property_path_reaches(
     goal: Uuid,
     namespace: &str,
 ) -> Result<bool, RuntimeError> {
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let mut queue = VecDeque::from([start]);
     let mut visited = HashSet::new();
     let mut traversed_edges = 0usize;
@@ -435,7 +435,7 @@ pub(crate) async fn validate_dependency_links(
     token: &NamespaceToken,
     links: &[LinkSpec],
 ) -> Result<(), RuntimeError> {
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let mut proposed: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     let mut task_links = Vec::new();
     for link in links {
@@ -487,7 +487,7 @@ async fn edge_path_reaches(
     proposed: &HashMap<Uuid, Vec<Uuid>>,
 ) -> Result<bool, RuntimeError> {
     let graph = runtime.graph(token)?;
-    let notes = runtime.notes(token)?;
+    let notes = runtime.notes_async(token).await?;
     let mut queue = VecDeque::from([start]);
     let mut visited = HashSet::new();
     let mut traversed_edges = 0usize;

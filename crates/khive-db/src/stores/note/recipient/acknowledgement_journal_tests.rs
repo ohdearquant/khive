@@ -192,6 +192,142 @@ async fn due_acknowledgements_are_oldest_first_bounded_and_indexed() {
 }
 
 #[tokio::test]
+async fn recipient_due_read_is_not_starved_by_another_recipients_older_entries() {
+    let (backend, other) = fixture();
+    let (_, own) = fixture();
+    let store = RecipientTransportStore::new(backend.pool_arc());
+    store.commit(own.clone()).await.unwrap();
+    let own_recipient = own.binding["recipient_agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other_recipient = other.binding["recipient_agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let guard = backend.pool().writer().unwrap();
+        let conn = guard.conn();
+        conn.execute(
+            "UPDATE comm_ack_work SET created_at=5000 WHERE delivery_attempt_id=?1",
+            [own.delivery_attempt_id.to_string()],
+        )
+        .unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        for created_at in 0..1001_i64 {
+            let attempt = Uuid::new_v4();
+            let mut binding = other.binding.clone();
+            binding["delivery_attempt_id"] = serde_json::json!(attempt);
+            conn.execute(
+                INSERT_ACK_SQL,
+                params![
+                    attempt.to_string(),
+                    other.sender_agent_id,
+                    Uuid::new_v4().to_string(),
+                    binding.to_string(),
+                    "stored",
+                    created_at
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    }
+
+    let unfiltered = store
+        .list_due_acknowledgements(i64::MAX, 1000)
+        .await
+        .unwrap();
+    assert_eq!(unfiltered.len(), 1000);
+    assert!(
+        unfiltered
+            .iter()
+            .all(|entry| entry.delivery_attempt_id != own.delivery_attempt_id),
+        "the store-wide page is filled by the other recipient's older entries"
+    );
+
+    let own_page = store
+        .list_due_acknowledgements_for_recipient(&own_recipient, i64::MAX, 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        own_page
+            .iter()
+            .map(|entry| entry.delivery_attempt_id)
+            .collect::<Vec<_>>(),
+        vec![own.delivery_attempt_id],
+        "the recipient's first page must hold its own due entry"
+    );
+    assert_eq!(own_page[0].binding, own.binding);
+
+    let other_page = store
+        .list_due_acknowledgements_for_recipient(&other_recipient, i64::MAX, 1000)
+        .await
+        .unwrap();
+    assert_eq!(other_page.len(), 1000, "the page bound still applies");
+    assert!(other_page
+        .iter()
+        .all(|entry| entry.binding["recipient_agent_id"] == other_recipient.as_str()));
+    assert!(
+        other_page
+            .windows(2)
+            .all(|pair| pair[0].created_at < pair[1].created_at),
+        "a recipient's page stays oldest first"
+    );
+    assert!(store
+        .list_due_acknowledgements_for_recipient("unknown-recipient", i64::MAX, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_due_acknowledgements_for_recipient(&own_recipient, i64::MAX, 0)
+        .await
+        .unwrap()
+        .is_empty());
+
+    store
+        .record_acknowledgement_failed_try(own.delivery_attempt_id, 7000)
+        .await
+        .unwrap();
+    assert!(store
+        .list_due_acknowledgements_for_recipient(&own_recipient, 6999, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .list_due_acknowledgements_for_recipient(&own_recipient, 7000, 10)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the recipient read keeps the not-before rule"
+    );
+
+    let guard = backend.pool().writer().unwrap();
+    let mut statement = guard
+        .conn()
+        .prepare(&format!("EXPLAIN QUERY PLAN {ACK_RECIPIENT_DUE_SQL}"))
+        .unwrap();
+    let plan = statement
+        .query_map(params![own_recipient, i64::MAX, 2], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("idx_comm_ack_recipient_due")),
+        "the recipient due query must use the recipient due index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("USE TEMP B-TREE")),
+        "the recipient due index must provide the listing order: {plan:?}"
+    );
+}
+
+#[tokio::test]
 async fn acknowledged_and_retired_attempts_remain_unchanged_on_replay() {
     for retired in [false, true] {
         let (backend, input) = fixture();

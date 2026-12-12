@@ -390,15 +390,16 @@ impl<'a> PropertyScanContext<'a> {
             quoted_span.start + 1..quoted_span.end - 1,
             &original,
         )?;
-        let label = self
+        let scalar = self
             .scalars
             .binary_search_by_key(&(quoted_span.start + 1), |scalar| scalar.value_start)
             .ok()
             .map(|index| self.scalars[index])
-            .filter(|scalar| scalar.end == quoted_span.end - 1)
-            .and_then(|scalar| scalar.label);
+            .filter(|scalar| scalar.end == quoted_span.end - 1);
+        let label = scalar.and_then(|scalar| scalar.label);
+        let form_reference_label = scalar.is_some_and(|scalar| scalar.form_reference_label);
         let mut matches = Vec::new();
-        scan_origin_views(view, label, 0, &mut matches)?;
+        scan_origin_views(view, label, form_reference_label, 0, &mut matches)?;
         Ok(matches)
     }
 }
@@ -484,6 +485,7 @@ fn map_decoded_span(
 fn scan_origin_views(
     view: OriginView,
     label: Option<(usize, &'static str)>,
+    form_reference_label: bool,
     depth: usize,
     matches: &mut Vec<SecretMatch>,
 ) -> Result<(), OriginMappingError> {
@@ -491,7 +493,8 @@ fn scan_origin_views(
         matches.push(matched);
     }
     if let Some(label) = label {
-        let context = EntropyScanContext::with_owning(&view.text, &view.origins, label);
+        let context =
+            EntropyScanContext::with_owning(&view.text, &view.origins, label, form_reference_label);
         if let Some((value, detector, trigger)) = check_entropy_heuristic(&view.text, 0, &context) {
             let mut matched = build_match(detector, value);
             matched.trigger = trigger;
@@ -508,7 +511,8 @@ fn scan_origin_views(
         if depth == MAX_ESCAPED_JSON_DEPTH {
             matches.push(build_match("nested-escaped-json", &child.text));
         } else {
-            scan_origin_views(child, label, depth + 1, matches)?;
+            // A value decoded out of the property's text is not the property's own value.
+            scan_origin_views(child, label, false, depth + 1, matches)?;
         }
     }
     Ok(())

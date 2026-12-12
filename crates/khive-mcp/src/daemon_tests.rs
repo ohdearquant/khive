@@ -36,16 +36,21 @@ async fn lifecycle_probe_uses_own_deadline_when_request_deadline_has_expired() {
     .await;
 }
 
+#[cfg(feature = "pack-memory")]
 const PRIMARY_MODEL: lattice_embed::EmbeddingModel = lattice_embed::EmbeddingModel::AllMiniLmL6V2;
+#[cfg(feature = "pack-memory")]
 const EXTRA_MODEL: lattice_embed::EmbeddingModel = lattice_embed::EmbeddingModel::BgeSmallEnV15;
+#[cfg(feature = "pack-memory")]
 const SECOND_EXTRA_MODEL: lattice_embed::EmbeddingModel =
     lattice_embed::EmbeddingModel::BgeBaseEnV15;
 
+#[cfg(feature = "pack-memory")]
 struct FixedModelService {
     dimensions: usize,
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "pack-memory")]
 impl lattice_embed::EmbeddingService for FixedModelService {
     async fn embed(
         &self,
@@ -64,12 +69,14 @@ impl lattice_embed::EmbeddingService for FixedModelService {
     }
 }
 
+#[cfg(feature = "pack-memory")]
 struct FixedModelProvider {
     name: String,
     dimensions: usize,
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "pack-memory")]
 impl khive_runtime::EmbedderProvider for FixedModelProvider {
     fn name(&self) -> &str {
         &self.name
@@ -88,6 +95,7 @@ impl khive_runtime::EmbedderProvider for FixedModelProvider {
     }
 }
 
+#[cfg(feature = "pack-memory")]
 fn embedding_runtime_config(extras: &[lattice_embed::EmbeddingModel]) -> RuntimeConfig {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("test").unwrap();
@@ -98,6 +106,7 @@ fn embedding_runtime_config(extras: &[lattice_embed::EmbeddingModel]) -> Runtime
     config
 }
 
+#[cfg(feature = "pack-memory")]
 fn install_test_embedders(runtime: &KhiveRuntime, config: &RuntimeConfig) {
     let models = config
         .embedding_model
@@ -111,6 +120,7 @@ fn install_test_embedders(runtime: &KhiveRuntime, config: &RuntimeConfig) {
     }
 }
 
+#[cfg(feature = "pack-memory")]
 async fn start_embedding_daemon(
     extras: &[lattice_embed::EmbeddingModel],
 ) -> (
@@ -145,6 +155,7 @@ async fn start_embedding_daemon(
     (dir, daemon, inspect_runtime, server, socket)
 }
 
+#[cfg(feature = "pack-memory")]
 fn embedding_request_frame(ops: &str, config_id: String) -> DaemonRequestFrame {
     DaemonRequestFrame {
         ops: ops.to_owned(),
@@ -159,6 +170,7 @@ fn embedding_request_frame(ops: &str, config_id: String) -> DaemonRequestFrame {
 
 /// The namespace a successful daemon `create` wrote into, read from its
 /// response, so vector counts look where the write landed.
+#[cfg(feature = "pack-memory")]
 fn created_namespace(response: &DaemonResponseFrame) -> String {
     assert!(response.ok, "create failed: {:?}", response.error);
     let result: serde_json::Value =
@@ -171,6 +183,7 @@ fn created_namespace(response: &DaemonResponseFrame) -> String {
         .to_owned()
 }
 
+#[cfg(feature = "pack-memory")]
 async fn vector_count(runtime: &KhiveRuntime, namespace: &str, model: &str) -> u64 {
     let token = runtime
         .authorize(Namespace::parse(namespace).unwrap())
@@ -183,6 +196,7 @@ async fn vector_count(runtime: &KhiveRuntime, namespace: &str, model: &str) -> u
         .expect("vector count")
 }
 
+#[cfg(feature = "pack-memory")]
 async fn stop_embedding_daemon(daemon: tokio::task::JoinHandle<()>) {
     daemon.abort();
     let _ = daemon.await;
@@ -192,6 +206,7 @@ async fn stop_embedding_daemon(daemon: tokio::task::JoinHandle<()>) {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn daemon_refuses_an_unconfigured_extra_peer_before_dispatch() {
     let (_dir, daemon, _runtime, server, socket) = start_embedding_daemon(&[EXTRA_MODEL]).await;
     let client_config = embedding_runtime_config(&[]);
@@ -220,6 +235,7 @@ async fn daemon_refuses_an_unconfigured_extra_peer_before_dispatch() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn daemon_refuses_a_different_peer_subset_before_dispatch() {
     let (_dir, daemon, _runtime, _server, socket) =
         start_embedding_daemon(&[EXTRA_MODEL, SECOND_EXTRA_MODEL]).await;
@@ -246,6 +262,7 @@ async fn daemon_refuses_a_different_peer_subset_before_dispatch() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn equal_configuration_keeps_the_daemons_full_embedder_set() {
     let (_dir, daemon, runtime, server, socket) =
         start_embedding_daemon(&[EXTRA_MODEL, SECOND_EXTRA_MODEL]).await;
@@ -277,6 +294,7 @@ async fn equal_configuration_keeps_the_daemons_full_embedder_set() {
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-memory")]
 async fn explicit_model_request_cannot_override_peer_config_mismatch() {
     let (_dir, daemon, _runtime, _server, socket) = start_embedding_daemon(&[EXTRA_MODEL]).await;
     let client_id = crate::server::compute_config_id(&embedding_runtime_config(&[]), None);
@@ -319,14 +337,19 @@ fn missing_pid_parent_is_treated_as_no_incumbent() {
 fn make_test_server() -> crate::server::KhiveMcpServer {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("test").unwrap();
-    config.packs = vec!["kg".to_string(), "gtd".to_string()];
+    config.packs = if cfg!(feature = "pack-gtd") {
+        vec!["kg".to_string(), "gtd".to_string()]
+    } else {
+        vec!["kg".to_string()]
+    };
     let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
-    crate::server::KhiveMcpServer::new(runtime).expect("server builds with kg+gtd")
+    crate::server::KhiveMcpServer::new(runtime).expect("server builds with linked packs")
 }
 
 /// Server whose pack set includes `brain`, which registers
 /// `Visibility::Subhandler` verbs (`brain.state`, …). Used to exercise the
 /// wire visibility gate through the daemon round-trip.
+#[cfg(feature = "pack-brain")]
 fn make_subhandler_test_server() -> crate::server::KhiveMcpServer {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("braintest").unwrap();
@@ -339,6 +362,7 @@ fn make_subhandler_test_server() -> crate::server::KhiveMcpServer {
 /// dispatching actor directly in its JSON response (`"from": from_actor`,
 /// where `from_actor = token.actor().id`). Used to verify per-request
 /// actor stamping (ADR-096 Fork 1) without a readback/inbox round-trip.
+#[cfg(feature = "pack-comm")]
 fn make_comm_test_server(actor_id: Option<&str>) -> crate::server::KhiveMcpServer {
     let mut config = memory_runtime_config();
     config.default_namespace = Namespace::parse("test").unwrap();
@@ -368,6 +392,7 @@ const NS: &str = "test";
 
 mod handover {
     use super::*;
+    #[cfg(feature = "pack-comm")]
     include!("daemon/long_poll_tests.rs");
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -2072,7 +2097,7 @@ fn spawn_daemon_with_exe_and_config_appends_config_flag_to_command_line() {
         &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\n", record.display()),
     );
 
-    let config_path = dir.path().join("selected.toml");
+    let config_path = DaemonConfigSelection::Explicit(dir.path().join("selected.toml"));
     let mut child = spawn_daemon_with_exe_and_config(&exe, Some(&config_path), None, None)
         .expect("spawn argv-recording fixture");
     let status = child.wait().expect("wait for argv-recording fixture");
@@ -2083,7 +2108,7 @@ fn spawn_daemon_with_exe_and_config_appends_config_flag_to_command_line() {
         recorded.trim_end(),
         format!(
             "mcp --daemon --lifetime demand --config {}",
-            config_path.display()
+            config_path.path().display()
         ),
         "the explicit config selection must reach the daemon command line"
     );
@@ -2174,7 +2199,7 @@ fn spawn_daemon_with_exe_and_config_appends_memory_db_flag_to_command_line() {
         &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\n", record.display()),
     );
 
-    let config_path = dir.path().join("selected.toml");
+    let config_path = DaemonConfigSelection::Explicit(dir.path().join("selected.toml"));
     let mut child =
         spawn_daemon_with_exe_and_config(&exe, Some(&config_path), Some(":memory:"), None)
             .expect("spawn argv-recording fixture");
@@ -2186,7 +2211,7 @@ fn spawn_daemon_with_exe_and_config_appends_memory_db_flag_to_command_line() {
         recorded.trim_end(),
         format!(
             "mcp --daemon --lifetime demand --config {} --db :memory:",
-            config_path.display()
+            config_path.path().display()
         ),
         "the ephemeral :memory: override must reach the daemon command line"
     );
@@ -3005,14 +3030,24 @@ async fn daemon_round_trip_dispatches_and_enforces_config_id() {
         Some(config_id.as_str())
     );
 
-    // (c) same namespace but different config (e.g. a `--pack kg` client
-    // hitting the broader daemon) → config_mismatch, no dispatch. The
-    // config_id reject stays hard under ADR-096 Fork 1 — only the
-    // namespace reject was softened.
+    // (c) Keep every identity component identical except the pack list. The
+    // alternate need not be linked: the daemon refuses the frame before dispatch.
+    let (current_packs, other_components) = config_id
+        .split_once(';')
+        .expect("config ID carries its pack list");
+    let other_packs = if cfg!(feature = "pack-gtd") {
+        assert_eq!(current_packs, "packs=[gtd,kg]");
+        "packs=[kg]"
+    } else {
+        assert_eq!(current_packs, "packs=[kg]");
+        "packs=[gtd,kg]"
+    };
+    let other_config_id = format!("{other_packs};{other_components}");
+    assert_ne!(other_config_id, config_id);
     let mismatched_config = DaemonRequestFrame {
         ops: "stats()".to_string(),
         namespace: "test".to_string(),
-        config_id: "packs=[kg];db=:memory:;embed=none;extra=[];backend=main".to_string(),
+        config_id: other_config_id,
         protocol_version: PROTOCOL_VERSION,
         from_wire: false,
         ..Default::default()
@@ -3186,6 +3221,7 @@ async fn daemon_rejects_client_after_git_write_policy_is_revoked() {
 // vehicle; a chained `comm.thread` reads its persisted properties back.
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-comm")]
 async fn daemon_serves_per_request_identity_over_one_warm_registry() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -3474,6 +3510,7 @@ async fn daemon_config_id_ignores_actor_folded_visibility_but_frame_visibility_i
 #[tokio::test]
 #[serial]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-comm")]
 async fn local_dispatch_without_identity_context_uses_baked_actor() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -3516,6 +3553,7 @@ async fn local_dispatch_without_identity_context_uses_baked_actor() {
 // on every daemon-backed deployment. This pins the round-trip seam.
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-brain")]
 async fn daemon_round_trip_honors_from_wire_for_subhandlers() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -3596,7 +3634,10 @@ async fn daemon_round_trip_honors_from_wire_for_subhandlers() {
 // with proof that the tool SETS it.
 #[test]
 fn wire_request_frame_sets_from_wire_true() {
+    #[cfg(feature = "pack-brain")]
     let server = make_subhandler_test_server();
+    #[cfg(not(feature = "pack-brain"))]
+    let server = make_test_server();
     let params = RequestParams {
         ops: "brain.state()".to_string(),
         ..Default::default()
@@ -3607,7 +3648,14 @@ fn wire_request_frame_sets_from_wire_true() {
         "request tool must set from_wire=true on the daemon forward-frame"
     );
     assert_eq!(frame.ops, "brain.state()");
-    assert_eq!(frame.namespace, "braintest");
+    assert_eq!(
+        frame.namespace,
+        if cfg!(feature = "pack-brain") {
+            "braintest"
+        } else {
+            "test"
+        }
+    );
 }
 
 // ── new-client + old-daemon regression (fix for #98 BLOCKER) ─────────────
@@ -6310,6 +6358,100 @@ async fn forward_or_spawn_blocks_on_boot_quiescence_before_local_fallback() {
              faster than the {GUARD_HOLD:?} the boot guard was held, meaning it \
              (or a reverted version of this fix) would local-dispatch while \
              cold-boot schema init could still be in progress (#667)"
+    );
+
+    reset_counters();
+    clear_daemon_env();
+    std::env::remove_var("KHIVE_LOCK");
+}
+
+// #7546: the boot fence above waits for the boot/recovery lock, and that wait
+// is bounded by the request's deadline. The same setup as the previous test,
+// except the holder keeps the lock well past a request deadline that falls
+// after the five-second readiness window: the call must end near that
+// deadline with the not-committed `daemon_slow` refusal, long before the
+// holder releases. `Some(Err)` is also the no-local-dispatch oracle: `None`
+// would let the caller dispatch locally. Reverting to the unbounded `flock`
+// makes the call wait out the whole hold and fails the elapsed assertion.
+#[tokio::test]
+#[serial]
+async fn forward_or_spawn_boot_fence_wait_ends_at_the_request_deadline() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+
+    clear_daemon_env();
+    reset_counters();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("khived.sock");
+    let pid_file = dir.path().join("khived.pid");
+    let lock_file = dir.path().join("khived.recovery.lock");
+
+    std::env::set_var("KHIVE_SOCKET", &sock);
+    std::env::set_var("KHIVE_PID", &pid_file);
+    std::env::set_var("KHIVE_LOCK", &lock_file);
+    std::env::remove_var("KHIVE_NO_DAEMON");
+
+    let config_id = "packs=[kg];db=:memory:;embed=none;extra=[];backend=main";
+
+    const GUARD_HOLD: std::time::Duration = std::time::Duration::from_secs(15);
+    const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+    let boot_thread = std::thread::spawn(|| {
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "kill_and_respawn never reached spawn_daemon() within 5s; \
+                     the boot-holder thread has nothing to queue behind"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let guard = khive_runtime::daemon::acquire_daemon_boot_guard()
+            .expect("test boot holder must acquire the recovery lock");
+        std::thread::sleep(GUARD_HOLD);
+        drop(guard);
+    });
+
+    let frame = DaemonRequestFrame {
+        ops: "stats()".to_string(),
+        namespace: "test".to_string(),
+        config_id: config_id.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        from_wire: false,
+        ..Default::default()
+    };
+
+    let started = std::time::Instant::now();
+    let result =
+        khive_storage::scope_request_read_deadline(REQUEST_DEADLINE, forward_or_spawn(&frame))
+            .await;
+    let elapsed = started.elapsed();
+
+    boot_thread
+        .join()
+        .expect("boot-holder thread must not panic");
+
+    match &result {
+        Some(Err(error)) => {
+            assert!(
+                error.message.contains("boot/recovery lock was still held"),
+                "the bounded boot-fence wait must name the held lock: {}",
+                error.message
+            );
+            let data = error.data.as_ref().expect("boot fence error data");
+            assert_eq!(data["reason"], "daemon_slow", "{data}");
+            assert_eq!(data["phase"], "before_dispatch", "{data}");
+            assert_eq!(data["domain_disposition"], "not_committed", "{data}");
+        }
+        other => panic!(
+            "a boot lock held past the request deadline must end in a \
+                 not-committed refusal, never a local fallback, got {other:?}"
+        ),
+    }
+    assert!(
+        elapsed < GUARD_HOLD - std::time::Duration::from_secs(4),
+        "the boot fence must stop waiting at the {REQUEST_DEADLINE:?} request deadline, \
+             not when the {GUARD_HOLD:?} hold ends; returned after {elapsed:?}"
     );
 
     reset_counters();

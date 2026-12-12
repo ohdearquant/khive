@@ -108,7 +108,7 @@ fn apply_canonical_patch(
                 crate::secret_gate::check_at(description, "entity", "description")?;
             }
             if let Some(properties) = &entity.properties {
-                crate::secret_gate::check_json_at(properties, "entity", "properties")?;
+                crate::secret_gate::check_json_path_at(properties, "entity", "properties")?;
             }
             crate::secret_gate::check_tags_at(&entity.tags, "entity", "tags")?;
         }

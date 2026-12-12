@@ -95,6 +95,7 @@ fn assert_count(event: &CapturedEvent, configured: bool, attributed: usize, anon
             "configured_principal_count",
             "grant_unattributed",
             "message",
+            "public_write_rule_count",
             "roster_configured",
         ],
         "only source and aggregate roster facts are disclosed"
@@ -232,6 +233,64 @@ fn gate_config_disclosure_distinguishes_absent_empty_and_no_file() {
 }
 
 #[test]
+fn git_public_write_disclosure_counts_effective_rules_without_rule_values() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first =
+        r#"{id = "screen_rule_a", fields = ["title"], contains = "Synthetic title marker"}"#;
+    let second = r#"{id = "screen_rule_b", fields = ["body"], contains = "Synthetic body marker", ascii_case_insensitive = true}"#;
+    let changed = second.replace("Synthetic body marker", "Changed body marker");
+
+    for no_embed in [false, true] {
+        let configs = [
+            (String::new(), 0),
+            ("[git_write]\npublic_write_rules = []".to_owned(), 0),
+            (
+                format!("[git_write]\npublic_write_rules = [{first}, {second}]"),
+                2,
+            ),
+            (
+                format!("[git_write]\npublic_write_rules = [{first}, {changed}]"),
+                2,
+            ),
+            (
+                format!("[git_write]\npublic_write_rules = [{second}, {first}]"),
+                2,
+            ),
+        ];
+        let fingerprints = configs.map(|(text, count)| {
+            let file = write_config(dir.path(), &text);
+            let (runtime, reported) = resolve_and_capture(Some(&file), ":memory:", no_embed, false);
+            assert_count(&reported, false, 0, false);
+            assert_eq!(
+                reported.fields["public_write_rule_count"],
+                count.to_string()
+            );
+            assert_eq!(runtime.git_write.public_write_rules.len(), count);
+            let fingerprint =
+                crate::server::compute_config_id_with_ann_fresh_tail(&runtime, None, true);
+            for marker in [
+                "screen_rule_a",
+                "screen_rule_b",
+                "Synthetic title marker",
+                "Synthetic body marker",
+                "Changed body marker",
+            ] {
+                assert!(!reported.fields.values().any(|value| value.contains(marker)));
+                assert!(!fingerprint.contains(marker));
+            }
+            fingerprint
+        });
+        assert_eq!(fingerprints[0], fingerprints[1]);
+        assert_ne!(fingerprints[1], fingerprints[2]);
+        assert_ne!(fingerprints[2], fingerprints[3]);
+        assert_ne!(fingerprints[2], fingerprints[4]);
+    }
+}
+
+#[test]
 fn gate_config_disclosure_counts_anonymous_separately_from_attributed_local() {
     if crate::test_isolation::rerun_with_private_home() {
         return;
@@ -247,6 +306,88 @@ fn gate_config_disclosure_counts_anonymous_separately_from_attributed_local() {
             assert_count(&event, true, 1, anonymous);
             assert!(admitted(&resolved, ActorRef::new("actor", "local")));
             assert_eq!(admitted(&resolved, ActorRef::anonymous()), anonymous);
+        }
+    }
+}
+
+struct BindingCapture(Arc<Mutex<Vec<CapturedEvent>>>);
+
+impl tracing::Subscriber for BindingCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "khive.boot" {
+            return;
+        }
+        let mut captured = CapturedEvent::default();
+        event.record(&mut captured);
+        if captured
+            .fields
+            .get("message")
+            .is_some_and(|message| message.starts_with("namespace binding"))
+        {
+            self.0.lock().unwrap().push(captured);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn a_default_read_set_reaching_a_bound_namespace_starts_and_is_named_in_observe_mode() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = "namespace_binding_mode = 'observe'\n[[gate.namespace_bindings]]\nnamespace = 'private-a'\nread = ['actor:reader']\nwrite = ['actor:reader']\n";
+    for (actor, named) in [("actor:stranger", true), ("actor:reader", false)] {
+        let path = write_config(
+            dir.path(),
+            &format!(
+                "[actor]\nid = '{actor}'\nvisible_namespaces = ['private-a']\n[gate]\ngranted_actors = ['{actor}']\n{bindings}"
+            ),
+        );
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(BindingCapture(Arc::clone(&captured)), || {
+            resolve_runtime_config(RuntimeConfigInputs {
+                db: Some(":memory:"),
+                config: Some(&path),
+                namespace: Namespace::local(),
+                namespace_explicit: true,
+                actor_explicit: true,
+                no_embed: true,
+                packs: Some(vec!["kg".to_string()]),
+                brain_profile: None,
+            })
+            .expect("observe mode starts")
+        });
+        let events = captured.lock().unwrap();
+        let configured: Vec<_> = events
+            .iter()
+            .filter(|event| event.fields["message"] == "namespace bindings configured")
+            .collect();
+        assert_eq!(configured.len(), 1, "{events:?}");
+        assert_eq!(configured[0].fields["namespace_binding_count"], "1");
+        assert_eq!(configured[0].fields["namespace_binding_mode"], "observe");
+        let reaches: Vec<_> = events
+            .iter()
+            .filter(|event| event.fields["message"].starts_with("namespace binding:"))
+            .collect();
+        assert_eq!(reaches.len(), usize::from(named), "{actor}: {events:?}");
+        if named {
+            assert_eq!(reaches[0].fields["actor"], actor);
+            assert_eq!(reaches[0].fields["namespace"], "private-a");
+            assert_eq!(reaches[0].fields["access"], "read");
         }
     }
 }

@@ -180,6 +180,7 @@ fn git_digest_sources_distinguish_daemon_identity_without_changing_the_empty_ide
 }
 
 #[test]
+#[serial_test::serial(blob_transfer_environment)]
 fn code_ingest_roots_distinguish_daemon_identity_without_changing_the_empty_identity() {
     let _environment = TransferEnvironment::unset();
     let base = base_config();

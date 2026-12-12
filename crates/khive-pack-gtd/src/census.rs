@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
 
 use khive_runtime::{NamespaceToken, RuntimeError};
-use khive_storage::{SqlRow, SqlStatement, SqlValue};
+use khive_storage::{SqlRow, SqlValue};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::queries::{statement_labeled, Query};
 use crate::GtdPack;
 
-const SQL: &str = include_str!("../sql/task-timestamp-census.sql");
-const CANDIDATE_SQL: &str = include_str!("../sql/task-timestamp-candidates.sql");
 const BUCKETS: [&str; 7] = [
     "null",
     "nonnumeric",
@@ -159,14 +158,16 @@ impl GtdPack {
         }
         let namespace_json = serde_json::to_string(&namespaces)
             .map_err(|error| RuntimeError::Internal(format!("census scope: {error}")))?;
-        let sql = self.runtime().sql();
+        let sql = self.sql();
+        let dialect = self.dialect();
         let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
         let rows = reader
-            .query_all(SqlStatement {
-                sql: SQL.to_owned(),
-                params: vec![SqlValue::Text(namespace_json.clone())],
-                label: Some("gtd-task-timestamp-census".into()),
-            })
+            .query_all(statement_labeled(
+                Query::TaskTimestampCensus,
+                dialect,
+                vec![SqlValue::Text(namespace_json.clone())],
+                "gtd-task-timestamp-census",
+            ))
             .await
             .map_err(RuntimeError::Storage)?;
 
@@ -228,16 +229,17 @@ impl GtdPack {
                 None => (SqlValue::Null, SqlValue::Null),
             };
             let rows = reader
-                .query_all(SqlStatement {
-                    sql: CANDIDATE_SQL.to_owned(),
-                    params: vec![
+                .query_all(statement_labeled(
+                    Query::TaskTimestampCandidates,
+                    dialect,
+                    vec![
                         SqlValue::Text(namespace_json),
                         cursor_namespace,
                         cursor_id,
                         SqlValue::Integer(i64::from(limit) + 1),
                     ],
-                    label: Some("gtd-task-timestamp-candidates".into()),
-                })
+                    "gtd-task-timestamp-candidates",
+                ))
                 .await
                 .map_err(RuntimeError::Storage)?;
             let mut candidates = rows

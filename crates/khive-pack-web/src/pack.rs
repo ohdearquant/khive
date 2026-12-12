@@ -25,6 +25,7 @@ impl Pack for WebPack {
         Some(khive_runtime::PackSchemaPlan {
             pack: "web",
             statements: &[],
+            postgres: &[],
         });
 }
 

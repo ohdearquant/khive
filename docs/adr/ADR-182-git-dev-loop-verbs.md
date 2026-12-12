@@ -2595,7 +2595,8 @@ issue: a pull request's number refuses `target_is_pull_request`, and an issue al
 refuses `issue_closed` with no PATCH. The caller must be the verified opener, or be allowed by the
 separate policy row `git.issue_close.others`; otherwise the call refuses `not_opener`. Evidence of
 the opener is the platform's author, or this actor's own successful `git.issue_open` receipt for
-the same repository and number when there is one. One PATCH sends `state: "closed"` and
+the same repository and number when there is one, recorded against the platform repository
+(`slug`) the close resolves to. One PATCH sends `state: "closed"` and
 `state_reason: "completed"`. The reply is `{repo, slug, number, state: "closed", state_reason:
 "completed", authority, receipt_id}`. `authority` is exactly one of `{source: "platform_login"}`,
 `{source: "issue_open_receipt"}` and `{source: "policy", policy: <the tool policy decision>}`.
@@ -2621,7 +2622,9 @@ rate-limit reporting stand.
      with pull requests, and Amendment 31's exact bound and peek controls hold.
 203. An issue target is accepted and a pull request target refused for both writes. The opener may
      close, another actor is refused, and the `others` policy row admits it. An issue already
-     closed is not written.
+     closed is not written. An `issue_open` receipt recorded against another platform repository
+     is no evidence of the opener, while the same actor's receipt recorded against this one is
+     (control).
 204. A comment's returned body equals the one sent, and its identity is verified. A mismatched or
      lost response leaves one change and an `unknown` receipt. Listing, the issue read and the pull
      request writes are unchanged.
@@ -2843,3 +2846,322 @@ approval step or external patch program is added.
 214. Hostile literal path names, an output over a bound and a failure at the last hunk leave refs,
      index and worktree unchanged and expose no partial tree. The receipt and reply ids and the
      blob and manifest digests are checked independently.
+
+## Amendment 41 (2026-12-06): screening text before a public repository write
+
+**Status**: Accepted 2026-12-06 (#7296), ahead of its implementation. The ADR's Accepted status and
+every amendment above stand unchanged. The policy format, empty configuration behavior and treatment
+of `internal` below are accepted choices.
+
+### A41.1 Scope and the existing receipt boundary
+
+This amendment covers the supplied `title` and `body` of `git.pr_open`, supplied changed fields
+of `git.pr_edit`, the `title` and `body` of `git.issue_open` (Amendment 36), and the `body` of
+`git.issue_comment` (Amendment 37). It changes their public-text rule together. It adds no write
+verb, caller parameter or additional approval. Existing title/body admission and the 1 MiB
+serialized mutation-input bound stand. An omitted edit field stays omitted from readback and screening. An empty body keeps the
+existing meaning for the verb that admits it.
+
+The current `handle_remote` constructs and inserts an `Unknown` receipt before the account and
+repository identity reads. Its `safe_inputs` includes supplied title and body. Consequently, a
+screen placed only before the platform POST or PATCH would still retain refused text in that
+earlier durable receipt. Renaming that row an attempt does not remove the retained text.
+
+For these four verbs, no supplied title or body becomes durable before authenticated repository
+identity and visibility have been verified, the normal verb authority checks have passed, and
+the applicable screen has passed. This includes a receipt's initial inputs and any intermediate
+intent update. The existing requirement to persist an intent before a platform mutation remains.
+
+### A41.2 Host-admin rules and bounded matching
+
+**Configuration choice.** The host administrator may supply `public_write_rules` in the
+trusted Git write startup configuration. It applies to every configured public repository.
+Repository-local automatic configuration discovery, repository contents and metadata, and request
+arguments cannot supply, replace or relax these rules. The host selects a trusted startup configuration independently of repository-local automatic
+discovery. This adds no repository or caller exemption.
+
+The list contains at most 64 rules. Each rule requires `id`, `fields` and `contains` and may
+include `ascii_case_insensitive`.
+
+- `id` is unique in the list, 1 to 64 ASCII bytes, starts with a lowercase letter, and contains
+  only lowercase letters, digits and underscore. It is the stable identifier reported on refusal.
+- `fields` is a nonempty list drawn from `title` and `body`, without duplicates.
+- `contains` is a nonempty literal UTF-8 string, at most 1,024 bytes and without NUL. Total
+  literal bytes across the list are at most 64 KiB.
+- `ascii_case_insensitive` is a boolean that defaults to `false`. When `true`, comparison
+  folds ASCII letters only. Non-ASCII characters compare as their original UTF-8 bytes.
+
+The default search is case-sensitive substring equality on the exact outgoing string, without
+trimming, normalization or rewriting. The per-rule ASCII option handles names with several case
+spellings within the 64-rule limit. A rule performs at most one substring search per supplied field
+it names. There are no regular expressions, scripts, external lookups or generated matches. The
+existing input and rule limits apply in both modes. Scan title before body and rules in configuration
+order. Report only the first match. Rules are validated before accepting calls and remain fixed
+for that server configuration. Ordinary configuration validation rejects malformed, unknown,
+duplicate or over-limit fields. Diagnostics do not echo rule literals.
+
+**Default choice.** An absent list and an explicitly empty list both mean no screening
+rules, preserving existing deployments. A configured malformed list never becomes an empty list
+through a fallback. Effective rules participate in the existing server configuration identity;
+changed rules require the corresponding server configuration to be selected before they apply.
+
+The startup configuration report includes the number of effective public-write rules as its
+only screening-specific value. Both absent and empty lists report zero. This lets operators
+detect a missing intended rule list before any public write. The count excludes rule
+identifiers and literals from the report.
+
+### A41.3 Verified visibility and order
+
+The existing Gate, closed arguments, repository allowlist, per-verb tool policy, HTTPS mapping,
+credential and account proof retain their order and refusals. Verify the platform repository's
+exact slug and visibility against the configured repository before using visibility for the
+screen. A caller's label or configured expectation without that platform proof is insufficient.
+Missing, malformed or mismatched platform identity or visibility keeps the existing refusal.
+
+Apply the normal verb-specific authority and target checks before screening: the head binding
+for PR opening, expected head and opener or existing alternate authority for PR edits, and the
+actual issue target for issue comments. Reuse that checked identity and target for the outgoing
+request. Screening does not authorize a caller or replace those checks.
+
+Only verified `public` visibility invokes the configured rules. **Visibility choice:**
+`internal` follows the existing nonpublic path, alongside `private`. Their outgoing text,
+authority, response verification and outcome handling remain
+unchanged. For a public call that passes, send the supplied text byte for byte through the existing
+POST or PATCH and preserve its verified success shape.
+
+A text-free attempt receipt may retain the existing receipt identifier and established request
+and identity metadata while those checks run. It contains no title or body. Once all checks and
+the applicable screen pass, the existing publication intent may retain the admitted text and must
+be durable before the platform mutation. A refusal finalizes the same receipt as refused. A failed receipt write retains the existing refusal-to-send behavior.
+
+### A41.4 Refusal and retained evidence
+
+A matching rule gives a definite local refusal, `public_text_refused`, with the existing typed
+`not_committed` disposition and the existing receipt identifier. Its only content-screening detail
+is `{rule_id, field}`, where `field` is `title` or `body`. The reply and receipt agree on both.
+Established identity metadata may remain: the verb, actor, repository, verified slug, target
+number or head where already established, session and receipt identifiers, and policy evidence.
+No platform publication intent containing text or platform mutation is written for this refusal.
+
+Neither the reply nor retained receipt, audit or log evidence contains submitted title/body,
+matched text, rule literals, offsets, excerpts or a transformed copy of the payload. Existing
+credential redaction remains. Amendment 30 `remote_refusal` evidence, platform status and
+network-step labels remain reserved for confirmed remote refusals. A later genuine platform refusal keeps its
+existing typed evidence. A timeout, lost response or invalid response after a request may have
+taken effect remains `unknown`, and nothing retries automatically.
+
+### Acceptance
+
+215. Each of the four verbs, against a verified public repository with an applicable synthetic
+     rule, refuses a match with the same rule ID and field in reply and receipt and no platform
+     mutation. Inspect initial and intermediate receipt writes as well as final rows, audit and
+     logs: none retains the submitted text or rule literal. The original early `safe_inputs`
+     insertion must fail this control even if a later update removes the text.
+216. Public clean text and the same matching text in verified private and internal repositories
+     preserve exact outgoing bytes and the existing success and receipt shapes. Exercise title-only
+     and body-only PR edits, omitted fields and every admitted empty-body case.
+217. A denied verb, unlisted or read-only repository, refusing tool policy, account mismatch,
+     repository or visibility mismatch, stale PR head, unauthorized edit and PR-as-issue target
+     keep their earlier refusals and make no publication. Configured-public without matching
+     platform proof cannot produce a content-screening refusal.
+218. Absent and empty rules follow the stated default. Malformed rules, duplicate IDs or fields,
+     unknown fields, empty literals and every over-limit case fail configuration validation. Exact
+     limits pass. The same differently cased ASCII text matches when the optional flag is true
+     and gives a clean result when the flag is false. With the flag true, uppercase and lowercase
+     forms of a non-ASCII letter remain distinct. Deterministic first-match selection is covered.
+219. Repository-local and request-supplied attempts to change the rule list do not alter the
+     effective host policy. A valid host rule change changes configuration identity. Matching
+     reads no repository files and makes no network calls.
+     The startup report has a zero count for absent or empty rules and the exact nonzero count
+     for a configured list. Its only screening-specific value is the count, with neither rule
+     identifiers nor literals.
+220. The durable admitted-text intent precedes the one platform mutation. A receipt-write failure
+     prevents that mutation. A lost or invalid post-send response still yields `unknown`, and a
+     definite platform refusal retains its prior status and diagnostic behavior.
+221. Two disposable controls independently bypass the screen and place it after the first
+     text-bearing intent. The first fails the public no-write assertion; the second fails the
+     intermediate durable-text assertion. Both use inert synthetic fixtures.
+
+## Amendment 42 (2026-12-06): bringing a pull request's head up to date with its base
+
+**Status**: Accepted 2026-12-06 (#7523), ahead of its implementation. The ADR's Accepted status
+and every amendment above stand unchanged.
+
+A client with no shell whose pull request has fallen behind its base can rebuild the merge as a
+tree (Amendments 14 and 27) and push it, but only to a branch its push allowlist names. The
+platform can itself merge the base into a pull request's head branch. This amendment admits that
+one platform act. A push of local commits to a pull request's head branch is not covered: it stays
+a push, admitted per branch by the push allowlist.
+
+1. **`git.pr_update_branch(repo, number, expected_head, session_id?)`.** `number` is positive and
+   `expected_head` is a full 40-hex commit id; arguments are closed and the existing number
+   normalization applies. A committed call returns `{repo, slug, number, previous_head, head_sha,
+   base_sha, authority, receipt_id}`.
+2. **The platform act.** One `PUT repos/<owner>/<repo>/pulls/<N>/update-branch` with the body
+   `{"expected_head_sha": <expected_head>}` and nothing else. The platform's REST reference
+   ("Update a pull request branch", API version 2022-11-28) documents that this merges the base
+   branch's head into the pull request's head branch, lists `202 Accepted`, `403 Forbidden` and
+   `422`, and answers `422` when `expected_head_sha` is not the pull request's head. It does not
+   say what a conflict between base and head answers. The verb asks for no rebase and names no
+   merge method.
+3. **Admission.** The order and gates of `git.pr_edit` (Amendment 17 item 3) apply: arguments, the
+   repo-only allowlist match, `tool.check` for the verb, the repository mapping, the dispatching
+   actor's credential, the platform account, the repository's name and visibility, then the pull
+   request read. A local mapping refuses `remote_scheme` before any credential is resolved. On the
+   pull request read, a closed or merged pull request refuses `pull_request_closed`, a head other
+   than `expected_head` refuses `expected_head_mismatch`, and a head branch in another repository
+   (the platform's head repository is not the configured one) refuses `head_in_fork`, each before
+   any write. The caller must be the opener, by platform login or by a `git.pr_open` receipt for
+   this repository and number, or be allowed by the policy row `git.pr_update_branch.others`;
+   otherwise the call refuses `not_opener`. `authority` is one of `platform_login`,
+   `pr_open_receipt` and `policy` with the policy decision, as in Amendment 17 item 4. No branch
+   pattern is required: the head branch belongs to the pull request, not to the caller's push
+   allowlist.
+4. **A 202 is accepted, never committed.** The receipt's intent is durable before the `PUT`. On a
+   `202` the receipt stays `unknown` and the verb re-reads the pull request with `GET` at 1, 2, 4,
+   8 and 15 seconds after the reply, five reads over 30 seconds at most, and stops at the first
+   read whose head is not `expected_head`. When no read shows a moved head, the call answers
+   `unknown` with `head_not_moved`, the receipt id and the head it last read; the receipt is never
+   committed by this call. A `2xx` other than `202` is `unknown` with `remote_response`.
+5. **Verified by parents.** On the first read that shows a new head, the verb reads that commit.
+   The receipt is committed only when the commit has exactly two parents, the first
+   `expected_head` and the second the base commit that same pull request read reports. One
+   parent, three, either parent different, or a commit read that fails leaves the receipt
+   `unknown` with `parents_mismatch`, carrying the new head, that base commit and the parents read.
+   A head moved by someone else's push between the `PUT` and the read lands here, not as a
+   success. The platform's reference does not say that the pull request's reported base is the
+   base branch's tip at the merge. One live trial covers the case where the two were equal before
+   the call: on a scratch pull request three commits behind its base, the `PUT` answered `202`
+   with no sha, and five seconds later the new head's parents were the expected head and the
+   reported base, in that order. A base branch that moved after the pull request was opened, where
+   the reported base can lag the tip, is not covered by that trial; there the check stands as
+   written and fails toward `unknown`, never toward a false commit.
+6. **A refusal changes nothing.** Any `422`, whatever its cause, is a definite refusal:
+   `remote_refused`, `not_committed`, with the platform's status and message carried as
+   Amendment 30 states. A `403`, and every other status Amendment 30 reads as a refusal, is
+   handled the same way. A conflict the platform refuses with a `422` ends here; a conflict it
+   accepts with a `202` and never applies ends as `unknown` with `head_not_moved` under item 4. A
+   timeout, a lost reply or any other answer after the `PUT` was sent is `unknown`. Nothing
+   retries, and no second `PUT` is sent.
+7. **`git.reconcile` leaves it unknown.** A head that moves later can be anyone's push or update,
+   so a later read cannot show that this receipt caused it. Reconcile returns the receipt
+   unchanged without resolving a credential or touching the platform.
+8. **A write.** It writes a receipt and an audit row, the operation classifier lists it with the
+   pull request writes at its next version, and every published verb total counts it. It sends no
+   title or body, so Amendment 41's screen does not apply.
+
+What this does not cover: updating by rebase, pushing local commits to a pull request's head,
+updating a head in a fork, and waiting for the checks the new head starts.
+
+### Acceptance
+
+222. The opener's call sends one `PUT` with exactly `expected_head_sha`. After the `202`, a re-read
+     shows a new head whose two parents are `expected_head` and the reported base commit; the
+     receipt is committed with `authority` `platform_login`, and the result names
+     `previous_head`, `head_sha` and `base_sha`.
+223. A caller that did not open the pull request refuses `not_opener` with no `PUT`, and the same
+     call succeeds once `git.pr_update_branch.others` allows it, naming that policy row (control).
+     A caller whose login is not the author is admitted by its `git.pr_open` receipt.
+224. A closed or merged pull request, a stale `expected_head` and a head in another repository
+     refuse `pull_request_closed`, `expected_head_mismatch` and `head_in_fork`, each with no
+     `PUT`. A zero number, a short commit id and an unknown argument refuse `invalid_params` with
+     no platform request.
+225. A `202` followed by five reads of the unchanged head answers `unknown` with `head_not_moved`
+     after exactly five reads, and the receipt is not committed. A head that moves on the third
+     read stops the reads there.
+226. A new head with one parent, with three, with a first parent other than `expected_head`, with a
+     second parent other than the reported base, and a failing commit read each leave the receipt
+     `unknown` with `parents_mismatch` and the shas named. The correct two parents commit
+     (control).
+227. A `422` carrying a conflict message, a `422` for a moved head and a `403` each refuse
+     `remote_refused`, `not_committed`, with the status and message carried.
+228. A conflict answered `202` whose head never moves is `unknown` with `head_not_moved`. A lost
+     reply after the `PUT` is `unknown`. No arm sends a second `PUT`.
+229. `git.reconcile` returns an unknown receipt unchanged with no platform request and no credential
+     read. A local mapping refuses `remote_scheme` with no credential read. The classifier lists the
+     verb as a write and every published verb total counts it.
+
+## Amendment 43 (2026-12-07): reading the check runs at a commit
+
+**Status**: Accepted 2026-12-07 (#7557), ahead of its implementation. The ADR's Accepted status
+and every amendment above stand unchanged. `git.pr_state` and `git.check_log` are unchanged.
+
+Adopted from a real caller (#7556). `git.check_log` reads a check run by the id `git.pr_state`
+returns, and `git.pr_state` lists only the runs at a pull request's head. A job that runs only on a
+push to a branch, such as a measurement on the default branch after a squash merge, runs on a
+commit that no pull request names, so its check run has no id a caller can reach. Amendment 38's
+`git.runs` lists workflow runs, not check runs, and gives no id `git.check_log` takes. This
+amendment adds the one read that does.
+
+1. **`git.check_runs(repo, commit?, branch?, conclusions?)`.** Exactly one of `commit` and
+   `branch` is given. `commit` is a full 40-character hexadecimal commit id in either case, and
+   the reply names it in lowercase. `branch` is one branch name in the configured repository,
+   checked by the existing branch name validator, the bound Amendment 37 gives `head`; its
+   character set needs no escaping in a request path. `conclusions` is Amendment 31's filter
+   (A31.3 item 1), with the same names and the same refusals. Both or neither of `commit` and
+   `branch`, a commit id that is short or not hexadecimal, a branch the validator refuses, null for
+   any argument and an unknown argument each refuse `invalid_params` before the policy decision and
+   any platform request. The reply is `{repo, gate, slug, commit, branch, checks, text_altered}`:
+   `commit` is the id whose runs were read and `branch` is the name as given, or null.
+2. **Gated and credentialed like `git.pr_state`.** The order is Amendment 15 item 2's: arguments,
+   the repo-only allowlist match, `tool.check` for the verb, the repository mapping, the
+   dispatching actor's credential, the platform. A local mapping refuses `remote_scheme` and a
+   caller with no actor row refuses `actor_unmapped`, each before any credential is resolved. The
+   repository's name and visibility are compared with the configured row before anything else is
+   read, and a difference refuses `repository_identity_mismatch`.
+3. **A branch is resolved once.** With `branch`, the call reads
+   `GET repos/<owner>/<repo>/git/ref/heads/<branch>`, the endpoint that answers an exact name and
+   never a prefix. The reply must name `refs/heads/<branch>` exactly and an object of type `commit`
+   with a 40-character hexadecimal id; anything else refuses `remote_response`. A branch the
+   platform does not hold is the platform's refusal. The runs are then read at that id and the
+   reply's `commit` names it, so a branch that moves after the read is not followed.
+4. **The runs, as `git.pr_state` reads them.** `checks` has the members and meanings of Amendment
+   15 item 4 and A31.3 item 2, with `head_sha` the commit read: the platform's latest run per name,
+   at most 500 read in pages of 100, `total` the platform's count, `truncated` true when that count
+   exceeds the runs read, `counts` over every run read with an unfinished run counted under its
+   status, and `conclusions` the filter as given or null. A run that has not completed has a null
+   `conclusion`. Names are cleaned as Amendment 15 item 7 states, and `text_altered` says whether
+   any returned string changed. Commit statuses and reviews are not read.
+5. **Empty is not absent.** A commit with no check runs answers `runs` empty and `total` 0. A commit
+   the platform does not hold is the platform's refusal, `remote_refused` carrying its status and
+   message as Amendment 30 states, never an empty list.
+6. **A read.** Every platform request is a `GET`. The verb writes no receipt and changes nothing on
+   the platform or in a local ref; the policy decision row `tool.check` writes is the only row it
+   stores, as for `git.pr_state`. The operation classifier lists it with the reads at its next
+   version, it counts against the request allowance `git.pr_state` uses, and every published verb
+   total counts it. A call costs the repository request, one more for a branch, and one per page:
+   two to seven requests.
+
+`git.check_log` takes the returned ids unchanged.
+
+What this does not cover: commit statuses, a run's workflow or the event that started it, runs at a
+tag or at an abbreviated id, and following a branch that moves.
+
+### Acceptance
+
+230. On a repository where a push to the default branch ran a check that no pull request names,
+     `git.check_runs` with that branch returns the pushed commit's id as `commit` and lists the
+     check run with its id, and `git.check_log` with that id returns its log. The same call with the
+     commit id, in upper case, returns the same runs with `commit` in lower case and `branch` null.
+231. A completed, a failing and a queued run return with their platform values, the queued one with
+     a null `conclusion` and counted as `queued`. The conclusion filter returns the rows A31.3
+     states, with the unfiltered `counts` and `total`.
+232. A commit with no check runs returns `runs` empty, `total` 0 and `truncated` false. A commit the
+     platform answers with a 422 refuses `remote_refused` with that status, never an empty list.
+233. 250 runs are read in three pages and all returned, and 620 return 500 with `truncated` true.
+234. Both `commit` and `branch`, neither, a 39-character and a non-hexadecimal commit, null for each
+     argument, a branch the validator refuses, an invalid filter and an unknown argument each refuse
+     `invalid_params` with no platform request and no credential read.
+235. A branch reply naming another ref, naming an object of type `tag`, or holding a malformed id
+     refuses `remote_response`, and the same call answers once the reply is right (control). A
+     branch the platform does not hold is its refusal. A branch name holding `/` is requested with
+     its separators as they are.
+236. A repository outside the allowlist refuses before the policy check, a denied policy row
+     refuses with no platform request, a local mapping refuses `remote_scheme` with no credential
+     read, and a repository answering under another name refuses `repository_identity_mismatch`
+     after one request. Every request is a `GET`, no receipt is written, the classifier lists the
+     verb as a read, and every published verb total counts it.
+
+Mutation expectations, stated before running: resolving the branch through the prefix-matching
+reference listing turns 235 red; answering an empty list for the platform's 422 turns 232 red;
+filtering before counting turns 231 red; accepting both selectors turns 234 red.
