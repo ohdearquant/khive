@@ -834,7 +834,7 @@ impl OperationPack {
             })
         });
         let written: Result<(), RuntimeError> = async {
-            let out = self.runtime.sql().atomic_unit(op).await?;
+            let out = self.run_unit(op).await?;
             unit_value(out, &verb)?;
             Ok(())
         }

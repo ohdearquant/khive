@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field; decided as another type, the load warns and the rule stays unchecked. An export holding
   such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
   (ADR-223 Amendment 14, #7758).
+- **Operation refusals carry their code.** A refusal an `operation.*` verb gives now arrives with
+  kind `invalid_input`, `code` set to the refusal's code (for example `operation_present`) and the
+  same code in `details.refusal`, whether it is raised before the verb writes or inside the
+  transaction that writes its records. Before, it arrived as kind `runtime_error` with no code, or,
+  when raised inside that transaction, as kind `storage` with code `writer_task_request_failed`.
+  The message text is unchanged (#7784).
 
 ### Storage
 
@@ -104,6 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `kind = "postgres"` backend needs a `postgres` build.** A `kkernel` built without the
   `postgres` feature refuses such a backend by name at startup, and `full` does not include it.
   Build with `cargo install --path crates/kkernel --locked --features full,postgres` to serve one.
+- **Operation refusals are `invalid_input` with a `code`.** A caller that recognised an
+  operation refusal by kind `runtime_error`, or by kind `storage` with code
+  `writer_task_request_failed`, reads kind `invalid_input` and `code` instead.
 
 ### Security
 
