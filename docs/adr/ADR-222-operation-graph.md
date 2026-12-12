@@ -6484,3 +6484,303 @@ through the statement the frontier reads them through, and the change key from t
 - An operation the call does not read is not found.
 - A superseded record's fact is still in force and gives the sequence of the record that
   supersedes it; with no superseding record it gives null.
+
+## Amendment 44 (2026-12-12): the form revisions a version reads, acts on one document, and the version in force
+
+**Status**: Accepted 2026-12-12 (#7794). It does not change the status of the base ADR.
+
+Serves #7758 points 1, 4 and 5. Point 1:
+
+> **A later form revision changes what an approved type version asks, and nothing on the version
+> shows it** (tried). [...] Ask, one of two: (a) a version keeps the form revisions read when each
+> part was approved, `contract` returns them beside the current ones, and
+> `check(type, mode="sources")` lists a declared source whose revision is no longer current; or (b)
+> the lines of a later revision are not asked under a version approved before it, until a later
+> version (A37) is approved. Which is meant?
+
+Both are meant, and one mechanism gives both: a version pins, in its published bytes, the revision
+of every form it reads (A44.1). The part digests cover the pins (A44.2), so the roles that approved
+a part approved the lines of the revisions it pins, and `contract` and `check` show each pin beside
+the current revision (A44.4), which is (a). The typed frontier and `check` read the pinned revision
+(A44.3), so the lines of a revision loaded later are not asked under that version until a version
+pinning it is approved, which is (b).
+
+Point 4:
+
+> **A trace puts no order between acts on one document** (tried; read A15.4). [...] Question: is
+> that order meant to be written by hand in a later version (A37, the change call), or should acts
+> on one document be ordered by observed time when every operation of the group agrees, with n of N
+> as the observed source of each `after`?
+
+The second (A44.5). Point 5:
+
+> **A version has no date from which it applies, and `open` takes a version its approvers have not
+> approved** [...] Question: is choosing the version for a piece of work, by date and by approval,
+> left to the caller? [...] If no: an `effective_from` on a version, `open(as_of=...)` that takes the
+> newest approved version in force at that time, and a refusal or a flag when a named version is
+> not approved. Since A37 a later version is published by its last approval; is `define` of a later
+> version meant to stay a way around approval?
+
+It is not left to the caller, and `define` of a later version stops being a way around approval
+(A44.6).
+
+### A44.1 The pin
+
+The published bytes of an operation type version gain `form_revisions`: one entry
+`{form, revision, document_type}` for each form the version reads, sorted by form. The forms a
+version reads are the forms of every document type a step of the version names, listed as the
+frontier lists them (A12.1) at the call that publishes or proposes the version. A form revision is
+named by its form id and its revision string, which `forms.load` requires of every revision
+(ADR-223). `document_type` is the document type that revision is of at the call that pins it, so
+the pins of a step are read from the published bytes by the step's document type, with no read of
+the forms pack.
+
+Which revision each entry pins:
+
+- A version 1, by `define` or by `propose` (A15.6), pins the current revision of each form
+  (A15.11 as ADR-223 Amendment 11 replaces it) at that call.
+- A later version, by `define` or by `propose` against a base version (A37.2), keeps the pin the
+  version it follows holds for each form both read: the newest published version for `define`,
+  the base version for `propose`. A form that version does not pin, including every form when it
+  was published before this amendment, is pinned at its current revision.
+- The call's `form_revisions` member, a list of `{form, revision}`, moves the pin of each form it
+  names to that revision, older or newer than the current one, and takes the entry's
+  `document_type` from that revision. It refuses, writing nothing, an
+  entry whose form the version does not read or whose revision the forms pack does not hold for
+  that form (`form_revision_unknown`, naming every such entry).
+
+A version published by the approval that completes its proposal keeps the pins of the proposal's
+compiled bytes; nothing is read again at approval, so the approvers approve the revisions the
+proposal showed them. A document type with no form at the call pins nothing for it, and a form
+loaded for that document type later is not read under the version.
+
+A version published before this amendment has no `form_revisions` and is not rewritten. It reads
+the current revision of each form as before, so a revision loaded later can still change what it
+asks; this lasts until the type's next version, which pins. `contract` and `check` list its forms
+as unpinned (A44.4).
+
+### A44.2 The part digests cover the pins
+
+A21.2's slot part gains, for each step it performs, the pins whose `document_type` is that step's
+document type, each as `{form, revision, document_type}`, sorted by form. A requirement part and the outcome part carry no pin:
+the lines a form asks are asked under a step, and a requirement reads the fields of steps by name
+(A21.2). The digest of the whole (section 11) covers `form_revisions`.
+
+So a version that moves one form's pin asks again for the slot parts whose steps are on a document
+type of that form, and for no other part. A later version that names no `form_revisions` keeps every
+pin of the version it follows, so a version-only republish keeps every part digest and every
+approval, as A21.2 promises, after any number of form revisions loaded in between.
+
+This is a limit once per type: the first version published after this amendment of a type whose
+versions pin nothing changes the digest of every slot part whose steps are on a document type with
+a form, because those parts carried no pin before, and those parts are asked again once.
+
+### A44.3 What reads the pin
+
+The typed frontier (A12.1), `check(operation)`, and `conform` and `replay` through them, read each
+form a version pins at its pinned revision: `forms.subjects` with `revision`, `forms.neighbourhood`
+with the node `form_id@revision`, and `forms.check` with `form_id@revision` in `forms`. Places
+(A1.4, A15.11) take a pinned form's stating lines from its pinned revision and every other form's
+from its current revision. A pinned revision the forms pack no longer returns refuses the read,
+naming the form and the revision; the read never falls back to another revision. The untyped
+frontier (A15.10) reads current revisions as before. The `form_revisions` reply member (A15.11)
+names the revision each read consulted, the pinned one where there is a pin.
+
+### A44.4 contract and check show the pins
+
+`contract` gives `form_revisions`: for each pin, `form`, `revision`, `current` (the form's current
+revision at the read) and `superseded` (whether the two differ). A version pinned at a revision older
+than the current one, because the call named it, reads as superseded from its publication. A
+version with no pins gives `form_revisions` as null and `unpinned_forms`, the forms its steps'
+document types have at the read.
+
+Three members share the name `form_revisions` and name one list of pins: as a call gives it, as a
+version stores it, and as `contract` reads it. The call member of `define` and `propose` is a list
+of `{form, revision}` (A44.1); the published member in a version's bytes is a list of
+`{form, revision, document_type}` (A44.1); the `contract` reply member is a list of
+`{form, revision, current, superseded}`, as above.
+
+`check(type, mode="sources")` (A39.5) gains `form_revision_superseded`: each pin whose revision is
+not current, with the current revision, and each `declared` source (A39.3) whose `form` the
+version pins and whose `revision` is not that pin, with the line it is a source of. It gains
+`unpinned_forms` as `contract` gives them. Neither list is a disagreement, and neither changes
+`disagreements` or `unsourced`.
+
+`contract` also gives the version's `effective_from` and whether it is `in_force` (A44.6).
+
+### A44.5 Acts on one document
+
+Two acts are on one document when both name the same document record by `document`. An act that
+names only a `document_type` is on no document for this purpose. Whether an act on a typed
+operation should name its document is a separate question (#7780).
+
+A15.4's order and trace key are unchanged, so every trace key taken before this amendment selects
+the same group. `operation.trace` gives beside each element `on_document_before`: the elements
+whose acts are on the same document as its act and were observed strictly earlier, by
+`observed_at` and never `recorded_at`. Two acts observed at the same time are unordered.
+
+`operation.traces` gives per group `on_document_order`: each pair of elements (earlier, later) such
+that the group has at least two operations, each of the two elements occurs exactly once in every
+operation of the group, their acts are on one document in every operation, and in every operation
+the earlier element's act is observed strictly before the later one's. One operation that
+disagrees, observes them at the same time, or puts them on two documents removes the pair. Each
+pair gives n of N as `traces` counts its group (A15.4).
+
+`propose` for a version 1 (A15.6) reads `on_document_order` beside the trace order: a step's `after`
+also names the steps of the elements a pair places before its element with no such element between
+them. The `after` line carries the observed source A15.6 gives every line, with the pairs it read.
+An order the form graph already gives is not stated twice. Acts on different documents stay
+ordered only as A15.4 orders them.
+
+### A44.6 The version in force
+
+`define` and `propose` take `effective_from`, an RFC 3339 time, for the version they publish or
+propose; with none it is the time the version is published. It is kept with the version outside
+every part digest and outside the digest of the whole, so a version-only republish that names a
+new `effective_from` keeps every approval. A version published before this amendment is effective
+from its publication time.
+
+Whoever may `define` or `propose` the version sets `effective_from`, and nobody else. Because the
+date is outside every digest, the approvers do not approve it: an approval covers what a version
+asks, not the date from which it applies. A version's `effective_from` is set once, at the call
+that publishes or proposes it: a `define` of a held version naming another `effective_from` is
+refused `version_conflict`, writing nothing. To change when work starts on those bytes, publish a
+later version; a version-only republish keeps every approval (A21.2). No date makes an earlier
+version taken ahead of a later one in force, since `open` selects by version (below). `contract`
+takes `as_of`, defaulting to the call's time, and gives `effective_from`, `effective_from_set`
+(`{by, at}`: the actor the version records as its publisher, the proposer for a version an approval
+published, and the time it was published) and `in_force`, whether the version is in force at that
+`as_of`, with the `as_of` it read.
+
+A version is in force at a time T when it is approved (A21.3, read at the call) and its
+`effective_from` is at or before T, or when it names no approvers and is in force without approval
+as said below. `open(type, as_of?)` with no `version` opens the greatest version in force at
+`as_of`. `effective_from` decides only when a version starts: it never puts an earlier version ahead
+of a later one that is in force. `as_of` defaults to
+the time of the call. `observed_at` stays the operation's own time (A15.1) and never picks the
+version: an `open` that states a past `observed_at` and no `as_of` takes the version in force now.
+`open` records the `as_of` it read beside the version it took, and every later read and replay of
+the operation uses that version. With no version in force at `as_of`, `open`
+is refused, writing nothing (`no_version_in_force`, naming the newest published version and whether
+it is approved).
+
+`open(type, version)` naming a version that is not approved is refused, writing nothing
+(`version_unapproved`), unless the call gives `unapproved: true`; then it opens, and the operation's
+header records `opened_unapproved: true`, which `get` and `list` give. Naming an approved version
+opens it whatever its `effective_from`. Naming a version that names no approvers and would be in
+force without approval at some time opens it with no `unapproved`, and the header records
+`opened_unapproved: true`. An operation stays on the version it was opened under when a
+later version takes effect (section 9). The typing record (A15.9) still binds only an approved
+version.
+
+A `define` of a later version is no longer a way around approval. It still publishes the version, so
+a bundle defined into a store (A10) and exported again gives the same bytes. Such a version counts
+an approval for a part only when the approval's role is allowed by its own `approvers` (A21.3) and,
+for a part the newest approved earlier version has, by that version, as a proposal for it would
+need (A21.1). An approval carries to a later version only from the version it follows: a part of
+version N counts an approval held for an earlier version, with no `approve` call on N, only when
+the newest approved version below N has a part with the same digest. A digest last held by an older
+version and changed since is asked again, so a version that brings back an older version's bytes
+after a later version changed a part is not approved until that part is approved again. A21.2's
+version-only republish still keeps every approval, since the version it follows has the same
+digests. Until it is approved it is in force nowhere, `open` takes it only by name with
+`unapproved: true`, and it gives no roles to the next proposal: A21.1's roles for a later proposal
+are read from the newest version that is approved or was published by an approval. This replaces
+A21.3's last sentence.
+
+A version that names no `approvers` is never approved (A21.1). It is in force without approval at T
+when its `effective_from` is at or before T and no earlier version of the type names approvers:
+`open` with no `version` takes it as it takes an approved version, with no `unapproved`, and the
+header records `opened_unapproved: true`. So a type defined with no `approvers` opens as it did, and
+its operations show that no approval stood behind them. Once a version of the type names approvers,
+every later version is in force only when approved: a later version naming no approvers is in force
+nowhere, so a `define` that leaves out `approvers` is not a way around approval either. A version
+that names approvers and is not approved is never taken by `open` with no `version`.
+
+This changes `open` for existing callers on a type whose versions name approvers: with no `version`
+it took the latest published version, and now takes the greatest version in force. The CHANGELOG
+carries this as an upgrade note, and the help of `open`, `define`, `propose` and `contract` says it.
+
+Approvals are rows of their own (A21.3), and no bundle path holds one (A10.1), so neither `export`
+nor a bundle carries them. A bundle defined into an empty store publishes every version it gives,
+and there each version is approved only by the approvals that store holds. A version that names
+approvers is then in force nowhere until its parts are approved again in that store: `open` with no
+`version` is refused `no_version_in_force`, and `open` naming it with `unapproved: true` opens it. A
+type none of whose versions names approvers opens as it did in the store it came from. This is a
+limit: moving a store's types by bundle does not move their approvals (#7779).
+
+### A44.7 Declaration and access
+
+No verb is added. `open`, `define`, `propose`, `contract`, `check`, `trace` and `traces` gain the
+members above and keep their classification. The pinned reads go through the forms verbs the
+frontier already calls, in the namespace that publishes the type (A12.1).
+
+### A44.8 Acceptance
+
+Point 1:
+
+- Republish: load form F revision 1 under document type D; define type T version 1 with a step on D
+  and approve every part. Load F revision 2 with one more required line. Define version 2 identical
+  to version 1, naming no `form_revisions`: it pins F at revision 1, every part digest equals
+  version 1's, `contract(T, 2)` gives `approved: true` with no `approve` call, and an operation
+  opened under version 2 gets no `value_missing` for the new line.
+- Moving one pin: version 3 is version 2 with `form_revisions` naming F revision 2, on a type with a
+  second step on a document type of another form. Only the slot parts whose steps are on D change
+  digest and lose their approvals; the other parts keep theirs, and an operation opened under
+  version 3 by name with `unapproved: true` gets `value_missing` for the new line.
+- An operation opened under version 1 after revision 2 is loaded gets no `value_missing` for the
+  new line. `contract(T, 1)` gives F pinned at revision 1, current revision 2, `superseded: true`,
+  and `check(T, version=1, mode="sources")` lists it under `form_revision_superseded`.
+- A version named at an older revision reads `superseded: true` from its publication.
+- `form_revisions` naming a revision the forms pack does not hold, or a form the version does not
+  read, is refused `form_revision_unknown` and writes nothing.
+- A version published before this amendment reads current revisions: an operation under it gets
+  `value_missing` for revision 2's new line, and `contract` and `check` list F under
+  `unpinned_forms`.
+
+Point 4:
+
+- Two or more operations of one group, each with prepare, sign and submit on one document observed
+  in that order: `traces` gives the pairs (prepare, sign), (sign, submit) and (prepare, submit) with
+  n of N, and the version 1 proposed from the group has sign after prepare and submit after sign.
+  The group's trace key is the one taken before this amendment.
+- One operation of the group observing sign before prepare, or both at the same time, or on two
+  documents: no pair for those two elements.
+- A group of one operation gives no pair.
+- A record back-dated by `observed_at` is ordered by its observed time, not by when it was recorded.
+
+Point 5:
+
+- Version 1 approved, effective from T1; version 2 approved, effective from T2 later than T1.
+  `open` with `as_of` between them opens version 1, and at or after T2 opens version 2.
+- An operation opened under version 1 stays on version 1 after T2.
+- `open` with no `version` and no `as_of` takes version 1; version 2 is then published and approved
+  with an `effective_from` before the call that reads it: `replay` of the operation still gives
+  version 1, and the operation's header gives the `as_of` the open read.
+- A type defined now naming no approvers, opened with `observed_at` in 2001 and no `as_of`, opens
+  with `opened_unapproved: true`; the same `open` with `as_of` in 2001 is refused
+  `no_version_in_force`, writing nothing.
+- `as_of` before T1 is refused `no_version_in_force`, writing nothing.
+- `open` naming an unapproved version is refused `version_unapproved`, writing nothing; with
+  `unapproved: true` it opens, and `get` gives `opened_unapproved: true`.
+- A `define` of version 3 naming roles of its own is not in force and gives no roles to the next
+  proposal until approved under version 2's roles for the parts version 2 has.
+- A version-only republish, a new version number naming a new `effective_from`, keeps every
+  approval, and `contract` gives `effective_from_set` with the actor and time of that republish.
+- Versions 1 and 2 approved, T1 before T2: a `define` of version 1 again with an `effective_from`
+  after T2 is refused `version_conflict`, writing nothing, and `open` with no `version` after that
+  time still takes version 2.
+- Version 3 defined with version 1's bytes after version 2 changed a part: version 3 is not approved
+  until that part is approved again, and `open` with no `version` takes version 2.
+- Version 3 identical to version 2 (version-only): approved with no `approve` call.
+- `contract` gives `effective_from` and `in_force` with the `as_of` it read: false before T1 and
+  true from T1 for version 1.
+- A type none of whose versions names approvers: `open` with no `version` and no `unapproved` opens
+  the version in force, and `get` gives `opened_unapproved: true`. After a version naming approvers
+  is published and not yet approved, `open` with no `version` still takes the earlier version and
+  never the unapproved one; once it is approved and in force, `open` takes it. A version naming no
+  approvers defined after it is in force nowhere.
+- A bundle exported from a store where a type's version is approved, defined into an empty store:
+  `contract` gives `approved: false`, `open` with no `version` is refused `no_version_in_force`, and
+  `open` naming the version with `unapproved: true` opens it. A type with no approvers, moved the
+  same way, opens with no flag.
