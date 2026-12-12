@@ -186,6 +186,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
 
+### Python client
+
+- **Added: the Python client reads operation facts, contracts and conformance.**
+  `db.operation.facts`, `db.operation.contract` and `db.operation.conform` call the verbs of the
+  same names; `list` filters headers by `type` and `parent`, `traces` filters by `identity`,
+  `frontier` takes `forms`, `define` takes `effective_from`, and `open` takes `as_of` and
+  `unapproved` (#7758).
+
 ### Packaging
 
 - **Added: a standalone `kkernel` archive on each stable release.** Publishing a release now

@@ -64,7 +64,13 @@ not supported.
   `neighbourhood`, `terms`, `subjects`, `check`, `lint`, `export`, `replay`
 - `db.operation`: `define`, `open`, `bind`, `record`, `frontier`, `check`,
   `resolve`, `decide`, `export_records`, `import_records`, `trace`, `traces`,
-  `list`, `get`, `propose`
+  `list`, `get`, `propose`, `facts`, `contract`, `conform`
+
+Use `db.operation.facts("op", basis="recorded")` to read facts in stored order.
+Use `db.operation.list(type="permit", parent="op")` to filter headers, or
+`db.operation.traces(identity={"kind": "party", "key": "a"})` to filter trace
+groups. To inspect a published version, pass both `type` and `version` to
+`db.operation.contract`. A proposal can be read by its `proposal` ID.
 
 Passing `namespace="work"` to `Khive(...)` or `Khive.local(...)` sets a
 client-side default namespace attached to every scoped helper op. Every helper
