@@ -265,7 +265,7 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 9] = [
                 name: "assignee",
                 param_type: "string",
                 required: false,
-                description: "Assignee identifier.",
+                description: "Assignee identifier. `to` is accepted as an alias for `assignee`. Supplying both is refused.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {

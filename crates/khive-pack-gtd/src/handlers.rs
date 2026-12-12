@@ -532,7 +532,7 @@ pub(crate) fn short_id(uuid: Uuid) -> String {
 /// Rename an accepted parameter-name alias to its canonical name.
 ///
 /// Callers repeatedly send the sibling verb's spelling (`gtd.transition(to=)`,
-/// `gtd.assign(content=)`, `gtd.complete(note=)`). The rename runs before the
+/// `gtd.assign(content=, to=)`, `gtd.complete(note=)`). The rename runs before the
 /// strict parameter struct is deserialized, so the struct keeps refusing every
 /// other unknown field exactly as before and its field list stays the schema.
 /// Supplying both spellings is refused even when the values agree, so a call has
@@ -1471,6 +1471,7 @@ impl GtdPack {
         mut params: Value,
     ) -> Result<Value, RuntimeError> {
         fold_alias(&mut params, "description", "content")?;
+        fold_alias(&mut params, "assignee", "to")?;
         let p: AssignParams = deser(params)?;
         let supplied_properties = assign_properties(p.properties)?;
 

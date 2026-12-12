@@ -186,6 +186,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
 
+### Comm, schedule and tasks
+
+- **Added: `gtd.assign` takes `to` as an alias for `assignee`.** A request that supplies both
+  spellings is refused, even when they agree or one is null (#7558).
+
 ### Packaging
 
 - **Added: a standalone `kkernel` archive on each stable release.** Publishing a release now
