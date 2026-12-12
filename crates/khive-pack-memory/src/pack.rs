@@ -55,6 +55,7 @@ impl MemoryPack {
 
     /// Construct a memory pack backed by an explicit [`SqlAccess`] handle for its SQL statements
     /// while retaining `runtime` for cross-pack reads and writes.
+    /// Pruning candidates through the runtime requires the same store on both handles.
     pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
         Self::with_sql_and_index_role(runtime, sql, true, false)
     }
@@ -95,31 +96,10 @@ impl MemoryPack {
         self.sql.dialect()
     }
 
-    /// True when `self.sql` is known to be `self.runtime`'s own SQL store.
-    ///
-    /// `new` / `new_with_index_role` always bind `self.sql` directly from `runtime.sql()`.
-    /// When `with_sql` supplies an external handle, the only identity `SqlAccess` exposes is
-    /// `dialect()` and `database_path()` (and `Arc::ptr_eq` catches a shared handle when a
-    /// runtime caches it). A handle supplied through `with_sql` therefore counts as the
-    /// runtime's store only when both name the same database file; every other pairing is
-    /// treated as a split, including two stores that have no path.
+    /// A handle supplied by the caller must identify the runtime's store.
     pub(crate) fn sql_matches_runtime(&self) -> bool {
-        if self.sql_from_runtime {
-            return true;
-        }
-        let runtime_sql = self.runtime.sql();
-        if Arc::ptr_eq(&self.sql, &runtime_sql) {
-            return true;
-        }
-        // Two handles with no path (in-memory SQLite, or any Postgres store) cannot be told
-        // apart from here, so they are treated as different stores: a split goes unproven
-        // only when both sides name the same database file.
-        match (self.sql.database_path(), runtime_sql.database_path()) {
-            (Some(pack_path), Some(runtime_path)) => {
-                self.sql.dialect() == runtime_sql.dialect() && pack_path == runtime_path
-            }
-            _ => false,
-        }
+        self.sql_from_runtime
+            || khive_storage::same_store(self.sql.as_ref(), self.runtime.sql().as_ref())
     }
 
     #[cfg(test)]
