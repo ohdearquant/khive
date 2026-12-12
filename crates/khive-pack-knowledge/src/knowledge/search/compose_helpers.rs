@@ -1,5 +1,7 @@
 //! Domain loading, compose sizing, and knowledge-graph candidate blending.
 
+use khive_storage::SqlAccess;
+
 #[cfg(test)]
 use super::{atom_from_row, hex_prefix_to_uuid_pattern, Atom};
 use super::{
@@ -7,6 +9,7 @@ use super::{
     row_str, sql_err, Domain, EntityFilter, HashMap, HashSet, KhiveRuntime, NamespaceToken,
     PageRequest, QueryEmbeddingCache, RuntimeError, SqlStatement, SqlValue, Uuid, SERVABLE_SECTION,
 };
+use crate::queries::{self, Query};
 
 // ─── compose helpers ──────────────────────────────────────────────────────────
 
@@ -22,12 +25,21 @@ fn compare_scored_text_items(a: &ScoredTextItem, b: &ScoredTextItem) -> std::cmp
     khive_score::cmp_desc_then_id_f32(a.score, &a.slug, b.score, &b.slug)
 }
 
+#[allow(dead_code)]
 pub(super) async fn load_domain_by_id_or_slug(
     runtime: &KhiveRuntime,
     ns: &str,
     id_or_slug: &str,
 ) -> Result<Domain, RuntimeError> {
-    let sql = runtime.sql();
+    load_domain_by_id_or_slug_with_sql(runtime.sql().as_ref(), ns, id_or_slug).await
+}
+
+pub(super) async fn load_domain_by_id_or_slug_with_sql(
+    sql: &dyn SqlAccess,
+    ns: &str,
+    id_or_slug: &str,
+) -> Result<Domain, RuntimeError> {
+    let dialect = sql.dialect();
     let mut reader = sql
         .reader()
         .await
@@ -35,20 +47,20 @@ pub(super) async fn load_domain_by_id_or_slug(
     let id = id_or_slug.trim().to_string();
     let row = if id.parse::<Uuid>().is_ok() {
         reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_compose_domain_id").into(),
-                params: vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
-                label: None,
-            })
+            .query_row(queries::statement(
+                Query::ComposeDomainId,
+                dialect,
+                vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
+            ))
             .await
             .map_err(|e| sql_err("compose domain by id", e))?
     } else {
         let by_slug = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_compose_domain_slug").into(),
-                params: vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
-                label: None,
-            })
+            .query_row(queries::statement(
+                Query::ComposeDomainSlug,
+                dialect,
+                vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
+            ))
             .await
             .map_err(|e| sql_err("compose domain by slug", e))?;
         if by_slug.is_some() {
@@ -58,41 +70,53 @@ pub(super) async fn load_domain_by_id_or_slug(
                 && id.len() <= 36
                 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
             if is_hex {
-                drop(reader);
-                let resolved = match runtime
-                    .resolve_prefix_in(
-                        "knowledge_domains",
-                        "id",
-                        khive_runtime::PrefixScope {
-                            namespace: Some(ns),
-                            live_only: true,
-                        },
-                        &id,
-                    )
-                    .await
+                let resolved = if let Some((lower, upper)) = khive_runtime::uuid_prefix_bounds(&id)
                 {
-                    Ok(id) => id,
-                    Err(RuntimeError::AmbiguousPrefix { .. }) => {
-                        return Err(RuntimeError::InvalidInput(format!(
-                            "ambiguous domain prefix {id:?} matches multiple domains"
-                        )));
+                    let rows = reader
+                        .query_all(queries::statement_labelled(
+                            Query::ComposeDomainPrefix,
+                            dialect,
+                            vec![
+                                SqlValue::Text(lower),
+                                SqlValue::Text(upper),
+                                SqlValue::Text(ns.to_owned()),
+                            ],
+                            "compose.domain_by_prefix",
+                        ))
+                        .await
+                        .map_err(|e| sql_err("compose domain prefix lookup", e))?;
+                    let matches: Vec<Uuid> = rows
+                        .iter()
+                        .map(|row| {
+                            row.uuid("id").map_err(|err| {
+                                RuntimeError::Internal(format!(
+                                    "stored domain UUID is invalid: {err}"
+                                ))
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    match matches.as_slice() {
+                        [] => None,
+                        [only] => Some(*only),
+                        _ => {
+                            return Err(RuntimeError::InvalidInput(format!(
+                                "ambiguous domain prefix {id:?} matches multiple domains"
+                            )));
+                        }
                     }
-                    Err(error) => return Err(error),
+                } else {
+                    None
                 };
                 if let Some(resolved) = resolved {
-                    let mut reader = sql
-                        .reader()
-                        .await
-                        .map_err(|e| sql_err("compose domain reader", e))?;
                     reader
-                        .query_row(SqlStatement {
-                            sql: khive_runtime::sql!("knowledge_compose_domain_id").into(),
-                            params: vec![
+                        .query_row(queries::statement(
+                            Query::ComposeDomainId,
+                            dialect,
+                            vec![
                                 SqlValue::Text(resolved.to_string()),
                                 SqlValue::Text(ns.to_owned()),
                             ],
-                            label: None,
-                        })
+                        ))
                         .await
                         .map_err(|e| sql_err("compose domain by prefix", e))?
                 } else {
@@ -114,6 +138,7 @@ pub(super) async fn load_atom_by_id_or_slug(
     id_or_slug: &str,
 ) -> Result<Atom, RuntimeError> {
     let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = sql
         .reader()
         .await
@@ -121,20 +146,20 @@ pub(super) async fn load_atom_by_id_or_slug(
     let id = id_or_slug.trim().to_string();
     let row = if id.parse::<Uuid>().is_ok() {
         reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_compose_atom_id").into(),
-                params: vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
-                label: None,
-            })
+            .query_row(queries::statement(
+                Query::ComposeAtomId,
+                dialect,
+                vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
+            ))
             .await
             .map_err(|e| sql_err("compose atom by id", e))?
     } else {
         let by_slug = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_compose_atom_slug").into(),
-                params: vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
-                label: None,
-            })
+            .query_row(queries::statement(
+                Query::ComposeAtomSlug,
+                dialect,
+                vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.to_owned())],
+            ))
             .await
             .map_err(|e| sql_err("compose atom by slug", e))?;
         if by_slug.is_some() {
@@ -146,11 +171,11 @@ pub(super) async fn load_atom_by_id_or_slug(
             if is_hex {
                 let pattern = format!("{}%", hex_prefix_to_uuid_pattern(&id));
                 let rows = reader
-                    .query_all(SqlStatement {
-                        sql: khive_runtime::sql!("knowledge_compose_atom_prefix").into(),
-                        params: vec![SqlValue::Text(pattern), SqlValue::Text(ns.to_owned())],
-                        label: None,
-                    })
+                    .query_all(queries::statement(
+                        Query::ComposeAtomPrefix,
+                        dialect,
+                        vec![SqlValue::Text(pattern), SqlValue::Text(ns.to_owned())],
+                    ))
                     .await
                     .map_err(|e| sql_err("compose atom by prefix", e))?;
                 if rows.len() > 1 {
@@ -196,6 +221,14 @@ pub(super) async fn load_domain_member_token_sizes(
     ns: &str,
     domain_ids: &[String],
 ) -> Result<(HashMap<String, DomainMemberSizing>, bool), RuntimeError> {
+    load_domain_member_token_sizes_with_sql(runtime.sql().as_ref(), ns, domain_ids).await
+}
+
+pub(crate) async fn load_domain_member_token_sizes_with_sql(
+    sql: &dyn SqlAccess,
+    ns: &str,
+    domain_ids: &[String],
+) -> Result<(HashMap<String, DomainMemberSizing>, bool), RuntimeError> {
     let mut sizes: HashMap<String, DomainMemberSizing> = HashMap::new();
     if domain_ids.is_empty() {
         return Ok((sizes, false));
@@ -210,7 +243,7 @@ pub(super) async fn load_domain_member_token_sizes(
     let mut params = vec![SqlValue::Text(ns.to_owned())];
     params.extend(domain_ids.iter().cloned().map(SqlValue::Text));
 
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = match sql.reader().await {
         Ok(reader) => reader,
         Err(e) if is_timeout(&e) => return Ok((sizes, true)),
@@ -220,18 +253,20 @@ pub(super) async fn load_domain_member_token_sizes(
         .query_all(SqlStatement {
             // Keep atom identity in DISTINCT: repeated members count once, while
             // different atoms with identical names and content still count separately.
-            sql: format!(
-                "SELECT DISTINCT d.id AS domain_id, a.id AS atom_id, a.name, a.content \
-                 FROM knowledge_domains AS d \
-                 LEFT JOIN json_each(d.members) AS member ON 1 = 1 \
-                 LEFT JOIN knowledge_atoms AS a \
-                   ON a.namespace = d.namespace \
-                  AND a.slug = member.value \
-                  AND a.deleted_at IS NULL \
-                 WHERE d.namespace = ?1 \
-                   AND d.id IN ({placeholders}) \
-                   AND d.deleted_at IS NULL"
-            ),
+            sql: queries::domain_member_sizes_sql(dialect, &placeholders, || {
+                format!(
+                    "SELECT DISTINCT d.id AS domain_id, a.id AS atom_id, a.name, a.content \
+                     FROM knowledge_domains AS d \
+                     LEFT JOIN json_each(d.members) AS member ON 1 = 1 \
+                     LEFT JOIN knowledge_atoms AS a \
+                       ON a.namespace = d.namespace \
+                      AND a.slug = member.value \
+                      AND a.deleted_at IS NULL \
+                     WHERE d.namespace = ?1 \
+                       AND d.id IN ({placeholders}) \
+                       AND d.deleted_at IS NULL"
+                )
+            }),
             params,
             label: None,
         })
@@ -273,6 +308,14 @@ pub(super) async fn load_atom_body_line_counts(
     ns: &str,
     atom_ids: &[String],
 ) -> Result<Option<HashMap<String, usize>>, RuntimeError> {
+    load_atom_body_line_counts_with_sql(runtime.sql().as_ref(), ns, atom_ids).await
+}
+
+pub(crate) async fn load_atom_body_line_counts_with_sql(
+    sql: &dyn SqlAccess,
+    ns: &str,
+    atom_ids: &[String],
+) -> Result<Option<HashMap<String, usize>>, RuntimeError> {
     let mut counts: HashMap<String, usize> = atom_ids.iter().map(|id| (id.clone(), 0)).collect();
     if atom_ids.is_empty() {
         return Ok(Some(counts));
@@ -287,7 +330,7 @@ pub(super) async fn load_atom_body_line_counts(
     let mut params = vec![SqlValue::Text(ns.to_owned())];
     params.extend(atom_ids.iter().cloned().map(SqlValue::Text));
 
-    let sql = runtime.sql();
+    let dialect = sql.dialect();
     let mut reader = match sql.reader().await {
         Ok(reader) => reader,
         Err(e) if is_timeout(&e) => return Ok(None),
@@ -295,18 +338,20 @@ pub(super) async fn load_atom_body_line_counts(
     };
     let rows = match reader
         .query_all(SqlStatement {
-            sql: format!(
-                "SELECT atom_id, \
-                        SUM(CASE WHEN content = '' THEN 0 \
-                                 ELSE length(content) \
-                                      - length(replace(content, char(10), '')) \
-                                      + (CASE WHEN substr(content, -1) = char(10) \
-                                              THEN 0 ELSE 1 END) \
-                            END) AS body_lines \
-                 FROM knowledge_sections \
-                 WHERE namespace = ?1 AND atom_id IN ({placeholders}) AND {SERVABLE_SECTION} \
-                 GROUP BY atom_id"
-            ),
+            sql: queries::atom_body_lines_sql(dialect, &placeholders, || {
+                format!(
+                    "SELECT atom_id, \
+                            SUM(CASE WHEN content = '' THEN 0 \
+                                     ELSE length(content) \
+                                          - length(replace(content, char(10), '')) \
+                                          + (CASE WHEN substr(content, -1) = char(10) \
+                                                  THEN 0 ELSE 1 END) \
+                                END) AS body_lines \
+                     FROM knowledge_sections \
+                     WHERE namespace = ?1 AND atom_id IN ({placeholders}) AND {SERVABLE_SECTION} \
+                     GROUP BY atom_id"
+                )
+            }),
             params,
             label: None,
         })

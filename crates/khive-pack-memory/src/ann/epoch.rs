@@ -1,7 +1,10 @@
 //! Memory-owned durable corpus epoch and debounced invalidation.
 
 use khive_runtime::{KhiveRuntime, RuntimeError};
-use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::types::SqlValue;
+use khive_storage::SqlAccess;
+
+use crate::queries::{self, Query};
 
 use super::{bump_generation, AnnKey, SharedAnn};
 
@@ -64,27 +67,35 @@ pub(crate) const MEMORY_POSTGRES_MIGRATIONS: [khive_types::PackPostgresMigration
 /// Idempotently create the durable epoch table; never called from the hot read path.
 pub(crate) async fn ensure_epoch_schema(rt: &KhiveRuntime) -> Result<(), RuntimeError> {
     let sql = rt.sql();
-    let mut w = sql
-        .writer()
-        .await
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
-    w.execute_script(MEMORY_SCHEMA_PLAN_STMTS[0].to_string())
-        .await
-        .map_err(|e| RuntimeError::Internal(e.to_string()))
+    ensure_epoch_schema_on(sql.as_ref()).await
+}
+
+/// Idempotently create the durable epoch table directly on `sql`.
+pub(crate) async fn ensure_epoch_schema_on(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
+    let dialect = sql.dialect();
+    let mut w = sql.writer().await?;
+    w.execute_script(queries::select(Query::MemoryAnnEpochCreate, dialect).into_owned())
+        .await?;
+    Ok(())
 }
 
 /// Read the durable corpus epoch, returning zero when unavailable or absent.
 pub(crate) async fn durable_epoch(rt: &KhiveRuntime) -> u64 {
     let sql = rt.sql();
+    durable_epoch_on(sql.as_ref()).await
+}
+
+/// Read the durable corpus epoch directly on `sql`, returning zero when unavailable or absent.
+pub(crate) async fn durable_epoch_on(sql: &dyn SqlAccess) -> u64 {
+    let dialect = sql.dialect();
     let Ok(mut reader) = sql.reader().await else {
         return 0;
     };
     let Ok(rows) = reader
-        .query_all(SqlStatement {
-            sql: ::khive_runtime::sql!("memory_ann_epoch_select").into(),
-            params: vec![],
-            label: Some("memory_ann_durable_epoch_read".into()),
-        })
+        .query_all(
+            queries::statement(Query::MemoryAnnEpochSelect, dialect, vec![])
+                .labelled("memory_ann_durable_epoch_read"),
+        )
         .await
     else {
         return 0;
@@ -98,17 +109,18 @@ pub(crate) async fn durable_epoch(rt: &KhiveRuntime) -> u64 {
 /// Increment and return the durable epoch after persisted snapshot invalidation.
 pub(crate) async fn bump_durable_epoch(rt: &KhiveRuntime) -> Result<u64, RuntimeError> {
     let sql = rt.sql();
-    let mut w = sql
-        .writer()
-        .await
-        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
-    w.execute(SqlStatement {
-        sql: ::khive_runtime::sql!("memory_ann_epoch_increment").into(),
-        params: vec![],
-        label: Some("memory_ann_durable_epoch_bump".into()),
-    })
-    .await
-    .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+    bump_durable_epoch_on(sql.as_ref()).await
+}
+
+/// Increment and return the durable epoch directly on `sql`.
+pub(crate) async fn bump_durable_epoch_on(sql: &dyn SqlAccess) -> Result<u64, RuntimeError> {
+    let dialect = sql.dialect();
+    let mut w = sql.writer().await?;
+    w.execute(
+        queries::statement(Query::MemoryAnnEpochIncrement, dialect, vec![])
+            .labelled("memory_ann_durable_epoch_bump"),
+    )
+    .await?;
     drop(w);
-    Ok(durable_epoch(rt).await)
+    Ok(durable_epoch_on(sql).await)
 }

@@ -9,6 +9,8 @@
 //! operation it does not serve yet refuses by name. `PostgresPools` keeps one connection pool per
 //! set of connection settings, shared by every binding opened through it.
 
+#[cfg(feature = "postgres")]
+mod attachment;
 #[cfg(all(test, feature = "postgres"))]
 mod cancel_tests;
 #[cfg(feature = "postgres")]

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use khive_fs::tree_discovery::{walk_tree_reported, ReportedWalkLimits, WalkFailureKind, WalkFile};
 
@@ -11,12 +12,12 @@ use uuid::Uuid;
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::types::{SqlStatement, SqlValue};
-use khive_storage::{StorageCapability, StorageError};
+use khive_storage::{SqlAccess, StorageCapability, StorageError};
 
 use super::schema::{
     AdjudicateParams, ChallengeParams, EditParams, ImportParams, Section, SectionType,
 };
-use super::sections_index::embed_sections;
+use super::sections_index::embed_sections_with_sql;
 use super::util::resolve_atom_id;
 use super::util::{
     content_hash, deser, has_domain_mirror_tag, new_id, now_us, row_str, sql_err,
@@ -24,6 +25,7 @@ use super::util::{
 };
 use super::vamana;
 use super::KnowledgeHandlers;
+use crate::queries::{self, Query};
 
 // ─── section helpers ──────────────────────────────────────────────────────────
 
@@ -798,7 +800,7 @@ fn existing_atom_identity_keys(row: &khive_storage::types::SqlRow) -> Vec<String
 /// the target slug is the ordinary idempotent update path; a different slug is
 /// ambiguous and must not turn one declared document into a duplicate atom.
 async fn validate_existing_import_identities(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     prepared_files: &[PreparedImportFile],
 ) -> Result<(), RuntimeError> {
@@ -807,8 +809,8 @@ async fn validate_existing_import_identities(
     }
 
     let namespace = token.namespace().as_str().to_string();
-    let mut reader = runtime
-        .sql()
+    let dialect = sql.dialect();
+    let mut reader = sql
         .reader()
         .await
         .map_err(|error| sql_err("knowledge.import identity preflight reader", error))?;
@@ -818,11 +820,12 @@ async fn validate_existing_import_identities(
         .any(|prepared| prepared.canonical_id.is_some())
     {
         let rows = reader
-            .query_all(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_import_existing_identities").into(),
-                params: vec![SqlValue::Text(namespace.clone())],
-                label: Some("knowledge.import.identity_preflight".into()),
-            })
+            .query_all(queries::statement_labelled(
+                Query::ImportExistingIdentities,
+                dialect,
+                vec![SqlValue::Text(namespace.clone())],
+                "knowledge.import.identity_preflight",
+            ))
             .await
             .map_err(|error| sql_err("knowledge.import identity preflight", error))?;
         for row in &rows {
@@ -857,14 +860,15 @@ async fn validate_existing_import_identities(
         // Match upsert_atoms' target checks before any earlier file can be written.
         // Path-only imports need just these indexed lookups, not the identity scan.
         let existing = reader
-            .query_row(SqlStatement {
-                sql: khive_runtime::sql!("knowledge_import_atom_tags").into(),
-                params: vec![
+            .query_row(queries::statement_labelled(
+                Query::ImportAtomTags,
+                dialect,
+                vec![
                     SqlValue::Text(prepared.slug.clone()),
                     SqlValue::Text(namespace.clone()),
                 ],
-                label: Some("knowledge.import.target_preflight".into()),
-            })
+                "knowledge.import.target_preflight",
+            ))
             .await
             .map_err(|error| sql_err("knowledge.import target preflight", error))?;
         if let Some(row) = existing {
@@ -977,11 +981,22 @@ fn parse_atlas_md(content: &str) -> (String, String, Vec<ParsedSection>) {
 // ─── handler impls ────────────────────────────────────────────────────────────
 
 impl KnowledgeHandlers {
+    #[allow(dead_code)]
     pub(crate) async fn edit(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
         ann: &vamana::SharedAnn,
+    ) -> Result<Value, RuntimeError> {
+        Self::edit_with_sql(runtime, token, params, ann, runtime.sql()).await
+    }
+
+    pub(crate) async fn edit_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
         let p: EditParams = deser(params)?;
         if p.sections.is_empty() {
@@ -991,7 +1006,7 @@ impl KnowledgeHandlers {
         }
 
         let ns = token.namespace().as_str().to_owned();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
 
         let atom_id = {
             let mut reader = sql
@@ -1003,23 +1018,23 @@ impl KnowledgeHandlers {
                 // Atom ids are stored as lowercase hyphenated text, so bind the
                 // parsed value's canonical form, not the spelling the caller used.
                 reader
-                    .query_row(SqlStatement {
-                        sql: khive_runtime::sql!("knowledge_atom_resolve_id").into(),
-                        params: vec![
+                    .query_row(queries::statement(
+                        Query::AtomResolveId,
+                        dialect,
+                        vec![
                             SqlValue::Text(uuid.as_hyphenated().to_string()),
                             SqlValue::Text(ns.clone()),
                         ],
-                        label: None,
-                    })
+                    ))
                     .await
                     .map_err(|e| sql_err("edit atom lookup by id", e))?
             } else {
                 reader
-                    .query_row(SqlStatement {
-                        sql: khive_runtime::sql!("knowledge_atom_resolve_slug").into(),
-                        params: vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.clone())],
-                        label: None,
-                    })
+                    .query_row(queries::statement(
+                        Query::AtomResolveSlug,
+                        dialect,
+                        vec![SqlValue::Text(id.clone()), SqlValue::Text(ns.clone())],
+                    ))
                     .await
                     .map_err(|e| sql_err("edit atom lookup by slug", e))?
             };
@@ -1063,14 +1078,14 @@ impl KnowledgeHandlers {
                 .await
                 .map_err(|e| sql_err("edit section reader", e))?;
             let existing_section = reader
-                .query_row(SqlStatement {
-                    sql: khive_runtime::sql!("knowledge_section_hash_probe").into(),
-                    params: vec![
+                .query_row(queries::statement(
+                    Query::SectionHashProbe,
+                    dialect,
+                    vec![
                         SqlValue::Text(atom_id.clone()),
                         SqlValue::Text(hash.clone()),
                     ],
-                    label: None,
-                })
+                ))
                 .await
                 .map_err(|e| sql_err("edit section lookup", e))?;
 
@@ -1090,9 +1105,10 @@ impl KnowledgeHandlers {
                 // heading, so invalidate the vector only when that text changes;
                 // the incremental section pass below fills the NULL embedding.
                 writer
-                    .execute(SqlStatement {
-                        sql: khive_runtime::sql!("knowledge_section_metadata_update").into(),
-                        params: vec![
+                    .execute(queries::statement(
+                        Query::SectionMetadataUpdate,
+                        dialect,
+                        vec![
                             SqlValue::Text(stype.as_str().to_string()),
                             SqlValue::Text(heading.clone()),
                             SqlValue::Integer(tokens),
@@ -1100,17 +1116,17 @@ impl KnowledgeHandlers {
                             SqlValue::Integer(now),
                             SqlValue::Text(section_id.clone()),
                         ],
-                        label: None,
-                    })
+                    ))
                     .await
                     .map_err(|e| sql_err("edit section update", e))?;
             } else {
                 // New content: insert a fresh row, leaving any sibling sections
                 // (including verified ones of the same type) untouched.
                 writer
-                    .execute(SqlStatement {
-                        sql: khive_runtime::sql!("knowledge_section_insert").into(),
-                        params: vec![
+                    .execute(queries::statement(
+                        Query::SectionInsert,
+                        dialect,
+                        vec![
                             SqlValue::Text(section_id.clone()),
                             SqlValue::Text(atom_id.clone()),
                             SqlValue::Text(ns.clone()),
@@ -1123,8 +1139,7 @@ impl KnowledgeHandlers {
                             SqlValue::Integer(now),
                             SqlValue::Integer(now),
                         ],
-                        label: None,
-                    })
+                    ))
                     .await
                     .map_err(|e| sql_err("edit section insert", e))?;
             }
@@ -1149,8 +1164,16 @@ impl KnowledgeHandlers {
         // approximate ANN recall over new vectors lags until the next kkernel reindex.
         // Missing embedder: embed_sections returns zero counters and an empty
         // truncation report immediately, so edit succeeds.
-        let (_, _, _, _, section_truncation) =
-            embed_sections(runtime, token, false, 32, None, Some(&atom_id)).await?;
+        let (_, _, _, _, section_truncation) = embed_sections_with_sql(
+            runtime,
+            sql.as_ref(),
+            token,
+            false,
+            32,
+            None,
+            Some(&atom_id),
+        )
+        .await?;
 
         // Refresh this atom's vector-store entry (knowledge.atom field) so atom-granularity
         // semantic recall is also fresh. rebuild_ann=false writes the vector immediately
@@ -1164,7 +1187,15 @@ impl KnowledgeHandlers {
                 "rebuild_ann": false,
                 "insert_only": false,
             });
-            let result = KnowledgeHandlers::index(runtime, token, atom_params, ann, None).await?;
+            let result = KnowledgeHandlers::index_with_sql(
+                runtime,
+                token,
+                atom_params,
+                ann,
+                None,
+                Arc::clone(&sql),
+            )
+            .await?;
             let failed = result.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
             let skipped_no_embedder = result.get("reason").is_some();
             if failed > 0 {
@@ -1222,11 +1253,22 @@ impl KnowledgeHandlers {
         Ok(response)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn import(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
         ann: &vamana::SharedAnn,
+    ) -> Result<Value, RuntimeError> {
+        Self::import_with_sql(runtime, token, params, ann, runtime.sql()).await
+    }
+
+    pub(crate) async fn import_with_sql(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        sql: Arc<dyn SqlAccess>,
     ) -> Result<Value, RuntimeError> {
         let p: ImportParams = deser(params)?;
         let path_str = p.path.trim().to_string();
@@ -1332,7 +1374,7 @@ impl KnowledgeHandlers {
                 )));
             }
         }
-        validate_existing_import_identities(runtime, token, &prepared_files).await?;
+        validate_existing_import_identities(sql.as_ref(), token, &prepared_files).await?;
 
         let sections_discovered = prepared_files
             .iter()
@@ -1362,7 +1404,13 @@ impl KnowledgeHandlers {
                     "finalized": true,
                 }]
             });
-            KnowledgeHandlers::upsert_import_atoms(runtime, token, upsert_params).await?;
+            KnowledgeHandlers::upsert_import_atoms_with_sql(
+                runtime,
+                token,
+                upsert_params,
+                Arc::clone(&sql),
+            )
+            .await?;
             imported_atoms += 1;
 
             if !prepared.sections.is_empty() {
@@ -1381,7 +1429,14 @@ impl KnowledgeHandlers {
                     "id": prepared.slug,
                     "sections": section_updates,
                 });
-                let result = KnowledgeHandlers::edit(runtime, token, edit_params, ann).await?;
+                let result = KnowledgeHandlers::edit_with_sql(
+                    runtime,
+                    token,
+                    edit_params,
+                    ann,
+                    Arc::clone(&sql),
+                )
+                .await?;
                 if let Some(count) = result.get("upserted").and_then(Value::as_u64) {
                     imported_sections += count as usize;
                 }
@@ -1402,16 +1457,26 @@ impl KnowledgeHandlers {
         }))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn challenge(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
+        Self::challenge_with_sql(runtime, token, params, runtime.sql()).await
+    }
+
+    pub(crate) async fn challenge_with_sql(
+        _runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
         let p: ChallengeParams = deser(params)?;
         let ns = token.namespace().as_str().to_owned();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
 
-        let atom_id = resolve_atom_id(runtime, &ns, &p.atom_id).await?;
+        let atom_id = resolve_atom_id(sql.as_ref(), &ns, &p.atom_id).await?;
         let stype = parse_section_type(&p.section_type)?;
         let hash = p
             .content_hash
@@ -1424,7 +1489,7 @@ impl KnowledgeHandlers {
         // single eligible target before mutating: a content_hash pins it
         // exactly, otherwise there must be exactly one eligible section.
         let target_hash = Self::resolve_section_hash(
-            runtime,
+            sql.as_ref(),
             &atom_id,
             stype,
             hash.as_deref(),
@@ -1439,15 +1504,15 @@ impl KnowledgeHandlers {
             .atomic_unit(Box::new(move |writer| {
                 Box::pin(async move {
                     let affected = writer
-                        .execute(SqlStatement {
-                            sql: khive_runtime::sql!("knowledge_section_dispute").into(),
-                            params: vec![
+                        .execute(queries::statement(
+                            Query::SectionDispute,
+                            dialect,
+                            vec![
                                 SqlValue::Text(atom_id_for_update.clone()),
                                 SqlValue::Text(stype.as_str().to_string()),
                                 SqlValue::Text(target_hash_for_update),
                             ],
-                            label: None,
-                        })
+                        ))
                         .await
                         .map_err(|e| StorageError::driver(StorageCapability::Sql, "challenge section status", e))?;
 
@@ -1459,9 +1524,11 @@ impl KnowledgeHandlers {
                     // top-level reserved property key.
                     let updated_atoms = writer
                         .execute(SqlStatement {
-                            sql: format!(
-                                "UPDATE knowledge_atoms SET properties=json_set(coalesce(properties,'{{}}'),'$.dispute_count',coalesce(json_extract(properties,'$.dispute_count'),0)+{affected}) WHERE id=?1 AND namespace=?2"
-                            ),
+                            sql: queries::challenge_dispute_count_sql(dialect, affected, || {
+                                format!(
+                                    "UPDATE knowledge_atoms SET properties=json_set(coalesce(properties,'{{}}'),'$.dispute_count',coalesce(json_extract(properties,'$.dispute_count'),0)+{affected}) WHERE id=?1 AND namespace=?2"
+                                )
+                            }),
                             params: vec![
                                 SqlValue::Text(atom_id_for_update),
                                 SqlValue::Text(ns.clone()),
@@ -1507,29 +1574,35 @@ impl KnowledgeHandlers {
     /// be exactly one section matching `status_filter`, otherwise the call is
     /// ambiguous and is rejected. Returns the target `content_hash`.
     async fn resolve_section_hash(
-        runtime: &KhiveRuntime,
+        sql: &dyn SqlAccess,
         atom_id: &str,
         stype: SectionType,
         hash: Option<&str>,
         status_filter: &str,
         not_found_msg: &str,
     ) -> Result<String, RuntimeError> {
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
         let mut reader = sql
             .reader()
             .await
             .map_err(|e| sql_err("section resolve reader", e))?;
 
-        let mut query = format!(
-            "SELECT content_hash FROM knowledge_sections \
-             WHERE atom_id=?1 AND section_type=?2 AND {status_filter}"
-        );
+        let query =
+            queries::resolve_section_status_sql(dialect, status_filter, hash.is_some(), || {
+                let mut query = format!(
+                    "SELECT content_hash FROM knowledge_sections \
+                     WHERE atom_id=?1 AND section_type=?2 AND {status_filter}"
+                );
+                if hash.is_some() {
+                    query.push_str(" AND content_hash=?3");
+                }
+                query
+            });
         let mut params = vec![
             SqlValue::Text(atom_id.to_owned()),
             SqlValue::Text(stype.as_str().to_string()),
         ];
         if let Some(h) = hash {
-            query.push_str(" AND content_hash=?3");
             params.push(SqlValue::Text(h.to_owned()));
         }
 
@@ -1557,14 +1630,24 @@ impl KnowledgeHandlers {
             .ok_or_else(|| RuntimeError::Internal("section row missing content_hash".into()))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn adjudicate(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
+        Self::adjudicate_with_sql(runtime, token, params, runtime.sql()).await
+    }
+
+    pub(crate) async fn adjudicate_with_sql(
+        _runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        sql: Arc<dyn SqlAccess>,
+    ) -> Result<Value, RuntimeError> {
         let p: AdjudicateParams = deser(params)?;
         let ns = token.namespace().as_str().to_owned();
-        let sql = runtime.sql();
+        let dialect = sql.dialect();
 
         let resolution = p.resolution.trim().to_ascii_lowercase();
         if resolution != "accept" && resolution != "reject" {
@@ -1573,7 +1656,7 @@ impl KnowledgeHandlers {
             ));
         }
 
-        let atom_id = resolve_atom_id(runtime, &ns, &p.atom_id).await?;
+        let atom_id = resolve_atom_id(sql.as_ref(), &ns, &p.atom_id).await?;
         let stype = parse_section_type(&p.section_type)?;
         let hash = p
             .content_hash
@@ -1590,7 +1673,7 @@ impl KnowledgeHandlers {
         // Target a single disputed section — same-type siblings can be disputed
         // independently, so resolve one before resolving its lifecycle.
         let target_hash = Self::resolve_section_hash(
-            runtime,
+            sql.as_ref(),
             &atom_id,
             stype,
             hash.as_deref(),
@@ -1606,10 +1689,12 @@ impl KnowledgeHandlers {
                 Box::pin(async move {
                     let affected = writer
                         .execute(SqlStatement {
-                            sql: format!(
-                                "UPDATE knowledge_sections SET status='{new_status}' \
-                                 WHERE atom_id=?1 AND section_type=?2 AND content_hash=?3 AND status='disputed'"
-                            ),
+                            sql: queries::adjudicate_status_sql(dialect, new_status, || {
+                                format!(
+                                    "UPDATE knowledge_sections SET status='{new_status}' \
+                                     WHERE atom_id=?1 AND section_type=?2 AND content_hash=?3 AND status='disputed'"
+                                )
+                            }),
                             params: vec![
                                 SqlValue::Text(atom_id_for_update.clone()),
                                 SqlValue::Text(stype.as_str().to_string()),
@@ -1628,9 +1713,11 @@ impl KnowledgeHandlers {
                     // top-level reserved property key.
                     let updated_atoms = writer
                         .execute(SqlStatement {
-                            sql: format!(
-                                "UPDATE knowledge_atoms SET properties=json_set(coalesce(properties,'{{}}'),'$.dispute_count',CASE WHEN coalesce(json_extract(properties,'$.dispute_count'),0) >= {affected} THEN coalesce(json_extract(properties,'$.dispute_count'),0)-{affected} ELSE 0 END) WHERE id=?1 AND namespace=?2"
-                            ),
+                            sql: queries::adjudicate_dispute_count_sql(dialect, affected, || {
+                                format!(
+                                    "UPDATE knowledge_atoms SET properties=json_set(coalesce(properties,'{{}}'),'$.dispute_count',CASE WHEN coalesce(json_extract(properties,'$.dispute_count'),0) >= {affected} THEN coalesce(json_extract(properties,'$.dispute_count'),0)-{affected} ELSE 0 END) WHERE id=?1 AND namespace=?2"
+                                )
+                            }),
                             params: vec![
                                 SqlValue::Text(atom_id_for_update),
                                 SqlValue::Text(ns.clone()),

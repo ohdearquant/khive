@@ -13,6 +13,7 @@
 
 use std::any::Any;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -30,8 +31,10 @@ use khive_runtime::time_anchor::anchor_date_to_earliest_instant;
 use khive_runtime::{micros_to_iso, KhiveRuntime, NamespaceToken, Resolved, RuntimeError};
 use khive_storage::note::{FilterOp, NoteFilter, NoteTagMode, PropertyFilter};
 use khive_storage::types::{LimitReport, PageRequest, SqlStatement, SqlValue};
+use khive_storage::{SqlAccess, SqlDialect};
 use khive_types::{Details, KhiveError};
 
+use crate::queries::{adapt_prepared_gtd_event, select, statement_labeled, Query};
 use crate::schema::{
     allowed_transitions, can_transition, is_terminal, is_valid_priority, is_valid_status,
     normalize_status, TASK_LIFECYCLE_HELP, TASK_STATUSES,
@@ -103,13 +106,27 @@ fn idempotency_conflict(key: &str, existing_id: Uuid, content_matches: bool) -> 
 /// `kkernel`'s ADR-099 `--atomic` seam. See
 /// `docs/api/lifecycle-audit.md#ensure_audit_schema--why-per-call-not-oncelock`.
 pub async fn ensure_audit_schema(runtime: &KhiveRuntime) {
-    let Ok(mut w) = runtime.sql().writer().await else {
+    ensure_audit_schema_with_sql(runtime.sql().as_ref()).await;
+}
+
+/// Ensure `gtd_lifecycle_audit` and its index exist on `sql`, using its SQL dialect.
+pub async fn ensure_audit_schema_with_sql(sql: &dyn SqlAccess) {
+    let dialect = sql.dialect();
+    let Ok(mut w) = sql.writer().await else {
         tracing::warn!("gtd: failed to acquire SQL writer for audit schema (non-fatal)");
         return;
     };
-    for stmt in &crate::GTD_SCHEMA_PLAN_STMTS {
-        if let Err(e) = w.execute_script(stmt.to_string()).await {
-            tracing::warn!(error = %e, stmt, "gtd: failed to apply lifecycle_audit schema stmt (non-fatal)");
+    for query in [
+        Query::TaskLifecycleAuditDdl,
+        Query::TaskLifecycleAuditNoteIndex,
+    ] {
+        let stmt = select(query, dialect);
+        if let Err(e) = w.execute_script(stmt.into_owned()).await {
+            tracing::warn!(
+                error = %e,
+                query = query.name(),
+                "gtd: failed to apply lifecycle_audit schema stmt (non-fatal)"
+            );
         }
     }
 
@@ -118,11 +135,12 @@ pub async fn ensure_audit_schema(runtime: &KhiveRuntime) {
     // Guard-check and upgrade those tables in place so the audit writer's
     // `INSERT ... namespace` doesn't silently fail on legacy schemas.
     let rows = match w
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("task-lifecycle-audit-table-info").into(),
-            params: vec![],
-            label: Some("gtd_audit_schema_info".into()),
-        })
+        .query_all(statement_labeled(
+            Query::TaskLifecycleAuditTableInfo,
+            dialect,
+            vec![],
+            "gtd_audit_schema_info",
+        ))
         .await
     {
         Ok(rows) => rows,
@@ -138,7 +156,7 @@ pub async fn ensure_audit_schema(runtime: &KhiveRuntime) {
 
     if !has_namespace {
         if let Err(e) = w
-            .execute_script(khive_runtime::sql!("task-lifecycle-audit-add-namespace").into())
+            .execute_script(select(Query::TaskLifecycleAuditAddNamespace, dialect).into_owned())
             .await
         {
             tracing::warn!(
@@ -180,10 +198,31 @@ pub async fn write_audit_record_with_status(
     transition_note: Option<&str>,
     namespace: &str,
 ) -> bool {
+    write_audit_record_with_sql(
+        runtime.sql().as_ref(),
+        note_id,
+        from,
+        to,
+        transition_note,
+        namespace,
+    )
+    .await
+}
+
+/// Append one lifecycle-audit row through `sql` and report whether it persisted.
+pub async fn write_audit_record_with_sql(
+    sql: &dyn SqlAccess,
+    note_id: Uuid,
+    from: &str,
+    to: &str,
+    transition_note: Option<&str>,
+    namespace: &str,
+) -> bool {
     let now = Utc::now().timestamp_micros();
-    let stmt = SqlStatement {
-        sql: khive_runtime::sql!("task-lifecycle-audit-insert").into(),
-        params: vec![
+    let stmt = statement_labeled(
+        Query::TaskLifecycleAuditInsert,
+        sql.dialect(),
+        vec![
             SqlValue::Text(note_id.as_hyphenated().to_string()),
             SqlValue::Text(from.to_string()),
             SqlValue::Text(to.to_string()),
@@ -194,9 +233,9 @@ pub async fn write_audit_record_with_status(
             SqlValue::Integer(now),
             SqlValue::Text(namespace.to_string()),
         ],
-        label: Some("gtd_audit".into()),
-    };
-    match runtime.sql().writer().await {
+        "gtd_audit",
+    );
+    match sql.writer().await {
         Ok(mut w) => match w.execute(stmt).await {
             Ok(affected) if affected > 0 => true,
             Ok(_) => {
@@ -946,6 +985,7 @@ pub(crate) async fn load_task(
 /// changes the revision or semantic status or soft-deletes the row, the UPDATE
 /// affects zero rows. The caller reports the lost race separately from the
 /// errors in `load_task`, and the writer appends no lifecycle event.
+#[cfg(test)]
 async fn atomic_gtd_transition(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
@@ -955,6 +995,29 @@ async fn atomic_gtd_transition(
     updated_at: i64,
     duplicate_of: Option<Uuid>,
 ) -> Result<u64, RuntimeError> {
+    atomic_gtd_transition_with_sql(
+        &runtime.sql(),
+        token,
+        snapshot,
+        write,
+        new_props,
+        updated_at,
+        duplicate_of,
+    )
+    .await
+}
+
+/// Apply a guarded lifecycle mutation and its domain event through `sql`.
+pub async fn atomic_gtd_transition_with_sql(
+    sql: &Arc<dyn SqlAccess>,
+    token: &NamespaceToken,
+    snapshot: &khive_storage::note::Note,
+    write: GtdWrite,
+    new_props: &serde_json::Value,
+    updated_at: i64,
+    duplicate_of: Option<Uuid>,
+) -> Result<u64, RuntimeError> {
+    let dialect = sql.dialect();
     let (from, to) = match &write {
         GtdWrite::Transition {
             from_status,
@@ -970,12 +1033,19 @@ async fn atomic_gtd_transition(
             ))
         }
     };
-    let statement =
-        duplicate::transition_statement(snapshot, from, to, new_props, updated_at, duplicate_of)?;
-    let event = prepare_gtd_write(token, &snapshot.namespace, snapshot.id, write, None)?;
+    let statement = duplicate::transition_statement_for_dialect(
+        snapshot,
+        from,
+        to,
+        new_props,
+        updated_at,
+        duplicate_of,
+        dialect,
+    )?;
+    let mut event = prepare_gtd_write(token, &snapshot.namespace, snapshot.id, write, None)?;
+    adapt_prepared_gtd_event(&mut event, dialect)?;
     let receipt = event.receipt();
-    let result = runtime
-        .sql()
+    let result = sql
         .atomic_unit(Box::new(move |writer| {
             Box::pin(async move {
                 let affected = writer.execute(statement).await?;
@@ -1048,6 +1118,21 @@ pub fn gtd_transition_statement(
     })
 }
 
+/// Dialect-aware counterpart of [`gtd_transition_statement`].
+pub fn gtd_transition_statement_for_dialect(
+    snapshot: &khive_storage::note::Note,
+    expected_current: &str,
+    target: &str,
+    new_props: &serde_json::Value,
+    updated_at: i64,
+    dialect: SqlDialect,
+) -> Result<SqlStatement, RuntimeError> {
+    let mut stmt =
+        gtd_transition_statement(snapshot, expected_current, target, new_props, updated_at)?;
+    stmt.sql = select(Query::TaskTransitionUpdate, dialect).into_owned();
+    Ok(stmt)
+}
+
 /// Build the guarded, mutation-free assertion used for an atomic
 /// same-status transition.
 ///
@@ -1062,15 +1147,25 @@ pub fn gtd_noop_assertion_statement(
     snapshot: &khive_storage::note::Note,
     expected_current: &str,
 ) -> Result<SqlStatement, RuntimeError> {
+    gtd_noop_assertion_statement_for_dialect(snapshot, expected_current, SqlDialect::Sqlite)
+}
+
+/// Dialect-aware counterpart of [`gtd_noop_assertion_statement`].
+pub fn gtd_noop_assertion_statement_for_dialect(
+    snapshot: &khive_storage::note::Note,
+    expected_current: &str,
+    dialect: SqlDialect,
+) -> Result<SqlStatement, RuntimeError> {
     if snapshot.deleted_at.is_some() {
         return Err(RuntimeError::NotFound(format!(
             "deleted task {}",
             short_id(snapshot.id)
         )));
     }
-    Ok(SqlStatement {
-        sql: khive_runtime::sql!("task-noop-assertion").to_string(),
-        params: vec![
+    Ok(statement_labeled(
+        Query::TaskNoopAssertion,
+        dialect,
+        vec![
             SqlValue::Text(snapshot.id.as_hyphenated().to_string()),
             SqlValue::Integer(snapshot.updated_at),
             match snapshot.deleted_at {
@@ -1080,8 +1175,8 @@ pub fn gtd_noop_assertion_statement(
             SqlValue::Text(expected_current.to_string()),
             SqlValue::Integer(snapshot.version),
         ],
-        label: Some("gtd_atomic_noop_assertion".to_string()),
-    })
+        "gtd_atomic_noop_assertion",
+    ))
 }
 
 /// Outcome of [`prepare_transition`]'s decide step: either no status change
@@ -1700,8 +1795,8 @@ impl GtdPack {
         // may leave status unchanged while changing description/content or
         // other task properties; replacing its property document would lose
         // that write and can break the task-body mirror invariant.
-        let rows_affected = atomic_gtd_transition(
-            self.runtime(),
+        let rows_affected = atomic_gtd_transition_with_sql(
+            self.sql(),
             token,
             &note,
             GtdWrite::Completion {
@@ -1729,9 +1824,9 @@ impl GtdPack {
         }
 
         // Write lifecycle audit record (best-effort, explicitly reported).
-        ensure_audit_schema(self.runtime()).await;
-        let audit_persisted = write_audit_record_with_status(
-            self.runtime(),
+        ensure_audit_schema_with_sql(self.sql().as_ref()).await;
+        let audit_persisted = write_audit_record_with_sql(
+            self.sql().as_ref(),
             note.id,
             &current,
             target,
@@ -2082,7 +2177,7 @@ impl GtdPack {
                 current,
                 target,
             } => {
-                duplicate::assert_noop(self.runtime(), &note, &current, duplicate_of).await?;
+                duplicate::assert_noop(self.sql(), &note, &current, duplicate_of).await?;
                 note_gtd_no_change(GtdNoChange::SameStatusNoop);
                 // Same-status is a read assertion, not a lifecycle event, so
                 // nothing is persisted. The explanation is returned under
@@ -2115,8 +2210,8 @@ impl GtdPack {
                 // revision/deletion marker as well as semantic status, so a
                 // concurrent generic update cannot be replaced by stale
                 // lifecycle properties.
-                let rows_affected = atomic_gtd_transition(
-                    self.runtime(),
+                let rows_affected = atomic_gtd_transition_with_sql(
+                    self.sql(),
                     token,
                     &note,
                     GtdWrite::Transition {
@@ -2155,9 +2250,9 @@ impl GtdPack {
                 note.version += 1;
 
                 // Write lifecycle audit record (best-effort, explicitly reported).
-                ensure_audit_schema(self.runtime()).await;
-                let audit_persisted = write_audit_record_with_status(
-                    self.runtime(),
+                ensure_audit_schema_with_sql(self.sql().as_ref()).await;
+                let audit_persisted = write_audit_record_with_sql(
+                    self.sql().as_ref(),
                     note.id,
                     &current,
                     &target,

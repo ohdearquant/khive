@@ -10,6 +10,7 @@ use khive_runtime::{
     KhiveRuntime, KindHook, NamespaceToken, NoteKindSpec, PackSchemaPlan, RuntimeError,
     VerbRegistry,
 };
+use khive_storage::{SqlAccess, SqlDialect};
 use khive_types::{EdgeEndpointRule, HandlerDef, Pack};
 
 use crate::hook::TaskHook;
@@ -21,6 +22,7 @@ use crate::vocab::{
 /// GTD pack — task lifecycle, timestamp census, and explicit repair.
 pub struct GtdPack {
     runtime: KhiveRuntime,
+    sql: Arc<dyn SqlAccess>,
 }
 
 impl Pack for GtdPack {
@@ -41,11 +43,26 @@ impl Pack for GtdPack {
 impl GtdPack {
     /// Create a new `GtdPack` bound to the given runtime.
     pub fn new(runtime: KhiveRuntime) -> Self {
-        Self { runtime }
+        let sql = runtime.sql();
+        Self { runtime, sql }
+    }
+
+    /// Create a new `GtdPack` backed by an explicit [`SqlAccess`] handle for its SQL statements
+    /// while retaining `runtime` for cross-pack runtime services.
+    pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
+        Self { runtime, sql }
     }
 
     pub(crate) fn runtime(&self) -> &KhiveRuntime {
         &self.runtime
+    }
+
+    pub(crate) fn sql(&self) -> &Arc<dyn SqlAccess> {
+        &self.sql
+    }
+
+    pub(crate) fn dialect(&self) -> SqlDialect {
+        self.sql.dialect()
     }
 }
 
