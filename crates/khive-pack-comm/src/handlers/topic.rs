@@ -18,13 +18,14 @@ use khive_runtime::retrieval::EmbeddingTruncationReport;
 use khive_runtime::{AtomicNoteSpec, KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::{FilterOp, NoteFilter, PropertyFilter};
 use khive_storage::types::{PageRequest, SqlColumnError, SqlRow, SqlStatement, SqlValue};
-use khive_storage::{NewAttachment, SqlAccess, StorageCapability, StorageError};
+use khive_storage::{NewAttachment, SqlAccess, SqlDialect, StorageCapability, StorageError};
 use khive_types::{Details, KhiveError};
 
 use crate::idempotency::MessageIdentity;
 use crate::inbox_signal::InboxSignal;
 use crate::message::{short_id, COMM_SCHEMA_VERSION};
 use crate::params::{deser, PostParams, TopicMembersParams, TopicOpenParams};
+use crate::queries::{self, Query};
 
 use super::validation::validate_actor_label;
 
@@ -62,14 +63,6 @@ impl Topic {
             last_number: column(row.i64("last_number"))?,
             member_revision: column(row.i64("member_revision"))?,
         })
-    }
-}
-
-fn statement(sql: &str, label: &str, params: Vec<SqlValue>) -> SqlStatement {
-    SqlStatement {
-        sql: sql.to_owned(),
-        params,
-        label: Some(label.to_owned()),
     }
 }
 
@@ -149,21 +142,24 @@ fn over_cap(verb: &str) -> RuntimeError {
     ))
 }
 
-/// The topic tables are created by the comm schema plan; creating them here as well keeps a
-/// composition that has not applied the plan from failing on the first topic verb. A reader
-/// answers whether the two tables and the index are all there, so a store that has them never
-/// waits for the writer here.
+/// Verify that the topic tables and partial unique index exist. A reader answers whether all
+/// three objects are present so a store that has them never waits for the writer. On SQLite, a
+/// composition that has not applied the schema plan lazily creates them; on Postgres, request
+/// paths never run DDL and refuse with the missing pack migration name instead.
+#[cfg(test)]
 async fn ensure_topic_schema(runtime: &KhiveRuntime) -> Result<(), RuntimeError> {
     ensure_topic_tables(runtime.sql().as_ref()).await
 }
 
 async fn ensure_topic_tables(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
+    let dialect = sql.dialect();
     let present = sql
         .reader()
         .await
         .map_err(RuntimeError::Storage)?
-        .query_scalar(statement(
-            khive_runtime::sql!("topic_schema_present"),
+        .query_scalar(queries::labeled_statement(
+            Query::TopicSchemaPresent,
+            dialect,
             "comm_topic_schema_present",
             vec![],
         ))
@@ -172,46 +168,56 @@ async fn ensure_topic_tables(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
     if matches!(present, Some(SqlValue::Integer(3))) {
         return Ok(());
     }
-    let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
-    for create in [
-        crate::vocab::COMM_TOPIC_SCHEMA_STMT,
-        crate::vocab::COMM_TOPIC_MEMBER_SCHEMA_STMT,
-        crate::vocab::COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
-    ] {
-        writer
-            .execute_script(create.to_string())
-            .await
-            .map_err(RuntimeError::Storage)?;
+    match dialect {
+        SqlDialect::Sqlite => {
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
+            for create in [
+                crate::vocab::COMM_TOPIC_SCHEMA_STMT,
+                crate::vocab::COMM_TOPIC_MEMBER_SCHEMA_STMT,
+                crate::vocab::COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
+            ] {
+                writer
+                    .execute_script(create.to_string())
+                    .await
+                    .map_err(RuntimeError::Storage)?;
+            }
+            Ok(())
+        }
+        SqlDialect::Postgres => Err(RuntimeError::Storage(StorageError::Unsupported {
+            capability: StorageCapability::Sql,
+            operation: "comm_topics_missing_migration".into(),
+            message: "missing Postgres pack migration: comm 004 topics; apply the comm pack \
+                      migrations before calling this operation"
+                .into(),
+        })),
     }
-    Ok(())
 }
 
 /// The topic `id` names in the caller's namespace. A value that parses as a UUID is resolved as a
 /// topic id only; any other value is resolved as a slug.
 async fn load_topic(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     id: &str,
 ) -> Result<Option<Topic>, RuntimeError> {
+    let dialect = sql.dialect();
     let namespace = token.namespace().as_str();
     let id = id.trim();
     let query = match id.parse::<Uuid>() {
-        Ok(uuid) => statement(
-            khive_runtime::sql!("topic_select_by_id"),
+        Ok(uuid) => queries::labeled_statement(
+            Query::TopicSelectById,
+            dialect,
             "comm_topic_select_by_id",
             vec![text(namespace), text(&uuid.as_hyphenated().to_string())],
         ),
-        Err(_) => statement(
-            khive_runtime::sql!("topic_select_by_slug"),
+        Err(_) => queries::labeled_statement(
+            Query::TopicSelectBySlug,
+            dialect,
             "comm_topic_select_by_slug",
             vec![text(namespace), text(id)],
         ),
     };
-    let mut reader = runtime
-        .sql()
-        .reader()
-        .await
-        .map_err(RuntimeError::Storage)?;
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
     let row = reader
         .query_row(query)
         .await
@@ -221,20 +227,18 @@ async fn load_topic(
 
 /// The id and title of the topic `slug` names in `namespace`, for a channel that addresses a
 /// topic by slug rather than as a participant. `None` when no topic of that slug was opened there.
-pub(crate) async fn topic_ref_by_slug(
-    runtime: &KhiveRuntime,
+pub(crate) async fn topic_ref_by_slug_with_sql(
+    sql: &dyn SqlAccess,
     namespace: &str,
     slug: &str,
 ) -> Result<Option<(String, String)>, RuntimeError> {
-    ensure_topic_schema(runtime).await?;
-    let mut reader = runtime
-        .sql()
-        .reader()
-        .await
-        .map_err(RuntimeError::Storage)?;
+    ensure_topic_tables(sql).await?;
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
     let row = reader
-        .query_row(statement(
-            khive_runtime::sql!("topic_select_by_slug"),
+        .query_row(queries::labeled_statement(
+            Query::TopicSelectBySlug,
+            dialect,
             "comm_topic_select_by_slug",
             vec![text(namespace), text(slug)],
         ))
@@ -249,27 +253,25 @@ pub(crate) async fn topic_ref_by_slug(
 
 /// Whether `actor` is a current participant of the topic `topic_id`. A participant who left is
 /// not, and an id that names no topic has none.
-pub(crate) async fn topic_has_participant(
-    runtime: &KhiveRuntime,
+pub(crate) async fn topic_has_participant_with_sql(
+    sql: &dyn SqlAccess,
     topic_id: &str,
     actor: &str,
 ) -> Result<bool, RuntimeError> {
-    ensure_topic_schema(runtime).await?;
-    Ok(load_members(runtime, topic_id)
+    ensure_topic_tables(sql).await?;
+    Ok(load_members(sql, topic_id)
         .await?
         .iter()
         .any(|member| member == actor))
 }
 
-async fn load_members(runtime: &KhiveRuntime, topic_id: &str) -> Result<Vec<String>, RuntimeError> {
-    let mut reader = runtime
-        .sql()
-        .reader()
-        .await
-        .map_err(RuntimeError::Storage)?;
+async fn load_members(sql: &dyn SqlAccess, topic_id: &str) -> Result<Vec<String>, RuntimeError> {
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
     let rows = reader
-        .query_all(statement(
-            khive_runtime::sql!("topic_members_select"),
+        .query_all(queries::labeled_statement(
+            Query::TopicMembersSelect,
+            dialect,
             "comm_topic_members_select",
             vec![text(topic_id)],
         ))
@@ -286,17 +288,25 @@ async fn load_members(runtime: &KhiveRuntime, topic_id: &str) -> Result<Vec<Stri
 /// The topic row is read before the member rows. A membership change that commits between the two
 /// reads moves `member_revision` past the value read here, so the write's compare refuses and the
 /// verb reads again: a post never commits against a member list older than the revision it holds.
+#[cfg(test)]
 async fn participant_view(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     verb: &str,
     id: &str,
 ) -> Result<(Topic, Vec<String>), RuntimeError> {
+    participant_view_with_sql(runtime.sql().as_ref(), token, verb, id).await
+}
+
+async fn participant_view_with_sql(
+    sql: &dyn SqlAccess,
+    token: &NamespaceToken,
+    verb: &str,
+    id: &str,
+) -> Result<(Topic, Vec<String>), RuntimeError> {
     let not_found = || RuntimeError::NotFound(format!("{verb}: topic {:?} not found", id.trim()));
-    let topic = load_topic(runtime, token, id)
-        .await?
-        .ok_or_else(not_found)?;
-    let members = load_members(runtime, &topic.id).await?;
+    let topic = load_topic(sql, token, id).await?.ok_or_else(not_found)?;
+    let members = load_members(sql, &topic.id).await?;
     if !members.iter().any(|actor| *actor == token.actor().id) {
         return Err(not_found());
     }
@@ -720,8 +730,9 @@ fn annotate_fresh(
 }
 
 /// `comm.topic_open` — create a topic and write post 1 from the caller, in one unit.
-pub(crate) async fn handle_topic_open(
+pub(crate) async fn handle_topic_open_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     inbox_signal: &InboxSignal,
     token: &NamespaceToken,
     params: Value,
@@ -743,7 +754,7 @@ pub(crate) async fn handle_topic_open(
     if others.len() + 1 > MAX_PARTICIPANTS {
         return Err(over_cap(VERB));
     }
-    ensure_topic_schema(runtime).await?;
+    ensure_topic_tables(sql).await?;
     let attachments =
         crate::file_attachments::prepare(runtime, "comm.topic_open", "topic", &p.attachments)
             .await?;
@@ -773,7 +784,7 @@ pub(crate) async fn handle_topic_open(
             "topic_slug_taken",
         )
     };
-    if load_topic(runtime, token, &p.slug).await?.is_some() {
+    if load_topic(sql, token, &p.slug).await?.is_some() {
         return Err(slug_taken());
     }
 
@@ -797,8 +808,10 @@ pub(crate) async fn handle_topic_open(
         identity.as_ref(),
     );
     let now = Utc::now().timestamp_micros();
-    let mut extra = vec![statement(
-        khive_runtime::sql!("topic_insert"),
+    let unit_dialect = runtime.sql().dialect();
+    let mut extra = vec![queries::labeled_statement(
+        Query::TopicInsert,
+        unit_dialect,
         "comm_topic_insert",
         vec![
             text(&topic_id),
@@ -812,8 +825,9 @@ pub(crate) async fn handle_topic_open(
     for actor in &participants {
         // The opener's row records post 1 as its latest post.
         let last_post_number = if *actor == caller { 1 } else { 0 };
-        extra.push(statement(
-            khive_runtime::sql!("topic_member_insert"),
+        extra.push(queries::labeled_statement(
+            Query::TopicMemberInsert,
+            unit_dialect,
             "comm_topic_member_insert",
             vec![
                 text(&topic_id),
@@ -859,9 +873,7 @@ pub(crate) async fn handle_topic_open(
         }
         // A concurrent open that took the slug first leaves this unit's topic insert changing no
         // row, so the whole unit rolls back.
-        Err(error)
-            if rolled_back(&error) && load_topic(runtime, token, &p.slug).await?.is_some() =>
-        {
+        Err(error) if rolled_back(&error) && load_topic(sql, token, &p.slug).await?.is_some() => {
             Err(slug_taken())
         }
         Err(error) => Err(error),
@@ -869,8 +881,9 @@ pub(crate) async fn handle_topic_open(
 }
 
 /// `comm.post` — write the next numbered post to every current participant.
-pub(crate) async fn handle_post(
+pub(crate) async fn handle_post_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     inbox_signal: &InboxSignal,
     token: &NamespaceToken,
     params: Value,
@@ -891,8 +904,8 @@ pub(crate) async fn handle_post(
             )));
         }
     }
-    ensure_topic_schema(runtime).await?;
-    let (topic, members) = participant_view(runtime, token, VERB, &p.id).await?;
+    ensure_topic_tables(sql).await?;
+    let (topic, members) = participant_view_with_sql(sql, token, VERB, &p.id).await?;
     let topic_id = topic.id.clone();
     let attachments =
         crate::file_attachments::prepare(runtime, "comm.post", "topic", &p.attachments).await?;
@@ -921,10 +934,11 @@ pub(crate) async fn handle_post(
     for _ in 0..ATTEMPTS {
         let (topic, members) = match view.take() {
             Some(view) => view,
-            None => participant_view(runtime, token, VERB, &topic_id).await?,
+            None => participant_view_with_sql(sql, token, VERB, &topic_id).await?,
         };
-        let attempt = post_once(
+        let attempt = post_once_with_sql(
             runtime,
+            sql,
             inbox_signal,
             token,
             &p,
@@ -948,9 +962,37 @@ enum PostAttempt {
 }
 
 /// One attempt of a post against the topic row and the members read for it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn post_once(
     runtime: &KhiveRuntime,
+    inbox_signal: &InboxSignal,
+    token: &NamespaceToken,
+    p: &PostParams,
+    attachments: &[NewAttachment],
+    identity: Option<&MessageIdentity>,
+    topic: Topic,
+    members: Vec<String>,
+) -> Result<PostAttempt, RuntimeError> {
+    post_once_with_sql(
+        runtime,
+        runtime.sql().as_ref(),
+        inbox_signal,
+        token,
+        p,
+        attachments,
+        identity,
+        topic,
+        members,
+    )
+    .await
+}
+
+/// One attempt of a post against the topic row and the members read for it.
+#[allow(clippy::too_many_arguments)]
+async fn post_once_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     inbox_signal: &InboxSignal,
     token: &NamespaceToken,
     p: &PostParams,
@@ -982,9 +1024,11 @@ async fn post_once(
     );
     // Both must change exactly one row: the first fails when another post or a membership
     // change committed since the read, the second when the caller is no longer a participant.
+    let unit_dialect = runtime.sql().dialect();
     let extra = vec![
-        statement(
-            khive_runtime::sql!("topic_advance"),
+        queries::labeled_statement(
+            Query::TopicAdvance,
+            unit_dialect,
             "comm_topic_advance",
             vec![
                 text(&topic.id),
@@ -992,8 +1036,9 @@ async fn post_once(
                 SqlValue::Integer(topic.member_revision),
             ],
         ),
-        statement(
-            khive_runtime::sql!("topic_member_posted"),
+        queries::labeled_statement(
+            Query::TopicMemberPosted,
+            unit_dialect,
             "comm_topic_member_posted",
             vec![text(&topic.id), text(&caller), SqlValue::Integer(number)],
         ),
@@ -1036,12 +1081,9 @@ async fn post_once(
             ))
         }
         Err(error) if rolled_back(&error) => {
-            let moved = load_topic(runtime, token, &topic.id)
-                .await?
-                .is_some_and(|now| {
-                    now.last_number != topic.last_number
-                        || now.member_revision != topic.member_revision
-                });
+            let moved = load_topic(sql, token, &topic.id).await?.is_some_and(|now| {
+                now.last_number != topic.last_number || now.member_revision != topic.member_revision
+            });
             if moved {
                 Ok(PostAttempt::Moved)
             } else {
@@ -1055,12 +1097,11 @@ async fn post_once(
 /// Move `member_revision` and change the member rows in one transaction. `false` when another
 /// change moved the revision first: nothing was written and the caller reads again.
 async fn commit_membership_change(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     revise: SqlStatement,
     changes: Vec<SqlStatement>,
 ) -> Result<bool, RuntimeError> {
-    let outcome = runtime
-        .sql()
+    let outcome = sql
         .atomic_unit(Box::new(move |writer| {
             Box::pin(async move {
                 if writer.execute(revise).await? == 0 {
@@ -1089,8 +1130,9 @@ async fn commit_membership_change(
 }
 
 /// `comm.topic_members` — add and remove participants under the compare on `member_revision`.
-pub(crate) async fn handle_topic_members(
+pub(crate) async fn handle_topic_members_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -1108,11 +1150,12 @@ pub(crate) async fn handle_topic_members(
             "topic_members: {actor:?} is listed in both `add` and `remove`"
         )));
     }
-    ensure_topic_schema(runtime).await?;
+    ensure_topic_tables(sql).await?;
+    let dialect = sql.dialect();
     let caller = token.actor().id.clone();
     let mut id = p.id.clone();
     for _ in 0..ATTEMPTS {
-        let (topic, members) = participant_view(runtime, token, VERB, &id).await?;
+        let (topic, members) = participant_view_with_sql(sql, token, VERB, &id).await?;
         id.clone_from(&topic.id);
         if remove.contains(&topic.opened_by) {
             return Err(refused(
@@ -1159,8 +1202,9 @@ pub(crate) async fn handle_topic_members(
             let now = Utc::now().timestamp_micros();
             let mut changes = Vec::with_capacity(added.len() + removed.len());
             for actor in &added {
-                changes.push(statement(
-                    khive_runtime::sql!("topic_member_insert"),
+                changes.push(queries::labeled_statement(
+                    Query::TopicMemberInsert,
+                    dialect,
                     "comm_topic_member_insert",
                     vec![
                         text(&topic.id),
@@ -1172,8 +1216,9 @@ pub(crate) async fn handle_topic_members(
                 ));
             }
             for actor in &removed {
-                changes.push(statement(
-                    khive_runtime::sql!("topic_member_leave"),
+                changes.push(queries::labeled_statement(
+                    Query::TopicMemberLeave,
+                    dialect,
                     "comm_topic_member_leave",
                     vec![
                         text(&topic.id),
@@ -1183,12 +1228,13 @@ pub(crate) async fn handle_topic_members(
                     ],
                 ));
             }
-            let revise = statement(
-                khive_runtime::sql!("topic_revise"),
+            let revise = queries::labeled_statement(
+                Query::TopicRevise,
+                dialect,
                 "comm_topic_revise",
                 vec![text(&topic.id), SqlValue::Integer(topic.member_revision)],
             );
-            if !commit_membership_change(runtime, revise, changes).await? {
+            if !commit_membership_change(sql, revise, changes).await? {
                 continue;
             }
             revision += 1;
@@ -1209,7 +1255,7 @@ pub(crate) async fn handle_topic_members(
 
 #[path = "topic_read.rs"]
 mod read;
-pub(crate) use read::{handle_topics, topic_thread};
+pub(crate) use read::{handle_topics_with_sql, topic_thread_with_sql};
 
 #[cfg(test)]
 #[path = "topic_tests.rs"]

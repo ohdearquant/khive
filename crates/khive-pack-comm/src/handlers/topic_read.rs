@@ -11,13 +11,15 @@ use uuid::Uuid;
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::{FilterOp, Note, NoteFilter, PropertyFilter, SortDir};
 use khive_storage::types::{PageRequest, SqlValue};
+use khive_storage::SqlAccess;
 use khive_types::KhiveError;
 
 use crate::message::{note_to_message_json, project_message_json};
 use crate::params::{deser, ThreadParams, TopicsParams};
+use crate::queries::{self, Query};
 
 use super::{
-    column, load_topic, participant_view, refused, statement, text, thread_is_topic, validate_tag,
+    column, load_topic, participant_view_with_sql, refused, text, thread_is_topic, validate_tag,
 };
 
 /// Properties only the outbound copy carries: the request a keyed write holds and the ids of the
@@ -38,15 +40,13 @@ fn filter(json_path: &str, op: FilterOp, value: SqlValue) -> PropertyFilter {
 /// Whether the `comm_topic_member` table exists; only that table is checked. A store where no topic
 /// was ever opened, and whose comm schema plan was not applied, has none, and so has no topic to
 /// read.
-async fn topic_table_present(runtime: &KhiveRuntime) -> Result<bool, RuntimeError> {
-    let mut reader = runtime
-        .sql()
-        .reader()
-        .await
-        .map_err(RuntimeError::Storage)?;
+async fn topic_table_present(sql: &dyn SqlAccess) -> Result<bool, RuntimeError> {
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
     let row = reader
-        .query_row(statement(
-            khive_runtime::sql!("topic_table_present"),
+        .query_row(queries::labeled_statement(
+            Query::TopicTablePresent,
+            dialect,
             "comm_topic_table_present",
             vec![],
         ))
@@ -63,6 +63,7 @@ async fn topic_table_present(runtime: &KhiveRuntime) -> Result<bool, RuntimeErro
 /// any other value is matched as a slug.
 async fn topic_named(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     id: &str,
 ) -> Result<Option<String>, RuntimeError> {
@@ -74,8 +75,8 @@ async fn topic_named(
                 .await?
                 .then_some(canonical))
         }
-        Err(_) if topic_table_present(runtime).await? => {
-            Ok(load_topic(runtime, token, id).await?.map(|topic| topic.id))
+        Err(_) if topic_table_present(sql).await? => {
+            Ok(load_topic(sql, token, id).await?.map(|topic| topic.id))
         }
         Err(_) => Ok(None),
     }
@@ -226,13 +227,14 @@ async fn render_posts(
 /// `comm.thread` on a topic. `None` when `id` names no topic, so the caller reads the id as a
 /// conversation thread. A caller that is not a current participant receives the `not_found` an id
 /// that names nothing receives.
-pub(crate) async fn topic_thread(
+pub(crate) async fn topic_thread_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     p: &ThreadParams,
     delegated: bool,
 ) -> Result<Option<Value>, RuntimeError> {
-    let Some(topic_id) = topic_named(runtime, token, &p.id).await? else {
+    let Some(topic_id) = topic_named(runtime, sql, token, &p.id).await? else {
         if p.after_number.is_some() {
             return Err(RuntimeError::InvalidInput(
                 "thread: `after_number` pages a forum topic; a conversation thread takes `after`"
@@ -241,13 +243,14 @@ pub(crate) async fn topic_thread(
         }
         return Ok(None);
     };
-    let (topic, participants) = match participant_view(runtime, token, "thread", &topic_id).await {
-        Ok(view) => view,
-        Err(RuntimeError::NotFound(_)) => {
-            return Err(RuntimeError::NotFound("thread: message not found".into()));
-        }
-        Err(error) => return Err(error),
-    };
+    let (topic, participants) =
+        match participant_view_with_sql(sql, token, "thread", &topic_id).await {
+            Ok(view) => view,
+            Err(RuntimeError::NotFound(_)) => {
+                return Err(RuntimeError::NotFound("thread: message not found".into()));
+            }
+            Err(error) => return Err(error),
+        };
     if delegated {
         return Err(RuntimeError::InvalidInput(
             "thread: a forum topic is read as the caller's own actor; `mailbox_actor` does not \
@@ -310,8 +313,9 @@ pub(crate) async fn topic_thread(
 /// `comm.topics` — for each topic where the caller is a current participant, the posts by other
 /// participants numbered above the caller's `seen_number`, oldest first. With `ack=true`, each
 /// topic's `seen_number` moves to the highest number the call returned for it.
-pub(crate) async fn handle_topics(
+pub(crate) async fn handle_topics_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -334,19 +338,17 @@ pub(crate) async fn handle_topics(
             "topic_ack_with_tag",
         ));
     }
-    if !topic_table_present(runtime).await? {
+    if !topic_table_present(sql).await? {
         return Ok(json!({"enumerated": 0, "with_posts": 0, "topics": []}));
     }
+    let dialect = sql.dialect();
     let caller = token.actor().id.clone();
     let memberships = {
-        let mut reader = runtime
-            .sql()
-            .reader()
-            .await
-            .map_err(RuntimeError::Storage)?;
+        let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
         reader
-            .query_all(statement(
-                khive_runtime::sql!("topic_sweep_memberships"),
+            .query_all(queries::labeled_statement(
+                Query::TopicSweepMemberships,
+                dialect,
                 "comm_topic_sweep_memberships",
                 vec![text(token.namespace().as_str()), text(&caller)],
             ))
@@ -375,14 +377,11 @@ pub(crate) async fn handle_topics(
         };
         let messages = render_posts(runtime, token, &topic_id, &found).await?;
         if ack {
-            let mut writer = runtime
-                .sql()
-                .writer()
-                .await
-                .map_err(RuntimeError::Storage)?;
+            let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
             writer
-                .execute(statement(
-                    khive_runtime::sql!("topic_member_ack"),
+                .execute(queries::labeled_statement(
+                    Query::TopicMemberAck,
+                    dialect,
                     "comm_topic_member_ack",
                     vec![text(&topic_id), text(&caller), SqlValue::Integer(highest)],
                 ))

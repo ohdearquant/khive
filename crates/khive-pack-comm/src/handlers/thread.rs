@@ -145,8 +145,9 @@ fn fold_thread_note(
 /// `properties.thread_id` equals the root UUID. The root ID is validated: it
 /// must exist in the caller namespace and its `kind` must be `"message"`.
 /// See crates/khive-pack-comm/docs/api/message-lifecycle.md#handlersrshandle_thread
-pub(crate) async fn handle_thread(
+pub(crate) async fn handle_thread_with_sql(
     runtime: &KhiveRuntime,
+    sql: &dyn khive_storage::SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -159,7 +160,9 @@ pub(crate) async fn handle_thread(
     )?;
     validate_message_projection_fields("thread", p.fields.as_deref())?;
     // A forum topic is read as a whole, in number order, by a current participant.
-    if let Some(topic) = super::topic::topic_thread(runtime, token, &p, view.delegated).await? {
+    if let Some(topic) =
+        super::topic::topic_thread_with_sql(runtime, sql, token, &p, view.delegated).await?
+    {
         return Ok(topic);
     }
     let limit = p.limit.unwrap_or(100).clamp(1, 500) as usize;

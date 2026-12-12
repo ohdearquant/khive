@@ -6,7 +6,10 @@ use serde_json::{json, Value};
 use khive_runtime::resource_admission::{quiet_status, QuietStatus};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::{Note, NoteFilter};
-use khive_storage::types::{PageRequest, SqlStatement, SqlValue};
+use khive_storage::types::{PageRequest, SqlValue};
+use khive_storage::SqlAccess;
+
+use crate::queries::{self, Query};
 
 /// A channel is schedule-stale after three complete nominal poll intervals.
 /// The grace avoids flagging a live poller during ordinary tick and I/O jitter.
@@ -197,20 +200,18 @@ struct QuarantineCounts {
 /// email-specific encoding. Rows lacking a complete transport identity remain
 /// visible in `unattributed` and are never guessed onto a heartbeat.
 async fn load_quarantine_counts(
-    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
 ) -> Result<QuarantineCounts, RuntimeError> {
-    let mut reader = runtime
-        .sql()
-        .reader()
-        .await
-        .map_err(RuntimeError::Storage)?;
+    let dialect = sql.dialect();
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
     let rows = reader
-        .query_all(SqlStatement {
-            sql: khive_runtime::sql!("quarantine_counts_select").into(),
-            params: vec![SqlValue::Text(token.namespace().as_str().to_string())],
-            label: Some("comm_health_quarantined_counts".into()),
-        })
+        .query_all(queries::labeled_statement(
+            Query::QuarantineCountsSelect,
+            dialect,
+            "comm_health_quarantined_counts",
+            vec![SqlValue::Text(token.namespace().as_str().to_string())],
+        ))
         .await
         .map_err(RuntimeError::Storage)?;
 
@@ -308,8 +309,18 @@ mod outbox_hold_health_tests;
 /// null while the independent current reading may still be available.
 /// `active_phases` is always present and empty when nothing is in flight — raw observations
 /// only, same "no computed healthy bool" rule as the rest of this verb.
+#[cfg(test)]
 pub(crate) async fn handle_health(
     runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    handle_health_with_sql(runtime, runtime.sql().as_ref(), token, params).await
+}
+
+pub(crate) async fn handle_health_with_sql(
+    runtime: &KhiveRuntime,
+    sql: &dyn SqlAccess,
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
@@ -349,7 +360,7 @@ pub(crate) async fn handle_health(
     }
 
     let now = Utc::now();
-    let mut quarantine_counts = load_quarantine_counts(runtime, token).await?;
+    let mut quarantine_counts = load_quarantine_counts(sql, token).await?;
     let has_heartbeat_state = !page.items.is_empty();
     let mut channels: Vec<Value> = page
         .items
