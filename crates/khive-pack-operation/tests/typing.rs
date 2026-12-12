@@ -293,6 +293,19 @@ async fn a_typing_record_reads_an_untyped_operation_against_the_approved_version
         .call(clerk(), "operation.list", json!({"typed": true}))
         .await;
     assert_eq!(listed["headers"][0]["type"], header["type"], "{listed}");
+    // type selects the operation by the type its typing record names, and no other type does.
+    for (type_id, expected) in [("review", vec![json!(operation)]), ("routed", vec![])] {
+        let listed = store
+            .call(clerk(), "operation.list", json!({"type": type_id}))
+            .await;
+        let ids: Vec<Value> = listed["headers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("headers in {listed}"))
+            .iter()
+            .map(|header| header["operation_id"].clone())
+            .collect();
+        assert_eq!(ids, expected, "{type_id}: {listed}");
+    }
 
     // From the typing record on, an act names its step and a binding gives no role.
     store

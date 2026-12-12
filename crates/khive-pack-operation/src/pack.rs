@@ -207,7 +207,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
     },
     HandlerDef {
         name: "operation.traces",
-        description: "Group the operations the call reads by trace key, each traced as operation.trace traces it. The filter matches an operation holding a goal record of goal, a document record of document_type or an act naming it (by its document_type, through the document its document names, or through a step type on a typed operation), and an act of act_type (given by it, or through a step type), typed or opened with no type as typed says; under voided=drop it matches only the records the trace keeps. N, matched, counts every operation the filter matches. Each group gives key, n (its operations) of N, its elements in the key's order, each with before (every element before it, directly or not), act_type_key, document_type_key and the field names before and after it with how many of the group's operations had each, reordered (how many of its operations hold a record whose stated time is earlier than that of a record written before it), and under keep sent_back (how many of its operations had a record sent back) or under drop left_out (how many records it left out), and on_document_order: each pair {earlier, later, n, of} of elements that occur exactly once in every operation of the group, whose acts name one document record by document in every operation, and whose earlier act was observed strictly before the later one in every operation, empty for a group of one operation. Groups come by n, the larger first, then by key. Beside them, refused gives one row per matched operation trace refuses, {operation, code}, ordered by operation id, so the groups' n and the refused rows add up to N. A trace key does not separate two orders in which every element has the same elements before it. typed and goal narrow the operations read, and a read of more than 10000 operations of the typed and goal given, counted before document_type and act_type are applied, is refused as traces_too_large. Returns no identity and writes nothing.",
+        description: "Group the operations the call reads by trace key, each traced as operation.trace traces it. The filter matches an operation holding a goal record of goal, a document record of document_type or an act naming it (by its document_type, through the document its document names, or through a step type on a typed operation), and an act of act_type (given by it, or through a step type), typed or opened with no type as typed says; under voided=drop it matches only the records the trace keeps. N, matched, counts every operation the filter matches. Each group gives key, n (its operations) of N, its elements in the key's order, each with before (every element before it, directly or not), act_type_key, document_type_key and the field names before and after it with how many of the group's operations had each, reordered (how many of its operations hold a record whose stated time is earlier than that of a record written before it), and under keep sent_back (how many of its operations had a record sent back) or under drop left_out (how many records it left out), and on_document_order: each pair {earlier, later, n, of} of elements that occur exactly once in every operation of the group, whose acts name one document record by document in every operation, and whose earlier act was observed strictly before the later one in every operation, empty for a group of one operation. Groups come by n, the larger first, then by key. Beside them, refused gives one row per matched operation trace refuses, {operation, code}, ordered by operation id, so the groups' n and the refused rows add up to N. A trace key does not separate two orders in which every element has the same elements before it. typed, goal and identity ({kind, key}: a binding record of that identity that no record supersedes) narrow the operations read, and a read of more than 10000 operations of the typed, goal and identity given, counted before document_type and act_type are applied, is refused as traces_too_large. Returns no identity and writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -215,12 +215,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
             param("document_type", "string", false, "A document type id: the operations holding a document of it or an act on it."),
             param("act_type", "string", false, "An act type: the operations holding an act of it."),
             param("typed", "boolean", false, "true: operations of a published type only; false: operations opened with no type only."),
+            param("identity", "object", false, "{kind, key}: the operations where a binding record binds it."),
             VOIDED,
         ],
     },
     HandlerDef {
         name: "operation.list",
-        description: "Headers of the operations the call reads, each as operation.get gives one, a page at a time, in order of opened_at, then operation id. Every filter given must hold: goal (a goal record of that term), opened_from and opened_to (opened_from <= opened_at < opened_to, opened_from earlier than opened_to), typed (true: of a type, opened with one or typed by a typing record; false: neither), identity ({kind, key}: a binding record of that identity that no record supersedes; a fact or observation about it does not select) and trace (a key from operation.traces: the operations whose trace under voided has that key; an operation trace refuses is not selected, and a key taken under the other mode selects nothing). goal, the opened range, typed and identity are applied in the store's query, trace after it. page is {size?, after?}: size from 1 to 200, default 50; after, the next a previous page returned. The reply is {headers, next}: next is null when no operation past the page is left to read. With trace one page traces at most 10000 operations and ends there with a next, so a page may hold fewer headers than size, or none, and still give a next. next names a place, not the filters. An operation opened later with a stated time before a walk's place is not reached by that walk. Writes nothing.",
+        description: "Headers of the operations the call reads, each as operation.get gives one, a page at a time, in order of opened_at, then operation id. Every filter given must hold: goal (a goal record of that term), opened_from and opened_to (opened_from <= opened_at < opened_to, opened_from earlier than opened_to), typed (true: of a type, opened with one or typed by a typing record; false: neither), type (a type id: opened with that type, or typed by a typing record naming it), parent (an operation id: opened with that parent), identity ({kind, key}: a binding record of that identity that no record supersedes; a fact or observation about it does not select) and trace (a key from operation.traces: the operations whose trace under voided has that key; an operation trace refuses is not selected, and a key taken under the other mode selects nothing). goal, the opened range, typed, type, parent and identity are applied in the store's query, trace after it. page is {size?, after?}: size from 1 to 200, default 50; after, the next a previous page returned. The reply is {headers, next}: next is null when no operation past the page is left to read. With trace one page traces at most 10000 operations and ends there with a next, so a page may hold fewer headers than size, or none, and still give a next. next names a place, not the filters. An operation opened later with a stated time before a walk's place is not reached by that walk. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -231,12 +232,14 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
             param("trace", "string", false, "A trace key from operation.traces: the operations whose trace has it."),
             param("voided", "string", false, "With trace only: the mode the key was taken in, keep (default) or drop."),
             param("identity", "object", false, "{kind, key}: the operations where a binding record binds it."),
+            param("type", "string", false, "A type id: the operations opened with that type or typed by a typing record naming it."),
+            param("parent", "string", false, "An operation id: the operations opened with that parent."),
             param("page", "object", false, "{size?, after?}: size 1 to 200, default 50; after, the next a previous page returned."),
         ],
     },
     HandlerDef {
         name: "operation.get",
-        description: "One operation's header: {operation_id, namespace, type ({namespace, id, version, digest}, with typed_by, the sequence of the typing record, on an operation opened with no type and typed by one; null for an operation of no type), parent, opened_at (the time open stated, else the time it was recorded), opened_unapproved (true when no approval stood behind the version open took, false when one did, null for an operation of no type or one opened before the store kept it), as_of (the time open read the version in force at, null when open named the version), goals (the terms of its goal records in sequence, each once), latest}. latest is the latest observation in observed time, then sequence, that no record supersedes, whatever it is about, as {word, means, observed_at, by?}, with the producing identity in by when stated, or null when the operation holds none. means is what the newest word list of the operation's namespace says the word means when the call is made (reached, abandoned, sent_back or none), null where that list does not hold the word, and null on a typed operation, whose status words carry no meaning. An operation in a namespace the call does not read is not found. Records are read with operation.trace or operation.export_records. Writes nothing.",
+        description: "One operation's header: {operation_id, namespace, type ({namespace, id, version, digest}, with typed_by, the sequence of the typing record, on an operation opened with no type and typed by one; null for an operation of no type), parent, opened_at (the time open stated, else the time it was recorded), opened_unapproved (true when no approval stood behind the version open took, false when one did, null for an operation of no type or one opened before the store kept it), as_of (the time open read the version in force at, null when open named the version), goals (the terms of its goal records in sequence, each once), latest, records (the number of records it holds, of every kind), last_recorded_at (the latest recorded time of its records, null when it holds none)}. A record written adds one to records, so a caller that re-reads only the operations that changed compares records and last_recorded_at. latest is the latest observation in observed time, then sequence, that no record supersedes, whatever it is about, as {word, means, observed_at, by?}, with the producing identity in by when stated, or null when the operation holds none. means is what the newest word list of the operation's namespace says the word means when the call is made (reached, abandoned, sent_back or none), null where that list does not hold the word, and null on a typed operation, whose status words carry no meaning. An operation in a namespace the call does not read is not found. Records are read with operation.trace or operation.export_records. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[param("id", "string", true, "The operation id that operation.open returned.")],
@@ -415,8 +418,8 @@ impl PackRuntime for OperationPack {
         let params = Params::new(verb, params)?;
         match verb {
             "operation.define" => self.define(params, registry, token).await,
-            "operation.open" => self.open(params, token).await,
-            "operation.bind" => self.bind(params, token).await,
+            "operation.open" => self.open(params, registry, token).await,
+            "operation.bind" => self.bind(params, registry, token).await,
             "operation.record" => self.record(params, registry, token).await,
             "operation.frontier" => self.frontier(params, registry, token).await,
             "operation.check" => self.check(params, registry, token).await,
@@ -850,17 +853,18 @@ mod untyped_places;
 const OPERATION_GET_SQL: &str = include_str!("../sql/operation-get.sql");
 const SOURCE_ORDER_NEWEST_SQL: &str = include_str!("../sql/source-order-newest.sql");
 use forms_reads::{
-    check_document_types, check_places, check_terms, check_value_types, document_type_node,
-    outline_items, read_fields, read_requiring, summary,
+    bound, check_document_types, check_places, check_slot_kinds, check_terms, check_value_types,
+    document_type_node, outline_items, read_fields, read_requiring, summary,
 };
 pub(crate) use forms_reads::{forms_read, neighbourhoods};
 
 #[path = "pack_store.rs"]
 mod store_rows;
 use store_rows::{
-    held_approver_list, held_namespace_list, held_order, held_same, insert_approver_list,
-    insert_definition, insert_namespace_list, insert_record, insert_source_order,
-    newest_approver_list, newest_goal_list, newest_word_list, stored_summary, Publisher,
+    held_approver_list, held_effective_from, held_namespace_list, held_order, held_same,
+    insert_approver_list, insert_definition, insert_namespace_list, insert_record,
+    insert_source_order, newest_approver_list, newest_goal_list, newest_word_list, stored_summary,
+    Publisher,
 };
 
 #[path = "pack_resolve.rs"]
@@ -947,10 +951,18 @@ impl OperationPack {
                 let mut published = Vec::new();
                 let mut already = Vec::new();
                 for type_ in &document.operation_types {
-                    if held_same(&mut *writer, &unit_verb, &namespace, &type_.operation_type)
-                        .await?
-                    {
-                        already.push(summary(type_));
+                    let held = &type_.operation_type;
+                    if held_same(&mut *writer, &unit_verb, &namespace, held).await? {
+                        let mut entry = summary(type_);
+                        entry["effective_from"] = held_effective_from(
+                            &mut *writer,
+                            &unit_verb,
+                            &namespace,
+                            held,
+                            effective_from_us,
+                        )
+                        .await?;
+                        already.push(entry);
                         continue;
                     }
                     for stored in type_
@@ -1073,7 +1085,12 @@ impl OperationPack {
         Ok(available)
     }
 
-    async fn open(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
+    async fn open(
+        &self,
+        params: Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
         let type_id = params.opt_str("type")?;
         let version = params.opt_i64("version")?;
         if version.is_some_and(|v| v < 1) {
@@ -1243,6 +1260,21 @@ impl OperationPack {
                     }
                 }
             }
+        }
+        if let Some(pinned) = &pinned {
+            let given: Vec<(&str, &Identity)> = bindings
+                .iter()
+                .map(|(slot, identity)| (slot.as_str(), identity))
+                .collect();
+            check_slot_kinds(
+                &params,
+                registry,
+                token,
+                &pinned.namespace,
+                &pinned.definition,
+                &given,
+            )
+            .await?;
         }
 
         // The goals are terms of the goal list of the namespace the operation is written in
@@ -1474,7 +1506,12 @@ impl OperationPack {
         Ok(json!({"namespace": namespace, "version": list.version, "digest": held}))
     }
 
-    async fn bind(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
+    async fn bind(
+        &self,
+        params: Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
         let operation_id = params.str("operation")?;
         let slot = params.str("slot")?;
         let identity_value = params
@@ -1485,11 +1522,11 @@ impl OperationPack {
         let observed_at_us = params.time("observed_at")?;
         // An operation opened with no type binds through `record`, with the role of the
         // identity (ADR-222 A15.3); `bind` takes no role.
-        if let Target::Untyped { .. } = self.load_target(&operation_id, token).await? {
+        let Target::Typed(loaded) = self.load_target(&operation_id, token).await? else {
             return Err(params.invalid(format!(
                 "operation {operation_id} was opened with no type; bind with operation.record, a binding item that names the role of its identity"
             )));
-        }
+        };
         let payload = Payload::Binding {
             slot,
             identity,
@@ -1501,6 +1538,19 @@ impl OperationPack {
             Some(key) => key,
             None => format!("bind:{}", item.digest),
         };
+        // A binding the operation holds under this key is a retry, replayed as written (A15.9).
+        let given = std::slice::from_ref(&item);
+        if self.held_keys(&operation_id, given).await?.is_empty() {
+            check_slot_kinds(
+                &params,
+                registry,
+                token,
+                &loaded.type_namespace,
+                &loaded.definition,
+                &bound(given),
+            )
+            .await?;
+        }
         let mut out = self
             .append(&params, &operation_id, vec![item], token, None)
             .await?;
@@ -1599,6 +1649,17 @@ impl OperationPack {
                 Target::Typed(loaded) => check_item(&params, loaded, item)?,
                 Target::Untyped { .. } => check_untyped_item(&params, item)?,
             }
+        }
+        if let Target::Typed(loaded) = &target {
+            check_slot_kinds(
+                &params,
+                registry,
+                token,
+                &loaded.type_namespace,
+                &loaded.definition,
+                &bound(&prepared),
+            )
+            .await?;
         }
         let placed_at = match &target {
             Target::Typed(loaded) => self.place_acts(&params, loaded, &mut prepared).await?,

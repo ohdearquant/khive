@@ -686,13 +686,12 @@ pub(crate) fn build(key: &str, members: &[Member<'_>]) -> Result<Built, Refusal>
             });
         }
         let pairs = pairs.unwrap_or_default();
+        let intermediates = Intermediates::new(&pairs);
         for (earlier, later) in &pairs {
             let (Some(step), Some(after)) = (base.get(later), base.get(earlier)) else {
                 continue;
             };
-            let between = pairs
-                .iter()
-                .any(|(from, to)| from == earlier && pairs.contains(&(to.clone(), later.clone())));
+            let between = intermediates.between(earlier, later);
             let traced = members.iter().all(|member| {
                 let index_of = |wanted: &Element| {
                     member
@@ -770,6 +769,62 @@ pub(crate) fn build(key: &str, members: &[Member<'_>]) -> Result<Built, Refusal>
             .collect(),
         order_not_observed,
     })
+}
+
+/// Of pairs `(earlier, later)`, whether some element `t` has both `(earlier, t)` and
+/// `(t, later)` among them. Each element's successors are a row of bits over the elements the
+/// pairs name, and the elements reached through them are the union of their rows, so a pair is
+/// answered from one row and never by a scan of every pair.
+struct Intermediates<'a> {
+    index: BTreeMap<&'a Element, usize>,
+    through: Vec<Vec<u64>>,
+}
+
+impl<'a> Intermediates<'a> {
+    fn new(pairs: &'a BTreeSet<(Element, Element)>) -> Self {
+        let named: BTreeSet<&Element> = pairs
+            .iter()
+            .flat_map(|(earlier, later)| [earlier, later])
+            .collect();
+        let index: BTreeMap<&Element, usize> = named
+            .into_iter()
+            .enumerate()
+            .map(|(at, element)| (element, at))
+            .collect();
+        let words = index.len().div_ceil(64);
+        let mut successors = vec![vec![0u64; words]; index.len()];
+        for (earlier, later) in pairs {
+            let later = index[later];
+            successors[index[earlier]][later / 64] |= 1 << (later % 64);
+        }
+        let through = successors
+            .iter()
+            .map(|row| {
+                let mut reached = vec![0u64; words];
+                for (word, bits) in row.iter().enumerate() {
+                    let mut bits = *bits;
+                    while bits != 0 {
+                        let next = word * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        for (into, from) in reached.iter_mut().zip(&successors[next]) {
+                            *into |= *from;
+                        }
+                    }
+                }
+                reached
+            })
+            .collect();
+        Self { index, through }
+    }
+
+    fn between(&self, earlier: &Element, later: &Element) -> bool {
+        match (self.index.get(earlier), self.index.get(later)) {
+            (Some(&earlier), Some(&later)) => {
+                (self.through[earlier][later / 64] >> (later % 64)) & 1 == 1
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

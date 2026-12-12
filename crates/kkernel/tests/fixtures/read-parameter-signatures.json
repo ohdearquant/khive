@@ -555,7 +555,6 @@
     ["version", "integer", false]
   ],
   "operation.contract": [
-    ["as_of", "string", false],
     ["proposal", "string", false],
     ["type", "string", false],
     ["type_namespace", "string", false],

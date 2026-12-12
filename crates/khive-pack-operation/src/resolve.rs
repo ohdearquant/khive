@@ -75,7 +75,7 @@ impl Terms {
     }
 
     /// The folded name of the term a wording names, or the folded wording when it names none.
-    fn canonical(&self, list: &str, wording: &str) -> String {
+    pub(crate) fn canonical(&self, list: &str, wording: &str) -> String {
         let folded = fold(wording);
         self.list(list)
             .and_then(|terms| terms.get(&folded))

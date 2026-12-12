@@ -246,8 +246,15 @@ async fn get_gives_one_header_and_answers_an_operation_it_does_not_read_as_unkno
         )
         .await;
     let header = store.get(&operation).await;
+    // The mark of the last record is read on its own: its time is the time of the write.
+    let mut held = header.clone();
+    let mark = held.as_object_mut().expect("header is an object");
+    let last_recorded_at = mark.remove("last_recorded_at").expect("last_recorded_at");
+    assert!(last_recorded_at.is_string(), "{header}");
+    let records = mark.remove("records").expect("records");
+    assert!(records.as_u64().is_some_and(|n| n >= 3), "{header}");
     assert_eq!(
-        header,
+        held,
         json!({
             "operation_id": operation,
             "namespace": OFFICE,
@@ -318,6 +325,94 @@ async fn get_gives_one_header_and_answers_an_operation_it_does_not_read_as_unkno
     assert_eq!(hidden, unknown.replace("no-such", &private));
     // list does not reach it either.
     assert!(!ids(&store.list(json!({})).await).contains(&private));
+}
+
+#[tokio::test]
+async fn the_header_counts_the_records_and_names_the_time_of_the_last() {
+    let store = Store::new().await;
+    store
+        .define(json!({"goal_list": {"version": 1, "goals": [{"term": "renewal"}]}}))
+        .await;
+    store
+        .define(json!({"word_list": {"version": 1, "words": [
+            {"word": "granted", "means": "reached"}, {"word": "rejected", "means": "abandoned"}]}}))
+        .await;
+    let operation = store.open(json!({})).await;
+    let count = |header: &Value| {
+        header["records"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("records in {header}"))
+    };
+    let opened = store.get(&operation).await;
+    let before = count(&opened);
+    // An operation that holds no record has no time of a last one.
+    assert_eq!(
+        before == 0,
+        opened["last_recorded_at"].is_null(),
+        "{opened}"
+    );
+
+    // An observation is a record like any other, and so is a goal.
+    store
+        .record(
+            &operation,
+            json!([{"kind": "observation", "key": "o1", "word": "granted",
+                "producer": "registry", "observed_at": D2}]),
+        )
+        .await;
+    let first = store.get(&operation).await;
+    assert_eq!(count(&first), before + 1, "{first}");
+    let first_at = first["last_recorded_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("last_recorded_at in {first}"))
+        .to_owned();
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "goal", "key": "g1", "goal": "renewal", "observed_at": D2},
+                {"kind": "observation", "key": "o2", "word": "rejected",
+                    "producer": "registry", "observed_at": D1},
+            ]),
+        )
+        .await;
+    let second = store.get(&operation).await;
+    assert_eq!(count(&second), before + 3, "{second}");
+    // The second observation is observed earlier, so latest stays as it was; the mark moves.
+    assert_eq!(second["latest"], first["latest"], "{second}");
+    let second_at = second["last_recorded_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("last_recorded_at in {second}"));
+    assert!(
+        second_at >= first_at.as_str(),
+        "{first_at} then {second_at}"
+    );
+
+    // A replay of a record already held writes nothing, and the mark stays.
+    store
+        .record(
+            &operation,
+            json!([{"kind": "observation", "key": "o1", "word": "granted",
+                "producer": "registry", "observed_at": D2}]),
+        )
+        .await;
+    let replayed = store.get(&operation).await;
+    assert_eq!(replayed["records"], second["records"], "{replayed}");
+    assert_eq!(
+        replayed["last_recorded_at"], second["last_recorded_at"],
+        "{replayed}"
+    );
+    // list gives the same mark.
+    let listed = store.list(json!({})).await;
+    let listed = listed["headers"]
+        .as_array()
+        .and_then(|headers| {
+            headers
+                .iter()
+                .find(|header| header["operation_id"] == operation.as_str())
+        })
+        .unwrap_or_else(|| panic!("{operation} in {listed}"));
+    assert_eq!(listed, &replayed);
 }
 
 #[tokio::test]
@@ -469,6 +564,37 @@ async fn each_filter_selects_what_it_names_and_a_superseded_binding_selects_noth
     // The superseded operation is still listed without the identity filter.
     let all: BTreeSet<String> = ids(&store.list(json!({})).await).into_iter().collect();
     assert!(all.contains(SUPERSEDED), "{all:?}");
+}
+
+/// type selects the operations opened with that type id and parent the operations opened under
+/// that operation; neither selects an operation of another type or another parent.
+#[tokio::test]
+async fn type_and_parent_select_what_they_name() {
+    let store = Store::new().await;
+    store.load(site_plan()).await;
+    store.load(permit()).await;
+    let parent = permit_operation(&store, json!({"observed_at": D1})).await;
+    let typed = store
+        .open(
+            json!({"type": "joint-filing", "bindings": {"preparer": person("p")},
+            "observed_at": D2}),
+        )
+        .await;
+    let child = store
+        .open(json!({"parent": parent, "observed_at": D3}))
+        .await;
+    for (params, expected) in [
+        (json!({"type": "joint-filing"}), vec![&typed]),
+        (json!({"type": "renewal"}), vec![]),
+        (json!({"parent": parent}), vec![&child]),
+        (json!({"parent": typed}), vec![]),
+        (json!({"type": "joint-filing", "parent": parent}), vec![]),
+        (json!({}), vec![&parent, &typed, &child]),
+    ] {
+        let reply = store.list(params.clone()).await;
+        let expected: Vec<String> = expected.into_iter().cloned().collect();
+        assert_eq!(ids(&reply), expected, "{params}: {reply}");
+    }
 }
 
 #[tokio::test]

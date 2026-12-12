@@ -567,6 +567,91 @@ async fn open_refuses_as_of_and_unapproved_out_of_place() {
     }
 }
 
+/// An operation of a type that says an approval stood behind its version imports only where that
+/// version is approved. Control: the same operation saying true, and an operation of an approved
+/// version saying false, import as written.
+#[tokio::test]
+async fn an_unproven_opened_unapproved_false_does_not_import() {
+    let store = two_approved_versions().await;
+    store.define(permit(3, Some(auditors()), true), None).await;
+    store.open(json!({"version": 3, "unapproved": true})).await;
+    store.open(json!({"version": 1})).await;
+    let exported = store
+        .call(office(), "operation.export_records", json!({}))
+        .await;
+    let of_version = |version: i64| {
+        exported["operations"]
+            .as_array()
+            .expect("operations")
+            .iter()
+            .find(|operation| operation["definition"]["version"] == json!(version))
+            .unwrap_or_else(|| panic!("an operation of version {version} in {exported}"))
+            .clone()
+    };
+    let document = |mut operation: Value, flag: bool, suffix: &str| {
+        let id = operation["operation_id"].as_str().expect("id").to_owned();
+        operation["operation_id"] = json!(format!("{id}-{suffix}"));
+        operation["opened_unapproved"] = json!(flag);
+        json!({"document": {"format": exported["format"], "operations": [operation]}})
+    };
+    let refused = store
+        .refused(
+            office(),
+            "operation.import_records",
+            document(of_version(3), false, "claimed"),
+            "opened_unapproved_unproven",
+        )
+        .await;
+    assert!(refused.contains("v3"), "{refused}");
+    store
+        .call(
+            office(),
+            "operation.import_records",
+            document(of_version(3), true, "held"),
+        )
+        .await;
+    store
+        .call(
+            office(),
+            "operation.import_records",
+            document(of_version(1), false, "approved"),
+        )
+        .await;
+}
+
+/// A version published again with the same definition answers as already published, with the time
+/// it takes effect from as stored; given another time, it is refused and keeps its own.
+#[tokio::test]
+async fn the_same_version_published_again_keeps_its_effective_from() {
+    let store = Store::new();
+    store.list().await;
+    store
+        .define(permit(1, Some(auditors()), false), Some(T1))
+        .await;
+    for effective_from in [None, Some(T1)] {
+        let again = store
+            .define(permit(1, Some(auditors()), false), effective_from)
+            .await;
+        assert_eq!(again["published"], json!([]), "{again}");
+        assert_eq!(
+            again["already_published"][0]["effective_from"], T1,
+            "{again}"
+        );
+    }
+    let refused = store
+        .refused(
+            author(),
+            "operation.define",
+            json!({"document": {"operation_types": [permit(1, Some(auditors()), false)]},
+                "effective_from": T2}),
+            "version_conflict",
+        )
+        .await;
+    assert!(refused.contains(T1) && refused.contains(T2), "{refused}");
+    let contract = store.contract(1, None).await;
+    assert_eq!(contract["effective_from"], T1, "{contract}");
+}
+
 #[tokio::test]
 async fn records_documents_carry_opened_unapproved() {
     let store = two_approved_versions().await;
