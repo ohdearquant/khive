@@ -48,6 +48,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field; decided as another type, the load warns and the rule stays unchecked. An export holding
   such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
   (ADR-223 Amendment 14, #7758).
+- **Trace reads give the order of acts on one document.** Two acts are on one document when both
+  name the same document record by `document`. `operation.trace` gives each element
+  `on_document_before`, the positions of the elements whose acts are on its act's document and
+  were observed strictly earlier. `operation.traces` gives each group `on_document_order`, the
+  pairs `{earlier, later, n, of}` of elements that occur once in every operation of the group, are
+  on one document in every operation, and come in that order in every operation; a group of one
+  operation gives none. Acts observed at the same time are unordered, and the trace key does not
+  read this order, so no group changes. A version 1 that `operation.propose` reads from a group of
+  two or more operations now places a step after the step the group's `on_document_order` puts
+  directly before it, and that line's source names the pairs it read; a candidate from such a
+  group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
 
 ### Server, configuration and CLI
 
