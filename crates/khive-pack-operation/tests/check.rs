@@ -274,6 +274,210 @@ fn act(key: &str, step: &str, at: u32) -> Value {
     json!({"kind": "act", "key": key, "step": step, "observed_at": day(at)})
 }
 
+#[tokio::test]
+async fn a_typed_disagreement_keeps_equal_repetitions_and_the_step_that_read_each_value() {
+    let store = Store::new().await;
+    store.define(study_type(None)).await;
+    let operation = store.enrol().await;
+    let mut first = eligible("first", 1);
+    first["change"] = json!("application");
+    let mut consent = act("seen", CONSENT, 1);
+    consent["change"] = json!("application");
+    store.record(&operation, json!([first, consent])).await;
+    store
+        .record(&operation, json!([eligible("repeat", 2)]))
+        .await;
+    assert!(store.check(&operation, json!({})).await.is_empty());
+    let mut correction = eligible("correction", 3);
+    correction["value"] = json!(false);
+    // A separate call reuses the first key after a record with no change.
+    correction["change"] = json!("application");
+    store.record(&operation, json!([correction])).await;
+    let findings = store.check(&operation, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let finding = &findings[0];
+    assert_eq!(finding["kind"], "values_differ");
+    assert_eq!(finding["field"], ELIGIBLE);
+    let values = finding["values"].as_array().unwrap();
+    assert_eq!(values.len(), 3);
+    assert_eq!(
+        values[0]["documents"],
+        json!([{
+            "act": "seen", "step": CONSENT, "document": null, "document_type": null
+        }])
+    );
+    assert_eq!(values[1]["key"], "repeat");
+    assert_eq!(values[1]["documents"], json!([]));
+    assert_eq!(values[2]["key"], "correction");
+    assert_eq!(values[2]["change"], "application");
+    assert_eq!(values[2]["documents"], json!([]));
+    for (i, row) in values.iter().enumerate() {
+        assert_eq!(row["value"], i != 2);
+        assert_eq!(row["in_force"], i == 2);
+        assert_eq!(row["observed_at"], shown(u32::try_from(i + 1).unwrap()));
+        assert_eq!(row["recorded_by"], SITE);
+        assert!(row["superseded_by"].is_null());
+    }
+    assert!(store
+        .check(&operation, json!({"as_of": day(2)}))
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn differing_values_show_every_placement_in_order() {
+    let store = Store::new().await;
+    store
+        .define(json!({
+            "id": "permit", "version": 1, "slots": [{"name": "office"}],
+            "steps": [
+                {"name": "stamp", "by": "office", "act": "stamp"},
+                {"name": "seal", "by": "office", "act": "stamp"},
+                {"name": "issue", "by": "office", "after": ["stamp", "seal"], "outcome": true}
+            ],
+            "facts": [{"field": ELIGIBLE, "json_type": "boolean"}]
+        }))
+        .await;
+    let operation = store
+        .open("permit", json!({"office": person("clerk")}))
+        .await;
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "act", "key": "s1", "act_type": "stamp", "by": "office",
+                 "change": "c", "observed_at": day(1)},
+                {"kind": "act", "key": "later", "step": "issue", "change": "c",
+                 "observed_at": day(12)},
+                {"kind": "fact", "key": "issued", "field": ELIGIBLE, "value": false,
+                 "change": "c", "observed_at": day(1)}
+            ]),
+        )
+        .await;
+    store
+        .record(&operation, json!([eligible("corrected", 2)]))
+        .await;
+    let findings = store.check(&operation, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(
+        findings[0]["values"][0]["documents"],
+        json!([
+            {"act": "s1", "step": "stamp", "document": null, "document_type": null},
+            {"act": "s1", "step": "seal", "document": null, "document_type": null}
+        ])
+    );
+    assert_eq!(findings[0]["values"][1]["documents"], json!([]));
+}
+
+#[tokio::test]
+async fn canonical_values_are_compared_within_each_field_and_identity() {
+    let store = Store::new().await;
+    store
+        .define(json!({
+            "id": "filing", "version": 1,
+            "slots": [{"name": "first"}, {"name": "second"}],
+            "steps": [{"name": "submit", "by": "first", "outcome": true}]
+        }))
+        .await;
+    let id = store
+        .open(
+            "filing",
+            json!({"first": person("p1"), "second": person("p2")}),
+        )
+        .await;
+    let operation = id.as_str();
+    let fact = |key: &str, who: &str, value: Value| {
+        json!({
+            "kind": "fact", "key": key, "field": "parcel", "identity": person(who),
+            "value": value, "observed_at": day(1)
+        })
+    };
+    store
+        .record(
+            operation,
+            json!([
+                fact("a1", "p1", json!([{"street": "A", "number": 3}])),
+                fact("b1", "p2", json!([{"street": "B", "number": 4}])),
+                fact("a2", "p1", json!([{"number": 3, "street": "A"}]))
+            ]),
+        )
+        .await;
+    let differences = |rows: Vec<Value>| {
+        rows.into_iter()
+            .filter(|f| f["kind"] == "values_differ")
+            .collect::<Vec<_>>()
+    };
+    assert!(differences(store.check(operation, json!({})).await).is_empty());
+    store
+        .record(
+            operation,
+            json!([fact("a3", "p1", json!([{"number": "3", "street": "A"}]))]),
+        )
+        .await;
+    let found = differences(store.check(operation, json!({})).await);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["identity"], person("p1"));
+    let values = found[0]["values"].as_array().unwrap();
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0]["key"], "a1");
+    assert_eq!(values[1]["key"], "a2");
+    assert_eq!(values[2]["key"], "a3");
+}
+
+/// Read the A18.1 record shape through the store before the writer admits placeholders.
+#[tokio::test]
+async fn a_placeholder_in_force_leaves_no_compared_value_in_force() {
+    let store = Store::new().await;
+    let opened = store.call(site(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().unwrap();
+    let mut writer = store._runtime.sql().writer().await.unwrap();
+    for (sequence, amount, supersedes) in [(1, 120, None), (2, 150, Some(1)), (3, 0, Some(1))] {
+        let mut payload = json!({"kind": "fact", "field": "fee", "value": amount});
+        if sequence == 3 {
+            payload["placeholder"] = json!(true);
+        }
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        writer
+            .execute(SqlStatement::new(
+                include_str!("../sql/record-import.sql"),
+                vec![
+                    SqlValue::Text(operation.to_owned()),
+                    SqlValue::Integer(sequence),
+                    SqlValue::Text("local".to_owned()),
+                    SqlValue::Text("fact".to_owned()),
+                    SqlValue::Text(format!("fee-{sequence}")),
+                    SqlValue::Text(format!("blake3:{}", blake3::hash(&bytes).to_hex())),
+                    SqlValue::Blob(bytes),
+                    SqlValue::Integer(sequence),
+                    SqlValue::Integer(sequence),
+                    SqlValue::from_opt_i64(supersedes),
+                ],
+            ))
+            .await
+            .unwrap();
+    }
+    drop(writer);
+    let facts = store
+        .call(site(), "operation.facts", json!({"operation": operation}))
+        .await;
+    assert_eq!(facts["facts"][0]["sequence"], 3, "{facts}");
+    let findings = store.check(operation, json!({})).await;
+    let finding = findings
+        .iter()
+        .find(|f| f["kind"] == "values_differ")
+        .unwrap();
+    let values = finding["values"].as_array().unwrap();
+    assert_eq!(values.len(), 2, "{finding}");
+    assert_eq!(values[0]["value"], 120);
+    assert_eq!(values[1]["value"], 150);
+    assert_eq!(values[0]["superseded_by"], 2);
+    for value in values {
+        assert_eq!(value["in_force"], false);
+        assert_eq!(value["recorded_by"], Value::Null);
+        assert_eq!(value["documents"], json!([]));
+    }
+}
+
 /// #6892 section 4.9 row 10, fixture C: an eligibility fact observed before the consent act
 /// gives one finding, and the frontier is the one the same history gives with the fact
 /// observed after the act.
@@ -766,6 +970,14 @@ async fn untyped_check_reads_fields_and_selected_history_in_the_operation_namesp
         .await;
     assert_eq!(all["findings"][0]["fact"]["key"], "early", "{all}");
     assert_eq!(all["findings"][1]["fact"]["key"], "late", "{all}");
+    assert_eq!(all["findings"].as_array().unwrap().len(), 3, "{all}");
+    let difference = &all["findings"][2];
+    assert_eq!(difference["kind"], "values_differ");
+    assert_eq!(difference["field"], "unknown");
+    assert_eq!(difference["values"][0]["key"], "early");
+    assert_eq!(difference["values"][0]["in_force"], false);
+    assert_eq!(difference["values"][1]["key"], "late");
+    assert_eq!(difference["values"][1]["in_force"], true);
     let recorded = store
         .call(
             site(),
@@ -774,6 +986,11 @@ async fn untyped_check_reads_fields_and_selected_history_in_the_operation_namesp
         )
         .await;
     assert_eq!(recorded["records_applied"], 4, "{recorded}");
+    let values = &recorded["findings"][2]["values"];
+    assert_eq!(values[0]["key"], "late");
+    assert_eq!(values[0]["in_force"], false);
+    assert_eq!(values[1]["key"], "early");
+    assert_eq!(values[1]["in_force"], true);
     assert_eq!(recorded["findings"][0]["fact"]["key"], "late", "{recorded}");
     assert_eq!(
         recorded["findings"][1]["fact"]["key"], "early",

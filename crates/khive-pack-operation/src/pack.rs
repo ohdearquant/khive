@@ -143,7 +143,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 20] = [
     },
     HandlerDef {
         name: "operation.check",
-        description: "What is out of order in an operation's records as of a time, as a list of findings told apart by kind. For an operation of a published type, one kind is built: fact_before_step, for a fact recorded before an act of a step that the type's facts entry for that field names in after. An inferred unit is compared through the applying source record named by inferred_from. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The finding's fact, and its act when it has one, name recorded_by, the actor whose call recorded it, or null for a record written before the pack kept it. For an operation opened with no type, field_not_loaded names each applying fact whose field Forms does not hold in the operation namespace; type_checks is not_assessed, and an empty list does not establish conformance or completion. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
+        description: "A read of one operation as of a time. On typed and untyped operations, values_differ lists all non-placeholder records when a field and subject have different values. Each entry names its change and the acts and documents in that change group. The last fact in application order is in force, even when a placeholder leaves it out of the list. Source order ranks places to look for a missing input and never decides a recorded value. On an operation of a published type, fact_before_step identifies a fact recorded before an act of a step that the type's facts entry for that field names in after. An inferred unit is compared through the applying source record named by inferred_from. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The finding's fact, and its act when it has one, name recorded_by, the actor whose call recorded it, or null for a record written before the pack kept it. For an operation opened with no type, field_not_loaded names each applying fact whose field Forms does not hold in the operation namespace; type_checks is not_assessed, and an empty list does not establish conformance or completion. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[OPERATION, AS_OF, BASIS],
@@ -2879,32 +2879,34 @@ impl OperationPack {
         Ok(view)
     }
 
-    /// The findings of one operation's records as of a time (ADR-222 A7.2, A32.6).
+    /// The findings of one operation's records as of a time (ADR-222 A7.2, A32.6, A45.4).
     async fn check(
         &self,
         params: Params,
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
-        let operation_id = params.str("operation")?;
-        let as_of = params.time("as_of")?;
-        let (basis, by_recorded) = read_basis(&params)?;
-        let loaded = match self.load_target(&operation_id, token).await? {
-            Target::Typed(loaded) => *loaded,
-            Target::Untyped {
-                operation_id,
-                namespace,
-            } => {
-                let applied = self
-                    .applied_for_id(&operation_id, as_of.unwrap_or_else(now_us), by_recorded)
-                    .await?;
+        let history = self.fact_history(&params, token).await?;
+        let mut reply = history.reply();
+        let mut findings = match &history.target {
+            Target::Typed(loaded) => check_operation(
+                &loaded.definition,
+                &loaded.step_types,
+                &history.applied,
+                &history.basis,
+            )
+            .map_err(|message| {
+                RuntimeError::Internal(format!("operation {}: {message}", loaded.operation_id))
+            })?,
+            Target::Untyped { namespace, .. } => {
+                reply["type_checks"] = json!("not_assessed");
                 let mut findings = Vec::new();
-                for record in &applied {
+                for record in &history.applied {
                     if let Payload::Fact { field, .. } = &record.payload {
                         let reply =
-                            forms_reads::untyped_field_lines(registry, token, &namespace, field)
+                            forms_reads::untyped_field_lines(registry, token, namespace, field)
                                 .await?;
-                        validate_check_field(&reply, field, &namespace)?;
+                        validate_check_field(&reply, field, namespace)?;
                         if reply.is_null() {
                             findings.push(json!({
                                 "kind": "field_not_loaded",
@@ -2919,34 +2921,12 @@ impl OperationPack {
                         }
                     }
                 }
-                return Ok(json!({
-                    "operation_id": operation_id,
-                    "namespace": namespace,
-                    "type": null,
-                    "as_of": as_of.map(format_time).unwrap_or(Value::Null),
-                    "basis": basis,
-                    "records_applied": applied.len(),
-                    "findings": findings,
-                    "type_checks": "not_assessed",
-                }));
+                findings
             }
         };
-        let applied = self
-            .applied(&loaded, as_of.unwrap_or_else(now_us), by_recorded)
-            .await?;
-        let findings = check_operation(&loaded.definition, &loaded.step_types, &applied, &basis)
-            .map_err(|message| {
-                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-            })?;
-        Ok(json!({
-            "operation_id": loaded.operation_id,
-            "namespace": loaded.namespace,
-            "type": loaded.type_view(),
-            "as_of": as_of.map(format_time).unwrap_or(Value::Null),
-            "basis": basis,
-            "records_applied": applied.len(),
-            "findings": findings,
-        }))
+        findings.extend(history.differing_values()?);
+        reply["findings"] = Value::Array(findings);
+        Ok(reply)
     }
 
     /// An operation's records cut to `as_of` and in section 9's order: observed time and then
