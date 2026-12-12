@@ -721,7 +721,7 @@ async fn read_only_binding_serves_search_from_the_project_text_index() {
         // An entity search answers from the project's entity corpus: the matching entity of the
         // caller's namespace, never the note that also matches, nor the other namespace's entity.
         let entities = registry
-            .dispatch("search", json!({"query": "Alpha"}))
+            .dispatch("search", json!({"query": "Alpha", "kind": "entity"}))
             .await
             .expect("entity search");
         let entity_ids: Vec<&Value> = entities
@@ -749,7 +749,7 @@ async fn read_only_binding_serves_search_from_the_project_text_index() {
 
         // A query nothing in the project matches finds nothing.
         let none = registry
-            .dispatch("search", json!({"query": "Gamma"}))
+            .dispatch("search", json!({"query": "Gamma", "kind": "entity"}))
             .await
             .expect("search with no match");
         assert_eq!(none, json!([]));
