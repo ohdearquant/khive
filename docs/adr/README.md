@@ -248,6 +248,8 @@ The same head-binding governs review: a verdict authorizes only the exact commit
 | [ADR-226](ADR-226-project-stores-and-the-projects-pack.md)              | Project Stores and the Projects Pack                                                                       |
 | [ADR-227](ADR-227-python-distribution.md)                               | Python Distribution                                                                                        |
 | [ADR-228](ADR-228-postgres-storage-backend.md)                          | Postgres Storage Backend                                                                                   |
+| [ADR-229](ADR-229-layer-boundaries-and-package-budgets.md)              | Layer Boundaries and Package Budgets                                                                       |
+| [ADR-230](ADR-230-store-writer-contract.md)                             | Store Writer Contract                                                                                      |
 
 <!-- END GENERATED ADR CATALOG -->
 
