@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -10,8 +9,7 @@ use khive_runtime::{
     KhiveRuntime, NamespaceToken, PackRuntime, RequestIdentity, RuntimeError, VerbRegistry,
 };
 use khive_storage::{
-    AtomicUnitOp, SqlRow, SqlStatement, SqlValue, SqlWriter, StorageCapability, StorageError,
-    StorageResult,
+    AtomicUnitOp, SqlRow, SqlStatement, SqlValue, SqlWriter, StorageError, StorageResult,
 };
 use khive_types::{
     HandlerDef, IdResolutionMode, Pack, PackSchemaPlan, ParamDef, VerbCategory, Visibility,
@@ -485,7 +483,7 @@ impl Params {
     }
 
     fn refused(&self, refusal: Refusal) -> RuntimeError {
-        self.invalid(refusal)
+        refusal_error(&self.verb, refusal)
     }
 
     fn opt_str(&self, name: &str) -> Result<Option<String>, RuntimeError> {
@@ -641,14 +639,9 @@ fn col_bytes(row: &SqlRow, name: &str) -> StorageResult<Vec<u8>> {
     }
 }
 
-/// A refusal raised inside a unit rolls the unit back; it surfaces as the storage refusal.
-fn refuse(verb: &str, refusal: Refusal) -> StorageError {
-    StorageError::InvalidInput {
-        capability: StorageCapability::Sql,
-        operation: Cow::Owned(verb.to_owned()),
-        message: format!("{verb}: {refusal}"),
-    }
-}
+#[path = "pack_refusal.rs"]
+mod refusals;
+use refusals::{refusal_error, refuse};
 
 fn unit_value(result: Box<dyn Any + Send>, verb: &str) -> Result<Value, RuntimeError> {
     result
@@ -1036,7 +1029,7 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         let mut reply = unit_value(out, &verb)?;
         // The publish has committed and stands whatever the graph write does (A2.10).
         reply["graph"] = Value::Array(
@@ -1361,7 +1354,7 @@ impl OperationPack {
                 Ok(boxed(Value::Null))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         unit_value(out, &verb)?;
 
         let slots: Vec<Value> = pinned
@@ -2677,7 +2670,7 @@ impl OperationPack {
                 ))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         unit_value(out, &verb)
     }
 

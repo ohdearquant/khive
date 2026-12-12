@@ -737,7 +737,7 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         unit_value(out, &params.verb)
     }
 
@@ -965,7 +965,7 @@ impl OperationPack {
                 Ok(boxed(reply))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         let mut reply = unit_value(out, &params.verb)?;
         if !reply["published"].is_null() {
             // The publish has committed and stands whatever the graph write and the settling

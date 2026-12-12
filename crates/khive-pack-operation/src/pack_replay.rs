@@ -193,7 +193,7 @@ impl OperationPack {
                 Ok(boxed(Value::Null))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         unit_value(out, &verb)?;
         Ok(json!({
             "scoreboard": {

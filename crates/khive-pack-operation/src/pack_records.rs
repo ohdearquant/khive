@@ -1049,7 +1049,7 @@ impl OperationPack {
                 Ok(Box::new(ImportOutcome::Written) as Box<dyn std::any::Any + Send>)
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         match *out.downcast::<ImportOutcome>().map_err(|_| {
             RuntimeError::Internal(format!("{}: invalid transaction outcome", params.verb))
         })? {

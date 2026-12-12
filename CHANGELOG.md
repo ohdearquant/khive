@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field; decided as another type, the load warns and the rule stays unchecked. An export holding
   such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
   (ADR-223 Amendment 14, #7758).
+- **Operation refusals carry their code.** A refusal an `operation.*` verb gives now arrives with
+  kind `invalid_input`, `code` set to the refusal's code (for example `operation_present`) and the
+  same code in `details.refusal`, whether it is raised before the verb writes or inside the
+  transaction that writes its records. Before, it arrived as kind `runtime_error` with no code, or,
+  when raised inside that transaction, as kind `storage` with code `writer_task_request_failed`.
+  The message text is unchanged (#7784).
 - **`operation.open` with no `version` opens the version in force.** `operation.define` and
   `operation.propose` take `effective_from`, the time from which a version may be in force; with
   none it is the time the version is published, and it is kept outside every digest. A version is
@@ -142,6 +148,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read as effective from their publication time and as opened with `opened_unapproved` and `as_of`
   null. A records document that carries `opened_unapproved` or `opened_as_of_us` does not import
   into an earlier build.
+- **Operation refusals are `invalid_input` with a `code`.** A caller that recognised an
+  operation refusal by kind `runtime_error`, or by kind `storage` with code
+  `writer_task_request_failed`, reads kind `invalid_input` and `code` instead.
 
 ### Security
 
