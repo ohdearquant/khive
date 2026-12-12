@@ -1356,3 +1356,80 @@ values `Yes` and `No`:
 - A revision with no channel leaf checks the same with and without a channel. The fixture exports
   as `khive.forms/6`, replays into an empty namespace with the same `forms.check` replies, and the
   same document marked `khive.forms/5` is refused before any write.
+
+## Amendment 14 (2026-12-11): a premise on a yes/no answer
+
+**Status**: Accepted 2026-12-11 (#7766). It does not change the status of the base ADR or of any
+accepted amendment.
+
+### A14.1 Context
+
+Amendment 8 gives fields the `boolean` type and keeps choice values to `choice` fields. A premise
+leaf names a field alone (any usable answer holds) or a field and one of its choice values (A2.4).
+A leaf on a boolean field therefore cannot say which answer it needs: `{"field": F, "value":
+"false"}` is refused because the field lists no value `false`, and a JSON `false` is refused because
+a premise value must be a non-empty string. A line asked only when a yes/no answer is no cannot be
+written as a rule; the workaround is a two-value choice field in place of the boolean one. This
+amendment lets a leaf compare a boolean field's answer.
+
+### A14.2 The leaf
+
+A premise leaf on a field whose `value_type` is `boolean` may give `value` as a JSON boolean, in
+`depends_on` and in `when.any[].all[]` alike, with or without `subject`:
+
+```json
+{ "when": { "any": [{ "all": [{ "field": "Has a co-applicant", "value": false, "subject": "applicant" }] }] } }
+```
+
+- The leaf holds when an accepted answer for that field in the leaf's scope (A2.4) is the JSON
+  boolean equal to `value`. A false leaf needs a false answer: an unanswered field, a field whose
+  answer is listed under `unresolved_answers` (Amendment 8), and a true answer all leave it false.
+  The fixed point of A2.5 applies as it does to every other leaf.
+- A leaf on a boolean field with no `value` keeps A2.4's meaning: any usable answer holds it, a
+  false answer included.
+- A JSON boolean `value` on a field of any other type refuses the load, and so does a text `value`
+  on a boolean field; the message names the other form.
+- A rule with a boolean leaf is stored as grouped premises under A2.5's bounds. The leaf keeps the
+  `depends_on` edge to its field that a field leaf has, and stores the compared answer beside its
+  target.
+- A leaf whose field wording is unresolved waits as A2.5's leaves do and keeps its boolean. When
+  the wording is decided as a boolean field the leaf binds; when it is decided as a field of another
+  type the load gives a warning and the rule stays unchecked, as an unlisted value does today.
+- A learned rule (A2.6) may carry boolean leaves and stays advisory. A rule with a boolean leaf on a
+  computed line is listed under `rules_unchecked` with `reason: "computed_premise"`, as A12.4 lists
+  any rule over a computed line.
+- Reads of a rule give the leaf as `{"field": F, "value": true|false, "subject"?}`.
+
+### A14.3 Revisions loaded before this amendment
+
+No migration. No stored leaf compares a boolean answer, so every existing rule checks as before.
+
+### A14.4 Format and upgrade
+
+An export that holds a boolean leaf selects `khive.forms/7`, which carries everything the earlier
+formats carry, A13's `khive.forms/6` included. A document without one keeps the format it selects
+today. `forms.replay` refuses a boolean leaf in a format before 7, a boolean leaf on a field of
+another type, and a rule whose `depends_on` edges do not equal its bound field leaves. A stored
+premise leaf rejects unknown members, so a build that predates this amendment fails to read a rule
+with a boolean leaf: every serving reader of a store is upgraded before the first such rule is
+loaded into it, and the release notes of the first release that carries it say so.
+
+### A14.5 Acceptance
+
+On a revision declaring subject `applicant`, a boolean field `Has a co-applicant` and a section
+`Co-applicant details` enabled by the rule of A14.2:
+
+- The load stores the rule with one `depends_on` edge to the field; its read gives the leaf with
+  `value: false`.
+- Answer `false` for (applicant, Has a co-applicant): the rule holds and the section is asked.
+  Answer `true`: it does not. No answer: it does not, and the rule is not unchecked. The answer
+  `"false"` as text: it is listed under `unresolved_answers` and the rule does not hold.
+- A `true` leaf holds on a true answer only. A leaf with no `value` holds on either answer.
+- A `when.any` with one alternative holding the false leaf and one holding the true leaf holds on
+  either answer and does not hold when the field has no answer.
+- Each refusal of A14.2 and A14.4 writes nothing, among them a JSON boolean on a choice field and the
+  text `"false"` on a boolean field.
+- A leaf on an unresolved wording binds when the wording is decided as a boolean field, and gives
+  the warning and stays unchecked when it is decided as a text field.
+- The fixture exports as `khive.forms/7` and replays into an empty namespace with the same
+  `forms.check` replies; the same document marked `khive.forms/6` is refused before any write.

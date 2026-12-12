@@ -564,6 +564,11 @@
     ["ids", "array of string", false],
     ["type", "string", false]
   ],
+  "operation.facts": [
+    ["as_of", "string", false],
+    ["basis", "string", false],
+    ["operation", "string", true]
+  ],
   "operation.frontier": [
     ["as_of", "string", false],
     ["basis", "string", false],

@@ -337,6 +337,8 @@ pub(crate) struct FormCheck {
     pub revision: String,
     pub document_types: BTreeSet<String>,
     pub slots: Vec<(String, Option<String>)>,
+    /// The subjects that a `not_this_type` decision in force leaves out of the type (A42).
+    pub not_this_type: BTreeSet<String>,
     pub repeats: HashMap<String, u64>,
     pub items: HashMap<String, Value>,
     /// Each printed item's place in the revision's outline, by id.
@@ -357,6 +359,14 @@ impl FormCheck {
             .iter()
             .find(|(held, _)| crate::definition::fold(held) == folded)
             .map(|(_, slot)| slot)
+    }
+
+    /// Whether a `not_this_type` decision in force names the subject (A42).
+    fn decided_not_this_type(&self, subject: &str) -> bool {
+        let folded = crate::definition::fold(subject);
+        self.not_this_type
+            .iter()
+            .any(|held| crate::definition::fold(held) == folded)
     }
 
     /// How many rows the revision prints for `field` of `subject` in the current state: the
@@ -446,6 +456,29 @@ struct DocumentHeld {
     recorded_by: Option<String>,
 }
 
+/// The fact in force for each field and subject after `records`, read in the order they apply:
+/// the last fact record of that field, as recorded, about that identity, or about the operation
+/// when it names none (ADR-222 A43). Two names of one field are not folded together. The
+/// frontier of an operation of a type reads facts through this fold alone, and so does
+/// `operation.facts`.
+pub(crate) fn facts_in_force(
+    records: &[Applied],
+) -> HashMap<(String, Option<IdentityKey>), &Applied> {
+    let mut held = HashMap::new();
+    for record in records {
+        if let Payload::Fact {
+            field, identity, ..
+        } = &record.payload
+        {
+            held.insert(
+                (field.clone(), identity.as_ref().map(Identity::identity_key)),
+                record,
+            );
+        }
+    }
+    held
+}
+
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<String, Vec<Identity>>,
@@ -487,7 +520,6 @@ impl State {
         let mut state = Self::default();
         for Applied {
             sequence,
-            observed_us,
             recorded_by,
             payload: record,
             ..
@@ -504,20 +536,8 @@ impl State {
                         bound.push(identity.clone());
                     }
                 }
-                Payload::Fact {
-                    field,
-                    value,
-                    identity,
-                } => {
-                    state.facts.insert(
-                        (field.clone(), identity.as_ref().map(Identity::identity_key)),
-                        FactHeld {
-                            value: value.clone(),
-                            observed_us: *observed_us,
-                            sequence: *sequence,
-                        },
-                    );
-                }
+                // Facts are read once, after the loop, through `facts_in_force`.
+                Payload::Fact { .. } => {}
                 // An act placed on several steps is an act of each (A3.6).
                 Payload::Act { identity, .. } => {
                     for step in record.act_steps() {
@@ -574,6 +594,20 @@ impl State {
                 }
             }
         }
+        state.facts = facts_in_force(records)
+            .into_iter()
+            .filter_map(|(about, record)| match &record.payload {
+                Payload::Fact { value, .. } => Some((
+                    about,
+                    FactHeld {
+                        value: value.clone(),
+                        observed_us: record.observed_us,
+                        sequence: record.sequence,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
         state
     }
 
@@ -1850,7 +1884,7 @@ pub(crate) fn evaluate(
             .map(|(supplier, items)| json!({"supplier": supplier, "items": items}))
             .collect::<Vec<_>>(),
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
-        "lines_not_asked": left_out.view(&["rule", "optional_slot_unbound"]),
+        "lines_not_asked": left_out.view(&["rule", "optional_slot_unbound", "not_this_type"]),
         "lines_not_owed": left_out.view(&["optional", "no_necessity"]),
         "lines_waiting": left_out.view(&[
             "slot_unbound",

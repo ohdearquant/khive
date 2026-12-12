@@ -403,6 +403,31 @@ async fn exported_operations_stay_listed_empty_and_not() {
 }
 
 #[tokio::test]
+async fn operation_facts_stay_listed_empty_and_not() {
+    let server = server();
+    let opened = result(&server, "operation.open()", "verbose").await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let facts = format!(r#"operation.facts(operation="{operation}")"#);
+    assert_empty(&server, &facts, &["facts"]).await;
+    let reply = default_result(&server, &facts).await;
+    assert_eq!(reply.get("facts"), Some(&json!([])), "{reply}");
+
+    let items = json!([{"kind": "fact", "key": "one", "field": "unknown", "value": 1,
+        "observed_at": "2020-01-01T00:00:00Z"}]);
+    result(
+        &server,
+        &format!(r#"operation.record(operation="{operation}", items={items})"#),
+        "verbose",
+    )
+    .await;
+    for presentation in ["agent", "verbose"] {
+        let reply = result(&server, &facts, presentation).await;
+        assert_eq!(reply["facts"].as_array().map(Vec::len), Some(1), "{reply}");
+        assert_eq!(reply["facts"][0]["field"], "unknown", "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn operation_goals_stay_listed_empty_and_not() {
     let server = server();
     let opened = result(&server, "operation.open()", "verbose").await;

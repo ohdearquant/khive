@@ -6357,3 +6357,130 @@ B does not bound everything a call reads. These limits are stated, not removed:
   neither, for `conform`, `replay` and `propose` in change mode.
 - The help of both verbs states B.
 - A label result and an act at one observed time give the same score whichever was recorded first.
+
+## Amendment 42 (2026-12-11): the lines of a subject decided `not_this_type`
+
+**Status**: Accepted 2026-12-11 (#7771). It does not change the status of the base ADR.
+
+Serves #7758 point 6:
+
+> `operation.decide(..., not_this_type)` leaves the subject's lines waiting. On one form, after
+> every subject without a slot was decided `not_this_type`, the frontier's
+> `lines_waiting.subject_unresolved` kept its count. A12.4 counts a line there when "its subject
+> resolves to no slot, or is undecided", and does not say what a `not_this_type` decision does to
+> that subject's lines. Ask: say it in A12.4. The reading a caller expects is that those lines are
+> not asked, under a reason of their own.
+
+### A42.1 A third reason a line is not asked
+
+A12.4 gains a case, read after `optional_slot_unbound` and before the cases of `lines_waiting`:
+
+- `not_this_type`: its subject was decided `not_this_type` for the type by `operation.decide`,
+  and the decision is in force. A decision is in force while `operation.resolve` reads it for the
+  subject; a later decision naming the subject with a slot replaces it (the newest decision for a
+  subject governs).
+
+The subject has no part in an operation of the type, so its lines are not asked. They give no item
+and no `document_missing`, hold no unit back, and are no member of their `one_of` group. They are
+counted in `lines_not_asked.not_this_type`, whatever the line's necessity. A `one_of` group whose
+every member is left out this way neither waits nor is owed; a group with another member is owed
+through that member as A13.2 states.
+
+`subject_unresolved` now reads: its subject resolves to no slot and is not decided
+`not_this_type`, or is undecided.
+
+Untyped work reads no decisions, since decisions are kept beside a type (A15.3), so the case never
+applies there. The untyped frontier gives `not_this_type` as 0, so both replies carry the same
+keys.
+
+### A42.2 What changes in earlier text
+
+- A12.4: "gives no item in five cases", which A13.3 made "seven cases", now reads "eight cases".
+- The frontier's `lines_not_asked` holds three counts: `rule`, `optional_slot_unbound` and
+  `not_this_type`.
+
+### A42.3 Acceptance
+
+- After `decide` with `not_this_type` on a subject that resolves to no slot, its lines leave
+  `lines_waiting.subject_unresolved` and are counted in `lines_not_asked.not_this_type`, and a
+  line of another subject that shares their label is still owed.
+- A later `decide` naming the same subject with a slot moves its lines out of
+  `lines_not_asked.not_this_type`, and they are owed again.
+- A `one_of` member whose subject is decided `not_this_type` does not make its group wait; the
+  group is owed through its other member.
+- A `one_of` group whose every member's subject is decided `not_this_type` does not wait and gives
+  no `document_missing`.
+
+## Amendment 43 (2026-12-11): the facts in force, read as the frontier reads them
+
+**Status**: Accepted 2026-12-11 (#7772). It does not change the status of the base ADR.
+
+Serves #7758 point 8:
+
+> **No read gives an operation's current facts** (read A24.1: the header `get` returns holds none;
+> tried: `operation.get`). A caller reads `operation.export_records` and keeps the latest per
+> identity and field itself, which repeats the order section 9 defines. Ask:
+> `operation.facts(operation, as_of?)`, or a member of `get`, giving for each identity and field
+> the fact in force with its record and change key.
+
+### A43.1 The verb
+
+`operation.facts(operation, as_of?, basis?)` reads one operation the call reads and writes nothing.
+It is a verb of its own; the header `get` gives (A24.1) is unchanged.
+
+The facts it gives are the facts the frontier reads. For each field and subject (an identity, or the
+operation when a fact names none) the fact in force is the last fact record of that field and
+subject in the order records apply as of `as_of` under `basis` (section 9). The frontier of an
+operation of a type reads facts through this one fold, for its steps, its rules and the answers it
+gives a form, and `operation.facts` reads them through the same fold, so the two cannot name
+different records in force. On an operation typed by a typing record the records are read as A15.9
+reads them, which keeps facts as recorded.
+
+A field is reported as recorded. Two names of one field, an alias and its canonical name, are not
+folded together: each gives a fact of its own. On an operation opened with no type the frontier
+answers a form with the names of one field read as that field, a read of the forms pack that
+`operation.facts` does not make; there the two can differ, and only where a field was recorded
+under two of its names.
+
+### A43.2 What a fact gives
+
+- `field`, `identity` (null for a fact about the operation) and `value`.
+- `sequence`: the record's identity within the operation. With the operation id it names the
+  record.
+- `key`: the caller key the record was written under.
+- `change`: the change key the record carries (A15.3), or null when it carries none.
+- `observed_at` and `recorded_by`.
+- `superseded_by`: the sequence of the first record applied as of the read whose
+  `supersedes_sequence` names this fact's record, or null when none does.
+
+Facts are ordered by field, then the fact about the operation before facts about identities, then
+by identity kind and key. The reply also gives `operation_id`, `namespace`, `type`, `as_of`,
+`basis` and `records_applied`, as `check` does.
+
+### A43.3 A superseded record
+
+Only `operation.import_records` writes `supersedes_sequence`. The frontier's fold does not read it:
+a fact whose record a later record supersedes is still the fact in force. `operation.facts` keeps
+that fold exactly and shows the supersession in `superseded_by`, so what a caller reads never
+departs from what the frontier applies. Whether the frontier, `check` and `conform` should leave a
+superseded record out is #7770.
+
+### A43.4 Declaration and access
+
+`operation.facts` is not a declared verb under ADR-007; declaring it is a change of its own, with
+the ADR-007 arms run. The gate classifies it `Read` (`domain-effects-v61`). It reads the records
+through the statement the frontier reads them through, and the change key from the stored bytes as
+`operation.trace` does.
+
+### A43.5 Acceptance
+
+- The last fact of a field and subject is in force; a fact about an identity is a fact apart from
+  the operation's fact of the same field.
+- `as_of` before the second fact of a field gives the first.
+- `basis: recorded` reads a back-dated record in stored order, where `observed` reads it in
+  observed order.
+- On an operation opened with no type, `type` is null and only fact records give facts, in field
+  order.
+- An operation the call does not read is not found.
+- A superseded record's fact is still in force and gives the sequence of the record that
+  supersedes it; with no superseding record it gives null.

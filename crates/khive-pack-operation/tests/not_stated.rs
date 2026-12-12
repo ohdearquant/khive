@@ -358,7 +358,7 @@ async fn a_disabled_rule_precedes_optional_unbound_slot_and_unstated_counts() {
     let frontier = store.frontier().await;
     assert_eq!(
         frontier["lines_not_asked"],
-        json!({"rule": 1, "optional_slot_unbound": 1}),
+        json!({"rule": 1, "optional_slot_unbound": 1, "not_this_type": 0}),
         "{frontier}"
     );
     assert_eq!(

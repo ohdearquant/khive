@@ -78,6 +78,7 @@ const COLLECTIONS: &[(&str, &[&str])] = &[
     ),
     ("operation.contract", &["parts"]),
     ("operation.export_records", &["operations"]),
+    ("operation.facts", &["facts"]),
     (
         "operation.frontier",
         &[
@@ -128,7 +129,7 @@ fn handler(name: &'static str) -> HandlerDef {
 
 #[test]
 fn paired_collection_census_has_exact_root_declarations() {
-    assert_eq!(COLLECTIONS.len(), 59);
+    assert_eq!(COLLECTIONS.len(), 60);
     assert!(COLLECTIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
     for &(name, fields) in COLLECTIONS {
         assert_eq!(

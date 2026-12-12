@@ -118,6 +118,12 @@ One more read handler followed:
   `type_namespace` name a published version and `proposal` names a candidate in its place. It writes
   nothing.
 
+One more read handler followed:
+
+- `operation.facts` (`operation`, `as_of`, `basis`): `pack_facts.rs::facts` reads one operation's
+  records through the SQL reader and the type it pins, and folds the facts in memory as the
+  frontier does. `as_of` and `basis` choose the records applied. It writes nothing.
+
 Parameters were then added to read handlers:
 
 - `operation.frontier` (`forms`): on an operation opened without a type,
