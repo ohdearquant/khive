@@ -649,7 +649,7 @@ impl OperationPack {
                 Ok(boxed(json!(supersedes)))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
+        let out = self.run_unit(op).await?;
         let supersedes = unit_value(out, &verb)?;
         Ok(json!({
             "decision": {

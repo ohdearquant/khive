@@ -48,6 +48,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field; decided as another type, the load warns and the rule stays unchecked. An export holding
   such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
   (ADR-223 Amendment 14, #7758).
+- **Operation refusals carry their code.** A refusal an `operation.*` verb gives now arrives with
+  kind `invalid_input`, `code` set to the refusal's code (for example `operation_present`) and the
+  same code in `details.refusal`, whether it is raised before the verb writes or inside the
+  transaction that writes its records. Before, it arrived as kind `runtime_error` with no code, or,
+  when raised inside that transaction, as kind `storage` with code `writer_task_request_failed`.
+  The message text is unchanged (#7784).
+- **`operation.open` with no `version` opens the version in force.** `operation.define` and
+  `operation.propose` take `effective_from`, the time from which a version may be in force; with
+  none it is the time the version is published, and it is kept outside every digest. A version is
+  in force at a time when its `effective_from` is at or before it and it is approved, or when it
+  names no approvers and no earlier version of the type does. `open` takes the one in force at
+  `as_of` with the latest `effective_from`, and refuses `no_version_in_force` when there is none.
+  `as_of` defaults to the time of the call; `observed_at` never picks the version, so a back-dated
+  open that wants the version of its day names `as_of`. Naming a version that is not approved is
+  refused `version_unapproved` unless the call gives `unapproved: true`. The operation keeps the
+  version it opened with and every later read uses it. The reply, `operation.get` and
+  `operation.list` give `opened_unapproved` and the `as_of` the open resolved with, and records
+  documents carry both.
+  `operation.contract` takes `as_of` and gives `effective_from` and `in_force`. A version defined
+  after an approved one is in force nowhere until it is approved, and counts an approval only for
+  a role the newest approved earlier version also allows for that part (ADR-222 A44.6, #7758).
+- **Trace reads give the order of acts on one document.** Two acts are on one document when both
+  name the same document record by `document`. `operation.trace` gives each element
+  `on_document_before`, the positions of the elements whose acts are on its act's document and
+  were observed strictly earlier. `operation.traces` gives each group `on_document_order`, the
+  pairs `{earlier, later, n, of}` of elements that occur once in every operation of the group, are
+  on one document in every operation, and come in that order in every operation; a group of one
+  operation gives none. Acts observed at the same time are unordered, and the trace key does not
+  read this order, so no group changes. A version 1 that `operation.propose` reads from a group of
+  two or more operations now places a step after the step the group's `on_document_order` puts
+  directly before it, and that line's source names the pairs it read; a candidate from such a
+  group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
 
 ### Storage
 
@@ -104,6 +136,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `kind = "postgres"` backend needs a `postgres` build.** A `kkernel` built without the
   `postgres` feature refuses such a backend by name at startup, and `full` does not include it.
   Build with `cargo install --path crates/kkernel --locked --features full,postgres` to serve one.
+- **`operation.open` with no `version` no longer takes the latest published version on a type
+  whose versions name approvers.** It takes the newest version in force, so a version published
+  by `operation.define` and not yet approved is not opened by default, and a type with no version
+  approved in the namespace the call writes is refused `no_version_in_force`. Approve the version,
+  or name it with `unapproved: true`. A type none of whose versions names approvers opens as
+  before. Types moved into a store by bundle arrive without their approvals (#7779).
+- **The first start adds three columns.** SQLite stores gain
+  `operation_definitions.effective_from_us`, `operations.opened_unapproved` and
+  `operations.opened_as_of_us` on start; Postgres stores run operation migration 6. Existing rows
+  read as effective from their publication time and as opened with `opened_unapproved` and `as_of`
+  null. A records document that carries `opened_unapproved` or `opened_as_of_us` does not import
+  into an earlier build.
+- **Operation refusals are `invalid_input` with a `code`.** A caller that recognised an
+  operation refusal by kind `runtime_error`, or by kind `storage` with code
+  `writer_task_request_failed`, reads kind `invalid_input` and `code` instead.
 
 ### Security
 

@@ -206,10 +206,15 @@ impl Store {
         }
     }
 
-    /// An operation of the office opened with the newest sign-off, holding `items`.
+    /// An operation of the office opened with sign-off version 1, holding `items`. The office has
+    /// approved no version, so the open names version 1 and `unapproved`.
     async fn operation(&self, items: Value) -> String {
         let opened = self
-            .call(office(), "operation.open", json!({"type": "sign-off"}))
+            .call(
+                office(),
+                "operation.open",
+                json!({"type": "sign-off", "version": 1, "unapproved": true}),
+            )
             .await;
         let operation = opened["operation_id"]
             .as_str()
@@ -880,7 +885,11 @@ async fn the_population_is_the_operations_the_caller_reads() {
         .await;
     let elsewhere = caller("preparer-9", "office-9", &[TYPES]);
     let opened = store
-        .call(elsewhere, "operation.open", json!({"type": "sign-off"}))
+        .call(
+            elsewhere,
+            "operation.open",
+            json!({"type": "sign-off", "version": 1, "unapproved": true}),
+        )
         .await;
     let unread = opened["operation_id"].as_str().expect("id").to_owned();
 

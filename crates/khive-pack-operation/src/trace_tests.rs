@@ -264,6 +264,7 @@ fn dense_order_closure_matches_independent_matrix() {
             element: (None, Some(format!("type-{index}")), None),
             sequence: index as i64,
             observed_us: index as i64,
+            document: None,
             fields_before: BTreeSet::new(),
             fields_after: BTreeSet::new(),
         })
@@ -308,6 +309,7 @@ fn dense_order_closure_contains_every_earlier_element() {
             element: (None, Some(format!("type-{index}")), None),
             sequence: index as i64,
             observed_us: index as i64,
+            document: None,
             fields_before: BTreeSet::new(),
             fields_after: BTreeSet::new(),
         })
@@ -333,6 +335,7 @@ fn order_closure_follows_a_long_chain() {
             element: (None, Some(format!("type-{index}")), None),
             sequence: index as i64,
             observed_us: index as i64,
+            document: None,
             fields_before: BTreeSet::new(),
             fields_after: BTreeSet::new(),
         })
@@ -393,6 +396,7 @@ fn trace_element_limit_accepts_the_bound_and_refuses_one_more() {
             element: (None, None, None),
             sequence: index as i64,
             observed_us: index as i64,
+            document: None,
             fields_before: BTreeSet::new(),
             fields_after: BTreeSet::new(),
         })

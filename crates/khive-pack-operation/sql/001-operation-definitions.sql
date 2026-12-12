@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS operation_definitions (
     created_at_us INTEGER NOT NULL CHECK (created_at_us >= 0),
     published_by TEXT,
     proposal_id TEXT,
+    effective_from_us INTEGER,
     PRIMARY KEY (namespace, definition_id, version)
 );
 
