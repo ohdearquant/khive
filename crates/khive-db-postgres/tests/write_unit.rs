@@ -174,6 +174,92 @@ fn url_with_host_port(base: &PostgresUrl, host: &str, port: u16) -> PostgresUrl 
 }
 
 #[tokio::test]
+async fn entity_reads_parse_merge_ids_while_export_preserves_their_spelling() {
+    use khive_storage::transfer::parse_ndjson;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wu_entity");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    let stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .unwrap(),
+    );
+    take_test_claim(&stores, "wu-entity", "holder").await;
+    let live = Uuid::new_v4();
+    let gone = Uuid::new_v4();
+    let event = Uuid::new_v4();
+    let raw_event = event.simple().to_string().to_ascii_uppercase();
+    let seed = admin.write_transaction("seed").await.unwrap();
+    seed.batch_execute(&format!(
+        r#"INSERT INTO "{schema}".entities
+               (id, namespace, kind, name, properties, tags, created_at, updated_at,
+                deleted_at, merged_into, merge_event_id, content_ref)
+           VALUES ('{live}', 'ns', 'concept', 'Live', '{{"x":1}}', '["one"]', 10, 20,
+                   NULL, NULL, NULL, 'sha256:abc'),
+                  ('{gone}', 'ns', 'concept', 'Old', NULL, '[]', 1, 2,
+                   3, '{live}', '{raw_event}', NULL);
+           INSERT INTO "{schema}".entity_aliases (namespace, entity_id, alias, origin, created_at)
+           VALUES ('ns', '{live}', 'Old', 'merge', 4);"#
+    ))
+    .await
+    .unwrap();
+    seed.commit().await.unwrap();
+
+    let unit = stores.write_unit().await.unwrap();
+    let current = unit.get_entity(live).await.unwrap().unwrap();
+    let merged = unit
+        .get_entity_including_deleted(gone)
+        .await
+        .unwrap()
+        .unwrap();
+    unit.commit().await.unwrap();
+    assert_eq!(current.aliases[0].alias, "Old");
+    assert_eq!(current.properties, Some(json!({"x":1})));
+    assert_eq!(current.tags, ["one"]);
+    assert_eq!(current.content_ref.as_deref(), Some("sha256:abc"));
+    assert_eq!((merged.version, merged.deleted_at), (1, Some(3)));
+    assert_eq!(merged.merged_into, Some(live));
+    assert_eq!(merged.merge_event_id, Some(event));
+    assert!(merged.properties.is_none() && merged.aliases.is_empty());
+
+    let export = parse_ndjson(&stores.export_ndjson().await.unwrap()).unwrap();
+    assert_eq!(export.aliases.len(), 1);
+    assert_eq!(export.aliases[0].alias, "Old");
+    assert_eq!(export.entities.len(), 2);
+    let by_id = |id: Uuid| {
+        let id = id.to_string();
+        export.entities.iter().find(|e| e.id == id).unwrap()
+    };
+    let row = by_id(live);
+    assert_eq!(row.properties, current.properties);
+    assert_eq!(row.tags, current.tags);
+    assert_eq!(row.content_ref, current.content_ref);
+    let row = by_id(gone);
+    assert_eq!(row.deleted_at, merged.deleted_at);
+    assert_eq!(row.merged_into, Some(live.to_string()));
+    assert_eq!(row.merge_event_id.as_deref(), Some(raw_event.as_str()));
+
+    let tx = admin.write_transaction("corrupt_tags").await.unwrap();
+    tx.batch_execute(&format!(
+        r#"UPDATE "{schema}".entities SET tags = '[1]', version = 2 WHERE id = '{live}'"#
+    ))
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let read = stores.get_entity(live).await.unwrap_err();
+    let export = stores.export_ndjson().await.unwrap_err();
+    assert_eq!(read.capability(), Some(StorageCapability::Entities));
+    assert_eq!(export.capability(), Some(StorageCapability::Sql));
+    assert!(read.to_string().contains("get_entity: entities.tags:"));
+    assert!(export.to_string().contains("export_ndjson: entities.tags:"));
+    drop(stores);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
 async fn entity_and_owned_row_roll_back_on_drop_and_persist_on_commit() {
     let Some(url) = live_url() else { return };
     let schema = fresh_schema("wu_atomic");
