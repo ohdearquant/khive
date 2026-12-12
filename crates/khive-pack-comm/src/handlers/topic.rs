@@ -119,7 +119,8 @@ pub(crate) async fn thread_is_topic(
         ..Default::default()
     };
     let page = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .query_notes_filtered_count_free(
             token.namespace().as_str(),
             &filter,
@@ -627,7 +628,7 @@ async fn replay_post(
     holder: Uuid,
 ) -> Result<Value, RuntimeError> {
     let conflict = || identity.conflict(holder);
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let outbound = store.get_note(holder).await?.ok_or_else(conflict)?;
     let props = outbound.properties.as_ref().ok_or_else(conflict)?;
     let physical = identity.physical_key(token);

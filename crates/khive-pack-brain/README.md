@@ -120,6 +120,14 @@ existing response. Sampled windows expose the cross only as
 full-window walk and safety bound. Grouping adds no separate cell-count budget
 or authorization path. See the [grouping contract](docs/api/event-count-groups.md).
 
+To see which failures belong to each verb, use
+`group_by=["verb","error_class"]`. `counts_by_verb_and_error_class` nests the
+failed-audit counts by verb and class; missing or invalid classes use
+`unclassified`. Success and non-audit rows do not contribute. Known cells sum
+to the existing flat class counts, and the `unclassified` cells sum to
+`unclassified_error_count`. An empty selection returns `{}`; sampled windows
+use `counts_by_verb_and_error_class_page_scoped` over the same fetched rows.
+
 Feedback uses a known `served_by_profile_id` as supplied. If that ID is unknown
 (including a bare role name), it resolves through the caller's actor, namespace,
 and recall-consumer binding, using the same table as recall. It does not create

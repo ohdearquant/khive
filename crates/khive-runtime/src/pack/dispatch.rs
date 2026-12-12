@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,16 +16,17 @@ use crate::runtime::NamespaceToken;
 
 use super::audit::{
     enrich_brain_feedback_batch_success, enrich_search_success, enrich_stream_truncate_success,
-    enrich_update_record_success, stamp_client_cwd, stamp_error_class,
+    enrich_update_record_success, stamp_client_cwd, stamp_error_class, stamp_handler_error,
 };
 use super::request_identity::edge_endpoint_table;
 #[cfg(doc)]
 use super::IdResolutionMode;
 use super::{
     append_audit_event_best_effort, fold_audit_obligation, identifier_resolution_help_for,
-    link_audit_success_from_result, masked_audit_event, persist_git_digest_receipt,
-    resolution_mode_contract, resolve_explicit_namespace, GitDigestReceiptOutcome,
-    InterceptedDispatchResult, RequestIdentity, VerbRegistry, VerifiedActor,
+    link_audit_success_from_result, masked_audit_event, observe_bindings,
+    persist_git_digest_receipt, resolution_mode_contract, resolve_explicit_namespace,
+    stamp_observed_bindings, CallScope, GitDigestReceiptOutcome, InterceptedDispatchResult,
+    RequestIdentity, RequestScope, VerbRegistry, VerifiedActor,
 };
 
 impl VerbRegistry {
@@ -149,7 +152,9 @@ impl VerbRegistry {
     /// callers log the returned error.
     pub fn authorize_namespace(&self, ns: Namespace) -> Result<(), RuntimeError> {
         let actor = crate::actor_identity::resolve_actor(self.actor_id.as_deref());
-        let req = GateRequest::new(actor, ns, "authorize", serde_json::Value::Null);
+        // A namespace authorized for writes is also read (ADR-007).
+        let req = GateRequest::new(actor, ns.clone(), "authorize", serde_json::Value::Null)
+            .with_scope(Some(ns.clone()), vec![ns]);
         match self.gate.check(&req) {
             Ok(decision) if decision.is_allow() => Ok(()),
             Ok(GateDecision::Deny { reason }) => {
@@ -274,8 +279,9 @@ impl VerbRegistry {
         .await
     }
 
-    /// Intercept an operation with the sealed caller token minted after the
-    /// gate decision. Coordinated reads retain the resolved actor and their
+    /// Intercept an operation with the sealed caller token, minted before the
+    /// gate decision so the Gate request carries its scope, and handed to
+    /// `dispatch` only once the gate admits the call. Coordinated reads retain the resolved actor and their
     /// existing namespace selection without reconstructing identity from args.
     pub async fn dispatch_intercepted_with_token_and_disposition<M, F, Fut>(
         &self,
@@ -301,6 +307,11 @@ impl VerbRegistry {
         let gate_req = self
             .gate_request_with_identity(verb, params, identity)
             .map_err(DispatchError::before_dispatch)?;
+        // The token is minted before the check so the Gate request carries its scope.
+        let token = self
+            .mint_intercepted_read_token(&gate_req, params, identity)
+            .map_err(DispatchError::before_dispatch)?;
+        let gate_req = self.scope_for_call(gate_req, verb, params, &token);
         let gate_decision = khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &gate_req);
         let mut deferred_audit = match gate_decision {
             Ok(decision) => {
@@ -348,7 +359,6 @@ impl VerbRegistry {
         };
 
         let started = Instant::now();
-        let token = self.mint_intercepted_read_token(&gate_req, params, identity);
         let (mut result, search_arms) =
             crate::search_audit::capture(verb == "search", async { dispatch(token).await }).await;
         let domain_succeeded = result.is_ok();
@@ -374,6 +384,7 @@ impl VerbRegistry {
             let outcome = persist_git_digest_receipt(
                 self.event_store.as_ref(),
                 self.audit_batch.as_ref(),
+                self.gate.as_ref(),
                 &gate_req,
                 deferred_audit.as_ref(),
                 &mut receipt_result,
@@ -426,7 +437,9 @@ impl VerbRegistry {
         let Some(store) = &self.event_store else {
             return Ok(());
         };
-        let success_row = self.audit_success_row_action(verb, result.ok());
+        let observed = observe_bindings(self.gate.as_ref(), gate_req, result.ok());
+        let success_row =
+            self.audit_success_row_action_observed(verb, result.ok(), observed.is_some());
         if success_row.is_skipped() {
             return Ok(());
         }
@@ -499,8 +512,9 @@ impl VerbRegistry {
                 enrich_search_success(&mut event, gate_req, value, search_arms);
                 enrich_update_record_success(&mut event, gate_req, value);
             }
-            Err(error) => stamp_error_class(&mut event, error.audit_error_class()),
+            Err(error) => stamp_handler_error(&mut event, error),
         }
+        stamp_observed_bindings(&mut event, observed.as_deref());
         let producer = if result.is_ok() {
             crate::audit_batch::AuditProducer::DispatchSucceeded
         } else {
@@ -524,12 +538,12 @@ impl VerbRegistry {
         kind: &str,
         key: &str,
     ) -> bool {
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.namespace().clone(),
             "list",
             serde_json::json!({"kind":"note", "note_kind":kind, "key_prefix":key}),
-        );
+        ));
         self.gate
             .check(&request)
             .is_ok_and(|decision| decision.is_allow())
@@ -538,12 +552,12 @@ impl VerbRegistry {
     /// A keyed entity create may reveal the key's holder only when the same
     /// caller can list entities of that kind (ADR-221 section 1).
     pub fn allows_entity_key_disclosure(&self, token: &NamespaceToken, kind: &str) -> bool {
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.namespace().clone(),
             "list",
             serde_json::json!({"kind": kind}),
-        );
+        ));
         self.gate
             .check(&request)
             .is_ok_and(|decision| decision.is_allow())
@@ -569,24 +583,24 @@ impl VerbRegistry {
         gate_req: &GateRequest,
         params: &Value,
         identity: Option<&RequestIdentity>,
-    ) -> NamespaceToken {
+    ) -> Result<NamespaceToken, RuntimeError> {
+        let request_scope = identity.and_then(RequestIdentity::request_scope);
         // Preserve the coordinator's existing namespace selection: the gate
         // namespace is primary, and explicit namespace input stays narrow.
         let visible = if params.get("namespace").is_some() {
             Vec::new()
+        } else if let Some(request_scope) = request_scope {
+            // A request scope's read set is exact (ADR-007): no `local` beside it.
+            request_scope.read().to_vec()
         } else {
             let mut visible = match identity {
-                Some(identity) => identity
-                    .visible_namespaces
-                    .iter()
-                    .filter_map(|namespace| Namespace::parse(namespace).ok())
-                    .collect(),
+                Some(identity) => identity.parsed_visible_namespaces()?,
                 None => self.visible_namespaces.clone(),
             };
             visible.push(Namespace::local());
             visible
         };
-        NamespaceToken::mint_with_visibility(
+        let token = NamespaceToken::mint_with_visibility(
             gate_req.namespace.clone(),
             visible,
             gate_req.actor.clone(),
@@ -599,11 +613,48 @@ impl VerbRegistry {
                 .map(str::to_owned),
         )
         .with_request_id(identity.and_then(|identity| identity.request_id))
-        .with_owned_namespaces(self.owned_namespaces_for(identity))
+        .with_owned_namespaces(match request_scope {
+            Some(request_scope) => request_scope.owned().to_vec(),
+            None => self.owned_namespaces_for(identity),
+        })
         .with_process_ref(match identity {
             Some(identity) => identity.process_ref.clone(),
             None => crate::config::process_ref_from_env(),
         })
+        .with_request_scope(request_scope.cloned());
+        Ok(match request_scope {
+            Some(request_scope) => token.with_default_visible(request_scope.read().to_vec()),
+            None => token,
+        })
+    }
+
+    /// `gate_req` with the scope of a call made with `token` (ADR-007): the namespace
+    /// it writes, as the pack owning `verb` reports it or else the token's own, and
+    /// the token's visible set, or the caller's whole read set when the owning pack
+    /// reports that the call reads its default read set too. A call under a request
+    /// scope reads that scope's read set, whichever namespace it names.
+    fn scope_for_call(
+        &self,
+        gate_req: GateRequest,
+        verb: &str,
+        params: &Value,
+        token: &NamespaceToken,
+    ) -> GateRequest {
+        let pack = self
+            .packs
+            .iter()
+            .find(|pack| pack.handlers().iter().any(|handler| handler.name == verb));
+        let write_namespace = pack
+            .and_then(|pack| pack.write_namespace(verb, params, token))
+            .unwrap_or_else(|| token.namespace().clone());
+        let read_set = if let Some(request_scope) = token.request_scope() {
+            request_scope.read().to_vec()
+        } else if pack.is_some_and(|pack| pack.reads_default_read_set(verb, params)) {
+            token.caller_read_set()
+        } else {
+            token.visible_namespaces().to_vec()
+        };
+        gate_req.with_scope(Some(write_namespace), read_set)
     }
 
     fn gate_request_with_identity(
@@ -612,10 +663,24 @@ impl VerbRegistry {
         params: &Value,
         identity: Option<&RequestIdentity>,
     ) -> Result<GateRequest, RuntimeError> {
+        if let Some(identity) = identity {
+            identity.parsed_visible_namespaces()?;
+        }
         let default_namespace = identity
             .map(|id| id.namespace.as_str())
             .unwrap_or(self.default_namespace.as_str());
         let namespace = resolve_explicit_namespace(params, default_namespace)?;
+        // A call under a request scope reads and writes only namespaces of the
+        // scope's read set (ADR-007): one outside it is refused before the Gate,
+        // and nothing is read or written.
+        if let Some(request_scope) = identity.and_then(RequestIdentity::request_scope) {
+            if !request_scope.read().contains(&namespace) {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "namespace {:?} is not in this call's read set",
+                    namespace.as_str()
+                )));
+            }
+        }
         let actor_id = identity
             .map(|id| id.actor_id.as_deref())
             .unwrap_or(self.actor_id.as_deref());
@@ -735,7 +800,7 @@ impl VerbRegistry {
         scope: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
         let identity = RequestIdentity::from_token(scope);
-        self.dispatch_with_authority(verb, params, Some(identity), false, Some(scope))
+        self.dispatch_with_authority_boxed(verb, params, Some(identity), false, Some(scope))
             .await
             .map_err(DispatchError::into_source)
     }
@@ -748,8 +813,28 @@ impl VerbRegistry {
         params: Value,
         identity: Option<RequestIdentity>,
     ) -> Result<Value, DispatchError> {
-        self.dispatch_with_authority(verb, params, identity, false, None)
+        self.dispatch_with_authority_boxed(verb, params, identity, false, None)
             .await
+    }
+
+    /// Build the dispatch future inside this plain function and box it.
+    ///
+    /// An unoptimized build reserves room in an async function's poll frame for
+    /// every future that function constructs, and a future that holds another
+    /// inline is at least as large as the one it holds. The dispatch future is
+    /// large, so constructed inline in each `dispatch_*` entry point it was
+    /// copied into every frame between the request layer and the pack handler.
+    /// Built here, it is constructed in a frame that returns before the first
+    /// poll, and every caller holds one pointer.
+    fn dispatch_with_authority_boxed<'a>(
+        &'a self,
+        verb: &'a str,
+        params: Value,
+        identity: Option<RequestIdentity>,
+        actor_verified: bool,
+        scope: Option<&'a NamespaceToken>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, DispatchError>> + Send + 'a>> {
+        Box::pin(self.dispatch_with_authority(verb, params, identity, actor_verified, scope))
     }
 
     async fn dispatch_with_authority(
@@ -809,6 +894,137 @@ impl VerbRegistry {
             scope.is_some_and(NamespaceToken::declared_default_read)
         };
         gate_req.context.declared_default_read = declared_default_read;
+
+        // Mint the authorized storage token at the dispatch boundary, before the
+        // Gate is consulted: the Gate request carries the namespace this token
+        // writes and the set it reads (ADR-007), taken from the token itself. A
+        // denied call drops the token unused.
+        //
+        // Writes pin to `local` by default. Actor identity and config
+        // `[actor] id` are attribution and gate-context inputs only: they
+        // never route storage. The explicit `namespace=` request param is a
+        // precise single-namespace escape: the caller deliberately
+        // reads/writes exactly that one set; it is NOT widened by `visible_namespaces`.
+        //
+        // When actor_id is configured, mint a token carrying that actor
+        // label so that comm.inbox applies the to_actor filter for directed delivery.
+        // Otherwise, use ActorRef::anonymous() and inbox falls back to party-line.
+        // `actor_id_str` already reflects the per-request identity override
+        // when supplied (resolved above into `resolved_actor`, mirrored into
+        // the gate request). Reusing the same value here guarantees the
+        // gate's actor and the storage token's actor can never diverge.
+        //
+        // On the default (no explicit `namespace=`) path, the read scope
+        // widens to `['local'] ∪ visible_namespaces` (baked, or the
+        // per-request override). `'local'` is always included
+        // (mint_with_visibility deduplicates). Writes remain pinned to
+        // `'local'`. Per-actor distinctions use view-layer tag filters
+        // (assignee, actor_id, from/to), not namespace partitions. `ns`/
+        // `explicit_namespace` were already validated above: reuse them
+        // instead of re-reading `params["namespace"]` with `as_str()`, which
+        // would silently drop malformed non-string values again.
+        //
+        // The default read set is computed on both paths. The explicit escape
+        // reads only `ns` and keeps the default set beside it, so a handler can
+        // tell a record the request narrowed away from one the caller cannot
+        // read at all. Nothing is read through it (ADR-048 section 9), except
+        // context_entity_id on the gtd task writes, which resolves within this set
+        // (ADR-019 Amendment 12).
+        //
+        // A call under a request scope (`dispatch_as_with_scope`, ADR-007) reads
+        // exactly the scope's read set on every path, with neither `local` nor the
+        // actor's namespace added, and a call that names no namespace writes the
+        // namespace its Gate request names: the scope's write namespace, or the
+        // namespace of the token a nested dispatch was made from.
+        let request_scope = identity
+            .as_ref()
+            .and_then(RequestIdentity::request_scope)
+            .cloned();
+        let default_extra = if let Some(request_scope) = &request_scope {
+            request_scope.read().to_vec()
+        } else {
+            let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
+                Some(id) => id
+                    .parsed_visible_namespaces()
+                    .map_err(DispatchError::before_dispatch)?,
+                None => self.visible_namespaces.clone(),
+            };
+            // ADR-007 Rev 4 Rule 3b, applied once at the seam every identity
+            // path shares: a non-`local` actor reads its own namespace by
+            // default (its episodic memories land there), whether the identity
+            // came from the config loader, a daemon frame, a scheduled replay
+            // or an embedding host. Writes stay pinned to `local` (Rule 0).
+            if let Some(actor_namespace) = resolved_actor
+                .binding_id()
+                .filter(|id| *id != Namespace::LOCAL)
+                .and_then(|id| Namespace::parse(id).ok())
+            {
+                extra_visible.push(actor_namespace);
+            }
+            extra_visible.push(Namespace::local()); // 'local' always readable; mint dedups
+            extra_visible
+        };
+        let token = if explicit_namespace {
+            // Explicit escape: precise single-namespace scope, read+write. NOT widened.
+            let default_visible = match &request_scope {
+                Some(request_scope) => request_scope.read().to_vec(),
+                None => NamespaceToken::mint_with_visibility(
+                    Namespace::local(),
+                    default_extra.clone(),
+                    resolved_actor.clone(),
+                )
+                .visible_namespaces()
+                .to_vec(),
+            };
+            // A declared verb writes `ns` and reads the default set beside it (ADR-007).
+            let read_extra = if declared_default_read {
+                default_extra
+            } else {
+                Vec::new()
+            };
+            NamespaceToken::mint_with_visibility(ns.clone(), read_extra, resolved_actor)
+                .with_default_visible(default_visible)
+        } else if let Some(scope) = scope {
+            // A nested dispatch with no namespace of its own keeps the outer
+            // token's storage scope (`dispatch_in_scope`).
+            NamespaceToken::mint_with_visibility(
+                scope.namespace().clone(),
+                scope.visible_namespaces().to_vec(),
+                resolved_actor,
+            )
+            .with_default_visible(scope.default_visible_namespaces().to_vec())
+        } else if request_scope.is_some() {
+            // Under a request scope: write the Gate request's namespace, read the scope's set.
+            NamespaceToken::mint_with_visibility(ns.clone(), default_extra, resolved_actor)
+        } else {
+            // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
+            NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
+        }
+        .with_gate_namespace(ns.clone())
+        .with_declared_default_read(declared_default_read)
+        .with_gate_explicit_namespace(
+            params
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    scope
+                        .and_then(NamespaceToken::gate_explicit_namespace)
+                        .map(str::to_owned)
+                }),
+        )
+        .with_request_id(request_id)
+        .with_actor_verified(actor_verified)
+        .with_owned_namespaces(match &request_scope {
+            Some(request_scope) => request_scope.owned().to_vec(),
+            None => self.owned_namespaces_for(identity.as_ref()),
+        })
+        .with_process_ref(match identity.as_ref() {
+            Some(id) => id.process_ref.clone(),
+            None => crate::config::process_ref_from_env(),
+        })
+        .with_request_scope(request_scope);
+        gate_req = self.scope_for_call(gate_req, verb, &params, &token);
 
         // Consult the gate.
         //
@@ -932,122 +1148,6 @@ impl VerbRegistry {
             ));
         }
 
-        // Mint the authorized storage token at the dispatch boundary.
-        //
-        // Writes pin to `local` by default. Actor identity and config
-        // `[actor] id` are attribution and gate-context inputs only: they
-        // never route storage. The explicit `namespace=` request param is a
-        // precise single-namespace escape: the caller deliberately
-        // reads/writes exactly that one set; it is NOT widened by `visible_namespaces`.
-        //
-        // When actor_id is configured, mint a token carrying that actor
-        // label so that comm.inbox applies the to_actor filter for directed delivery.
-        // Otherwise, use ActorRef::anonymous() and inbox falls back to party-line.
-        // `actor_id_str` already reflects the per-request identity override
-        // when supplied (resolved above into `resolved_actor`, mirrored into
-        // the gate request). Reusing the same value here guarantees the
-        // gate's actor and the storage token's actor can never diverge.
-        //
-        // On the default (no explicit `namespace=`) path, the read scope
-        // widens to `['local'] ∪ visible_namespaces` (baked, or the
-        // per-request override). `'local'` is always included
-        // (mint_with_visibility deduplicates). Writes remain pinned to
-        // `'local'`. Per-actor distinctions use view-layer tag filters
-        // (assignee, actor_id, from/to), not namespace partitions. `ns`/
-        // `explicit_namespace` were already validated above: reuse them
-        // instead of re-reading `params["namespace"]` with `as_str()`, which
-        // would silently drop malformed non-string values again.
-        //
-        // The default read set is computed on both paths. The explicit escape
-        // reads only `ns` and keeps the default set beside it, so a handler can
-        // tell a record the request narrowed away from one the caller cannot
-        // read at all. Nothing is read through it (ADR-048 section 9).
-        let default_extra = {
-            let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
-                Some(id) => id
-                    .visible_namespaces
-                    .iter()
-                    .filter_map(|s| match Namespace::parse(s) {
-                        Ok(parsed) => Some(parsed),
-                        Err(e) => {
-                            tracing::warn!(
-                                namespace = %s,
-                                error = %e,
-                                "dispatch_with_identity: skipping invalid visible_namespace \
-                                 entry from per-request identity"
-                            );
-                            None
-                        }
-                    })
-                    .collect(),
-                None => self.visible_namespaces.clone(),
-            };
-            // ADR-007 Rev 4 Rule 3b, applied once at the seam every identity
-            // path shares: a non-`local` actor reads its own namespace by
-            // default (its episodic memories land there), whether the identity
-            // came from the config loader, a daemon frame, a scheduled replay
-            // or an embedding host. Writes stay pinned to `local` (Rule 0).
-            if let Some(actor_namespace) = resolved_actor
-                .binding_id()
-                .filter(|id| *id != Namespace::LOCAL)
-                .and_then(|id| Namespace::parse(id).ok())
-            {
-                extra_visible.push(actor_namespace);
-            }
-            extra_visible.push(Namespace::local()); // 'local' always readable; mint dedups
-            extra_visible
-        };
-        let token = if explicit_namespace {
-            // Explicit escape: precise single-namespace scope, read+write. NOT widened.
-            let default_visible = NamespaceToken::mint_with_visibility(
-                Namespace::local(),
-                default_extra.clone(),
-                resolved_actor.clone(),
-            )
-            .visible_namespaces()
-            .to_vec();
-            // A declared verb writes `ns` and reads the default set beside it (ADR-007).
-            let read_extra = if declared_default_read {
-                default_extra
-            } else {
-                Vec::new()
-            };
-            NamespaceToken::mint_with_visibility(ns.clone(), read_extra, resolved_actor)
-                .with_default_visible(default_visible)
-        } else if let Some(scope) = scope {
-            // A nested dispatch with no namespace of its own keeps the outer
-            // token's storage scope (`dispatch_in_scope`).
-            NamespaceToken::mint_with_visibility(
-                scope.namespace().clone(),
-                scope.visible_namespaces().to_vec(),
-                resolved_actor,
-            )
-            .with_default_visible(scope.default_visible_namespaces().to_vec())
-        } else {
-            // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
-            NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
-        }
-        .with_gate_namespace(ns.clone())
-        .with_declared_default_read(declared_default_read)
-        .with_gate_explicit_namespace(
-            params
-                .get("namespace")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    scope
-                        .and_then(NamespaceToken::gate_explicit_namespace)
-                        .map(str::to_owned)
-                }),
-        )
-        .with_request_id(request_id)
-        .with_actor_verified(actor_verified)
-        .with_owned_namespaces(self.owned_namespaces_for(identity.as_ref()))
-        .with_process_ref(match identity.as_ref() {
-            Some(id) => id.process_ref.clone(),
-            None => crate::config::process_ref_from_env(),
-        });
-
         for pack in self.packs.iter().filter(|_| !self.is_verb_disabled(verb)) {
             let handler_def = pack.handlers().iter().find(|v| v.name == verb);
             let mounted_name = pack.mounted_namespace().and_then(|prefix| {
@@ -1152,6 +1252,7 @@ impl VerbRegistry {
                         persist_git_digest_receipt(
                             self.event_store.as_ref(),
                             self.audit_batch.as_ref(),
+                            self.gate.as_ref(),
                             &gate_req,
                             deferred_audit.as_ref(),
                             &mut result,
@@ -1176,7 +1277,13 @@ impl VerbRegistry {
                     || git_digest_receipt_outcome == Some(GitDigestReceiptOutcome::BuildRejected);
                 if let (true, Some(audit)) = (needs_generic_audit, deferred_audit.take()) {
                     if let Some(store) = &self.event_store {
-                        let success_row = self.audit_success_row_action(verb, result.as_ref().ok());
+                        let observed =
+                            observe_bindings(self.gate.as_ref(), &gate_req, result.as_ref().ok());
+                        let success_row = self.audit_success_row_action_observed(
+                            verb,
+                            result.as_ref().ok(),
+                            observed.is_some(),
+                        );
                         let is_link_singleton =
                             verb == "link" && gate_req.args.get("links").is_none();
                         // Read-only pass over `result` first: every arm below
@@ -1221,6 +1328,10 @@ impl VerbRegistry {
                                         .with_payload_schema_version(2)
                                         .with_duration_us(dispatch_us);
                                         stamp_client_cwd(&mut storage_event, &gate_req);
+                                        stamp_observed_bindings(
+                                            &mut storage_event,
+                                            observed.as_deref(),
+                                        );
                                         append_audit_event_best_effort(
                                             self.audit_batch.as_ref(),
                                             store,
@@ -1237,7 +1348,7 @@ impl VerbRegistry {
                                             "link audit v2 enrichment parse failed; \
                                              falling back to v1 audit shape"
                                         );
-                                        let storage_event = self
+                                        let mut storage_event = self
                                             .build_dispatch_audit_event(
                                                 &gate_req,
                                                 &audit,
@@ -1245,6 +1356,10 @@ impl VerbRegistry {
                                                 Some(resource),
                                             )
                                             .with_duration_us(dispatch_us);
+                                        stamp_observed_bindings(
+                                            &mut storage_event,
+                                            observed.as_deref(),
+                                        );
                                         append_audit_event_best_effort(
                                             self.audit_batch.as_ref(),
                                             store,
@@ -1337,11 +1452,9 @@ impl VerbRegistry {
                                     );
                                 }
                                 if let Err(error) = &result {
-                                    stamp_error_class(
-                                        &mut storage_event,
-                                        error.audit_error_class(),
-                                    );
+                                    stamp_handler_error(&mut storage_event, error);
                                 }
+                                stamp_observed_bindings(&mut storage_event, observed.as_deref());
                                 if let Some(diagnostic) =
                                     gtd_evidence.diagnostic(&gate_req.namespace)
                                 {
@@ -1454,6 +1567,10 @@ impl VerbRegistry {
                     Some(crate::cost_unit::base_resource_payload(request_id)),
                 );
                 stamp_error_class(&mut storage_event, failure.audit_error_class());
+                stamp_observed_bindings(
+                    &mut storage_event,
+                    observe_bindings(self.gate.as_ref(), &gate_req, None).as_deref(),
+                );
                 // Dispatch already returns `UnknownVerb` below regardless, so
                 // — as with the deny paths above — there is no success
                 // outcome to fold a commit failure into.
@@ -1512,8 +1629,68 @@ impl VerbRegistry {
                 .collect(),
             process_ref: crate::config::process_ref_from_env(),
             request_id: None,
+            scope: None,
         };
         self.dispatch_with_authority(verb, params, Some(identity), true, None)
+            .await
+            .map_err(DispatchError::into_source)
+    }
+
+    /// Dispatch a verb under an out-of-band verified actor identity, with the
+    /// namespaces of `scope` in place of the registry's baked lists (ADR-007, a
+    /// read set chosen per request by a verified host).
+    ///
+    /// The call is made as [`Self::dispatch_as`] makes it, the actor marked as
+    /// verified. It reads exactly `scope.read()`: dispatch adds neither `local`
+    /// nor the actor's own namespace, and the handler token's default read set is
+    /// `scope.read()` too. A call that names no `namespace` writes
+    /// `scope.write()`. A call that names one outside `scope.read()` is refused as
+    /// invalid input naming it, before the Gate check, and nothing is read or
+    /// written. `scope.owned()` replaces the registry's owned namespaces. A nested
+    /// dispatch made from the handler's token through
+    /// [`RequestIdentity::from_token`] keeps the scope. The scope bounds what a
+    /// call lists, searches, recalls and traverses and where it writes by
+    /// default, not what it reaches by id.
+    ///
+    /// The host is trusted for the scope as it is for the actor: only code
+    /// holding a `VerbRegistry` can pass either, and the runtime compares neither
+    /// with a baked list. The Gate still decides whether the call proceeds, and
+    /// its request carries `scope.read()` as the read set.
+    ///
+    /// Returns `RuntimeError::InvalidInput`, before anything runs, when
+    /// `scope.owned()` lists the verified actor's own id.
+    pub async fn dispatch_as_with_scope(
+        &self,
+        verb: &str,
+        params: Value,
+        verified_actor: VerifiedActor,
+        scope: RequestScope,
+    ) -> Result<Value, RuntimeError> {
+        if scope
+            .owned()
+            .iter()
+            .any(|namespace| namespace.as_str() == verified_actor.as_str())
+        {
+            return Err(RuntimeError::InvalidInput(
+                "RequestScope: owned must not list the verified actor's own id".to_string(),
+            ));
+        }
+        let as_strings = |namespaces: &[Namespace]| {
+            namespaces
+                .iter()
+                .map(|namespace| namespace.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        let identity = RequestIdentity {
+            namespace: scope.write().as_str().to_string(),
+            actor_id: Some(verified_actor.into_inner()),
+            visible_namespaces: as_strings(scope.read()),
+            owned_namespaces: as_strings(scope.owned()),
+            process_ref: crate::config::process_ref_from_env(),
+            request_id: None,
+            scope: Some(CallScope::new(scope)),
+        };
+        self.dispatch_with_authority_boxed(verb, params, Some(identity), true, None)
             .await
             .map_err(DispatchError::into_source)
     }

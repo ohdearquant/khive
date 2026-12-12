@@ -1,8 +1,9 @@
 //! `git.pr_edit` and `git.pr_close` (ADR-182 Amendment 17): change a pull request's title or
 //! body, or close it, under the same gates as the other pull request writes. `git.pr_ready`
-//! (Amendment 28) marks a draft ready for review under the same gates.
+//! (Amendment 28) marks a draft ready for review under the same gates, and `git.pr_update_branch`
+//! (Amendment 42) asks the platform to merge the base into the head under them.
 //!
-//! The three verbs reach this module from `perform_remote` after the shared checks: allowlist, caller
+//! The four verbs reach this module from `perform_remote` after the shared checks: allowlist, caller
 //! policy, credential, platform account, repository identity, the pull request read and the
 //! `expected_head` comparison. What is decided here is who may change a pull request: the
 //! account or actor that opened it, or a caller the `<verb>.others` policy allows.
@@ -120,9 +121,17 @@ impl GitPack {
         if verb == "git.pr_ready" && opened.pr.get("draft").and_then(Value::as_bool) != Some(true) {
             return Err(Failure::refused("pull_request_not_draft"));
         }
+        if verb == "git.pr_update_branch" {
+            super::pr_update_branch::head_in_this_repository(&opened)?;
+        }
         let authority = self
             .pr_change_authority(token, registry, verb, receipt, &opened)
             .await?;
+        if verb == "git.pr_update_branch" {
+            return self
+                .update_branch(n, &expected, authority, receipt, &opened)
+                .await;
+        }
         if verb == "git.pr_ready" {
             return self
                 .mark_ready(n, &expected, authority, receipt, &opened)

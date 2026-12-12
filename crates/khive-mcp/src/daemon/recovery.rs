@@ -466,6 +466,30 @@ pub(super) fn daemon_slow_before_dispatch_error(elapsed_ms: u64) -> McpError {
     )
 }
 
+/// Build the refusal returned when the boot fence's bounded wait ended with
+/// the boot/recovery lock still held (#7546): a cold boot, or a holder that
+/// stopped, kept it past the request's deadline or the fence's own bound.
+/// It carries the same `daemon_slow` reason, `before_dispatch` phase and
+/// `not_committed` disposition as [`daemon_slow_before_dispatch_error`]:
+/// nothing was written, a retry is safe, and it never falls back to local
+/// dispatch (ADR-049 Amendment 14 §3).
+pub(super) fn daemon_boot_lock_held_before_dispatch_error(elapsed_ms: u64) -> McpError {
+    record_daemon_slow(DaemonSlowPhase::BeforeDispatch);
+    daemon_mcp_error(
+        format!(
+            "daemon state uncertain: the daemon boot/recovery lock was still held after \
+             {elapsed_ms} ms of waiting for cold-boot quiescence (daemon_slow); not falling \
+             back to local dispatch to avoid racing a possibly still-initializing index"
+        ),
+        Some(serde_json::json!({
+            "reason": "daemon_slow",
+            "phase": DaemonSlowPhase::BeforeDispatch.as_str(),
+            "elapsed_ms": elapsed_ms,
+            "domain_disposition": khive_runtime::DomainDisposition::NotCommitted.as_str(),
+        })),
+    )
+}
+
 pub(super) fn daemon_unreachable_error(
     frame: &DaemonRequestFrame,
     kind: std::io::ErrorKind,

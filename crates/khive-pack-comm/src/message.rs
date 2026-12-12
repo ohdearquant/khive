@@ -1,5 +1,6 @@
 //! Core message primitives: ID helpers and the dual-write delivery function.
 
+use khive_runtime::error::RequestedWritePhase;
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -144,6 +145,40 @@ fn attach_outbound_id_to_ambiguous_write(outbound_id: Uuid, error: RuntimeError)
         }
         other => other,
     }
+}
+
+fn message_write_phase(
+    verb: &str,
+    from_actor: Option<&str>,
+    to_actor: Option<&str>,
+    attachments: &[khive_storage::NewAttachment],
+    transport: Option<&khive_runtime::comm_transport::SenderEnvelope>,
+) -> RequestedWritePhase {
+    // Attached and node sends are outside this operation-local sole-write proof.
+    if verb == "comm.send" {
+        let recipient = to_actor.map(crate::node_route::classify_recipient);
+        if !attachments.is_empty()
+            || transport.is_some()
+            || recipient.is_some_and(|form| form != crate::node_route::RecipientForm::Local)
+        {
+            RequestedWritePhase::AfterPossibleWrite
+        } else if from_actor.is_some() && recipient == Some(crate::node_route::RecipientForm::Local)
+        {
+            RequestedWritePhase::SoleAtomicWrite
+        } else {
+            RequestedWritePhase::Unproven
+        }
+    } else {
+        RequestedWritePhase::Unproven
+    }
+}
+
+fn message_write_failure(
+    outbound_id: Uuid,
+    phase: RequestedWritePhase,
+    error: RuntimeError,
+) -> RuntimeError {
+    attach_outbound_id_to_ambiguous_write(outbound_id, error).with_requested_write_phase(phase)
 }
 
 pub(crate) fn note_to_message_json(note: &Note) -> Value {
@@ -412,6 +447,8 @@ pub(crate) async fn dual_write_message_with_transport(
     identity: Option<&crate::idempotency::MessageIdentity>,
     transport: Option<khive_runtime::comm_transport::SenderEnvelope>,
 ) -> Result<MessageWrite, RuntimeError> {
+    let write_phase =
+        message_write_phase(verb, from_actor, to_actor, attachments, transport.as_ref());
     let recipient_ns_str = to.trim();
     if from != recipient_ns_str {
         // When actor labels are provided this is an actor-addressed local send;
@@ -715,7 +752,7 @@ pub(crate) async fn dual_write_message_with_transport(
             extra_statements,
         )
         .await
-        .map_err(|error| attach_outbound_id_to_ambiguous_write(outbound_id, error))?
+        .map_err(|error| message_write_failure(outbound_id, write_phase, error))?
         {
             khive_runtime::keyed_message::KeyedMessageWrite::Created {
                 notes,
@@ -739,7 +776,7 @@ pub(crate) async fn dual_write_message_with_transport(
             extra_statements,
         )
         .await
-        .map_err(|error| attach_outbound_id_to_ambiguous_write(outbound_id, error))?
+        .map_err(|error| message_write_failure(outbound_id, write_phase, error))?
     };
     drop(external_admission_guard);
     Ok(MessageWrite {

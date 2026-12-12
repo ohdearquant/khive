@@ -263,6 +263,9 @@ const ACK_LOOKUP_SQL: &str = include_str!("../../../../sql/comm-ack-binding-sele
 
 const ACK_DUE_SQL: &str = include_str!("../../../../sql/comm-ack-due-select.sql");
 
+const ACK_RECIPIENT_DUE_SQL: &str =
+    include_str!("../../../../sql/comm-ack-recipient-due-select.sql");
+
 const ACK_FINISH_SQL: &str = include_str!("../../../../sql/comm-ack-finish-update.sql");
 
 const ACK_FAILED_TRY_SQL: &str = include_str!("../../../../sql/comm-ack-failed-try-update.sql");
@@ -359,6 +362,11 @@ impl RecipientTransportStore {
 
     /// Pending entries at or before `now` (UTC microseconds), oldest first.
     /// Pages are bounded to 1,000 entries; a zero limit returns no entries.
+    ///
+    /// The page spans every recipient agent in the store. Where more than one
+    /// recipient shares a store, a recipient that leaves its due entries
+    /// pending keeps them at the front of this order; a reader acting for one
+    /// recipient uses [`Self::list_due_acknowledgements_for_recipient`].
     pub async fn list_due_acknowledgements(
         &self,
         now: i64,
@@ -370,6 +378,30 @@ impl RecipientTransportStore {
                 let mut statement = conn.prepare(ACK_DUE_SQL)?;
                 let entries = statement
                     .query_map(params![now, limit], read_ack_entry)?
+                    .collect();
+                entries
+            })
+            .await
+    }
+
+    /// Pending entries of one recipient agent at or before `now` (UTC
+    /// microseconds), oldest first, with the bounds of
+    /// [`Self::list_due_acknowledgements`]. The recipient is the
+    /// `recipient_agent_id` of each entry's binding, so entries of other
+    /// recipients never take a place on the page.
+    pub async fn list_due_acknowledgements_for_recipient(
+        &self,
+        recipient_agent_id: &str,
+        now: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<AckJournalEntry>> {
+        let limit = limit.min(1000) as i64;
+        let recipient_agent_id = recipient_agent_id.to_owned();
+        self.notes
+            .with_reader("recipient_acknowledgement_due", move |conn| {
+                let mut statement = conn.prepare(ACK_RECIPIENT_DUE_SQL)?;
+                let entries = statement
+                    .query_map(params![recipient_agent_id, now, limit], read_ack_entry)?
                     .collect();
                 entries
             })

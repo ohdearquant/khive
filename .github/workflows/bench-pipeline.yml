@@ -14,6 +14,8 @@ name: Pipeline Regression Gate
 
 on:
   pull_request:
+    # ready_for_review starts the run when a draft is marked ready; a draft runs nothing here.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/khive-pack-memory/**"
       - "crates/khive-pack-kg/**"
@@ -86,11 +88,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  draft:
+    name: Draft pull request check
+    # A draft pull request skips this job, and with it the job that needs it; marking the draft ready
+    # runs both. Push, schedule and dispatch runs carry no pull request and pass through.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "Not a draft pull request."
+
   pipeline-gate:
     name: Pipeline Regression Gate
-    # Pull requests from this repository's codex/ branches skip this job; the integration/** push
-    # run that merges them runs it on the merged tree.
-    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') && github.event.pull_request.head.repo.full_name == github.repository) }}
+    needs: draft
+    # Pull requests from this repository's work/ branches skip this job.
+    # Combined train/ pull requests run it on the proposed merged tree.
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'work/') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-26.04
     # A build without a restored cache takes 11-16 minutes; this limit leaves margin for one.
     timeout-minutes: 25
@@ -138,7 +151,7 @@ jobs:
       - name: Build kkernel (bench-embedder feature)
         run: |
           set -euo pipefail
-          cargo build --release -p kkernel --features bench-embedder
+          cargo build --release -p kkernel --features full,bench-embedder
           cp target/release/kkernel target/release/kkernel-bench
 
       - uses: astral-sh/setup-uv@v5

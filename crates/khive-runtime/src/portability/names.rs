@@ -9,8 +9,8 @@ use std::collections::{hash_map::Entry, BTreeSet, HashMap};
 
 use khive_db::stores::entity::{
     entity_alias_insert_statement, entity_key_claim_statement, entity_name_alias_delete_statement,
-    entity_upsert_statement, ENTITY_KEY_HOLDER_SQL, NAMESPACE_HELD_KEYS_SQL,
-    NAMESPACE_KEY_ROWS_SQL,
+    entity_upsert_statement, held_entity_keys_for_ids_sql, ENTITY_KEY_HOLDER_SQL,
+    NAMESPACE_HELD_KEYS_SQL, NAMESPACE_KEY_ROWS_SQL,
 };
 use khive_storage::entity::EntityAlias;
 use khive_storage::types::SqlRow;
@@ -241,6 +241,47 @@ pub(super) fn archive_name_writes(
 }
 
 impl KhiveRuntime {
+    /// Keys held by the given entities in the token's namespace, ordered by kind then key.
+    ///
+    /// Missing entities and released keys contribute no rows. Repeated ids do not duplicate
+    /// rows, and each read is bounded to the requested entities.
+    pub async fn held_entity_keys_for_ids(
+        &self,
+        token: &NamespaceToken,
+        ids: &[Uuid],
+    ) -> RuntimeResult<Vec<HeldEntityKey>> {
+        let ids: Vec<_> = ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut keys = Vec::new();
+        if ids.is_empty() {
+            return Ok(keys);
+        }
+        let mut reader = self.sql().reader().await?;
+        for chunk in ids.chunks(900) {
+            let mut params = vec![SqlValue::Text(token.namespace().as_str().to_owned())];
+            params.extend(chunk.iter().map(|id| SqlValue::Text(id.to_string())));
+            let rows = reader
+                .query_all(
+                    SqlStatement::new(held_entity_keys_for_ids_sql(chunk), params)
+                        .labelled("entity-held-keys"),
+                )
+                .await?;
+            for row in &rows {
+                keys.push(HeldEntityKey {
+                    entity_id: row.uuid("entity_id").map_err(column_error)?,
+                    kind: row.text("kind").map_err(column_error)?.to_owned(),
+                    key: row.text("key").map_err(column_error)?.to_owned(),
+                });
+            }
+        }
+        keys.sort_by(|a, b| (&a.kind, &a.key).cmp(&(&b.kind, &b.key)));
+        Ok(keys)
+    }
+
     /// Every key held in the token's namespace, ordered by kind then key.
     ///
     /// A key a soft delete released is not listed, and the released rows are filtered in the

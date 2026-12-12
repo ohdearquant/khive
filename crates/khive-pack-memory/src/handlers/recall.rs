@@ -15,7 +15,7 @@ use khive_runtime::audit_batch::{AuditBatchControl, AuditProducer, PreparedAudit
 use khive_runtime::presentation::{project_row_fields, validate_projection_fields};
 use khive_runtime::{
     micros_to_iso, EventAttribution, KhiveRuntime, Namespace, NamespaceToken, RequestIdentity,
-    RuntimeError, SearchSource, VerbRegistry,
+    Resolved, RuntimeError, SearchSource, VerbRegistry,
 };
 use khive_storage::types::{Direction, NeighborQuery};
 use khive_storage::EdgeRelation;
@@ -368,11 +368,20 @@ impl MemoryPack {
     ) -> Result<Value, RuntimeError> {
         let recall_start = Instant::now();
         let p: RecallParams = deser(params)?;
+        let excluded_ids = p.excluded_ids()?;
         validate_projection_fields(
             "memory.recall",
             p.fields.as_deref(),
             RECALL_PROJECTION_FIELDS,
         )?;
+
+        // The caller's whole read set: the request's visible namespaces and the
+        // default read set dispatch keeps beside an explicit `namespace`. A
+        // hit's `source_id` names a record only when it is stored in this set,
+        // so narrowing the request to one namespace does not hide a source the
+        // caller can read. Taken before the `with_namespace` re-mint below, which
+        // drops the default read set.
+        let read_set: Vec<Namespace> = token.caller_read_set();
 
         // Registry dispatch already supplies an exact token for an explicit
         // namespace. Direct callers must present a token authorized for the
@@ -647,14 +656,16 @@ impl MemoryPack {
         let hydrate_started = Instant::now();
         let (mut memory_ids, mut notes_by_id) =
             self.load_memory_candidate_notes(token, &candidates).await?;
+        memory_ids.retain(|id| !excluded_ids.contains(id));
         let hydrate_elapsed = hydrate_started.elapsed();
         recall_stage_timings.add_hydration(hydrate_elapsed);
 
+        // Excluded IDs never satisfy widening or occupy a fusion rank.
         // Widening must count only candidates the created_at window can keep:
         // the window predicate runs post-fusion, so counting raw candidates
         // would let strong out-of-window rows satisfy the break condition and
-        // starve eligible ones deeper in the corpus. With no window set this
-        // is exactly the candidate count.
+        // starve eligible ones deeper in the corpus. Without a window or ID
+        // exclusions this is exactly the candidate count.
         let in_window = |note: &khive_storage::note::Note| {
             created_after_us.is_none_or(|after| note.created_at >= after)
                 && created_before_us.is_none_or(|before| note.created_at < before)
@@ -685,7 +696,11 @@ impl MemoryPack {
             };
             notes
                 .iter()
-                .filter(|(id, n)| in_window(n) && kept.as_ref().is_none_or(|k| k.contains(id)))
+                .filter(|(id, n)| {
+                    !excluded_ids.contains(id)
+                        && in_window(n)
+                        && kept.as_ref().is_none_or(|k| k.contains(id))
+                })
                 .count()
         };
         let mut eligible_count = count_eligible(&candidates, &notes_by_id);
@@ -745,6 +760,7 @@ impl MemoryPack {
             let hydrate_started = Instant::now();
             (memory_ids, notes_by_id) =
                 self.load_memory_candidate_notes(token, &candidates).await?;
+            memory_ids.retain(|id| !excluded_ids.contains(id));
             let hydrate_elapsed = hydrate_started.elapsed();
             recall_stage_timings.add_hydration(hydrate_elapsed);
             eligible_count = count_eligible(&candidates, &notes_by_id);
@@ -1339,28 +1355,57 @@ impl MemoryPack {
         let full_content = p.full_content.unwrap_or(true);
         const PREVIEW_CHARS: usize = 200;
 
-        // Source provenance is the memory's `annotates` edge (never a property);
-        // read it only when asked, one edge query per returned hit.
+        // Source provenance is the memory's `annotates` edge (never a property),
+        // read only when asked. The edges are read by their stored namespace, as
+        // `memory.remember` reads them, not through a neighbor read: that screens
+        // the target by the request's read scope, which an explicit `namespace`
+        // narrows to that namespace alone. A target is named only when it is live
+        // and stored in the caller's whole read set; otherwise the hit's source_id
+        // is null, with no error and no count of what was withheld.
         let mut source_ids: HashMap<Uuid, Option<String>> = HashMap::new();
         if p.include_source_id.unwrap_or(false) {
-            for id in ranked.iter().map(|sn| sn.id) {
-                let source = self
-                    .runtime
-                    .neighbors_with_query(
-                        &effective_token,
-                        id,
-                        NeighborQuery {
-                            direction: Direction::Out,
-                            relations: Some(vec![EdgeRelation::Annotates]),
-                            limit: Some(1),
-                            min_weight: None,
-                        },
-                    )
-                    .await?
-                    .into_iter()
-                    .next()
-                    .map(|hit| hit.node_id.to_string());
-                source_ids.insert(id, source);
+            let hit_ids: Vec<Uuid> = ranked.iter().map(|sn| sn.id).collect();
+            for id in &hit_ids {
+                source_ids.insert(*id, None);
+            }
+            let mut edges = self
+                .runtime
+                .list_edges_from_sources(&effective_token, &hit_ids, &[EdgeRelation::Annotates])
+                .await?;
+            // The order a neighbour read gives: weight descending, then target.
+            edges.sort_by(|a, b| {
+                b.weight
+                    .partial_cmp(&a.weight)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.target_id.cmp(&b.target_id))
+                    .then(a.id.0.cmp(&b.id.0))
+            });
+            let in_read_set = |namespace: &str| read_set.iter().any(|ns| ns.as_str() == namespace);
+            let mut readable: HashMap<Uuid, bool> = HashMap::new();
+            for edge in edges {
+                if source_ids.get(&edge.source_id).is_none_or(Option::is_some) {
+                    continue;
+                }
+                let target_readable = match readable.get(&edge.target_id) {
+                    Some(known) => *known,
+                    None => {
+                        let known = match self
+                            .runtime
+                            .resolve_edge_endpoint(&effective_token, edge.target_id)
+                            .await?
+                        {
+                            Some(Resolved::Entity(entity)) => in_read_set(&entity.namespace),
+                            Some(Resolved::Note(note)) => in_read_set(&note.namespace),
+                            Some(Resolved::Event(event)) => in_read_set(&event.namespace),
+                            Some(Resolved::PackRecord { .. }) | None => false,
+                        };
+                        readable.insert(edge.target_id, known);
+                        known
+                    }
+                };
+                if target_readable {
+                    source_ids.insert(edge.source_id, Some(edge.target_id.to_string()));
+                }
             }
         }
 

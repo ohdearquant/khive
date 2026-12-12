@@ -1,5 +1,6 @@
 """Deterministic arrival, accounting, lifecycle and legacy-report fixtures."""
 
+import ast
 import contextlib
 import io
 import json
@@ -13,6 +14,17 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from scripts.perf import bench_load_harness as harness
+
+
+# Exact error repr captured in overload/harness.log line 222. Keep the complete
+# wire evidence: retryability alone must not override an unknown disposition.
+LINE_222_ERROR = (
+    "{'capability': None, 'code': 'writer_queue_saturated', "
+    "'domain_disposition': 'unknown', 'kind': 'unavailable', "
+    "'message': 'storage: write queue full: timed out after 250ms waiting for writer task capacity', "
+    "'operation': None, 'retry_after_ms': 250, 'retryable': True, "
+    "'scope': 'writer_admission', 'stage': 'writer_queue_saturated', 'timeout_ms': 250}"
+)
 
 
 class VirtualClock:
@@ -82,6 +94,40 @@ class ImmediatePool:
 
     def shutdown(self, **kwargs):
         self.shutdowns.append(kwargs)
+
+
+class SetupServicePool(ImmediatePool):
+    """Four simulated startup service slots, with real future timeout semantics."""
+
+    def __init__(self, clock, duration):
+        super().__init__()
+        self.clock, self.duration = clock, duration
+        self.slots = [clock()] * 4
+        self.submissions = self.pending = self.max_pending = 0
+        self.deadlines = []
+
+    def submit(self, fn, *args):
+        slot = min(range(len(self.slots)), key=self.slots.__getitem__)
+        duration = self.duration(args[2]) if callable(self.duration) else self.duration
+        ready = max(self.clock(), self.slots[slot]) + duration
+        self.slots[slot] = ready
+        self.submissions += 1
+        self.pending += 1
+        self.max_pending = max(self.max_pending, self.pending)
+        self.deadlines.append(args[-1])
+        pool = self
+
+        class Future:
+            def result(self, timeout=None):
+                remaining = max(0.0, ready - pool.clock())
+                if timeout is not None and remaining > timeout:
+                    pool.clock.sleep(timeout)
+                    raise harness.FutureTimeoutError("simulated setup exceeded its deadline")
+                pool.clock.sleep(remaining)
+                pool.pending -= 1
+                return fn(*args)
+
+        return Future()
 
 
 class OpenLoopArrivalTests(unittest.TestCase):
@@ -179,8 +225,169 @@ class OpenLoopArrivalTests(unittest.TestCase):
             with self.subTest(rate=rate), self.assertRaisesRegex(ValueError, "arrival rate"):
                 harness._drive_open_loop([], None, rate, 1, 0)
 
+    def test_open_loop_distinguishes_typed_store_failure_from_rpc_and_harness_failure(self):
+        clock = VirtualClock()
+        pool = SlowServicePool(clock, [0, 0, 0, 0])
+        worker = (None, harness.WorkerResult(0, 0))
+
+        def update(proc, tenant, sequence, request_id=None):
+            return harness._timed_call(proc, "update", {"id": "fixture"}, request_id)
+
+        responses = [
+            harness.mbc.VerbFailure("update", {"code": "writer_queue_saturated", "retryable": True,
+                                               "timeout_ms": 100}),
+            harness.mbc.VerbFailure("update", {"code": "writer_task_terminated",
+                                               "request_state": "side_effects_unknown"}),
+            RuntimeError("untyped message mentions writer_queue_saturated"),
+            {"updated": True},
+        ]
+        with patch.dict(harness._OP_NAMES, {update: "update"}), \
+                patch.object(harness.bpd, "_call_verb", side_effect=responses):
+            report = harness._drive_open_loop(
+                [worker], pool, 10, 4, 1, pick_op=lambda: update, menu=[(update, 1)],
+                clock=clock, sleep=clock.sleep, request_id_prefix=5,
+            )
+
+        counts = report["classes"]["update"]
+        self.assertEqual({key: counts[key] for key in (
+            "completed", "refused", "failed", "store_refused", "outcome_unknown", "other_failed",
+            "queue_saturated",
+        )}, {"completed": 1, "refused": 0, "failed": 3, "store_refused": 1,
+             "outcome_unknown": 1, "other_failed": 1, "queue_saturated": 1})
+        self.assertEqual(report["records"][0]["timeout_ms"], 100)
+        self.assertEqual(counts["saturation_reply_roundtrip_micros"], report["records"][0]["latency_us"])
+        self.assertIsNone(report["records"][2]["error_code"])
+
 
 class OpenLoopLifecycleTests(unittest.TestCase):
+    def test_readback_negative_control_reverts_exactly_one_verified_update(self):
+        tenant = 2
+        identifiers = ["195bc608-e9ce-489b-95cf-f3be632d407b", "32a5a7f2-5abe-4d7e-9208-20c888b87a40"]
+        store = {}
+        worker = harness.WorkerResult(tenant, 0)
+        records = []
+        for index, ident in enumerate(identifiers):
+            args = {"id": ident, "description": f"acknowledged effect {index}"}
+            store[ident] = {**args, "full_id": ident, "kind": "concept", "namespace": "local",
+                            "name": f"f7-readback-t{tenant}-{index}"}
+            outcome = harness.OpOutcome("update", True, 1)
+            outcome.ack = harness.br.capture_ack(index + 1, tenant, "update", args, {"id": ident})
+            worker.outcomes.append(outcome)
+            records.append({"request_id": index + 1, "state": "completed", "op": "update", "tenant": tenant})
+        arrival = {"counts": {"outstanding": 0}, "records": records, "classes": {"update": {}}}
+
+        def call(proc, verb, args, presentation):
+            self.assertEqual((proc, presentation), ("tenant-2-leader", "verbose"))
+            if verb == "update":
+                self.assertEqual(args["id"], identifiers[0])
+                store[args["id"]]["description"] = args["description"]
+            else:
+                self.assertEqual(verb, "get")
+            return store[args["id"]]
+
+        with patch.object(harness.bpd, "_call_verb", side_effect=call):
+            harness._verify_open_loop_acks([("tenant-2-leader", worker)], ImmediatePool(), arrival, 1, True)
+        result = arrival["readback"]
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["missing_request_ids"], [1])
+        self.assertEqual(result["missing_requests"][0]["effects"],
+                         [{"id": identifiers[0], "reason": "record description differs"}])
+        store[identifiers[0]]["description"] = "acknowledged effect 0"
+
+        def reverse_with_wrong_namespace(proc, verb, args, presentation):
+            if verb == "update":
+                store[identifiers[0]]["namespace"] = "unrelated"
+            return call(proc, verb, args, presentation)
+
+        with patch.object(harness.bpd, "_call_verb", side_effect=reverse_with_wrong_namespace):
+            harness._verify_open_loop_acks([("tenant-2-leader", worker)], ImmediatePool(), arrival, 1, True)
+        self.assertEqual(arrival["readback"]["missing_request_ids"], [1])
+        self.assertFalse(arrival["readback"]["passed"])
+        self.assertEqual(result["classes"]["update"],
+                         {"acknowledged": 2, "found": 1, "missing": 1, "unverified": 0})
+
+    def test_message_readback_uses_resolved_actor_and_original_receipt_pool(self):
+        actor, recipient = "resolved-fixture-actor", "tenant_2_peer"
+        inbound = "195bc608-e9ce-489b-95cf-f3be632d407b"
+        outbound = "32a5a7f2-5abe-4d7e-9208-20c888b87a40"
+        planned = {"comm.send": 1, "comm.mark_read": 1}
+        pool = harness.deque()
+        process = Mock()
+        stored = {
+            inbound: {"full_id": inbound, "kind": "message", "namespace": "local",
+                      "content": "receipt fixture 0",
+                      "properties": {"direction": "inbound", "from_actor": actor, "to_actor": actor, "read": True}},
+            outbound: {"full_id": outbound, "kind": "message", "namespace": "local",
+                       "content": "acknowledged message",
+                       "properties": {"direction": "outbound", "from_actor": actor, "to_actor": recipient}},
+        }
+        calls = []
+
+        def call(proc, verb, args, presentation=None):
+            self.assertIs(proc, process)
+            calls.append(verb)
+            if verb == "whoami":
+                return {"actor_id": actor}
+            if verb == "comm.send":
+                self.assertEqual(args, {"to": actor, "content": "receipt fixture 0", "self_send": True})
+                return {"full_id": outbound, "from": actor, "to": actor}
+            if verb == "comm.inbox":
+                return {"messages": [{"full_id": inbound}], "has_more": False}
+            self.assertEqual((verb, presentation), ("get", "verbose"))
+            return stored[args["id"]]
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(harness, "_spawn_worker_proc", return_value=process),
+            patch.object(harness.bpd, "_handshake"),
+            patch.object(harness, "_attribution_probe"),
+            patch.object(harness.bpd, "_call_verb", side_effect=call),
+        ):
+            worker = harness._prepare_open_worker(
+                "fake", 2, 0, {}, "warn", directory, {}, threading.Event(),
+                planned=planned, receipt_pool=pool, capture_acks=True,
+            )
+            self.assertEqual(calls, ["whoami", "comm.send", "comm.inbox"])
+            self.assertEqual(pool.popleft(), inbound)
+            self.assertFalse(pool)
+            arrivals = [
+                ("comm.send", {"to": recipient, "content": "acknowledged message"},
+                 {"full_id": outbound, "from": actor, "to": recipient}),
+                ("comm.mark_read", {"ids": [inbound]},
+                 {"status": "success", "marked_count": 1,
+                  "results": [{"full_id": inbound, "status": "success", "read": True}]}),
+            ]
+            records = []
+            for request_id, (verb, args, result) in enumerate(arrivals, start=1):
+                outcome = harness.OpOutcome(verb, True, 1)
+                outcome.ack = harness.br.capture_ack(request_id, 2, verb, args, result)
+                worker[1].outcomes.append(outcome)
+                records.append({"request_id": request_id, "state": "completed", "op": verb, "tenant": 2})
+            arrival = {"counts": {"outstanding": 0}, "records": records, "classes": {op: {} for op in planned}}
+            harness._verify_open_loop_acks([worker], ImmediatePool(), arrival, 1, False)
+            self.assertTrue(arrival["readback"]["passed"])
+            self.assertEqual(arrival["readback"]["found"], 2)
+
+            stored[outbound]["properties"]["from_actor"] = "unexpected-sender"
+            harness._verify_open_loop_acks([worker], ImmediatePool(), arrival, 1, False)
+            readback = arrival["readback"]
+            self.assertFalse(readback["passed"])
+            self.assertEqual(readback["missing_request_ids"], [1])
+            self.assertEqual(readback["missing_requests"][0]["effects"],
+                             [{"id": outbound, "reason": "record property from_actor differs"}])
+
+    def test_readback_drain_timeout_or_uncaptured_success_cannot_pass(self):
+        arrival = {"counts": {"outstanding": 1}, "classes": {"update": {}},
+                   "records": [{"request_id": 9, "op": "update", "tenant": 0, "state": "completed"}]}
+        worker = harness.WorkerResult(0, 0)
+        with patch.object(harness.bpd, "_call_verb") as call:
+            harness._verify_open_loop_acks([("leader", worker)], ImmediatePool(), arrival, 1, False)
+            arrival["counts"]["outstanding"] = 0
+            harness._verify_open_loop_acks([("leader", worker)], ImmediatePool(), arrival, 1, False)
+            call.assert_not_called()
+        self.assertEqual(arrival["readback"]["unverified_request_ids"], [9])
+        self.assertFalse(arrival["readback"]["passed"])
+
     def test_worker_handshakes_and_attribution_precede_arrival_zero(self):
         events, registry = [], {}
         pool = ImmediatePool()
@@ -222,6 +429,134 @@ class OpenLoopLifecycleTests(unittest.TestCase):
             proc.kill.assert_called_once()
             proc.wait.assert_called_once_with(timeout=5)
         self.assertEqual(pool.shutdowns, [{"wait": False, "cancel_futures": True}, {"wait": True, "cancel_futures": True}])
+
+    def test_300_worker_setup_is_bounded_and_finishes_before_unchanged_arrivals(self):
+        clock = VirtualClock()
+        pool = SetupServicePool(clock, duration=6.0)
+        jobs = [(tenant, 0) for tenant in range(300)]
+        registry, processes, sends = {}, [], []
+        menu = [(harness._op_read_receipt, 1)]
+        schedule = {"sentinel": "unchanged measured schedule"}
+        arrival = {"counts": {"outstanding": 0}}
+
+        def spawn(binary, tenant, env, log_level, stderr_path):
+            proc = Mock()
+            proc.tenant = tenant
+            proc.poll.return_value = None
+            processes.append(proc)
+            return proc
+
+        def call(proc, verb, args):
+            if verb == "whoami":
+                return {"actor_id": f"resolved-actor-{proc.tenant}"}
+            self.assertEqual(verb, "comm.send")
+            self.assertEqual(args["to"], f"resolved-actor-{proc.tenant}")
+            sends.append(proc.tenant)
+            return {}
+
+        def drive(workers, selected_pool, rate, operations, timeout, **kwargs):
+            self.assertEqual([(row.tenant, row.idx) for _, row in workers], jobs)
+            self.assertEqual((rate, operations, timeout), (500.0, 1, 10.0))
+            self.assertIs(selected_pool, pool)
+            self.assertIs(kwargs["menu"], menu)
+            self.assertIs(kwargs["schedule"], schedule)
+            self.assertIs(kwargs["pick_op"](), harness._op_read_receipt)
+            self.assertEqual(kwargs["tenant_routes"], {})
+            self.assertEqual(kwargs["request_id_prefix"], 0xABC)
+            self.assertEqual(sends, list(range(300)))
+            self.assertEqual(clock(), 450.0)  # 75 waves, beyond the old single 10s budget.
+            for proc, row in workers:
+                self.assertEqual(row.fixtures["readback_receipt_ids"], frozenset([f"receipt-{proc.tenant}"]))
+                proc.kill.assert_not_called()
+            return arrival
+
+        with (
+            patch.object(harness.time, "monotonic", side_effect=clock),
+            patch.object(harness, "ThreadPoolExecutor", return_value=pool) as executor,
+            patch.object(harness, "_spawn_worker_proc", side_effect=spawn),
+            patch.object(harness.bpd, "_handshake") as handshake,
+            patch.object(harness, "_attribution_probe", return_value={}),
+            patch.object(harness.bpd, "_call_verb", side_effect=call),
+            patch.object(harness, "_page_inbox_ids", side_effect=lambda proc: [f"receipt-{proc.tenant}"]),
+            patch.object(harness, "_drive_open_loop", side_effect=drive) as measured,
+            patch.object(harness, "_verify_open_loop_acks") as readback,
+        ):
+            results, report = harness._run_open_workers(
+                "fake", jobs, {}, "warn", "/fake", registry, 1, 500.0, 10.0,
+                daemon_pid=321, menu=menu, schedule=schedule, readback=True, request_id_prefix=0xABC,
+            )
+        executor.assert_called_once_with(max_workers=300)
+        self.assertEqual(handshake.call_count, 300)
+        measured.assert_called_once()
+        self.assertIs(report, arrival)
+        self.assertEqual(len(results), 300)
+        self.assertEqual(pool.max_pending, 4)
+        self.assertEqual(pool.deadlines, [wave * 6.0 + 10.0 for wave in range(75) for _ in range(4)])
+        readback.assert_called_once()
+        self.assertEqual(readback.call_args.args[2:], (arrival, 10.0, False))
+        for proc in processes:
+            proc.kill.assert_called_once()
+            proc.wait.assert_called_once_with(timeout=5)
+
+    def test_setup_wave_timeout_stops_before_later_workers_or_arrivals(self):
+        clock = VirtualClock()
+        pool = SetupServicePool(clock, duration=11.0)
+        with (
+            patch.object(harness.time, "monotonic", side_effect=clock),
+            patch.object(harness, "ThreadPoolExecutor", return_value=pool),
+            patch.object(harness, "_prepare_open_worker") as prepare,
+            patch.object(harness, "_drive_open_loop") as measured,
+        ):
+            with self.assertRaisesRegex(harness.FutureTimeoutError, "setup exceeded its deadline"):
+                harness._run_open_workers(
+                    "fake", [(0, idx) for idx in range(300)], {}, "warn", "/fake", {},
+                    1, 500.0, 10.0, daemon_pid=321,
+                )
+        self.assertEqual(clock(), 10.0)
+        self.assertEqual(pool.submissions, 4)
+        self.assertEqual(pool.deadlines, [10.0] * 4)
+        self.assertEqual(pool.shutdowns, [{"wait": False, "cancel_futures": True}, {"wait": True, "cancel_futures": True}])
+        prepare.assert_not_called()
+        measured.assert_not_called()
+
+    def test_300_worker_setup_runs_slow_tenant_leaders_together_without_reordering_arrivals(self):
+        clock = VirtualClock()
+        pool = SetupServicePool(clock, duration=lambda idx: 12.0 if idx == 0 else 1.0)
+        jobs = [(tenant, idx) for tenant in range(60) for idx in range(5)]
+        registry, setup_completed = {}, []
+        arrival = {"counts": {"outstanding": 0}}
+
+        def prepare(_binary, tenant, idx, *_args):
+            proc = Mock()
+            proc.poll.return_value = None
+            registry[tenant, idx] = proc
+            setup_completed.append((tenant, idx))
+            return proc, harness.WorkerResult(tenant, idx)
+
+        def drive(workers, selected_pool, rate, operations, timeout, **_kwargs):
+            self.assertEqual([(row.tenant, row.idx) for _, row in workers], jobs)
+            self.assertIs(selected_pool, pool)
+            self.assertEqual((rate, operations, timeout), (500.0, 1, 30.0))
+            return arrival
+
+        with (
+            patch.object(harness.time, "monotonic", side_effect=clock),
+            patch.object(harness, "ThreadPoolExecutor", return_value=pool) as executor,
+            patch.object(harness, "_prepare_open_worker", side_effect=prepare),
+            patch.object(harness, "_drive_open_loop", side_effect=drive) as measured,
+        ):
+            results, report = harness._run_open_workers(
+                "fake", jobs, {}, "warn", "/fake", registry, 1, 500.0, 30.0, daemon_pid=321,
+            )
+
+        executor.assert_called_once_with(max_workers=300)
+        measured.assert_called_once()
+        self.assertEqual([(row.tenant, row.idx) for row in results], jobs)
+        self.assertIs(report, arrival)
+        self.assertEqual(pool.max_pending, 4)
+        # 15 waves of tenant leaders and 60 waves of followers.
+        self.assertEqual(clock(), 240.0)
+        self.assertEqual(setup_completed[:60], [(tenant, 0) for tenant in range(60)])
 
     def test_drain_timeout_requires_live_worker_and_original_daemon(self):
         def drive(*args, **kwargs):
@@ -394,13 +729,15 @@ class FixtureTests(unittest.TestCase):
             calls.append((proc, verb, args))
             if verb == "create":
                 return {"id": f"entity-{proc}"}
+            if verb == "whoami":
+                return {"actor_id": "resolved-fixture-actor"}
             if verb == "comm.send":
                 return {"id": "outbound"}
             if verb == "comm.inbox":
                 offset = args["offset"]
                 chunk = inbox_ids[offset:offset + page]
                 more = offset + page < len(inbox_ids)
-                return {"messages": [{"id": i} for i in chunk], "has_more": more,
+                return {"messages": [{"full_id": i} for i in chunk], "has_more": more,
                         "next_offset": offset + page if more else None}
             if verb == "comm.mark_read":
                 return {"marked_count": 1 if args["ids"][0] != "bad" else 0}
@@ -416,7 +753,7 @@ class FixtureTests(unittest.TestCase):
             second = harness._prepare_fixtures("w1", 4, 1, planned, pool)
         sends = [args for _, verb, args in calls if verb == "comm.send"]
         self.assertEqual(len(sends), 3)
-        self.assertTrue(all(a["to"] == "tenant_4_actor" and a["self_send"] for a in sends))
+        self.assertTrue(all(a["to"] == "resolved-fixture-actor" and a["self_send"] for a in sends))
         self.assertEqual([proc for proc, verb, _ in calls if verb == "comm.inbox"], ["w0", "w0"])
         self.assertEqual(list(pool), ["m1", "m2", "m3"])
         self.assertIs(first["receipts"], second["receipts"])
@@ -425,8 +762,213 @@ class FixtureTests(unittest.TestCase):
     def test_inbox_count_unlike_the_plan_stops_setup(self):
         _, call = self.fake_server(["m1"])
         with patch.object(harness.bpd, "_call_verb", side_effect=call):
-            with self.assertRaisesRegex(RuntimeError, "sent 2 messages to tenant 0, its inbox lists 1 unread"):
+            with self.assertRaisesRegex(RuntimeError, "sent 2 messages to tenant 0, its inbox lists 1 distinct unread"):
                 harness._prepare_fixtures("w0", 0, 0, {"comm.mark_read": 2}, harness.deque())
+
+    def test_fixture_send_retries_typed_saturation_then_seeds_once(self):
+        calls, serve = self.fake_server(["m1"])
+        attempts = []
+        refusal = harness.mbc.VerbFailure("comm.send", {
+            "code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250,
+        })
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append(dict(args))
+                if len(attempts) == 1:
+                    raise refusal
+                sleep.assert_called_once_with(0.25)
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "sleep") as sleep:
+            fixtures = harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool, capture_acks=True,
+            )
+        self.assertEqual(attempts, [
+            {"to": "resolved-fixture-actor", "content": "receipt fixture 0", "self_send": True},
+        ] * 2)
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami", "comm.send", "comm.inbox"])
+        self.assertEqual(list(pool), ["m1"])
+        self.assertIs(fixtures["receipts"], pool)
+        self.assertEqual(fixtures["readback_receipt_ids"], frozenset({"m1"}))
+        sleep.assert_called_once_with(0.25)
+
+    def test_fixture_send_persistent_saturation_stops_after_five_attempts(self):
+        calls, serve = self.fake_server([])
+        attempts = []
+        refusal = harness.mbc.VerbFailure("comm.send", {
+            "code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250,
+        })
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append(dict(args))
+                raise refusal
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "sleep") as sleep, \
+                self.assertRaisesRegex(RuntimeError, "fixture comm.send exhausted 5 attempts") as raised:
+            harness._prepare_fixtures("w0", 4, 0, {"comm.mark_read": 1}, pool)
+        self.assertIs(raised.exception.__cause__, refusal)
+        self.assertEqual(len(attempts), 5)
+        self.assertTrue(all(args == attempts[0] for args in attempts))
+        self.assertEqual([item.args for item in sleep.call_args_list], [(0.25,)] * 4)
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami"])
+        self.assertEqual(list(pool), [])
+
+    def test_line_222_unknown_disposition_is_one_attempt_without_retry(self):
+        error = ast.literal_eval(LINE_222_ERROR)
+        self.assertEqual(repr(error), LINE_222_ERROR)
+        refusal = harness.mbc.VerbFailure("comm.send", error)
+        self.assertEqual(str(refusal), f"Verb comm.send failed: {LINE_222_ERROR}")
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=[
+            {"actor_id": "resolved-fixture-actor"}, refusal,
+        ]) as call, patch.object(harness.time, "sleep") as sleep, \
+                self.assertRaises(harness.mbc.VerbFailure) as raised:
+            harness._prepare_fixtures("w0", 4, 0, {"comm.mark_read": 1}, pool)
+        self.assertIs(raised.exception, refusal)
+        self.assertIs(raised.exception.error, error)
+        self.assertEqual([item.args[1] for item in call.call_args_list], ["whoami", "comm.send"])
+        sleep.assert_not_called()
+        self.assertEqual(list(pool), [])
+
+    def test_line_222_only_not_committed_change_retries_after_the_advertised_delay(self):
+        original = ast.literal_eval(LINE_222_ERROR)
+        error = {**original, "domain_disposition": "not_committed"}
+        self.assertEqual(
+            {key for key in original if original[key] != error[key]}, {"domain_disposition"},
+        )
+        self.assertEqual(set(error), set(original))
+        refusal = harness.mbc.VerbFailure("comm.send", error)
+        clock = VirtualClock()
+        calls, serve = self.fake_server(["m1"])
+        attempts = []
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append((clock(), dict(args)))
+                if len(attempts) == 1:
+                    raise refusal
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "monotonic", side_effect=clock), \
+                patch.object(harness.time, "sleep", side_effect=clock.sleep) as sleep:
+            fixtures = harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool,
+                capture_acks=True, setup_deadline=10.0,
+            )
+        self.assertEqual(len(attempts), 2)
+        self.assertGreaterEqual(attempts[1][0] - attempts[0][0], error["retry_after_ms"] / 1000)
+        self.assertEqual(attempts[1][1], attempts[0][1])
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami", "comm.send", "comm.inbox"])
+        self.assertEqual(list(pool), ["m1"])
+        self.assertIs(fixtures["receipts"], pool)
+        self.assertEqual(fixtures["readback_receipt_ids"], frozenset({"m1"}))
+
+    def test_line_222_not_committed_exhaustion_preserves_the_last_refusal(self):
+        original = ast.literal_eval(LINE_222_ERROR)
+        error = {**original, "domain_disposition": "not_committed"}
+        self.assertEqual(
+            {key for key in original if original[key] != error[key]}, {"domain_disposition"},
+        )
+        self.assertEqual(set(error), set(original))
+        refusals = [
+            harness.mbc.VerbFailure("comm.send", dict(error))
+            for _ in range(harness.FIXTURE_WRITE_ATTEMPTS)
+        ]
+        clock = VirtualClock()
+        calls, serve = self.fake_server([])
+        attempts = []
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append((clock(), dict(args)))
+                raise refusals[len(attempts) - 1]
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "monotonic", side_effect=clock), \
+                patch.object(harness.time, "sleep", side_effect=clock.sleep) as sleep, \
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    f"fixture comm.send exhausted {harness.FIXTURE_WRITE_ATTEMPTS} attempts",
+                ) as raised:
+            harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool, setup_deadline=10.0,
+            )
+        self.assertIs(raised.exception.__cause__, refusals[-1])
+        self.assertIsNot(raised.exception.__cause__, refusals[0])
+        self.assertEqual(raised.exception.__cause__.error, error)
+        self.assertEqual(len(attempts), harness.FIXTURE_WRITE_ATTEMPTS)
+        self.assertTrue(all(args == attempts[0][1] for _, args in attempts))
+        for previous, current in zip(attempts, attempts[1:]):
+            self.assertGreaterEqual(current[0] - previous[0], error["retry_after_ms"] / 1000)
+        self.assertEqual(
+            [item.args for item in sleep.call_args_list],
+            [(0.25,)] * (harness.FIXTURE_WRITE_ATTEMPTS - 1),
+        )
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami"])
+        self.assertEqual(list(pool), [])
+
+    def test_fixture_send_retry_cannot_outlive_the_shared_setup_budget(self):
+        refusal = harness.mbc.VerbFailure("comm.send", {
+            "code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250,
+        })
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=[
+            {"actor_id": "resolved-fixture-actor"}, refusal,
+        ]) as call, patch.object(harness.time, "sleep") as sleep, \
+                patch.object(harness.time, "monotonic", return_value=9.9), \
+                self.assertRaisesRegex(RuntimeError, "retry delay exceeds the remaining setup budget") as raised:
+            harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool, setup_deadline=10.0,
+            )
+        self.assertIs(raised.exception.__cause__, refusal)
+        self.assertEqual([item.args[1] for item in call.call_args_list], ["whoami", "comm.send"])
+        sleep.assert_not_called()
+        self.assertEqual(list(pool), [])
+
+    def test_fixture_send_does_not_retry_malformed_nonretryable_or_ambiguous_errors(self):
+        valid = {"code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250}
+        errors = [
+            harness.mbc.VerbFailure("comm.send", value)
+            for value in [None, [], "writer_queue_saturated", {},
+                          {key: value for key, value in valid.items() if key != "retry_after_ms"}]
+        ]
+        errors.extend(harness.mbc.VerbFailure("comm.send", {**valid, "retry_after_ms": delay})
+                      for delay in (None, "250", True, 0, -1, float("nan"), float("inf")))
+        errors.extend(harness.mbc.VerbFailure("comm.send", {**valid, "retryable": retryable})
+                      for retryable in (None, False, 1, "true"))
+        errors.extend([
+            harness.mbc.VerbFailure("comm.send", {**valid, "request_state": "side_effects_unknown"}),
+            harness.mbc.VerbFailure("comm.send", {**valid, "domain_disposition": "unknown"}),
+            harness.mbc.VerbFailure("comm.send", {**valid, "code": "writer_task_terminated",
+                                                  "request_state": "side_effects_unknown"}),
+            harness.mbc.VerbFailure("comm.send", {**valid, "code": "write_outcome_unknown",
+                                                  "domain_disposition": "unknown"}),
+            RuntimeError(str(valid)),
+        ])
+        for refusal in errors:
+            with self.subTest(error=str(refusal)):
+                pool = harness.deque()
+                with patch.object(harness.bpd, "_call_verb", side_effect=[
+                    {"actor_id": "resolved-fixture-actor"}, refusal,
+                ]) as call, patch.object(harness.time, "sleep") as sleep, \
+                        self.assertRaises(type(refusal)) as raised:
+                    harness._prepare_fixtures("w0", 4, 0, {"comm.mark_read": 1}, pool)
+                self.assertIs(raised.exception, refusal)
+                self.assertEqual([item.args[1] for item in call.call_args_list], ["whoami", "comm.send"])
+                sleep.assert_not_called()
+                self.assertEqual(list(pool), [])
 
     def test_no_fixture_shape_means_no_fixture_call(self):
         calls, call = self.fake_server([])
@@ -446,6 +988,18 @@ class FixtureTests(unittest.TestCase):
         self.assertFalse(missed.ok)
         self.assertIn("unexpected result", missed.error)
         self.assertEqual((empty.ok, empty.error), (False, "read-receipt fixture pool exhausted"))
+
+    def test_one_target_mark_read_preserves_member_only_storage_outcomes(self):
+        cases = [
+            ({"code": "writer_queue_saturated", "retryable": True, "timeout_ms": 100}, "store_refused"),
+            ({"code": "write_outcome_unknown", "domain_disposition": "unknown"}, "outcome_unknown"),
+        ]
+        for error, expected in cases:
+            result = {"marked_count": 0, "results": [{"mark_error_details": error}]}
+            with self.subTest(expected=expected), patch.object(harness.bpd, "_call_verb", return_value=result):
+                outcome = harness._op_read_receipt("w0", 0, 0, fixtures={"receipts": harness.deque(["m1"])})
+            self.assertFalse(outcome.ok)
+            self.assertEqual(outcome.failure_class, expected)
 
     def test_arrival_hands_fixtures_only_to_a_worker_that_has_them(self):
         seen = []
@@ -592,6 +1146,7 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
             if arrival_rate is not None:
                 self.assertEqual(kwargs["daemon_pid"], 321)
             worker_envs.append(dict(args[2] if arrival_rate else args[3]))
+            self.worker_options = kwargs
             raise RuntimeError("worker boundary")
         argv = ["bench_load_harness.py", "--mode", "bench", "--workers", "1",
                 "--tenants", "1", "--ops-per-worker", "1"]
@@ -602,7 +1157,9 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(contextlib.redirect_stdout(output))
             stack.enter_context(patch.dict(harness.os.environ, {"KHIVE_AUDIT_SUCCESS_ROWS": "reduced",
-                                                                "KHIVE_WRITER_ATTEMPT_LOG": "1"}))
+                                                                "KHIVE_WRITER_ATTEMPT_LOG": "1",
+                                                                harness.CAPTURE_MIN_ENV: "123",
+                                                                harness.CAPTURE_MAX_ENV: "456"}))
             patches = [patch.object(harness.sys, "argv", argv),
                        patch.object(harness, "_resolve_binary", return_value="fixture-binary"),
                        patch.object(harness.tempfile, "mkdtemp", return_value="/fixture"),
@@ -628,6 +1185,7 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
         process.wait.assert_called_once()
         mocks[11].assert_called_once()
         self.assertIn("reduced mode refused" if refuse else "worker boundary", output.getvalue())
+        self.bootstrap_calls = mocks[8].call_args_list
         return events, mocks[6].call_args.kwargs["env"], worker_envs
 
     def test_preflight_precedes_oracle_and_worker_fanout(self):
@@ -661,6 +1219,52 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
             _, on_env, worker_envs = self.run_to_worker_boundary(10, extra_argv=["--sink-dir", sink, "--writer-attempt-log"])
             self.assertEqual(on_env["KHIVE_WRITER_ATTEMPT_LOG"], "1")
             self.assertEqual(worker_envs[0]["KHIVE_WRITER_ATTEMPT_LOG"], "1")
+
+    def test_capture_is_absent_by_default_and_inherited_bounds_never_leak(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(harness.random, "SystemRandom", side_effect=AssertionError("scope is disabled")):
+            for rate, logging in ((None, False), (10, False), (10, True)):
+                options = ["--sink-dir", tmp] + (["--writer-attempt-log"] if logging else [])
+                with self.subTest(rate=rate, logging=logging):
+                    _, bootstrap, workers = self.run_to_worker_boundary(rate, extra_argv=options)
+                    for env in (bootstrap, *workers):
+                        self.assertNotIn(harness.CAPTURE_MIN_ENV, env)
+                        self.assertNotIn(harness.CAPTURE_MAX_ENV, env)
+                    self.assertNotIn("request_id_prefix", self.worker_options)
+
+    def test_capture_range_reaches_bootstrap_and_measured_workers_without_marking_setup(self):
+        generator = Mock()
+        generator.randrange.return_value = 0xABC
+        rng_state = harness.random.getstate()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(harness.random, "SystemRandom", return_value=generator) as factory:
+            _, bootstrap, workers = self.run_to_worker_boundary(10, extra_argv=[
+                "--sink-dir", tmp, "--writer-attempt-log", "--writer-capture-arrivals", "--ops-per-worker", "7",
+            ])
+        factory.assert_called_once_with()
+        generator.randrange.assert_called_once_with(1, 1 << 32)
+        self.assertEqual(harness.random.getstate(), rng_state)
+        for env in (bootstrap, *workers):
+            self.assertEqual(env[harness.CAPTURE_MIN_ENV], str(0xABC << 20))
+            self.assertEqual(env[harness.CAPTURE_MAX_ENV], str((0xABC << 20) + 7))
+        self.assertEqual(self.worker_options["request_id_prefix"], 0xABC)
+        self.assertTrue(self.bootstrap_calls)
+        self.assertTrue(all("request_id" not in call.kwargs for call in self.bootstrap_calls))
+
+    def test_capture_requires_logging_open_loop_and_a_nonempty_bounded_plan_before_startup(self):
+        base = ["bench_load_harness.py", "--workers", "1", "--tenants", "1", "--writer-capture-arrivals",
+                "--sink-dir", "/unused"]
+        invalid = [[], ["--writer-attempt-log"], ["--arrival-rate", "10"],
+                   ["--writer-attempt-log", "--arrival-rate", "10", "--ops-per-worker", "0"],
+                   ["--writer-attempt-log", "--arrival-rate", "10", "--ops-per-worker", str((1 << 20) + 1)]]
+        for extra in invalid:
+            with self.subTest(extra=extra), patch.object(harness.sys, "argv", base + extra), \
+                    patch.object(harness, "_resolve_binary") as resolve, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                try:
+                    harness.main()
+                finally:
+                    resolve.assert_not_called()
 
     def test_the_sweep_reads_the_drain_timeout_error_the_harness_writes(self):
         from scripts.perf import f7_sweep

@@ -86,7 +86,7 @@ fn document_meets(
         Some(slot) => held
             .issued_by
             .as_ref()
-            .is_some_and(|issuer| state.is_bound(slot, &issuer.reference())),
+            .is_some_and(|issuer| state.is_bound(slot, &issuer.identity_key())),
     }
 }
 
@@ -429,8 +429,20 @@ pub(crate) fn form_answers(
     form: &str,
 ) -> Vec<Value> {
     let state = State::apply(records, &definition.reopens);
-    let mut facts: Vec<(&(String, Option<String>), &FactHeld)> = state.facts.iter().collect();
-    facts.sort_by_key(|(key, _)| *key);
+    let mut facts: Vec<(&(String, Option<IdentityKey>), &FactHeld)> = state.facts.iter().collect();
+    // Keep the previous presentation order; use the pair to break collisions in the old
+    // colon-joined rendering without using that rendering for identity.
+    facts.sort_by(|((field_a, identity_a), _), ((field_b, identity_b), _)| {
+        field_a
+            .cmp(field_b)
+            .then_with(|| {
+                identity_a
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .cmp(&identity_b.as_ref().map(ToString::to_string))
+            })
+            .then_with(|| identity_a.cmp(identity_b))
+    });
     let mut answers = Vec::new();
     for ((field, about), held) in facts {
         let Some(reference) = about else {
@@ -441,11 +453,11 @@ pub(crate) fn form_answers(
             let Some(slot) = slot else {
                 continue;
             };
-            let Some(place) = state
-                .bindings
-                .get(slot)
-                .and_then(|bound| bound.iter().position(|held| held.reference() == *reference))
-            else {
+            let Some(place) = state.bindings.get(slot).and_then(|bound| {
+                bound
+                    .iter()
+                    .position(|held| held.identity_key() == *reference)
+            }) else {
                 continue;
             };
             let repeats = definition
@@ -587,6 +599,70 @@ fn check_steps<'a>(
     steps
 }
 
+/// Asked requiring lines whose issuer class no slot of the type carries (A36.1).
+/// This is informational: it includes met and missing lines, as well as asked lines
+/// that wait or owe no document, before A12.4 filters the missing-item read.
+pub(super) fn issuer_unmapped(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    requiring: &Requiring,
+) -> Vec<Value> {
+    let lines: HashMap<(&str, &str, &str), &RequiringLine> = requiring
+        .lines
+        .values()
+        .flatten()
+        .map(|line| {
+            (
+                (
+                    line.form.as_str(),
+                    line.revision.as_str(),
+                    line.line.as_str(),
+                ),
+                line,
+            )
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut unmapped = Vec::new();
+    for check in &requiring.checks {
+        if check_steps(definition, step_types, evals, check).is_empty() {
+            continue;
+        }
+        for entry in &check.requiring {
+            if entry["asked"].as_bool() != Some(true) {
+                continue;
+            }
+            let Some(line_id) = entry["line"].as_str() else {
+                continue;
+            };
+            let key = (check.form.as_str(), check.revision.as_str(), line_id);
+            let Some(line) = lines.get(&key) else {
+                continue;
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(Some(class)) = requiring.issuer_classes.get(&line.document_type) else {
+                continue;
+            };
+            if issuer_slot(definition, requiring, &line.document_type).is_some() {
+                continue;
+            }
+            let mut row = json!({"issuer_class": class, "document_type": line.document_type,
+                "form": line.form, "revision": line.revision, "line": line.line});
+            if let Some(subject) = entry["about"].as_str() {
+                row["subject"] = json!(subject);
+            }
+            if let Some(group) = &line.group {
+                row["group"] = json!(group);
+            }
+            unmapped.push(row);
+        }
+    }
+    unmapped
+}
+
 /// A `one_of` group of a checked revision as A13.2 counts it: whether an asked member does not
 /// wait, and each waiting member with its printed place and reason.
 #[derive(Default)]
@@ -612,6 +688,7 @@ pub(super) fn asked_requiring(
 ) -> Requiring {
     let mut dropped: HashSet<(String, String, String)> = HashSet::new();
     let mut printed: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut necessities: HashMap<(String, String, String), Option<String>> = HashMap::new();
     for check in &requiring.checks {
         for (line, place) in &check.printed {
             printed.insert(
@@ -632,6 +709,10 @@ pub(super) fn asked_requiring(
                 Some(_) => continue,
             };
             let line = entry["line"].as_str().unwrap_or_default().to_owned();
+            necessities.insert(
+                (check.form.clone(), check.revision.clone(), line.clone()),
+                entry["necessity"].as_str().map(str::to_owned),
+            );
             let about = entry["about"].as_str();
             let reason = if entry["asked"].as_bool() == Some(false) {
                 Some(LeftOutBy::Rule)
@@ -705,7 +786,17 @@ pub(super) fn asked_requiring(
                         line.line.clone(),
                     ))
                 })
-                .cloned()
+                .map(|line| {
+                    let mut line = line.clone();
+                    if let Some(necessity) = necessities.get(&(
+                        line.form.clone(),
+                        line.revision.clone(),
+                        line.line.clone(),
+                    )) {
+                        line.necessity = necessity.clone();
+                    }
+                    line
+                })
                 .collect();
             (document_type.clone(), kept)
         })
@@ -713,6 +804,7 @@ pub(super) fn asked_requiring(
     Requiring {
         lines,
         issuer_classes: requiring.issuer_classes.clone(),
+        issuer_roles: requiring.issuer_roles.clone(),
         checks: Vec::new(),
         printed,
     }
@@ -773,10 +865,11 @@ pub(crate) fn subjects_revision<'a>(
 /// Reads the parts of a `forms.check` reply the frontier uses into `check` (A12.1, A12.4):
 /// the `missing` and `line_without_field` findings, the `requiring` listing and the
 /// `lines_not_asked` count. A reply whose `findings` or `requiring` is absent or not a list,
-/// whose `lines_not_asked` is absent or not a count, or with a `requiring` entry that does not
-/// say whether it is `asked`, is refused naming the key: read as empty, zero or asked, a check
-/// that did not run would read as one that found nothing. The kept findings then pass
-/// [`check_findings`].
+/// whose `lines_not_asked` is absent or not a count, with a finding whose `kind` is not a string,
+/// or with a `requiring` entry that does not say whether it is `asked`, is refused naming the
+/// key: read as empty, zero, passed over or asked, a check that did not run would read as one
+/// that found nothing. Findings of another named kind are passed over. The kept findings then
+/// pass [`check_findings`].
 pub(crate) fn read_check_reply(check: &mut FormCheck, reply: &Value) -> Result<(), String> {
     let of = format!("forms.check of {} revision {}", check.form, check.revision);
     let list = |key: &str| {
@@ -794,6 +887,9 @@ pub(crate) fn read_check_reply(check: &mut FormCheck, reply: &Value) -> Result<(
         .any(|entry| entry["asked"].as_bool().is_none())
     {
         return Err(format!("{of} listed a requiring line with no `asked` flag"));
+    }
+    if findings.iter().any(|finding| !finding["kind"].is_string()) {
+        return Err(format!("{of} listed a finding with no `kind`"));
     }
     check.findings = findings
         .iter()
@@ -906,22 +1002,24 @@ pub(super) fn value_items(
                 }
                 continue;
             }
-            let necessity = if group.is_some() {
-                "one_of"
-            } else if ids
-                .iter()
-                .filter_map(|id| check.items.get(*id))
-                .any(|view| view["necessity"] == "required")
-            {
-                "required"
-            } else {
-                "at_least_one_row"
-            };
+            let necessity = finding["necessity"].as_str().unwrap_or_else(|| {
+                if group.is_some() {
+                    "one_of"
+                } else if ids
+                    .iter()
+                    .filter_map(|id| check.items.get(*id))
+                    .any(|view| view["necessity"] == "required")
+                {
+                    "required"
+                } else {
+                    "at_least_one_row"
+                }
+            });
             let row = finding["row"].as_u64();
             let identity: Option<&Identity> = match placed {
                 None => None,
                 Some((slot, bound)) => {
-                    if group.is_some() {
+                    if necessity == "one_of" {
                         (!slot.repeats).then(|| bound.first()).flatten()
                     } else if necessity == "at_least_one_row" {
                         None

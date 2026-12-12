@@ -1,5 +1,6 @@
 //! Connection pool for SQLite: one exclusive writer, N concurrent readers.
 mod acquisition;
+mod admin_inspection;
 mod connection_setup;
 mod construction;
 #[cfg(test)]
@@ -13,6 +14,7 @@ mod standalone_checkpoint;
 #[cfg(test)]
 pub(crate) use external_writer_fixture::open_external_writer_fixture;
 
+pub(crate) use admin_inspection::open_admin_inspection_connection;
 pub(crate) use connection_setup::open_read_only_snapshot_connection;
 #[cfg(feature = "namespace-trigram-proto")]
 use connection_setup::register_namespace_trigram;

@@ -594,15 +594,21 @@ fn empty_cli_and_env_pack_layers_fall_through_to_config() {
 
 #[test]
 #[serial]
-fn empty_config_pack_selection_preserves_built_in_default() {
+fn empty_config_pack_selection_uses_linked_packs() {
     let _env = ClearedKhiveEnvGuard::clear();
     let dir = tempfile::tempdir().expect("temp dir");
     let path = write_config(dir.path(), "[runtime]\npacks = []\n");
 
-    assert_eq!(
-        resolve_packs(&path, None, true),
-        RuntimeConfig::built_in_packs()
-    );
+    let linked = RuntimeConfig::built_in_packs();
+    assert!(linked.iter().any(|name| name == "kg"));
+    let mut expected: Vec<String> = khive_runtime::PackRegistry::discovered_names()
+        .into_iter()
+        .filter(|name| *name != "telemetry")
+        .map(str::to_owned)
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(linked, expected);
+    assert_eq!(resolve_packs(&path, None, true), linked);
 }
 
 #[test]
@@ -880,10 +886,11 @@ fn cli_actor_flag_populates_actor_id() {
         Some("lambda:agent-x"),
         "--actor flag must populate actor_id (flag==env parity), not just default_namespace"
     );
+    // Implicit writes use local. An explicit namespace argument selects a different write scope.
     assert_eq!(
         resolved.default_namespace.as_str(),
         "lambda:agent-x",
-        "the flag still sets the write namespace"
+        "the flag also sets the default read namespace"
     );
 }
 
@@ -4097,6 +4104,7 @@ async fn multi_backend_boot_returns_error_for_incompatible_reduced_secondary_ind
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+#[cfg(feature = "pack-code")]
 async fn code_pack_runtime_receives_every_declared_sqlite_backend_path() {
     let temp = tempfile::tempdir().unwrap();
     let main_path = temp.path().join("main.db");
@@ -8076,6 +8084,7 @@ backend = "schedule-backend"
 }
 
 #[test]
+#[cfg(feature = "pack-blob")]
 #[serial_test::serial(config_ledger)]
 fn client_role_never_starts_the_blob_upload_component() {
     use clap::Parser;
@@ -8321,6 +8330,7 @@ backend = "schedule-backend"
 /// supervised schedule component now captures it) and asserts the
 /// replayed action's own write shows up only in `kg`'s declared backend.
 #[tokio::test]
+#[cfg(feature = "pack-schedule")]
 #[serial]
 #[serial_test::serial(config_ledger)]
 async fn build_server_schedule_tick_dispatches_actions_through_the_declared_multi_backend_not_schedule(
@@ -9414,6 +9424,8 @@ mod routed_email_outbox_tests {
     /// lazy-loading, so the registered-name lists are observable without
     /// any model files present. The kg runtime doubles as the must-match
     /// control: same base config, embedders retained.
+    // Needs the gtd pack linked for the main-assigned arm.
+    #[cfg(feature = "pack-gtd")]
     #[tokio::test]
     #[serial]
     #[serial(config_ledger)]

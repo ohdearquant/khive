@@ -210,6 +210,7 @@ impl MemoryPack {
         _registry: &VerbRegistry,
     ) -> Result<Value, RuntimeError> {
         let p: RecallParams = deser(params)?;
+        let excluded_ids = p.excluded_ids()?;
         if let Some(mt) = &p.memory_type {
             validate_memory_type(mt)?;
         }
@@ -250,8 +251,9 @@ impl MemoryPack {
                 },
             )
             .await?;
-        let (memory_ids, notes_by_id) =
+        let (mut memory_ids, notes_by_id) =
             self.load_memory_candidate_notes(token, &candidates).await?;
+        memory_ids.retain(|id| !excluded_ids.contains(id));
 
         let fused = fuse_for_query(
             &candidates,

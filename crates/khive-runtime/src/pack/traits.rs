@@ -2,7 +2,9 @@ use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use khive_storage::EventView;
+use khive_storage::{
+    validate_pack_postgres_migrations, EventView, PackPostgresMigration, PackPostgresMigrationError,
+};
 use khive_types::NotePropertyPolicySpec;
 use serde_json::Value;
 
@@ -34,14 +36,17 @@ use super::{PackFactory, PackRegistry};
 pub struct SchemaPlan {
     /// Owning pack name.
     pub pack: &'static str,
-    /// DDL statements applied idempotently at boot.
+    /// SQLite DDL statements applied idempotently at boot.
     /// Each entry must be a self-contained `CREATE TABLE IF NOT EXISTS` or
     /// similar idempotent statement.
     pub statements: &'static [&'static str],
+    /// Forward-only Postgres migrations, numbered contiguously starting at `1`,
+    /// with every database object named `{schema}.<name>`.
+    pub postgres: &'static [PackPostgresMigration],
 }
 
 impl SchemaPlan {
-    /// Construct a `SchemaPlan` with no statements.
+    /// Construct a `SchemaPlan` with no statements or Postgres migrations.
     ///
     /// Packs whose state lives entirely in the core substrate tables (entities,
     /// notes, edges) use this as their `schema_plan()` return value.
@@ -49,12 +54,20 @@ impl SchemaPlan {
         Self {
             pack: "",
             statements: &[],
+            postgres: &[],
         }
     }
 
-    /// Returns `true` when the plan contains no DDL statements.
+    /// Returns `true` when the plan contains neither SQLite statements nor
+    /// Postgres migrations.
     pub fn is_empty(&self) -> bool {
-        self.statements.is_empty()
+        self.statements.is_empty() && self.postgres.is_empty()
+    }
+
+    /// Validate the plan's Postgres migration list: contiguous versions starting
+    /// at `1`, non-empty unique names, non-empty SQL text, and no `search_path`.
+    pub fn validate_postgres(&self) -> Result<(), PackPostgresMigrationError> {
+        validate_pack_postgres_migrations(self.postgres)
     }
 }
 
@@ -166,6 +179,31 @@ pub trait PackRuntime: Send + Sync {
     /// equal `<Self as Pack>::DEFAULT_READ_VERBS`. Defaults to empty.
     fn default_read_verbs(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The namespace a call of `verb` writes when its handler writes somewhere other
+    /// than the dispatch token's namespace, or `None` for the token's namespace.
+    /// Dispatch puts the answer in the Gate request's `write_namespace` before the
+    /// check (ADR-007), so a handler that redirects its write computes the target
+    /// through the function it answers with here. `params` are the submitted
+    /// arguments. Defaults to `None`.
+    fn write_namespace(
+        &self,
+        _verb: &str,
+        _params: &Value,
+        _token: &NamespaceToken,
+    ) -> Option<khive_types::Namespace> {
+        None
+    }
+
+    /// Whether a call of `verb` with `params` reads the caller's default read set
+    /// beside the namespace it names (the token's default-visible namespaces), so
+    /// dispatch puts that whole set in the Gate request's `read_set` before the
+    /// check (ADR-007). Answer `true` only for the arguments that make the
+    /// handler read there. `params` are the submitted arguments. Defaults to
+    /// `false`.
+    fn reads_default_read_set(&self, _verb: &str, _params: &Value) -> bool {
+        false
     }
 
     /// NoteKindSpec declarations for note kinds this pack owns.
@@ -520,6 +558,17 @@ pub trait KindHook: Send + Sync + std::fmt::Debug {
         runtime: &KhiveRuntime,
         args: &mut Value,
     ) -> Result<(), RuntimeError>;
+
+    /// Prepare shared create fields using the already-authorized caller token.
+    /// Hooks that do not inspect caller visibility retain their existing behavior.
+    async fn prepare_create_with_token(
+        &self,
+        runtime: &KhiveRuntime,
+        _token: &NamespaceToken,
+        args: &mut Value,
+    ) -> Result<(), RuntimeError> {
+        self.prepare_create(runtime, args).await
+    }
 
     /// Fire side effects after a successful storage write — graph edges,
     /// derived observations, etc. The newly created record's UUID is passed

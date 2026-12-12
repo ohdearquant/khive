@@ -845,6 +845,8 @@ cyclic component, exactly as a soft-deleted edge row would. Both endpoints
 of an edge must be live entities for that edge to participate in anything
 these three verbs compute.
 
+**Superseded in part by ADR-139:** the caller-facing `db` parameter of E2-E4 is replaced by the registered `map` argument for `code.coupling`, `code.health` and `code.cycles`.
+
 ### E2: `code.coupling(db, level?, top_n?)`
 
 Fan-in/fan-out over `depends_on` edges, per module by default

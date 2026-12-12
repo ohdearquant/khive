@@ -37,8 +37,8 @@ const APPLICATION_SQL_WRITERS: &[(&str, &str, &str)] = &[
 const DB: &str = "khive-db/src/stores/note.rs";
 const PROPERTY_CAS: &str = "khive-db/src/statement_lists.rs";
 const MIGRATIONS: &str = "khive-db/src/migrations.rs";
-const RECLAIM: &str = "khive-mcp/src/pending_events/reclaim.rs";
-const RECEIPTS: &str = "khive-mcp/src/pending_events/receipt.rs";
+const RECLAIM: &str = "khive-pack-schedule/src/pending_events/reclaim.rs";
+const RECEIPTS: &str = "khive-pack-schedule/src/pending_events/receipt.rs";
 const GTD: &str = "khive-pack-gtd/src/handlers.rs";
 const GTD_REPAIR: &str = "khive-pack-gtd/src/repair.rs";
 const CURATION: &str = "khive-runtime/src/curation/merge_sql.rs";
@@ -399,20 +399,44 @@ fn assignments_rule_out_version(sql: &str) -> bool {
         // refuse. Over-refusal is the safe direction, so a column merely
         // containing the letters (`versioned_at`) refuses too; narrowing that is
         // a deliberate later change, not something to be clever about here.
-        Some(list) => !list.contains('{') && !list.to_ascii_uppercase().contains("VERSION"),
+        // `{{` is a format string's literal brace, never an interpolation.
+        Some(list) => {
+            !list.replace("{{", "").contains('{') && !list.to_ascii_uppercase().contains("VERSION")
+        }
         None => false,
     }
 }
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
+    // Only skip a cfg expression when every way it can be enabled requires
+    // test mode. In particular, any(test, feature = ...) may be production.
+    fn requires_test(meta: &syn::Meta) -> bool {
+        match meta {
+            syn::Meta::Path(path) => path.is_ident("test"),
+            syn::Meta::List(list) if list.path.is_ident("all") => list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .expect("valid cfg(all) syntax")
+                .iter()
+                .any(requires_test),
+            syn::Meta::List(list) if list.path.is_ident("any") => list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .expect("valid cfg(any) syntax")
+                .iter()
+                .all(requires_test),
+            _ => false,
+        }
+    }
     attrs.iter().any(|a| {
         a.path().is_ident("test")
             || (a.path().segments.len() == 2
                 && a.path().segments[0].ident == "tokio"
                 && a.path().segments[1].ident == "test")
             || (a.path().is_ident("cfg")
-                && a.parse_args::<syn::Path>()
-                    .is_ok_and(|p| p.is_ident("test")))
+                && requires_test(&a.parse_args::<syn::Meta>().expect("valid cfg syntax")))
     })
 }
 
@@ -426,6 +450,57 @@ struct Scanner<'a> {
     loaded_writers: Vec<(String, String)>,
     markerless_calls: BTreeSet<(String, String)>,
     recipient_stores: BTreeSet<String>,
+    /// Placeholder names bound to a table in the current function of a
+    /// Postgres source, so its statements are read against that table.
+    tables: BTreeMap<String, String>,
+    postgres_writers: Vec<String>,
+}
+
+const POSTGRES_SRC: &str = "khive-db-postgres/src/";
+
+/// The only functions that may name `version` in an `INSERT INTO notes` column
+/// list: the two transfer imports declared as restore paths beside the route
+/// census's storage exclusion (SQLite's `import_ndjson` runs its statements in
+/// `import_in_tx`). Each restores rows an export read, under their recorded
+/// versions, and refuses a store that already holds any row. Neither may
+/// assign `version` in an update.
+const RESTORE_IMPORTERS: &[(&str, &str)] = &[
+    ("khive-db/src/transfer.rs", "import_in_tx"),
+    ("khive-db-postgres/src/transfer.rs", "import_ndjson"),
+];
+
+/// Every Postgres note writer: an `UPDATE notes` or an `INSERT INTO notes ... DO
+/// UPDATE`. The Postgres version trigger advances `version` only when a
+/// statement leaves it as it was, so these must never assign it.
+const POSTGRES_NOTE_WRITERS: &[&str] = &[
+    "assign_note_key_if_unset_in_tx",
+    "delete_note_in_tx",
+    "execute_note_upsert",
+    "replace_note_if_unchanged_in_tx",
+    "set_note_property_in_tx",
+    "update_note_properties_in_tx",
+];
+
+/// The table a placeholder names when it is bound to `table_for(.., "notes")`
+/// or `table(.., "notes")`.
+fn bound_table(expr: &syn::Expr) -> Option<String> {
+    let syn::Expr::Call(call) = expr else {
+        return None;
+    };
+    let syn::Expr::Path(path) = call.func.as_ref() else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    if last.ident != "table_for" && last.ident != "table" {
+        return None;
+    }
+    match call.args.last()? {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => Some(text.value()),
+        _ => None,
+    }
 }
 
 impl<'ast> Visit<'ast> for Scanner<'_> {
@@ -435,7 +510,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         if !test_only(&item.attrs) {
             let old = std::mem::replace(&mut self.owner, item.sig.ident.to_string());
             let stores = std::mem::take(&mut self.recipient_stores);
+            let tables = std::mem::take(&mut self.tables);
             syn::visit::visit_item_fn(self, item);
+            self.tables = tables;
             self.recipient_stores = stores;
             self.owner = old;
         }
@@ -445,7 +522,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         if !test_only(&item.attrs) {
             let old = std::mem::replace(&mut self.owner, item.sig.ident.to_string());
             let stores = std::mem::take(&mut self.recipient_stores);
+            let tables = std::mem::take(&mut self.tables);
             syn::visit::visit_impl_item_fn(self, item);
+            self.tables = tables;
             self.recipient_stores = stores;
             self.owner = old;
         }
@@ -502,6 +581,11 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                     if parts.ends_with(&["RecipientTransportStore".into(), "new".into()]) {
                         self.recipient_stores.insert(binding.ident.to_string());
                     }
+                }
+            }
+            if self.source_path.starts_with(POSTGRES_SRC) {
+                if let Some(table) = bound_table(&init.expr) {
+                    self.tables.insert(binding.ident.to_string(), table);
                 }
             }
         }
@@ -613,6 +697,19 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                     self.visit_lit_str(&syn::LitStr::new(&combined, mac.bang_token.span));
                     return;
                 }
+                if self.source_path.starts_with(POSTGRES_SRC) {
+                    for arg in &args {
+                        if let syn::Expr::Assign(assign) = arg {
+                            if let (syn::Expr::Path(name), Some(table)) =
+                                (assign.left.as_ref(), bound_table(&assign.right))
+                            {
+                                if let Some(name) = name.path.get_ident() {
+                                    self.tables.insert(name.to_string(), table);
+                                }
+                            }
+                        }
+                    }
+                }
                 for arg in &args {
                     self.visit_expr(arg);
                 }
@@ -641,6 +738,13 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
 
 impl Scanner<'_> {
     fn process_sql(&mut self, sql: String) {
+        let postgres = self.source_path.starts_with(POSTGRES_SRC);
+        let mut sql = sql;
+        if postgres {
+            for (placeholder, table) in &self.tables {
+                sql = sql.replace(&format!("{{{placeholder}}}"), table);
+            }
+        }
         let tokens = words(&sql);
         if tokens.first().is_some_and(|w| w == "UPDATE") && tokens.iter().any(|w| w == "SET") {
             let target = sql
@@ -652,10 +756,26 @@ impl Scanner<'_> {
                 self.owner
             );
         }
-        assert_note_version_implicit(&sql, &self.owner);
+        let restore_importer = RESTORE_IMPORTERS
+            .iter()
+            .any(|(path, owner)| *path == self.source_path && *owner == self.owner);
+        if !restore_importer {
+            assert_note_version_implicit(&sql, &self.owner);
+        }
         if note_writer(&sql) {
             assert!(!self.owner.is_empty(), "note writer needs a named owner");
-            self.statements.push((self.owner.clone(), sql));
+            if postgres {
+                // Postgres statements do not prepare against the SQLite fixture,
+                // so they are held to the rule by their assignment list alone.
+                assert!(
+                    assignments_rule_out_version(&sql),
+                    "Postgres note writer {} assigns version: {sql}",
+                    self.owner
+                );
+                self.postgres_writers.push(self.owner.clone());
+            } else {
+                self.statements.push((self.owner.clone(), sql));
+            }
         }
     }
 }
@@ -793,6 +913,14 @@ const MARKERLESS_CALLERS: &[(&str, &str, &str, MarkerDisposition)] = &[
         OPERATIONS,
         "try_create_note_impl",
         "try_insert_note_with_attachments",
+        MarkerDisposition::UnkeyedNote,
+    ),
+    // A legacy create of a memory that names a supersede target writes the
+    // same unkeyed row as create_note_inner, inside one checked transaction.
+    (
+        "khive-runtime/src/operations/note_creation.rs",
+        "insert_created_memory",
+        "note_upsert_statement",
         MarkerDisposition::UnkeyedNote,
     ),
     (
@@ -947,16 +1075,22 @@ fn scan_sources_with_sql(
     sources: &[(String, String)],
     sql_sources: &StaticSqlSources,
 ) -> (NamedSqlWriters, LoadedSqlWriters) {
-    let (writers, loaded, _) = scan_sources_with_routes(sources, sql_sources);
+    let (writers, loaded, _, _) = scan_sources_with_routes(sources, sql_sources);
     (writers, loaded)
 }
 
 type MarkerlessCalls = BTreeSet<(String, String, String)>;
+type PostgresNoteWriters = BTreeSet<(String, String)>;
 
 fn scan_sources_with_routes(
     sources: &[(String, String)],
     sql_sources: &StaticSqlSources,
-) -> (NamedSqlWriters, LoadedSqlWriters, MarkerlessCalls) {
+) -> (
+    NamedSqlWriters,
+    LoadedSqlWriters,
+    MarkerlessCalls,
+    PostgresNoteWriters,
+) {
     let parsed = sources
         .iter()
         .map(|(path, source)| (path.clone(), syn::parse_file(source).unwrap()))
@@ -965,6 +1099,7 @@ fn scan_sources_with_routes(
     let mut found = BTreeMap::new();
     let mut loaded = BTreeSet::new();
     let mut markerless = BTreeSet::new();
+    let mut postgres = BTreeSet::new();
     for (path, file) in &parsed {
         let mut scanner = Scanner {
             source_path: path.clone(),
@@ -979,6 +1114,9 @@ fn scan_sources_with_routes(
         for (asset, owner) in scanner.loaded_writers {
             loaded.insert((asset, path.clone(), owner));
         }
+        for owner in scanner.postgres_writers {
+            postgres.insert((path.clone(), owner));
+        }
         for (owner, sql) in scanner.statements {
             let key = (path.clone(), owner);
             assert!(
@@ -987,7 +1125,7 @@ fn scan_sources_with_routes(
             );
         }
     }
-    (found, loaded, markerless)
+    (found, loaded, markerless, postgres)
 }
 
 fn assert_sql_ownership(
@@ -1034,8 +1172,20 @@ fn census() -> BTreeMap<(String, String), String> {
         })
         .collect::<Vec<_>>();
     let sql_sources = live_sql_sources();
-    let (mut found, loaded, markerless) = scan_sources_with_routes(&sources, &sql_sources);
+    let (mut found, loaded, markerless, postgres) =
+        scan_sources_with_routes(&sources, &sql_sources);
     assert_markerless_callers(&markerless, MARKERLESS_CALLERS);
+    assert_eq!(
+        postgres,
+        POSTGRES_NOTE_WRITERS
+            .iter()
+            .map(|owner| (
+                "khive-db-postgres/src/note.rs".to_owned(),
+                (*owner).to_owned()
+            ))
+            .collect::<BTreeSet<_>>(),
+        "Postgres note writer inventory"
+    );
     assert_sql_ownership(&sql_sources, &loaded);
     let expected = [
         (DB, "NOTE_UPSERT_SQL"),
@@ -1320,7 +1470,8 @@ fn note_version_one_real_writer_per_file_advances_exactly_once() {
                     ID,
                     100_i64,
                     rusqlite::types::Null,
-                    "inbox"
+                    "inbox",
+                    1_i64
                 ],
             ),
             GTD_REPAIR => conn.execute(
@@ -1403,6 +1554,8 @@ fn note_version_scanner_controls() {
         &syn::parse_file(
             r#"
         #[cfg(test)] mod tests { fn hidden() { call("UPDATE notes SET version=9"); } }
+        #[cfg(all(test, feature="pack-code"))]
+        mod feature_tests { fn hidden() { format!("UPDATE {table} SET deleted_at = ?1{version} WHERE id = ?2"); } }
         fn live() { format!(r"UPDATE OR IGNORE notes SET content=?1 WHERE version=?2"); }
         fn more() { vec!["UPDATE notes SET properties='{}'"]; }
         fn joined() { concat!("UPDATE ", "main.notes SET content=content"); }
@@ -1423,6 +1576,7 @@ fn note_version_scanner_controls() {
     );
     for source in [
         r#"fn bad() { format!("UPDATE {} SET version=7", "notes"); }"#,
+        r#"#[cfg(any(test, feature="fault-injection"))] mod production_capable { fn bad() { format!("UPDATE {} SET version=7", "notes"); } }"#,
         r#"fn bad() { call("INSERT OR IGNORE INTO notes (id,version) VALUES (1,7)"); }"#,
     ] {
         assert!(
@@ -2326,4 +2480,45 @@ fn actual_property_builder_keeps_entity_version_guard_and_closed_table_refusal()
         )
         .is_err());
     }
+}
+
+#[test]
+fn note_version_postgres_writers_are_held_to_the_same_rule() {
+    let scan = |path: &str, source: &str| {
+        scan_sources_with_routes(&[(path.into(), source.into())], &StaticSqlSources::new()).3
+    };
+    let note = "khive-db-postgres/src/note.rs";
+    // A placeholder bound to the notes table reads as it; a JSON default
+    // spelled with escaped braces is text, not an interpolation.
+    let clean = r#"fn write(s: &str) { let _ = format!("UPDATE {notes} SET properties = (COALESCE(properties, '{{}}')::jsonb)::text WHERE id = $1", notes = PostgresStores::table_for(s, "notes")); }"#;
+    assert_eq!(
+        scan(note, clean),
+        BTreeSet::from([(note.to_owned(), "write".to_owned())])
+    );
+    let refused = [
+        r#"fn write(s: &str) { let _ = format!("UPDATE {notes} SET version = version + 1 WHERE id = $1", notes = PostgresStores::table_for(s, "notes")); }"#,
+        r#"fn write(s: &str) { let notes_tbl = table(s, "notes"); let _ = format!("INSERT INTO {notes_tbl} (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET version = 7"); }"#,
+        r#"fn write(s: &str) { let notes_tbl = table(s, "notes"); let _ = format!("INSERT INTO {notes_tbl} (id, version) VALUES ($1, $2)"); }"#,
+        r#"fn write(s: &str) { let _ = format!("UPDATE {t} SET a = '{x}' WHERE id = 1", t = other(s)); }"#,
+    ];
+    for source in refused {
+        assert!(
+            std::panic::catch_unwind(|| scan(note, source)).is_err(),
+            "{source}"
+        );
+    }
+    // A version step on another resolved table is not a note write.
+    let entity = r#"fn write(s: &str) { let _ = format!("UPDATE {entities} SET version = version + 1 WHERE id = $1", entities = PostgresStores::table_for(s, "entities")); }"#;
+    assert!(scan("khive-db-postgres/src/entity.rs", entity).is_empty());
+    // Only the listed import may initialize version, and only in an insert.
+    let transfer = "khive-db-postgres/src/transfer.rs";
+    let import = r#"fn import_ndjson(s: &str) { let notes_tbl = table(s, "notes"); let _ = format!("INSERT INTO {notes_tbl} (id, version) VALUES ($1, $2)"); }"#;
+    assert!(scan(transfer, import).is_empty());
+    let renamed = import.replace("fn import_ndjson", "fn import_rows");
+    assert!(std::panic::catch_unwind(|| scan(transfer, &renamed)).is_err());
+    let updating = import.replace(
+        "INSERT INTO {notes_tbl} (id, version) VALUES ($1, $2)",
+        "UPDATE {notes_tbl} SET version = $2 WHERE id = $1",
+    );
+    assert!(std::panic::catch_unwind(|| scan(transfer, &updating)).is_err());
 }

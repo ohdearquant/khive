@@ -3,3 +3,4 @@ SELECT operation_id, namespace, definition_namespace, definition_id, definition_
 FROM operations
 WHERE namespace = ?1 AND definition_id = ?2
 ORDER BY opened_at_us, operation_id
+LIMIT ?3

@@ -59,7 +59,7 @@ pub(crate) const PUSH: HandlerDef = HandlerDef {
 
 pub(crate) const FETCH: HandlerDef = HandlerDef {
     name: "git.fetch",
-    description: "Fetch one branch or one pull request's head from the configured remote. A branch name writes refs/remotes/origin/<ref>; pull/<N> always means pull request N's head and writes refs/fetched/pull/<N>. The transfer runs by URL in a scratch repository whose configuration the pack writes, so the clone's configuration, hooks and remotes are never read; received objects are checked, and the clone's own tips are offered so only missing objects travel. Received objects land in a directory of their own and enter the clone's object store only after the transfer completed and the ref names the expected commit: a refused, failed or timed-out transfer and a mismatch leave the store as it was. The destination moves only by a compare-and-swap from the value read before the fetch: ref_moved (another writer changed it) and ref_locked (another writer holds its lock) leave it unchanged and are safe to retry. Optional expected_remote is the exact 40-hex SHA the fetched ref must have; any other value refuses expected_remote_mismatch with the destination unchanged. remote_ref_absent means the remote has no such ref; objects_refused means the remote sent an object the check rejects. HTTPS uses the dispatching actor credential as git.push does; an absolute path or file:/// remote configured with slug=\"\" uses none. The transfer is bounded at 300 seconds. Durable receipt. Returns ref, sha, previous_sha, remote and receipt_id.",
+    description: "Fetch one branch or one pull request's head from the configured remote. A branch name writes refs/remotes/origin/<ref>; pull/<N> always means pull request N's head and writes refs/fetched/pull/<N>. The transfer runs by URL in a scratch repository whose configuration the pack writes, so the clone's configuration, hooks and remotes are never read; received objects are checked, and the clone's own tips are offered so only missing objects travel. Received objects land in a directory of their own and enter the clone's object store only after the transfer completed and the ref names the expected commit: a refused, failed or timed-out transfer and a mismatch leave the store as it was. The destination moves only by a compare-and-swap from the value read before the fetch: ref_moved (another writer changed it) and ref_locked (another writer holds its lock) leave it unchanged and are safe to retry. Optional expected_remote is the exact 40-hex SHA the fetched ref must have; any other value refuses expected_remote_mismatch with the destination unchanged. remote_ref_absent means the remote has no such ref; objects_refused means the remote sent an object the check rejects. HTTPS uses the dispatching actor credential as git.push does; an absolute path or file:/// remote configured with slug=\"\" uses none. The transfer is bounded at 300 seconds. A transport failure retains remote_unavailable and reports transport_class in the error and receipt.result.transport: dns, connect, tls, http, auth, timeout, spawn, io or unclassified. An observed HTTP status from 400 through 599 is numeric in transport.http_status and appears in the error, independently of class; 401 is auth, and 403 is http unless independent authentication evidence establishes auth. No raw transport text is returned. Native stderr stays bounded at 64 KiB. Missing-ref, object-validation and success outcomes omit transport diagnostics. Durable receipt. Returns ref, sha, previous_sha, remote and receipt_id.",
     visibility: Visibility::Verb,
     category: VerbCategory::Commissive,
     params: &[
@@ -79,6 +79,31 @@ pub(crate) const ISSUE_OPEN: HandlerDef = HandlerDef {
         REPO,
         p("title", "string", true, "Nonempty title without surrounding whitespace or control characters."),
         p("body", "string", true, "Exact body, which may be empty; NUL is invalid."),
+        SESSION,
+    ],
+};
+
+pub(crate) const ISSUE_COMMENT: HandlerDef = HandlerDef {
+    name: "git.issue_comment",
+    description: "Post one comment on an issue after repository write admission, this verb's policy, actor account and HTTPS repository identity checks. No branch grant is required and the caller need not have opened the issue. Local mappings refuse remote_scheme before credential access. The target is read first and has to be an issue: a pull request's number refuses target_is_pull_request before any write. A durable intent precedes one POST. Success verifies a positive comment id, the comment URL in the configured repository and that issue, the author account and a returned body equal byte for byte to the one sent; a lost or invalid response stays unknown without retry. Returns repo, slug, number, comment_id, url and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[
+        REPO,
+        p("number", "integer", true, "Positive issue number."),
+        p("body", "string", true, "Exact comment body; empty and NUL are invalid."),
+        SESSION,
+    ],
+};
+
+pub(crate) const ISSUE_CLOSE: HandlerDef = HandlerDef {
+    name: "git.issue_close",
+    description: "Close one open issue as completed after repository write admission, this verb's policy, actor account and HTTPS repository identity checks. No branch grant is required. Local mappings refuse remote_scheme before credential access. The target is read first and has to be an issue: a pull request's number refuses target_is_pull_request and an issue already closed refuses issue_closed, each before any write. The caller must have opened the issue (the same platform account, or this actor's own successful git.issue_open receipt for that repository and number); anyone else needs git.issue_close.others, and without it the act refuses not_opener before any write. A durable intent precedes one PATCH with state closed and state_reason completed. Success verifies the issue number, the closed state and the reason; a lost or invalid response stays unknown without retry. Returns repo, slug, number, state, state_reason, authority and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[
+        REPO,
+        p("number", "integer", true, "Positive issue number."),
         SESSION,
     ],
 };
@@ -162,6 +187,14 @@ pub(crate) const PR_READY: HandlerDef = HandlerDef {
     params: &[REPO, NUMBER, HEAD, SESSION],
 };
 
+pub(crate) const PR_UPDATE_BRANCH: HandlerDef = HandlerDef {
+    name: "git.pr_update_branch",
+    description: "Ask the platform to merge the base into an open pull request's head branch, bound to expected_head. A closed or merged pull request refuses pull_request_closed, a head other than expected_head refuses expected_head_mismatch and a head branch in another repository refuses head_in_fork, each before any write. The caller must have opened the pull request (the same platform account, or a git.pr_open receipt of this actor or credential reference); anyone else needs git.pr_update_branch.others, and without it the act refuses not_opener before any platform write. No branch grant is required. The write is one PUT naming expected_head as the expected head; the platform's 202 means accepted, not applied, so the pull request is read again at 1, 2, 4, 8 and 15 seconds after the reply, stopping at the first moved head. The receipt is committed only when that new head has exactly two parents, expected_head first and the base commit the same read reports second; otherwise it stays unknown with parents_mismatch, or with head_not_moved when no read shows a moved head. A platform refusal such as 422 or 403 is not committed and carries the platform's status and message. Nothing retries, and git.reconcile leaves an unknown receipt unknown. Local mappings refuse remote_scheme before any credential read; PR verbs require HTTPS. Returns repo, slug, number, previous_head, head_sha, base_sha, authority and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[REPO, NUMBER, HEAD, SESSION],
+};
+
 pub(crate) const PR_STATE: HandlerDef = HandlerDef {
     name: "git.pr_state",
     description: "Read what the platform says about one pull request: state, merged, draft, opener, head and base, the platform's own mergeable and mergeable_state, the check runs and commit statuses at the head, and each reviewer's latest decisive review with whether it is at the head. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. Writes no receipt and returns no verdict: a required-check ruling is the caller's read of the rows. Check runs are the platform's latest per name, at most 500, with total and truncated. Optional conclusions filters only checks.runs; checks.counts, total and truncated still describe all fetched runs. checks.conclusions reports the requested filter, null when omitted; an empty list refuses invalid_params before any platform request. A combined status with total 0 says pending and means no status was posted. Names are returned with control and format characters removed and bounded in length; text_altered says when that changed one.",
@@ -172,10 +205,15 @@ pub(crate) const PR_STATE: HandlerDef = HandlerDef {
 
 pub(crate) const PR_LIST: HandlerDef = HandlerDef {
     name: "git.pr_list",
-    description: "Read the configured repository's pull requests in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, draft flag, author login when available, head ref and SHA, base ref, and timestamps. `truncated` is true exactly when another platform entry exists after the limit, before repeated numbers are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and refs, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
+    description: "Read the configured repository's pull requests in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, draft flag, author login when available, head ref and SHA, base ref, and timestamps. With head, only pull requests whose head is that branch of the configured repository are asked for, pull requests from forks are not matched, and a returned row with any other head refuses remote_response; `head` echoes the filter and is absent when it is omitted. `truncated` is true exactly when another platform entry exists after the limit, before repeated numbers are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and refs, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, LIST_STATE, LIST_LIMIT],
+    params: &[
+        REPO,
+        LIST_STATE,
+        LIST_LIMIT,
+        p("head", "string", false, "Head branch name of the configured repository; lists only pull requests from that branch. An owner or URL form, or a name the branch name validator refuses (ASCII letters, digits, '-', '_', '.' and '/', at most 255 bytes), is invalid_params before any platform request."),
+    ],
 };
 
 pub(crate) const ISSUE: HandlerDef = HandlerDef {
@@ -197,10 +235,15 @@ pub(crate) const ISSUE: HandlerDef = HandlerDef {
 
 pub(crate) const ISSUE_LIST: HandlerDef = HandlerDef {
     name: "git.issue_list",
-    description: "Read the configured repository's issues in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, author login when available, label names, comment count, and timestamps. The platform lists pull requests among issues; distinct pull request numbers are omitted and counted in `pull_requests_omitted`. `truncated` is true exactly when another platform entry exists after the limit, before repeats and pull requests are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and labels, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
+    description: "Read the configured repository's issues in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, author login when available, label names, comment count, and timestamps. With label, only entries carrying that label are asked for, and a returned row without it (names compared without regard to ASCII case) refuses remote_response; `label` echoes the filter and is absent when it is omitted. The platform lists pull requests among issues; distinct pull request numbers are omitted and counted in `pull_requests_omitted`. `truncated` is true exactly when another platform entry exists after the limit, before repeats and pull requests are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and labels, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, LIST_STATE, LIST_LIMIT],
+    params: &[
+        REPO,
+        LIST_STATE,
+        LIST_LIMIT,
+        p("label", "string", false, "One literal label name, at most 256 UTF-8 bytes; lists only entries carrying it. Empty, a comma (the platform would read several labels) or NUL is invalid_params before any platform request."),
+    ],
 };
 
 pub(crate) const CHECK_LOG: HandlerDef = HandlerDef {
@@ -212,5 +255,18 @@ pub(crate) const CHECK_LOG: HandlerDef = HandlerDef {
         REPO,
         p("check_run", "integer", true, "Positive check run id, as git.pr_state returns it."),
         p("tail_lines", "integer", false, "Inline tail line count, 0 through 200; defaults to 200. Zero omits tail without changing the stored log or byte caps."),
+    ],
+};
+
+pub(crate) const CHECK_RUNS: HandlerDef = HandlerDef {
+    name: "git.check_runs",
+    description: "Read the check runs at one commit, or at a branch's head, so a run no pull request names (a job that runs on a push) can be read with git.check_log. Exactly one of commit and branch: commit is a full 40-hex id in either case and is returned in lower case; branch is read once through the exact-name reference endpoint and its head is not followed if it moves, and a reply naming another ref or an object that is not a commit refuses remote_response. checks has the shape git.pr_state returns: the platform's latest run per name, at most 500, with total, truncated, counts over every run read (an unfinished run counted under its status) and the optional conclusions filter applied to runs only. A commit with no check runs answers runs empty and total 0; a commit or branch the platform does not hold is the platform's refusal, never an empty list. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. GET requests only, two to seven of them. Writes no receipt. Names are returned with control and format characters removed and bounded in length; text_altered says when that changed one.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Assertive,
+    params: &[
+        REPO,
+        p("commit", "string", false, "Full 40-hex commit id, either case. Exactly one of commit and branch."),
+        p("branch", "string", false, "Branch name in the configured repository, checked by the branch name validator (ASCII letters, digits, '-', '_', '.' and '/', at most 255 bytes); its head is read once. Exactly one of commit and branch."),
+        p("conclusions", "array", false, "Filter returned check runs by these conclusions: action_required, cancelled, failure, neutral, success, skipped, stale, timed_out. Omitted returns every run; an empty list refuses invalid_params before any platform request. Counts still cover all fetched runs."),
     ],
 };

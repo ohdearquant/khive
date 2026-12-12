@@ -1,14 +1,13 @@
 # Pending-events drain — scheduled-event firing (ADR-106)
 
-`pending_events` (`src/pending_events.rs`) drains due `scheduled_event` notes
-written by the `schedule` pack: for each due row it CAS-claims the row,
-replays the stored action DSL when policy permits, and CAS-finalizes the row to
-`fired`, a re-armed `pending`, `missed`, or identity-policy `failed`. It runs
-from two entry points — a one-shot CLI drain
-(`kkernel exec --pending-events`) and a daemon-resident periodic loop
-(`schedule_tick_loop`, ADR-106) — both funnelling into the same
-`run_pending_events_on`. Design narrative and module-placement history live
-in the sibling [`../pending-events.md`](../pending-events.md).
+`khive_pack_schedule::pending_events` drains due `scheduled_event` notes for
+both the server and registry entry points. The MCP wrapper lives in
+`src/pending_events.rs` and uses the existing request executor. A host with its
+own `VerbRegistry` can call `run_pending_events_on_registry` in the Schedule
+crate and reuse its installed gate and event store. The core claims each due
+row, replays its stored action when policy permits, and finalizes it to
+`fired`, a re-armed `pending`, `missed` or `failed`. See the
+[design notes](../pending-events.md) for the CLI and daemon entry points.
 
 ## Why `rt` and `server` are two separate handles (PR #782)
 
@@ -118,7 +117,12 @@ that find no due rows or return an error. Successful MCP dispatches of `schedule
 include a host-added health field:
 
 ```json
-{ "events": [], "count": 0, "next": null, "ticker": { "last_tick_at": "2026-08-01T12:34:56.123456Z" } }
+{
+  "events": [],
+  "count": 0,
+  "next": null,
+  "ticker": { "last_tick_at": "2026-08-01T12:34:56.123456Z" }
+}
 ```
 
 `last_tick_at` is null before this server instance observes a tick. It is intentionally
@@ -223,7 +227,6 @@ aliases step one occurrence at a time and terminate because each step is
 strictly later than the last; an interval jumps arithmetically to the first
 phase-locked occurrence after `now`; cron asks the pattern for the next match
 after `now`.
-
 
 ## Per-event catch-up policy (ADR-106 Amendment H)
 

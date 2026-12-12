@@ -7,6 +7,7 @@ use khive_runtime::{
 use khive_types::{Namespace, Pack};
 
 use super::*;
+use crate::store::lost_on;
 use crate::FormsPack;
 
 struct Harness {
@@ -1282,3 +1283,58 @@ async fn a_revision_held_in_another_read_namespace_loads_into_the_write_namespac
         .expect("the revision loads");
     assert_eq!(alone_loaded["loaded"], true, "{alone_loaded}");
 }
+
+/// The values of `delivery` as each attempt of a write reading `reads` saw them, and the
+/// write's answer.
+async fn delivery_values_seen(ctx: &Ctx<'_>, reads: &DocumentReads) -> (Vec<usize>, Value) {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let answer = attempts_reading(ctx, Some(reads), |graph| {
+        let seen = &seen;
+        async move {
+            let field = graph.find_field("delivery")?.id;
+            let values = graph.values_of_field(field).len();
+            seen.lock().expect("seen").push(values);
+            graph.answered_from_reads()?;
+            Ok(json!(values))
+        }
+    })
+    .await
+    .expect("the write answers");
+    (seen.into_inner().expect("seen"), answer)
+}
+
+/// A write on the graph read for one document reaches a field the document does not name,
+/// by a route the document's texts do not cover. Its edge query is not answered from the
+/// empty edge list: the attempt is dropped and the write reads the whole namespace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_reached_outside_the_document_reads_the_whole_namespace() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut seed = document();
+    seed["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!({
+            "name": "delivery", "definition": "How the recipient receives the document.",
+            "value_type": "choice",
+            "values": [{"name": "post", "definition": "By mail."}, {"name": "collect", "definition": "In person."}]
+        }));
+    load(&ctx, json!({"document": seed}))
+        .await
+        .expect("the form loads");
+
+    let unnamed = DocumentReads::new(&json!({"form_id": "OTHER-1"}), Vec::new());
+    let (seen, answer) = delivery_values_seen(&ctx, &unnamed).await;
+    assert_eq!(seen, [0, 2], "the partial read's empty answer is dropped");
+    assert_eq!(answer, json!(2));
+
+    // Control: a document naming the field answers from its own read, once.
+    let named = DocumentReads::new(&json!({"field": "Delivery"}), Vec::new());
+    let (seen, answer) = delivery_values_seen(&ctx, &named).await;
+    assert_eq!(seen, [2]);
+    assert_eq!(answer, json!(2));
+}
+
+#[path = "write_replay_units_tests.rs"]
+mod replay_units_tests;

@@ -337,6 +337,19 @@ const V34_UP: &str = include_str!("../sql/034-notes-namespace-created.sql");
 const V35_UP: &str = include_str!("../sql/035-notes-unread-probe-recipient-type-direction.sql");
 const V36_UP: &str = include_str!("../sql/036-events-operation-attribution.sql");
 const V37_UP: &str = include_str!("../sql/037-entity-versions.sql");
+
+/// Trusted `CREATE TRIGGER` statement for `entities_version_insert_guard`,
+/// sliced directly from migration V37 (`sql/037-entity-versions.sql`).
+pub(crate) fn entities_version_insert_guard_ddl() -> &'static str {
+    let start = V37_UP
+        .find("CREATE TRIGGER IF NOT EXISTS entities_version_insert_guard")
+        .expect("V37_UP must define entities_version_insert_guard");
+    let tail = &V37_UP[start..];
+    let end = tail
+        .find("END;")
+        .expect("entities_version_insert_guard in V37_UP must terminate with END;");
+    &tail[..end + "END;".len()]
+}
 const V38_UP: &str = include_str!("../sql/038-entities-legacy-type-index.sql");
 const V39_UP: &str = include_str!("../sql/039-knowledge-cursor-indexes.sql");
 const SESSION_IDENTITY_UP: &str = include_str!("../sql/040-session-source-scope.sql");
@@ -440,6 +453,9 @@ pub const ENTITY_ALIASES_DDL: &str = V68_UP;
 
 const V69_UP: &str = include_str!("../sql/069-entity-key-kind-guard.sql");
 const V70_UP: &str = include_str!("../sql/070-brain-serve-ledger-observation.sql");
+const V71_UP: &str = include_str!("../sql/071-pending-entity-index-order.sql");
+const V72_UP: &str = include_str!("../sql/072-memory-supersede-census-indexes.sql");
+const V73_UP: &str = include_str!("../sql/073-comm-ack-recipient-due-index.sql");
 
 /// DDL for the trigger on `entities` that refuses a kind change of a live
 /// entity holding keys, and a restore under a kind other than the one its keys
@@ -968,6 +984,21 @@ pub const MIGRATIONS: &[VersionedMigration] = &[
         version: 70,
         name: "brain_serve_ledger_observation",
         up: V70_UP,
+    },
+    VersionedMigration {
+        version: 71,
+        name: "pending_entity_index_order",
+        up: V71_UP,
+    },
+    VersionedMigration {
+        version: 72,
+        name: "memory_supersede_census_indexes",
+        up: V72_UP,
+    },
+    VersionedMigration {
+        version: 73,
+        name: "comm_ack_recipient_due_index",
+        up: V73_UP,
     },
 ];
 
@@ -1776,6 +1807,10 @@ pub struct PageAccounting {
 /// migrating or walking the file. The caller must ensure `path` exists.
 pub fn inspect_page_accounting(path: &std::path::Path) -> Result<PageAccounting, SqliteError> {
     let conn = crate::pool::open_read_only_snapshot_connection(path)?;
+    read_page_accounting(&conn)
+}
+
+pub(crate) fn read_page_accounting(conn: &Connection) -> Result<PageAccounting, SqliteError> {
     let read = |pragma: &str| -> Result<u64, SqliteError> {
         let value: i64 = conn.query_row(pragma, [], |row| row.get(0))?;
         u64::try_from(value)
@@ -1795,6 +1830,10 @@ pub fn inspect_page_accounting(path: &std::path::Path) -> Result<PageAccounting,
 /// accepts is passed instead.
 pub fn inspect_integrity(path: &std::path::Path) -> Result<Vec<String>, SqliteError> {
     let conn = crate::pool::open_read_only_snapshot_connection(path)?;
+    read_integrity(&conn)
+}
+
+pub(crate) fn read_integrity(conn: &Connection) -> Result<Vec<String>, SqliteError> {
     let mut statement = conn.prepare(&format!("PRAGMA integrity_check({})", i32::MAX))?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))?
@@ -2492,6 +2531,10 @@ fn finalize_attachment_cutover_for_test(conn: &mut Connection) -> Result<(), Sql
 #[cfg(test)]
 #[path = "entity_version_migration_measurement.rs"]
 mod entity_version_measurement;
+
+#[cfg(test)]
+#[path = "graph_index_migration_measurement.rs"]
+mod graph_index_measurement;
 
 #[cfg(test)]
 #[path = "migrations_tests.rs"]

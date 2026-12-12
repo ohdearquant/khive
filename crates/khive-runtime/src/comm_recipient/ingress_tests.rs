@@ -143,11 +143,38 @@ async fn a_handle_of_another_instance_commits_nothing() {
         "lambda:receiver",
     )
     .await;
-    assert!(second
+    let refused = second
         .ingest_verified_recipient(&first_handle, ticket_for(&enrolled), hello(), vec![])
         .await
-        .is_err());
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            RuntimeError::StaleRecipientIngress(StaleIngressHandle::AnotherInstance)
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        "invalid input: recipient ingress handle belongs to another runtime instance"
+    );
     assert_nothing_committed(&second, "another instance");
+}
+
+#[test]
+fn a_stale_handle_projects_as_the_invalid_input_it_replaced() {
+    for reason in [
+        StaleIngressHandle::AnotherInstance,
+        StaleIngressHandle::NoLongerRegistered,
+    ] {
+        let typed = RuntimeError::StaleRecipientIngress(reason);
+        let untyped = RuntimeError::InvalidInput(reason.to_string());
+        assert_eq!(typed.to_string(), untyped.to_string());
+        assert_eq!(
+            crate::runtime_error_value(typed, crate::DomainDisposition::NotCommitted),
+            crate::runtime_error_value(untyped, crate::DomainDisposition::NotCommitted),
+        );
+    }
 }
 
 #[tokio::test]
@@ -202,10 +229,14 @@ async fn a_handle_for_one_slug_refuses_a_delivery_for_another() {
     let (a, b) = (enrollment(), enrollment());
     let handle_a = register(&runtime, &authority, "device-a", a.clone(), "lambda:a").await;
     let _handle_b = register(&runtime, &authority, "device-b", b.clone(), "lambda:b").await;
-    assert!(runtime
+    let refused = runtime
         .ingest_verified_recipient(&handle_a, ticket_for(&b), hello(), vec![])
         .await
-        .is_err());
+        .unwrap_err();
+    assert!(
+        matches!(refused, RuntimeError::InvalidInput(_)),
+        "a ticket for another recipient refuses the delivery, not the handle: {refused:?}"
+    );
     assert_nothing_committed(&runtime, "recipient of another slug");
 
     let own = runtime
@@ -343,11 +374,20 @@ async fn a_handle_refuses_once_its_registration_changes() {
             ),
             _ => unreachable!("fixed cases"),
         };
+        let refused = runtime
+            .ingest_verified_recipient(&handle, ticket_for(&enrolled), hello(), vec![])
+            .await
+            .unwrap_err();
         assert!(
-            runtime
-                .ingest_verified_recipient(&handle, ticket_for(&enrolled), hello(), vec![])
-                .await
-                .is_err(),
+            matches!(
+                refused,
+                RuntimeError::StaleRecipientIngress(StaleIngressHandle::NoLongerRegistered)
+            ),
+            "{change}: {refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "invalid input: recipient ingress handle is no longer registered",
             "{change}"
         );
         assert_nothing_committed(&runtime, change);

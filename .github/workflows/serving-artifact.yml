@@ -83,7 +83,7 @@ jobs:
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
       - name: Build kkernel
         working-directory: crates
-        run: cargo build --release --locked --target ${{ matrix.target }} -p kkernel --features pack-formal
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kkernel --features full,pack-formal
       - name: Stage binary and digest
         shell: bash
         env:
@@ -135,5 +135,5 @@ jobs:
               --target "$SHA" \
               --prerelease \
               --title "$RELEASE" \
-              --notes "kkernel serving build of ${SHA} (features: pack-formal). Verify a download with: sha256sum -c kkernel-<target>.sha256"
+              --notes "kkernel serving build of ${SHA} (features: full, pack-formal). Verify a download with: sha256sum -c kkernel-<target>.sha256"
           fi

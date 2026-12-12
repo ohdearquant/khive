@@ -4,7 +4,8 @@ use super::super::declaration::{
 };
 use super::ast_helpers::{literal_string, test_only};
 use super::model::{
-    DetectedClass, RouteClass, Site, SourcePopulation, NON_PROPERTIES_STORE_METHODS, STORE_WRITES,
+    below_gate_storage, DetectedClass, RouteClass, Site, SourcePopulation,
+    NON_PROPERTIES_STORE_METHODS, RESTORE_IMPORTS, RESTORE_IMPORT_NAME, STORE_WRITES,
     UNCLASSIFIED_SQL, UNRESOLVED_CONSTANT,
 };
 use super::parsed_sources::{index_module_bindings, parse_production_sources, scan_source};
@@ -14,6 +15,7 @@ use super::sql_routes::{
 };
 use super::static_sql_source;
 use super::static_sql_source::StaticSqlSources;
+use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use syn::ItemMod;
@@ -344,7 +346,7 @@ pub(super) fn check_sql_asset_reach(
 ) -> Result<(), String> {
     let unreached = sql_sources
         .iter()
-        .filter(|(path, _)| !path.starts_with("khive-db/") && !resolved.contains(*path))
+        .filter(|(path, _)| !below_gate_storage(path) && !resolved.contains(*path))
         .filter(|(_, sql)| {
             let (routes, unclassified) = sql_write_occurrences(sql);
             !routes.is_empty() || !unclassified.is_empty() || runtime_table_write_count(sql) > 0
@@ -674,6 +676,395 @@ pub(super) fn check_store_trait_methods(sources: &[(String, String)]) -> Result<
     } else {
         Err(failures.join("\n"))
     }
+}
+
+/// `below_gate_storage` leaves a storage crate out of the census because its
+/// entity and note statements run only behind `EntityStore` and `NoteStore`
+/// methods, which the census counts at every caller. This holds the Postgres
+/// crate to that at source and returns the functions it found holding an
+/// entity or note write, so the caller can pin that population.
+///
+/// A function holding such a write is either an `EntityStore` or `NoteStore`
+/// method, or a private free function (no `pub` of any kind) with at least one
+/// caller in the crate, every one of which passes the same rule. A pack cannot
+/// name a private function, so a write a pack could reach directly is refused
+/// here as a `pub` writer. A table named through a placeholder bound to
+/// `table_for(_, "notes")` or `table(_, "notes")` reads as that table. A
+/// declared restore import (`RESTORE_IMPORTS`) is the one exception, held
+/// instead by `check_restore_import_reach`, and is not in the returned set.
+pub(super) fn check_storage_write_reach(
+    sources: &[(String, String)],
+) -> Result<BTreeSet<String>, String> {
+    let mut functions = Vec::new();
+    for (path, source) in sources {
+        if !path.starts_with("khive-db-postgres/src/") {
+            continue;
+        }
+        let file = syn::parse_file(source).map_err(|error| format!("{path}: {error}"))?;
+        collect_reach_functions(path, &file.items, &mut functions);
+    }
+    if functions.is_empty() {
+        return Err("no khive-db-postgres source function was read".into());
+    }
+    let mut failures = Vec::new();
+    let mut writers = BTreeSet::new();
+    for function in functions.iter().filter(|function| function.writes) {
+        if RESTORE_IMPORTS.contains(&function.key.as_str()) {
+            continue;
+        }
+        writers.insert(function.key.clone());
+        let mut visited = BTreeSet::new();
+        reach_through_store_traits(function, &functions, &mut visited, &mut failures);
+    }
+    failures.sort();
+    failures.dedup();
+    if failures.is_empty() {
+        Ok(writers)
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReachPlace {
+    PrivateFree,
+    StoreTraitMethod,
+    Other,
+}
+
+struct ReachFunction {
+    key: String,
+    name: String,
+    place: ReachPlace,
+    writes: bool,
+    idents: BTreeSet<String>,
+}
+
+fn collect_reach_functions(path: &str, items: &[syn::Item], out: &mut Vec<ReachFunction>) {
+    for item in items {
+        match item {
+            syn::Item::Fn(item) if !test_only(&item.attrs) => {
+                let place = if matches!(item.vis, syn::Visibility::Inherited) {
+                    ReachPlace::PrivateFree
+                } else {
+                    ReachPlace::Other
+                };
+                let name = item.sig.ident.to_string();
+                out.push(reach_function(
+                    format!("{path}::{name}"),
+                    name,
+                    place,
+                    item.block.to_token_stream(),
+                ));
+            }
+            syn::Item::Impl(item) if !test_only(&item.attrs) => {
+                let store_trait = item
+                    .trait_
+                    .as_ref()
+                    .and_then(|(_, path, _)| path.segments.last())
+                    .is_some_and(|segment| {
+                        segment.ident == "EntityStore" || segment.ident == "NoteStore"
+                    });
+                let owner = item.self_ty.to_token_stream().to_string().replace(' ', "");
+                for member in &item.items {
+                    let syn::ImplItem::Fn(method) = member else {
+                        continue;
+                    };
+                    if test_only(&method.attrs) {
+                        continue;
+                    }
+                    let place = if store_trait {
+                        ReachPlace::StoreTraitMethod
+                    } else {
+                        ReachPlace::Other
+                    };
+                    let name = method.sig.ident.to_string();
+                    out.push(reach_function(
+                        format!("{path}::{owner}::{name}"),
+                        name,
+                        place,
+                        method.block.to_token_stream(),
+                    ));
+                }
+            }
+            syn::Item::Mod(item) if !test_only(&item.attrs) => {
+                if let Some((_, items)) = &item.content {
+                    collect_reach_functions(path, items, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn reach_function(
+    key: String,
+    name: String,
+    place: ReachPlace,
+    body: proc_macro2::TokenStream,
+) -> ReachFunction {
+    let mut literals = Vec::new();
+    let mut idents = BTreeSet::new();
+    let mut tables = BTreeMap::new();
+    walk_reach_tokens(body, &mut literals, &mut idents, &mut tables);
+    let writes = literals.iter().any(|literal| {
+        let mut resolved = literal.clone();
+        for (placeholder, table) in &tables {
+            resolved = resolved.replace(&format!("{{{placeholder}}}"), table);
+        }
+        let (routes, unclassified) = sql_write_occurrences(&resolved);
+        !routes.is_empty() || !unclassified.is_empty()
+    });
+    ReachFunction {
+        key,
+        name,
+        place,
+        writes,
+        idents,
+    }
+}
+
+fn walk_reach_tokens(
+    stream: proc_macro2::TokenStream,
+    literals: &mut Vec<String>,
+    idents: &mut BTreeSet<String>,
+    tables: &mut BTreeMap<String, String>,
+) {
+    use proc_macro2::TokenTree;
+    let tokens = stream.into_iter().collect::<Vec<_>>();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => walk_reach_tokens(group.stream(), literals, idents, tables),
+            TokenTree::Ident(ident) => {
+                idents.insert(ident.to_string());
+                if let Some(table) = bound_table(&tokens[index + 1..]) {
+                    tables.insert(ident.to_string(), table);
+                }
+            }
+            TokenTree::Literal(literal) => {
+                if let Ok(text) = syn::parse_str::<syn::LitStr>(&literal.to_string()) {
+                    literals.push(text.value());
+                }
+            }
+            TokenTree::Punct(_) => {}
+        }
+    }
+}
+
+/// The table a binding names when the tokens after its identifier read
+/// `= path::table_for(.., "table")` or `= table(.., "table")`.
+fn bound_table(rest: &[proc_macro2::TokenTree]) -> Option<String> {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
+    match rest.first()? {
+        TokenTree::Punct(eq) if eq.as_char() == '=' && eq.spacing() == Spacing::Alone => {}
+        _ => return None,
+    }
+    let mut last = None;
+    for token in &rest[1..] {
+        match token {
+            TokenTree::Ident(ident) => last = Some(ident.to_string()),
+            TokenTree::Punct(punct) if punct.as_char() == ':' => {}
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis => {
+                if !matches!(last.as_deref(), Some("table_for" | "table")) {
+                    return None;
+                }
+                return group
+                    .stream()
+                    .into_iter()
+                    .filter_map(|token| match token {
+                        TokenTree::Literal(literal) => {
+                            syn::parse_str::<syn::LitStr>(&literal.to_string())
+                                .ok()
+                                .map(|text| text.value())
+                        }
+                        _ => None,
+                    })
+                    .last();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn reach_through_store_traits(
+    function: &ReachFunction,
+    all: &[ReachFunction],
+    visited: &mut BTreeSet<String>,
+    failures: &mut Vec<String>,
+) {
+    if !visited.insert(function.key.clone()) {
+        return;
+    }
+    // A declared restore import ends the walk: its callers are held by
+    // `check_restore_import_reach`, not by the store traits.
+    if RESTORE_IMPORTS.contains(&function.key.as_str()) {
+        return;
+    }
+    match function.place {
+        ReachPlace::StoreTraitMethod => return,
+        ReachPlace::Other => {
+            failures.push(format!(
+                "{}: reaches an entity or note write and is neither private nor an EntityStore or NoteStore method",
+                function.key
+            ));
+            return;
+        }
+        ReachPlace::PrivateFree => {}
+    }
+    let callers = all
+        .iter()
+        .filter(|caller| caller.key != function.key && caller.idents.contains(&function.name))
+        .collect::<Vec<_>>();
+    if callers.is_empty() {
+        failures.push(format!(
+            "{}: reaches an entity or note write with no EntityStore or NoteStore caller",
+            function.key
+        ));
+    }
+    for caller in callers {
+        reach_through_store_traits(caller, all, visited, failures);
+    }
+}
+
+/// Holds the restore imports to their declaration. Every import in
+/// `RESTORE_IMPORTS` exists as a free function, and no production item
+/// outside the storage crates names `import_ndjson` (a call of either import,
+/// a call of the `TransferStore` method, or a `use` of either) unless it is in
+/// `callers`, each of which must still name it. A trait method declared with
+/// no body is a signature, not a reach.
+pub(super) fn check_restore_import_reach(
+    sources: &[(String, String)],
+    callers: &[&str],
+) -> Result<(), String> {
+    let mut items = Vec::new();
+    let mut read_outside = false;
+    for (path, source) in sources {
+        let file = syn::parse_file(source).map_err(|error| format!("{path}: {error}"))?;
+        read_outside |= !below_gate_storage(path);
+        collect_restore_reach(path, &file.items, &mut items);
+    }
+    if !read_outside {
+        return Err("no source outside the storage crates was read".into());
+    }
+    let mut failures = Vec::new();
+    for declared in RESTORE_IMPORTS {
+        if !items.iter().any(|item| item.free && item.key == *declared) {
+            failures.push(format!("{declared}: declared restore import not found"));
+        }
+    }
+    for item in &items {
+        if item.names && !item.below_gate && !callers.contains(&item.key.as_str()) {
+            failures.push(format!(
+                "{}: reaches a restore import outside the storage crates",
+                item.key
+            ));
+        }
+    }
+    for caller in callers {
+        if !items.iter().any(|item| item.names && item.key == *caller) {
+            failures.push(format!(
+                "{caller}: listed as a restore import caller but names no restore import"
+            ));
+        }
+    }
+    failures.sort();
+    failures.dedup();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+struct RestoreReach {
+    key: String,
+    below_gate: bool,
+    free: bool,
+    names: bool,
+}
+
+fn collect_restore_reach(path: &str, items: &[syn::Item], out: &mut Vec<RestoreReach>) {
+    let mut push = |key: String, free: bool, tokens: proc_macro2::TokenStream| {
+        out.push(RestoreReach {
+            key,
+            below_gate: below_gate_storage(path),
+            free,
+            names: names_restore_import(tokens),
+        });
+    };
+    let mut nested = Vec::new();
+    for item in items {
+        match item {
+            syn::Item::Fn(item) if !test_only(&item.attrs) => push(
+                format!("{path}::{}", item.sig.ident),
+                true,
+                item.block.to_token_stream(),
+            ),
+            syn::Item::Impl(item) if !test_only(&item.attrs) => {
+                let owner = item.self_ty.to_token_stream().to_string().replace(' ', "");
+                for member in &item.items {
+                    if let syn::ImplItem::Fn(method) = member {
+                        if !test_only(&method.attrs) {
+                            push(
+                                format!("{path}::{owner}::{}", method.sig.ident),
+                                false,
+                                method.block.to_token_stream(),
+                            );
+                        }
+                    }
+                }
+            }
+            syn::Item::Trait(item) if !test_only(&item.attrs) => {
+                for member in &item.items {
+                    if let syn::TraitItem::Fn(method) = member {
+                        if let Some(body) = &method.default {
+                            if !test_only(&method.attrs) {
+                                push(
+                                    format!("{path}::{}::{}", item.ident, method.sig.ident),
+                                    false,
+                                    body.to_token_stream(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            syn::Item::Use(item) if !test_only(&item.attrs) => {
+                push(format!("{path}::use"), false, item.tree.to_token_stream());
+            }
+            syn::Item::Const(item) if !test_only(&item.attrs) => push(
+                format!("{path}::{}", item.ident),
+                false,
+                item.expr.to_token_stream(),
+            ),
+            syn::Item::Static(item) if !test_only(&item.attrs) => push(
+                format!("{path}::{}", item.ident),
+                false,
+                item.expr.to_token_stream(),
+            ),
+            syn::Item::Macro(item) if !test_only(&item.attrs) => {
+                push(format!("{path}::macro"), false, item.mac.tokens.clone());
+            }
+            syn::Item::Mod(item) if !test_only(&item.attrs) => {
+                if let Some((_, items)) = &item.content {
+                    nested.push(items);
+                }
+            }
+            _ => {}
+        }
+    }
+    for items in nested {
+        collect_restore_reach(path, items, out);
+    }
+}
+
+fn names_restore_import(stream: proc_macro2::TokenStream) -> bool {
+    stream.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => ident == RESTORE_IMPORT_NAME,
+        proc_macro2::TokenTree::Group(group) => names_restore_import(group.stream()),
+        _ => false,
+    })
 }
 
 pub(super) fn source_files(

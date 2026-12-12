@@ -48,3 +48,8 @@ BEGIN
     INSERT INTO graph_edges_seq (edge_id) VALUES (NEW.id)
     ON CONFLICT(edge_id) DO NOTHING;
 END;
+
+-- Fresh/direct-store counterpart of migration 072.
+CREATE INDEX IF NOT EXISTS idx_memory_census_edges
+ON graph_edges(namespace, id)
+WHERE relation = 'supersedes' AND deleted_at IS NULL;

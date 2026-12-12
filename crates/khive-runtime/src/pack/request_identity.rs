@@ -141,16 +141,17 @@ pub struct RequestIdentity {
     /// as an unconfigured baked `actor_id`.
     pub actor_id: Option<String>,
     /// Extra read-visibility namespaces for this request (ADR-007 Rev 4 Rule
-    /// 3b). Overrides `VerbRegistry::visible_namespaces`. Entries that fail
-    /// `Namespace::parse` are skipped with a `tracing::warn!` rather than
-    /// failing the whole request — a single malformed visibility entry from a
-    /// caller-supplied frame must not block dispatch.
+    /// 3b). Overrides `VerbRegistry::visible_namespaces`. An entry that fails
+    /// `Namespace::parse` refuses the call as invalid input naming the entry
+    /// (ADR-007): dropping it would answer from a smaller read set in the shape
+    /// of a complete answer. Ignored when [`Self::scope`] is set.
     pub visible_namespaces: Vec<String>,
     /// Namespaces the caller declared it owns (`[actor] owned_namespaces`,
     /// ADR-021 Delta 1), carried like `actor_id` and `visible_namespaces`.
     /// Overrides `VerbRegistry::owned_namespaces`. Entries that fail
     /// `Namespace::parse` are dropped. Read by the `memory.apply_batch` old-row
-    /// namespace check alone; it grants no write and widens no read.
+    /// namespace check alone; it grants no write and widens no read. Ignored
+    /// when [`Self::scope`] is set.
     pub owned_namespaces: Vec<String>,
     /// Opaque process provenance resolved by the originating request process.
     /// `None` means the origin did not set one; a warm daemon must not replace
@@ -167,6 +168,12 @@ pub struct RequestIdentity {
     /// supplied no id (a pre-#948 client, or an internal/non-benchmark
     /// caller) — the audit row then carries no `request_id` key at all.
     pub request_id: Option<u64>,
+    /// The host-chosen namespaces this call reads, writes and owns (ADR-007), in
+    /// place of `visible_namespaces` and `owned_namespaces`. `None` on every call
+    /// that was not made through [`VerbRegistry::dispatch_as_with_scope`] or
+    /// dispatched from a token minted inside such a call. Only that entry creates
+    /// a [`CallScope`], and [`Self::from_token`] copies it.
+    pub scope: Option<CallScope>,
 }
 
 impl RequestIdentity {
@@ -199,7 +206,28 @@ impl RequestIdentity {
                 .collect(),
             process_ref: token.process_ref().map(str::to_owned),
             request_id: None,
+            scope: token.request_scope().cloned().map(CallScope::new),
         }
+    }
+
+    /// The scope this call runs under, if it carries one.
+    pub(crate) fn request_scope(&self) -> Option<&RequestScope> {
+        self.scope.as_ref().map(CallScope::scope)
+    }
+
+    /// [`Self::visible_namespaces`], parsed. An entry that does not parse is
+    /// refused as invalid input naming the entry (ADR-007).
+    pub(crate) fn parsed_visible_namespaces(&self) -> Result<Vec<Namespace>, RuntimeError> {
+        self.visible_namespaces
+            .iter()
+            .map(|entry| {
+                Namespace::parse(entry).map_err(|error| {
+                    RuntimeError::InvalidInput(format!(
+                        "visible namespace {entry:?} is not a valid namespace: {error}"
+                    ))
+                })
+            })
+            .collect()
     }
 }
 
@@ -236,6 +264,113 @@ impl VerifiedActor {
 
     pub(super) fn into_inner(self) -> String {
         self.0
+    }
+}
+
+/// The namespaces one call of [`VerbRegistry::dispatch_as_with_scope`] reads,
+/// writes by default and declares it owns, chosen by the embedding host for that
+/// call (ADR-007, a read set chosen per request by a verified host).
+///
+/// Every entry is a typed [`Namespace`], so dispatch parses nothing from it. The
+/// call reads exactly [`Self::read`]: dispatch adds neither `local` nor the
+/// actor's own namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestScope {
+    write: Namespace,
+    read: Vec<Namespace>,
+    owned: Vec<Namespace>,
+}
+
+impl RequestScope {
+    /// Validate a scope. A namespace listed more than once in `read` is kept once,
+    /// at its first position.
+    ///
+    /// Returns `RuntimeError::InvalidInput` when `read` is empty, when `read`
+    /// does not contain `write`, when an `owned` entry is not in `read`, when an
+    /// `owned` entry is `local`, or when `owned` lists an entry twice.
+    pub fn new(
+        write: Namespace,
+        read: Vec<Namespace>,
+        owned: Vec<Namespace>,
+    ) -> Result<Self, RuntimeError> {
+        let refuse = |reason: String| RuntimeError::InvalidInput(format!("RequestScope: {reason}"));
+        let mut unique_read: Vec<Namespace> = Vec::with_capacity(read.len());
+        for namespace in read {
+            if !unique_read.contains(&namespace) {
+                unique_read.push(namespace);
+            }
+        }
+        if unique_read.is_empty() {
+            return Err(refuse("read must not be empty".to_string()));
+        }
+        if !unique_read.contains(&write) {
+            return Err(refuse(format!(
+                "write namespace {:?} is not in read",
+                write.as_str()
+            )));
+        }
+        for (index, namespace) in owned.iter().enumerate() {
+            if namespace.as_str() == Namespace::LOCAL {
+                return Err(refuse(
+                    "owned must not list the shared namespace `local`".to_string(),
+                ));
+            }
+            if !unique_read.contains(namespace) {
+                return Err(refuse(format!(
+                    "owned namespace {:?} is not in read",
+                    namespace.as_str()
+                )));
+            }
+            if owned[..index].contains(namespace) {
+                return Err(refuse(format!(
+                    "owned namespace {:?} is listed twice",
+                    namespace.as_str()
+                )));
+            }
+        }
+        Ok(Self {
+            write,
+            read: unique_read,
+            owned,
+        })
+    }
+
+    /// The namespace a call that names none writes.
+    pub fn write(&self) -> &Namespace {
+        &self.write
+    }
+
+    /// The exact read set of the call, [`Self::write`] among it.
+    pub fn read(&self) -> &[Namespace] {
+        &self.read
+    }
+
+    /// The namespaces the caller declares it owns (ADR-021 Delta 1), each in
+    /// [`Self::read`].
+    pub fn owned(&self) -> &[Namespace] {
+        &self.owned
+    }
+}
+
+/// The [`RequestScope`] a call runs under, as [`RequestIdentity::scope`] carries
+/// it.
+///
+/// Only [`VerbRegistry::dispatch_as_with_scope`] creates one, and
+/// [`RequestIdentity::from_token`] copies it from a token minted inside such a
+/// call, so a nested dispatch keeps its outer call's scope. It has no public
+/// constructor and no serialized form: no daemon frame or other wire input can
+/// produce a scoped call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallScope(std::sync::Arc<RequestScope>);
+
+impl CallScope {
+    pub(super) fn new(scope: RequestScope) -> Self {
+        Self(std::sync::Arc::new(scope))
+    }
+
+    /// The scope carried.
+    pub fn scope(&self) -> &RequestScope {
+        self.0.as_ref()
     }
 }
 

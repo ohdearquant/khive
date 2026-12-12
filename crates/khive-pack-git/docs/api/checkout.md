@@ -39,3 +39,12 @@ terminates it immediately. Once EOF has been observed, the reader waits for nati
 completion to establish the exit-status refusal; an operator-configured program
 that closes stdout and keeps running can wait until cancellation. This existing
 custom-program behavior is not a bounded-completion guarantee.
+
+The reply and receipt include `commit`, `tree` (the khive manifest), and `git_tree`
+(the 40-character lowercase root Git tree object id of `commit`). With `paths`,
+`git_tree` still names the complete commit tree, while `tree` holds only the selected
+entries. Reused checkout receipts retain this meaning; a receipt written before
+`git_tree` existed remains usable without rewriting it. The tree id is derived
+from the captured commit, never from a second read of HEAD. Both `git.commit`
+forms likewise return `git_tree` for their returned `sha` and record it in their
+existing result/audit paths.

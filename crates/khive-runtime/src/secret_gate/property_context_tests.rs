@@ -428,6 +428,66 @@ fn a_path_naming_refusal_names_where_the_value_sits_and_never_the_value() {
 }
 
 #[test]
+fn a_form_reference_at_a_commit_id_is_admitted_only_as_a_form_reference_property() {
+    let digits = b"0123456789abcdef";
+    let commit: String = (0..40)
+        .map(|i| char::from(digits[(i * 7 + 3) % digits.len()]))
+        .collect();
+    let reference = json!(format!("form:PERMIT-7@{commit}"));
+    let member = |label: &str, value: Value| {
+        let mut object = serde_json::Map::new();
+        object.insert(label.to_owned(), value);
+        Value::Object(object)
+    };
+    for label in ["form_key", "FORM_KEY", "Form_Key", "key", "KEY"] {
+        for value in [
+            member(label, reference.clone()),
+            member("form", member(label, reference.clone())),
+        ] {
+            assert!(
+                crate::secret_gate::check_json_path_at(&value, "entity", "properties").is_ok(),
+                "{value}"
+            );
+        }
+    }
+    for (value, path) in [
+        (
+            member("api_key", reference.clone()),
+            "entity.properties.api_key",
+        ),
+        (
+            member("API_KEY", reference.clone()),
+            "entity.properties.API_KEY",
+        ),
+        (
+            member("Secret", reference.clone()),
+            "entity.properties.Secret",
+        ),
+        (
+            member("signing_key", reference.clone()),
+            "entity.properties.signing_key",
+        ),
+        (
+            member("form", member("api_key", reference.clone())),
+            "entity.properties.form.api_key",
+        ),
+        // A value nested under the forms label is not that label's own value.
+        (
+            member("form_key", member("value", reference.clone())),
+            "entity.properties.form_key.value",
+        ),
+    ] {
+        let error = crate::secret_gate::check_json_path_at(&value, "entity", "properties")
+            .expect_err("a form reference under a credential label is refused");
+        let RuntimeError::SecretDetected(matched) = &error else {
+            panic!("a secret refusal: {error:?}");
+        };
+        assert_eq!(matched.location.as_deref(), Some(path), "{value}");
+        assert!(!error.to_string().contains(&commit), "{error}");
+    }
+}
+
+#[test]
 fn a_matched_key_is_named_by_its_parent_path_and_never_echoed() {
     let atom = PropertyAtom {
         value: "flagged-name".into(),

@@ -1,0 +1,55 @@
+[package]
+name = "khive-db-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Postgres storage backend (ADR-228); its code is compiled only with the off-by-default `postgres` feature."
+publish = false
+
+[lib]
+bench = false
+
+[dependencies]
+khive-storage = { version = "0.28.0", path = "../khive-storage", optional = true }
+khive-types = { version = "0.28.0", path = "../khive-types", optional = true }
+chrono = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+postgres-types = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+khive-db = { version = "0.28.0", path = "../khive-db" }
+tokio = { workspace = true }
+
+[features]
+default = []
+postgres = [
+    "dep:khive-storage",
+    "dep:khive-types",
+    "dep:chrono",
+    "dep:serde",
+    "dep:tokio",
+    "dep:tokio-postgres",
+    "dep:postgres-types",
+    "dep:tokio-postgres-rustls",
+    "dep:rustls",
+    "dep:webpki-roots",
+    "dep:sha2",
+    "dep:async-trait",
+    "dep:serde_json",
+    "dep:uuid",
+]

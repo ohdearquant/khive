@@ -24,8 +24,8 @@ use super::validation::{parse_supplied_timestamp, validate_actor_label};
 
 /// Reasons a record may be written without its original (ADR-056, 2026-10-14
 /// and 2026-10-15 amendments). The heartbeat's `original_not_retained_reason`
-/// accepts exactly these tokens, including historical `secondary-backend`
-/// reports from before canonical-main ownership supported routed quarantine.
+/// accepts exactly these tokens. `secondary-backend` still reports a secondary
+/// runtime without a canonical BlobStore, as well as historical routed records.
 const ORIGINAL_NOT_RETAINED_REASONS: [&str; 8] = [
     "retention-limit",
     "original-unavailable",
@@ -207,7 +207,7 @@ pub(crate) async fn handle_cleanup_expired_quarantine(
             value: SqlValue::Text(p.channel_slug.clone()),
         });
     }
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let page = store
         .query_notes_filtered_count_free(
             namespace,
@@ -371,7 +371,10 @@ pub(super) async fn persist_heartbeat(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     p: HeartbeatParams,
-    outbox_scan: Option<super::outbox_scan::OutboxScan>,
+    outbox_scan: Option<(
+        super::outbox_scan::OutboxScan,
+        Option<khive_runtime::curation::OutboundHoldCounts>,
+    )>,
 ) -> Result<Value, RuntimeError> {
     if p.channel_kind.trim().is_empty() {
         return Err(RuntimeError::InvalidInput(
@@ -507,7 +510,7 @@ pub(super) async fn persist_heartbeat(
     // `comm.health` (#877) now observes real writer state
     // instead of an empty set by construction.
     let ns = token.namespace().as_str();
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let id = heartbeat_note_id(ns, &p.channel_kind, &p.channel_slug);
 
     let stored = store
@@ -548,8 +551,8 @@ pub(super) async fn persist_heartbeat(
 
     props["channel_kind"] = json!(p.channel_kind);
     props["channel_slug"] = json!(p.channel_slug);
-    if let Some(scan) = outbox_scan {
-        super::outbox_scan::update_properties(&mut props, scan)?;
+    if let Some((scan, holds)) = outbox_scan {
+        super::outbox_scan::update_properties(&mut props, scan, holds)?;
     } else {
         props["last_poll_attempt_at"] = json!(at);
         if let Some(poll_interval_secs) = p.poll_interval_secs {

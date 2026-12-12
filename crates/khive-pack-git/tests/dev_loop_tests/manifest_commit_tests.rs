@@ -12,6 +12,7 @@ async fn manifest_commit_preserves_symlink_mode_and_literal_target() {
     let target = b"../missing-\xff\n";
     let manifest = f.tree(&[("link", target, 120000)]).await;
     let result = f.call("git.commit", f.commit_params(&manifest)).await;
+    assert_commit_git_tree(&f, &result).await;
     let sha = result["sha"].as_str().expect("commit SHA");
     assert_eq!(f.git_text(&["rev-parse", &format!("{sha}^")]), f.base);
     assert_eq!(
@@ -62,6 +63,7 @@ async fn arm14_manifest_commit_preserves_index_and_worktree_residue() {
         ])
         .await;
     let result = f.call("git.commit", f.commit_params(&manifest)).await;
+    assert_commit_git_tree(&f, &result).await;
     let sha = result["sha"].as_str().expect("commit SHA");
     assert_eq!(f.git_text(&["rev-parse", &format!("{sha}^")]), f.base);
     assert_eq!(
@@ -122,6 +124,7 @@ async fn merge_parent_commit_records_branch_head_first_and_published_tip_second(
     let mut params = f.commit_params(&manifest);
     params["merge_parent"] = json!(upstream);
     let result = f.call("git.commit", params).await;
+    assert_commit_git_tree(&f, &result).await;
     let sha = result["sha"].as_str().expect("commit SHA");
     assert_eq!(
         f.git_text(&["rev-list", "--parents", "-n", "1", sha]),

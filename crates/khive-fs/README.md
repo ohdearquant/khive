@@ -65,7 +65,9 @@ multi-file commit protocol. Holding the directory pins its inode even if its pat
 
 `walk_to_directory(path, policy, budget)` opens every directory along a path with `O_DIRECTORY` and
 `O_NOFOLLOW`, one component at a time, and returns every pinned handle with the final directory
-last. A component that is a symlink is followed only when the caller's `LinkPolicy` accepts it:
+last. On Apple targets and Linux, the intermediate handles need traversal access, and
+the final handle is readable. A component that is a symlink is followed only when the
+caller's `LinkPolicy` accepts it:
 
 - `before_follow` sees the link's name, whether it is the last component, its metadata and the
   pinned parent directory, and may refuse the link with its own error.

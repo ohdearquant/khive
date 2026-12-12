@@ -1,6 +1,6 @@
 //! The forms read verbs. Each reads one snapshot of the namespace's forms graph.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use khive_runtime::{EdgeListFilter, RuntimeError};
 use khive_storage::Entity;
@@ -8,8 +8,10 @@ use khive_types::EdgeRelation;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::computed;
+use super::document_format;
 use super::views::{field_reply, usage};
-use super::write::{replay_necessity, DECISION, LOG_KEYS};
+use super::write::{DECISION, LOG_KEYS};
 use super::Ctx;
 use super::{params, premises, rule_origin};
 use crate::store::{
@@ -26,13 +28,23 @@ const ANNOTATION_PAGE: u32 = 1000;
 
 /// A form as findings and replies cite it.
 pub(super) fn cite(form: &Entity) -> Value {
-    json!({
+    let mut view = json!({
         "id": form.id.to_string(),
         "form_id": prop_text(form, "form_id"),
         "revision": prop_text(form, "revision"),
         "title": form.name,
         "source_url": prop_text(form, "source_url"),
-    })
+    });
+    printed_identifiers(form, &mut view);
+    view
+}
+
+fn printed_identifiers(form: &Entity, view: &mut Value) {
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = prop(form, key).filter(|value| value.is_string()) {
+            view[key] = value.clone();
+        }
+    }
 }
 
 pub(super) fn form_name(form: &Entity) -> String {
@@ -72,7 +84,13 @@ fn node_view(graph: &Graph, node: &Entity) -> Value {
         "key": graph.key(node.id),
         "source": source(node),
     });
+    if type_of(node) == FORM {
+        printed_identifiers(node, &mut view);
+    }
     if type_of(node) == FORM_ITEM {
+        if let Some(description) = &node.description {
+            view["description"] = json!(description);
+        }
         if let Some(proposal) = prop(node, "proposed_field") {
             view["proposed_field"] = proposal.clone();
         }
@@ -89,6 +107,9 @@ fn item_view(graph: &Graph, item: &Entity) -> Value {
         "item_kind": prop_text(item, "item_kind"),
         "form": prop_text(item, "form_key"),
     });
+    if let Some(description) = &item.description {
+        view["description"] = json!(description);
+    }
     if let Some(target) = graph
         .out(item.id, EdgeRelation::VariantOf)
         .first()
@@ -118,6 +139,9 @@ fn item_view(graph: &Graph, item: &Entity) -> Value {
         if let Some(value) = prop(item, key) {
             view[key] = value.clone();
         }
+    }
+    if let Some(sources) = computed::view(graph, item) {
+        view["computed_from"] = sources;
     }
     view
 }
@@ -335,6 +359,9 @@ fn rules_of(graph: &Graph, form_key: &str) -> Result<Vec<Value>, RuntimeError> {
                 "premises": names(graph, &graph.out(rule.id, EdgeRelation::DependsOn)),
                 "conclusions": names(graph, &graph.out(rule.id, EdgeRelation::Enables)),
             });
+            if let Some(necessity) = prop_text(rule, "necessity") {
+                view["necessity"] = json!(necessity);
+            }
             if let Some(groups) = premises::of(rule)? {
                 view["when"] = premises::view(graph, &groups)?;
             }
@@ -357,10 +384,22 @@ fn forms_cited(graph: &Graph, ids: Vec<Uuid>) -> Vec<Value> {
         .collect()
 }
 
-/// forms.neighbourhood: what surrounds one node.
+/// The most node names one forms.neighbourhood call answers (ADR-222 A22.1).
+const MOST_NODES: usize = 1_000;
+
+/// forms.neighbourhood: what surrounds one node, or each node of a list, all read against one
+/// load of the forms graph (ADR-222 A22.1).
 pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
-    let spec = params::text(&args, "node")?;
+    let listed = match (args.get("node"), args.get("nodes")) {
+        (_, None | Some(Value::Null)) => None,
+        (None | Some(Value::Null), Some(nodes)) => Some(node_list(nodes)?),
+        (Some(_), Some(_)) => return Err(invalid("give node or nodes, not both")),
+    };
+    let spec = match listed {
+        None => params::text(&args, "node")?,
+        Some(_) => String::new(),
+    };
     let depth = match args.get("depth") {
         None | Some(Value::Null) => 1,
         Some(value) => value
@@ -369,8 +408,47 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             .ok_or_else(|| invalid("depth must be 1, 2 or 3"))? as usize,
     };
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
-    let root = find_node(&graph, &spec)?;
+    let Some(names) = listed else {
+        return surroundings(&graph, find_node(&graph, &spec)?, depth);
+    };
+    let mut replies = Vec::with_capacity(names.len());
+    for (given, name) in names {
+        // A name the one-name form refuses for itself (no node by that name, a malformed
+        // name) is refused in its own entry; any other failure refuses the whole call.
+        let entry = match find_node(&graph, &name) {
+            Ok(root) => json!({ "node": given, "reply": surroundings(&graph, root, depth)? }),
+            Err(RuntimeError::InvalidInput(message)) => {
+                json!({ "node": given, "refused": message })
+            }
+            Err(error) => return Err(error),
+        };
+        replies.push(entry);
+    }
+    Ok(json!({ "depth": depth, "replies": replies }))
+}
 
+/// The names of a `nodes` list, each as given and as `node` would read it.
+fn node_list(value: &Value) -> Result<Vec<(Value, String)>, RuntimeError> {
+    let Value::Array(entries) = value else {
+        return Err(invalid("nodes must be a list of node names"));
+    };
+    if entries.is_empty() || entries.len() > MOST_NODES {
+        return Err(invalid(format!(
+            "nodes must list 1 to {MOST_NODES} node names; got {}",
+            entries.len()
+        )));
+    }
+    entries
+        .iter()
+        .map(|entry| match scalar(entry) {
+            Some(name) if !name.trim().is_empty() => Ok((entry.clone(), name.trim().to_owned())),
+            _ => Err(invalid("each entry of nodes must be a non-empty string")),
+        })
+        .collect()
+}
+
+/// What surrounds `root` within `depth` edges: the reply forms.neighbourhood gives for one node.
+fn surroundings(graph: &Graph, root: &Entity, depth: usize) -> Result<Value, RuntimeError> {
     let mut reached = vec![root.id];
     let mut within = HashSet::from([root.id]);
     let mut frontier = vec![root.id];
@@ -420,20 +498,20 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
     edges.dedup();
 
     let mut reply = json!({
-        "node": node_view(&graph, root),
+        "node": node_view(graph, root),
         "depth": depth,
-        "nodes": others.iter().map(|n| node_view(&graph, n)).collect::<Vec<_>>(),
+        "nodes": others.iter().map(|n| node_view(graph, n)).collect::<Vec<_>>(),
         "edges": edges.iter().map(|(s, r, t)| json!({"source": s, "relation": r, "target": t})).collect::<Vec<_>>(),
     });
     match type_of(root) {
         FORM_RULE => {
             if let Some(groups) = premises::of(root)? {
-                reply["when"] = premises::view(&graph, &groups)?;
+                reply["when"] = premises::view(graph, &groups)?;
             }
         }
         FORM => {
             let key = graph.key(root.id).unwrap_or_default();
-            reply["outline"] = outline(&graph, root)?;
+            reply["outline"] = outline(graph, root)?;
             let mut subjects: Vec<&Entity> = graph.subjects_of(&key).into_values().collect();
             subjects.sort_by(|a, b| a.name.cmp(&b.name));
             reply["subjects"] = Value::Array(subjects.into_iter().map(subject_view).collect());
@@ -442,18 +520,18 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             reply["relations_pending"] = prop(root, "relations_pending")
                 .cloned()
                 .unwrap_or(json!([]));
-            reply["rules"] = json!(rules_of(&graph, &key)?);
+            reply["rules"] = json!(rules_of(graph, &key)?);
             reply["related"] = json!({
-                "competes_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::CompetesWith)),
-                "composed_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::ComposedWith)),
-                "precedes": forms_cited(&graph, graph.out(root.id, EdgeRelation::Precedes)),
-                "preceded_by": forms_cited(&graph, graph.incoming(root.id, EdgeRelation::Precedes)),
-                "depends_on": forms_cited(&graph, graph.out(root.id, EdgeRelation::DependsOn)),
-                "required_by": forms_cited(&graph, graph.incoming(root.id, EdgeRelation::DependsOn)),
+                "competes_with": forms_cited(graph, graph.either(root.id, EdgeRelation::CompetesWith)),
+                "composed_with": forms_cited(graph, graph.either(root.id, EdgeRelation::ComposedWith)),
+                "precedes": forms_cited(graph, graph.out(root.id, EdgeRelation::Precedes)),
+                "preceded_by": forms_cited(graph, graph.incoming(root.id, EdgeRelation::Precedes)),
+                "depends_on": forms_cited(graph, graph.out(root.id, EdgeRelation::DependsOn)),
+                "required_by": forms_cited(graph, graph.incoming(root.id, EdgeRelation::DependsOn)),
             });
         }
         FIELD => {
-            reply["field"] = field_reply(&graph, root);
+            reply["field"] = field_reply(graph, root);
             let asking: Vec<&Entity> = graph
                 .items_of_field(root.id)
                 .into_iter()
@@ -517,13 +595,13 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             stated_by.dedup();
             reply["stated_by"] = Value::Array(stated_by);
             let (general, broader) = graph.containing_fields(root.id);
-            reply["general"] = json!(names(&graph, &general));
-            reply["broader"] = json!(names(&graph, &broader));
-            reply["narrower"] = json!(names(&graph, &graph.children_of_field(root.id)));
+            reply["general"] = json!(names(graph, &general));
+            reply["broader"] = json!(names(graph, &broader));
+            reply["narrower"] = json!(names(graph, &graph.children_of_field(root.id)));
         }
         FORM_SUBJECT => {
             reply["subject"] = subject_view(root);
-            reply["fields"] = json!(fields_asked_of(&graph, root));
+            reply["fields"] = json!(fields_asked_of(graph, root));
         }
         FORM_TERM => {
             // Every subject this term names, as its kind, its role or one of
@@ -572,7 +650,7 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
                     .map(|s| {
                         let mut view = subject_view(s);
                         view["form"] = json!(prop_text(s, "form_key"));
-                        view["fields"] = json!(fields_asked_of(&graph, s));
+                        view["fields"] = json!(fields_asked_of(graph, s));
                         view
                     })
                     .collect(),
@@ -771,7 +849,14 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     let rules = graph.of_type(FORM_RULE);
     let rules_without_premise: Vec<Value> = rules
         .iter()
-        .filter(|r| graph.out(r.id, EdgeRelation::DependsOn).is_empty())
+        // A rule whose premises are channel leaves alone has no premise edge (ADR-223 A13.3).
+        .filter(|r| {
+            graph.out(r.id, EdgeRelation::DependsOn).is_empty()
+                && premises::of(r)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|groups| premises::channels(&groups).is_empty())
+        })
         .map(|r| brief_of(r))
         .collect();
     let rules_without_conclusion: Vec<Value> = rules
@@ -783,11 +868,15 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     let mut missing_source = Vec::new();
     for entity_type in ALL_TYPES {
         for node in graph.of_type(entity_type) {
-            // A stating line has nobody who fills it in, and a system has no origin.
+            // A stating or computing line has nobody who fills it in, and a
+            // system has no origin.
             let mut missing: Vec<&str> = vocab::required_properties(entity_type)
                 .iter()
                 .copied()
-                .filter(|key| !(*key == "filled_by" && is_stating(node)))
+                .filter(|key| {
+                    !(*key == "filled_by"
+                        && (is_stating(node) || line_relation(node) == computed::COMPUTES))
+                })
                 .filter(|key| {
                     !(*key == "origin" && entity_type == DOCUMENT_TYPE && is_system(node))
                 })
@@ -856,7 +945,38 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
         .map(cite)
         .collect();
 
+    // Each revision's computed lines, checked as forms.load checks them: a
+    // malformed computed_from, a subject the form does not declare, a source
+    // no line carries, a collision or a cycle (ADR-223 A12.5).
+    let mut computed_lines = Vec::new();
+    for form in graph.of_type(FORM) {
+        let Some(key) = graph.key(form.id) else {
+            continue;
+        };
+        let checked = computed::stored_lines(&graph, &key).and_then(|lines| {
+            if !lines.iter().any(|l| l.relation == computed::COMPUTES) {
+                return Ok(());
+            }
+            let subjects = graph.subjects_of(&key);
+            for line in &lines {
+                for source in &line.computed_from {
+                    if !subjects.contains_key(&normalize(&source.subject)) {
+                        return Err(invalid(format!(
+                            "computed_subject_missing: item \"{}\" computes from subject \"{}\", which its form does not declare",
+                            line.label, source.subject
+                        )));
+                    }
+                }
+            }
+            computed::check_revision(&lines)
+        });
+        if let Err(problem) = checked {
+            computed_lines.push(json!({"form": key, "problem": problem.to_string()}));
+        }
+    }
+
     let report = json!({
+        "computed_lines": computed_lines,
         "unbound_items": unbound_items,
         "malformed_bindings": malformed_bindings,
         "fields_without_definition": without_definition,
@@ -937,6 +1057,19 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
                         })
                 })?;
                 properties.insert("premise_groups".to_owned(), mapped);
+            }
+            if let Some(sources) = properties.get("computed_from") {
+                let mapped = computed::map_fields(sources, |id| {
+                    Uuid::parse_str(id)
+                        .ok()
+                        .and_then(|id| keys.get(&id).cloned())
+                        .ok_or_else(|| {
+                            invalid(
+                                "a computed line's source field cannot be exported without loss",
+                            )
+                        })
+                })?;
+                properties.insert("computed_from".to_owned(), mapped);
             }
             Ok(json!({
                 "key": key,
@@ -1035,7 +1168,7 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
     log.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
     Ok(json!({
-        "format": replay_necessity::export_format(&nodes),
+        "format": document_format::export_format(&nodes),
         "nodes": nodes,
         "edges": edges.iter().map(|(s, r, t)| json!({"source": s, "relation": r, "target": t})).collect::<Vec<_>>(),
         "log": log.into_iter().map(|(annotates, content, _, properties)| json!({
@@ -1061,19 +1194,68 @@ fn term_view(term: &Entity) -> Value {
 pub(crate) async fn terms(ctx: &Ctx<'_>, _params: Value) -> Result<Value, RuntimeError> {
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
     let all = graph.of_type(FORM_TERM);
+    let readable_roles: HashSet<(String, String)> = all
+        .iter()
+        .filter(|term| prop_text(term, "list").as_deref() == Some("role"))
+        .map(|term| (term.namespace.clone(), normalize(&term.name)))
+        .collect();
+    let mut current: HashMap<(String, String), &Entity> = HashMap::new();
+    for form in graph.of_type(FORM) {
+        let Some(form_id) = prop_text(form, "form_id") else {
+            return Err(invalid(
+                "a form has no form_id while reading role issuer classes",
+            ));
+        };
+        let key = (form.namespace.clone(), form_id);
+        match current.get(&key) {
+            Some(held)
+                if (held.created_at, prop_text(held, "revision"))
+                    >= (form.created_at, prop_text(form, "revision")) => {}
+            _ => {
+                current.insert(key, form);
+            }
+        }
+    }
+    let mut classes: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for form in current.values() {
+        if let Some(declarations) = prop(form, "role_issuer_classes") {
+            for (role, issuer_classes) in super::lines::role_issuer_classes(declarations)? {
+                if !readable_roles.contains(&(form.namespace.clone(), normalize(&role))) {
+                    return Err(invalid(
+                        "a role issuer declaration has no readable role term",
+                    ));
+                }
+                classes
+                    .entry((form.namespace.clone(), normalize(&role)))
+                    .or_default()
+                    .extend(issuer_classes);
+            }
+        }
+    }
     let mut lists = Map::new();
     for (key, list) in TERM_LISTS {
         let terms: Vec<Value> = all
             .iter()
             .filter(|t| prop_text(t, "list").as_deref() == Some(list))
-            .map(|t| term_view(t))
+            .map(|t| {
+                let mut view = term_view(t);
+                if list == "role" {
+                    let issuer_classes: Vec<&String> = classes
+                        .get(&(t.namespace.clone(), normalize(&t.name)))
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    view["issuer_classes"] = json!(issuer_classes);
+                }
+                view
+            })
             .collect();
         lists.insert(key.to_owned(), Value::Array(terms));
     }
     Ok(json!({ "terms": lists }))
 }
 
-/// forms.subjects: the subjects one form revision declares, the revision loaded last unless
+/// forms.subjects: the subjects one form revision declares, the current revision unless
 /// one is named.
 pub(crate) async fn subjects(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;

@@ -345,6 +345,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -446,6 +452,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6aedf8ae72766347502cf3cb4f41cf5e9cc37d28bee90f1fdaaae15f9cf9424"
 
 [[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
 name = "byteorder-lite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -534,7 +546,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
 dependencies = [
  "chrono",
- "phf",
+ "phf 0.12.1",
 ]
 
 [[package]]
@@ -664,6 +676,12 @@ checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
 ]
+
+[[package]]
+name = "const-oid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "const-oid"
@@ -870,12 +888,12 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.0",
  "curve25519-dalek-derive",
  "fiat-crypto",
  "rustc_version",
@@ -969,6 +987,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
+name = "der"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
+dependencies = [
+ "const-oid 0.9.6",
+ "der_derive",
+ "flagset",
+ "zeroize",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "derive_builder"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1017,8 +1058,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
- "const-oid",
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
+ "ctutils",
 ]
 
 [[package]]
@@ -1058,9 +1100,9 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -1141,6 +1183,12 @@ dependencies = [
 
 [[package]]
 name = "fallible-iterator"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
+
+[[package]]
+name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
@@ -1179,15 +1227,21 @@ dependencies = [
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flate2"
@@ -1392,7 +1446,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "wasi",
+ "wasi 0.11.1+wasi-snapshot-preview1",
  "wasm-bindgen",
 ]
 
@@ -1523,6 +1577,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2035,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "khive-bm25"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "khive-score",
@@ -2049,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "khive-brain-core"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -2066,10 +2129,10 @@ dependencies = [
 
 [[package]]
 name = "khive-capability"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "blake3",
- "hmac",
+ "hmac 0.12.1",
  "khive-db",
  "khive-lion-core",
  "khive-storage",
@@ -2085,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "khive-changeset"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "khive-types",
@@ -2097,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "khive-channel"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2113,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "khive-channel-email"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-imap",
  "async-native-tls",
@@ -2144,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "khive-channel-telegram"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2159,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "khive-db"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2197,8 +2260,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "khive-db-postgres"
+version = "0.28.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "khive-db",
+ "khive-storage",
+ "khive-types",
+ "postgres-types",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "uuid",
+ "webpki-roots",
+]
+
+[[package]]
 name = "khive-fold"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -2212,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "khive-fs"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -2220,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "khive-fusion"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "khive-score",
@@ -2230,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "khive-gate"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -2243,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "khive-gate-rego"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "khive-gate",
  "khive-types",
@@ -2255,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "khive-graph-diff"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "khive-types",
@@ -2266,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "khive-hnsw"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -2288,7 +2372,7 @@ dependencies = [
 name = "khive-lion-core"
 version = "0.4.0"
 dependencies = [
- "hmac",
+ "hmac 0.12.1",
  "proptest",
  "serde",
  "sha2 0.10.9",
@@ -2298,11 +2382,12 @@ dependencies = [
 
 [[package]]
 name = "khive-mcp"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "chrono",
  "clap",
  "criterion",
@@ -2367,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "khive-mounts"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2387,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-agent"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2402,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-blob"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2424,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-brain"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2454,12 +2539,13 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-charter"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
  "chrono",
  "inventory",
+ "khive-db-postgres",
  "khive-runtime",
  "khive-storage",
  "khive-types",
@@ -2472,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-code"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2501,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-comm"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2509,6 +2595,7 @@ dependencies = [
  "criterion",
  "inventory",
  "khive-db",
+ "khive-db-postgres",
  "khive-pack-kg",
  "khive-runtime",
  "khive-storage",
@@ -2528,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-exec"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2553,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-formal"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "inventory",
@@ -2566,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-forms"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2579,13 +2666,14 @@ dependencies = [
  "lattice-embed",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "khive-pack-git"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2619,20 +2707,24 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-gtd"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
  "chrono-tz",
  "criterion",
  "inventory",
+ "khive-db",
+ "khive-db-postgres",
  "khive-pack-kg",
  "khive-runtime",
  "khive-storage",
  "khive-types",
  "lattice-embed",
+ "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -2640,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-kg"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2671,7 +2763,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-knowledge"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2680,6 +2772,7 @@ dependencies = [
  "inventory",
  "khive-brain-core",
  "khive-db",
+ "khive-db-postgres",
  "khive-fold",
  "khive-fs",
  "khive-fusion",
@@ -2709,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-memory"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2718,6 +2811,7 @@ dependencies = [
  "inventory",
  "khive-brain-core",
  "khive-db",
+ "khive-db-postgres",
  "khive-fusion",
  "khive-pack-brain",
  "khive-pack-gtd",
@@ -2732,6 +2826,7 @@ dependencies = [
  "lattice-embed",
  "lru",
  "parking_lot",
+ "rusqlite",
  "serde",
  "serde_json",
  "serial_test",
@@ -2745,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-moodboard"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2791,13 +2886,14 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-operation"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
  "chrono",
  "inventory",
  "khive-changeset",
+ "khive-db-postgres",
  "khive-pack-forms",
  "khive-pack-kg",
  "khive-runtime",
@@ -2805,13 +2901,14 @@ dependencies = [
  "khive-types",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "khive-pack-projects"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "inventory",
@@ -2824,8 +2921,9 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-schedule"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "chrono",
  "criterion",
@@ -2843,13 +2941,17 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "tempfile",
  "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
 [[package]]
 name = "khive-pack-session"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2876,7 +2978,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-telemetry"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2893,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-template"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "inventory",
@@ -2906,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-tool"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2927,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-web"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2955,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "khive-pack-workspace"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "globset",
@@ -2972,12 +3074,13 @@ dependencies = [
  "libc",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "khive-quant"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "rand 0.10.3",
@@ -2986,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "khive-query"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "khive-types",
@@ -2996,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "khive-repo-showcase"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "chrono",
  "hex",
@@ -3014,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "khive-request"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "khive-types",
@@ -3024,7 +3127,7 @@ dependencies = [
 
 [[package]]
 name = "khive-retrieval"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3054,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "khive-rule-evaluator"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "chrono",
  "khive-changeset",
@@ -3066,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "khive-runtime"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3121,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "khive-runtime-production-tests"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "khive-runtime",
@@ -3133,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "khive-score"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "khive-types",
@@ -3143,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "khive-storage"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3161,7 +3264,7 @@ dependencies = [
 
 [[package]]
 name = "khive-subject"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "khive-pack-formal",
  "khive-pack-kg",
@@ -3175,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "khive-text"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "rust-stemmers",
@@ -3184,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "khive-types"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "blake3",
  "serde",
@@ -3194,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "khive-vamana"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -3218,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "khive-vcs"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3246,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "khive-vcs-adapters"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "chrono",
  "csv",
@@ -3260,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "khive-wire-protocol"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "criterion",
  "serde",
@@ -3270,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "kkernel"
-version = "0.26.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3634,9 +3737,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3670,6 +3773,15 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "libredox"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "libsqlite3-sys"
@@ -3808,7 +3920,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "30d65c71f1ce40ab09135ce117d742b9f8a19ff91a41a8b57ed50bc2de59c427"
 dependencies = [
  "libc",
- "wasi",
+ "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
 ]
 
@@ -3968,6 +4080,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-foundation"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "objc2-system-configuration"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7216bd11cbda54ccabcab84d523dc93b858ec75ecfb3a7d89513fa22464da396"
+dependencies = [
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "object_store"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4120,7 +4250,17 @@ version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
 dependencies = [
- "phf_shared",
+ "phf_shared 0.12.1",
+]
+
+[[package]]
+name = "phf"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf"
+dependencies = [
+ "phf_shared 0.13.1",
+ "serde",
 ]
 
 [[package]]
@@ -4128,6 +4268,15 @@ name = "phf_shared"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266"
 dependencies = [
  "siphasher",
 ]
@@ -4251,6 +4400,52 @@ dependencies = [
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
  "serde",
+]
+
+[[package]]
+name = "postgres-derive"
+version = "0.4.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3def401f8155d891598ce4c20522c8305c416aa5ed41c0654301c4c0201fea2"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "postgres-protocol"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
+dependencies = [
+ "base64 0.23.1",
+ "byteorder",
+ "bytes",
+ "fallible-iterator 0.2.0",
+ "hmac 0.13.0",
+ "md-5",
+ "memchr",
+ "rand 0.10.3",
+ "sha2 0.11.3",
+ "stringprep",
+]
+
+[[package]]
+name = "postgres-types"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
+dependencies = [
+ "bytes",
+ "chrono",
+ "fallible-iterator 0.2.0",
+ "postgres-derive",
+ "postgres-protocol",
+ "serde_core",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -4816,7 +5011,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
 dependencies = [
  "bitflags",
- "fallible-iterator",
+ "fallible-iterator 0.3.0",
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
@@ -5102,15 +5297,26 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -5282,6 +5488,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
+name = "spki"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
+dependencies = [
+ "base64ct",
+ "der",
+]
+
+[[package]]
 name = "sqlite-vec"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5331,6 +5547,17 @@ dependencies = [
  "cfg-if",
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "stringprep"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
+dependencies = [
+ "unicode-bidi",
+ "unicode-normalization",
+ "unicode-properties",
 ]
 
 [[package]]
@@ -5506,6 +5733,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tokio"
 version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5531,6 +5779,47 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tokio-postgres"
+version = "0.7.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe2abe36f278f336bb3c4204c0e700afe15769872a68df39d4c1351e33a2cf69"
+dependencies = [
+ "async-trait",
+ "byteorder",
+ "bytes",
+ "fallible-iterator 0.2.0",
+ "futures-channel",
+ "futures-util",
+ "log",
+ "parking_lot",
+ "percent-encoding",
+ "phf 0.13.1",
+ "pin-project-lite",
+ "postgres-protocol",
+ "postgres-types",
+ "rand 0.10.3",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "whoami",
+]
+
+[[package]]
+name = "tokio-postgres-rustls"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27d684bad428a0f2481f42241f821db42c54e2dc81d8c00db8536c506b0a0144"
+dependencies = [
+ "const-oid 0.9.6",
+ "ring",
+ "rustls",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "x509-cert",
 ]
 
 [[package]]
@@ -5741,6 +6030,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5760,6 +6055,12 @@ checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unicode-segmentation"
@@ -5931,12 +6232,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "wasi"
+version = "0.14.7+wasi-0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "883478de20367e224c0090af9cf5f9fa85bed63a95c1abf3afc5c083ebc06e8c"
+dependencies = [
+ "wasip2",
+]
+
+[[package]]
 name = "wasip2"
 version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "wasite"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fe902b4a6b8028a753d5424909b764ccf79b7a209eac9bf97e59cda9f71a42"
+dependencies = [
+ "wasi 0.14.7+wasi-0.2.4",
 ]
 
 [[package]]
@@ -6043,6 +6362,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "whoami"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626c4bac6755d76ffc12cb01b2eac751db1996b9e0041de9aa02c8c211ddc82c"
+dependencies = [
+ "libc",
+ "libredox",
+ "objc2-system-configuration",
+ "wasite",
+ "web-sys",
 ]
 
 [[package]]
@@ -6268,6 +6600,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
+name = "x509-cert"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
+dependencies = [
+ "const-oid 0.9.6",
+ "der",
+ "spki",
+ "tls_codec",
+]
+
+[[package]]
 name = "yaml_serde"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6349,6 +6693,20 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"

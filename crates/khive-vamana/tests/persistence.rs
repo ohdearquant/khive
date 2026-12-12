@@ -45,6 +45,49 @@ fn save_load_roundtrip_preserves_search_results() {
     assert_eq!(r1, r2, "save/load must preserve search results");
 }
 
+#[cfg(all(feature = "mmap", any(target_vendor = "apple", target_os = "linux")))]
+#[test]
+fn save_and_load_index_below_an_unlistable_directory() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid only reads the effective user ID.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let passage = scratch.path().canonicalize().unwrap().join("passage");
+    let legacy = passage.join("legacy");
+    let atomic = passage.join("atomic");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::create_dir(&atomic).unwrap();
+
+    let vectors = rand_unit_vectors(40, 8, 7);
+    let cfg = VamanaConfig::with_dimensions(8)
+        .with_max_degree(8)
+        .with_search_list_size(16);
+    let index = VamanaIndex::build(&vectors, cfg).unwrap();
+    let query = rand_unit_vectors(1, 8, 123);
+    let expected = index.search(&query, 5).unwrap();
+
+    fs::set_permissions(&passage, fs::Permissions::from_mode(0o111)).unwrap();
+    let direct = fs::File::open(&passage);
+    let reloaded = (|| -> Result<_, VamanaError> {
+        index.save(&legacy)?;
+        index.save_atomic(&atomic)?;
+        Ok([
+            VamanaIndex::load(&legacy)?.search(&query, 5)?,
+            VamanaIndex::load(&atomic)?.search(&query, 5)?,
+        ])
+    })();
+    fs::set_permissions(&passage, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(direct.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let [legacy, atomic] = reloaded.expect("save and reload through a search-only ancestor");
+    assert_eq!(legacy, expected);
+    assert_eq!(atomic, expected);
+}
+
 #[cfg(feature = "mmap")]
 #[test]
 fn load_rejects_bad_metadata_magic() {

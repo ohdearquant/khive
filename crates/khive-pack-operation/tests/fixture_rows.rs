@@ -1,5 +1,5 @@
 //! Acceptance rows for the operation graph fixtures.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use khive_pack_forms as _;
 use khive_pack_kg as _;
@@ -11,6 +11,11 @@ use khive_runtime::{
 use khive_types::Pack;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+#[path = "fixture_rows/records_roundtrip.rs"]
+mod records_roundtrip;
+#[path = "fixture_rows/type_only.rs"]
+mod type_only;
 
 const TYPES: &str = "fixture-types";
 const WRITER: &str = "preparer-1";
@@ -50,6 +55,8 @@ struct Fixture {
 #[derive(Deserialize)]
 struct Case {
     row: String,
+    roundtrip_from: Option<String>,
+    type_only_from: Option<String>,
     #[serde(default)]
     setup: Vec<Setup>,
     given: Option<Given>,
@@ -61,6 +68,16 @@ struct Case {
 struct Setup {
     verb: String,
     args: Value,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    save: Option<String>,
+    #[serde(default)]
+    checks: Vec<PathCheck>,
+    #[serde(default)]
+    forbid_strings: Vec<String>,
     expect: Expect,
 }
 
@@ -124,20 +141,35 @@ impl Store {
     async fn dispatch(
         &self,
         verb: &str,
-        mut params: Value,
+        params: Value,
         publish: bool,
     ) -> Result<Value, RuntimeError> {
-        let identity = if publish {
+        let (namespace, actor) = if publish {
+            (TYPES, "type-author")
+        } else {
+            ("local", WRITER)
+        };
+        self.dispatch_as(verb, params, namespace, actor).await
+    }
+
+    async fn dispatch_as(
+        &self,
+        verb: &str,
+        mut params: Value,
+        namespace: &str,
+        actor: &str,
+    ) -> Result<Value, RuntimeError> {
+        let identity = if namespace == TYPES {
             params["namespace"] = json!(TYPES);
             RequestIdentity {
                 namespace: TYPES.into(),
-                actor_id: Some("type-author".into()),
+                actor_id: Some(actor.into()),
                 ..Default::default()
             }
         } else {
             RequestIdentity {
-                namespace: "local".into(),
-                actor_id: Some(WRITER.into()),
+                namespace: namespace.into(),
+                actor_id: Some(actor.into()),
                 visible_namespaces: vec![TYPES.into()],
                 ..Default::default()
             }
@@ -227,44 +259,54 @@ fn assert_fields(row: &str, path: &str, actual: &Value, expected: &Value) {
 }
 
 fn bind_setup_values(args: &mut Value, previous: &Value, document: &Value, row: &str) {
-    match args {
-        Value::String(s) if s == "$document" => *args = document.clone(),
-        Value::String(s) if s.starts_with("$prev.") => {
-            let mut current = previous;
-            for field in s["$prev.".len()..].split('.') {
-                current = current
-                    .get(field)
-                    .unwrap_or_else(|| panic!("{row}: unresolved {s}"));
-            }
-            *args = current.clone();
-        }
-        Value::Object(object) => {
-            for value in object.values_mut() {
-                bind_setup_values(value, previous, document, row);
-            }
-        }
-        Value::Array(array) => {
-            for value in array {
-                bind_setup_values(value, previous, document, row);
-            }
-        }
-        _ => {}
-    }
+    bind_setup_values_with_saved(args, previous, &BTreeMap::new(), document, row);
 }
 
 async fn setup_case(store: &Store, fixture: &Fixture, case: &Case) {
     let mut previous = Value::Null;
+    let mut saved = BTreeMap::new();
     for step in &case.setup {
         let mut args = step.args.clone();
-        bind_setup_values(&mut args, &previous, &fixture.document, &case.row);
+        bind_setup_values_with_saved(&mut args, &previous, &saved, &fixture.document, &case.row);
         let publish = step.verb == "operation.define" || step.verb.starts_with("forms.");
-        let reply = store.dispatch(&step.verb, args, publish).await;
+        let namespace = step
+            .namespace
+            .as_deref()
+            .unwrap_or(if publish { TYPES } else { "local" });
+        let actor = step.actor.as_deref().unwrap_or(if namespace == TYPES {
+            "type-author"
+        } else {
+            WRITER
+        });
+        let reply = store.dispatch_as(&step.verb, args, namespace, actor).await;
         let row = &case.row;
         match (&step.expect, reply) {
             (Expect::Ok { ok: fields }, Ok(value)) => {
                 let mut expected = fields.clone();
-                bind_setup_values(&mut expected, &previous, &fixture.document, row);
+                bind_setup_values_with_saved(
+                    &mut expected,
+                    &previous,
+                    &saved,
+                    &fixture.document,
+                    row,
+                );
                 assert_fields(row, &step.verb, &value, &expected);
+                assert_path_checks(
+                    row,
+                    &step.verb,
+                    &value,
+                    &step.checks,
+                    &previous,
+                    &saved,
+                    &fixture.document,
+                );
+                assert_no_forbidden_strings(row, &step.verb, &value, &step.forbid_strings);
+                if let Some(name) = &step.save {
+                    assert!(
+                        saved.insert(name.clone(), value.clone()).is_none(),
+                        "{row}: duplicate saved step {name}"
+                    );
+                }
                 previous = value;
             }
             (
@@ -274,6 +316,11 @@ async fn setup_case(store: &Store, fixture: &Fixture, case: &Case) {
                 },
                 Err(error),
             ) => {
+                assert!(
+                    step.checks.is_empty() && step.forbid_strings.is_empty() && step.save.is_none(),
+                    "{row}: {} refusal step cannot use checks, forbid_strings or save",
+                    step.verb
+                );
                 let projected = runtime_error_value(error, DomainDisposition::NotCommitted);
                 assert!(
                     projected["kind"] == code.as_str() || projected["code"] == code.as_str(),
@@ -301,12 +348,16 @@ async fn setup_case(store: &Store, fixture: &Fixture, case: &Case) {
 async fn exercise(store: &Store, fixture: &Fixture, case: &Case) {
     let row = &case.row;
     let Some(expected) = &case.expected else {
-        let has_assertion = match case.setup.last().map(|step| &step.expect) {
-            Some(Expect::Refused { .. }) => true,
-            Some(Expect::Ok {
-                ok: Value::Object(fields),
-            }) => !fields.is_empty(),
-            Some(Expect::Ok { .. }) => true,
+        let has_assertion = match case.setup.last() {
+            Some(step) => match &step.expect {
+                Expect::Refused { .. } => true,
+                Expect::Ok {
+                    ok: Value::Object(fields),
+                } => {
+                    !fields.is_empty() || !step.checks.is_empty() || !step.forbid_strings.is_empty()
+                }
+                Expect::Ok { .. } => true,
+            },
             None => false,
         };
         assert!(has_assertion, "{row}: no observable assertion");
@@ -365,7 +416,13 @@ async fn run_source(files: &[(&str, &str)], rows: &[&str], runnable: &[&str]) {
     check_rows(&fixtures, rows, runnable);
     let store = Store::new();
     for ((name, _), fixture) in files.iter().zip(&fixtures) {
-        if !fixture.cases.is_empty() && fixture.cases.iter().all(|case| !case.setup.is_empty()) {
+        if !fixture.cases.is_empty()
+            && fixture.cases.iter().all(|case| {
+                !case.setup.is_empty()
+                    || case.roundtrip_from.is_some()
+                    || case.type_only_from.is_some()
+            })
+        {
             continue;
         }
         store
@@ -379,7 +436,11 @@ async fn run_source(files: &[(&str, &str)], rows: &[&str], runnable: &[&str]) {
     }
     for fixture in &fixtures {
         for case in &fixture.cases {
-            if case.setup.is_empty() {
+            if case.type_only_from.is_some() {
+                type_only::exercise(fixture, case).await;
+            } else if case.roundtrip_from.is_some() {
+                records_roundtrip::exercise(fixture, case).await;
+            } else if case.setup.is_empty() {
                 exercise(&store, fixture, case).await;
             } else {
                 let fresh = Store::new();
@@ -426,7 +487,9 @@ async fn domain_rows() {
             "6892-4.9-9",
             "6892-4.9-10",
             "6892-4.9-12",
+            "6892-4.9-13",
             "6892-4.9-14",
+            "6892-4.9-15",
         ],
     )
     .await;
@@ -437,7 +500,10 @@ async fn joint_filing_rows() {
     run_source(
         &[("joint filing", include_str!("fixtures/table-6893.json"))],
         TABLE_ROWS,
-        &["6893-1", "6893-2", "6893-3", "6893-4", "6893-9"],
+        &[
+            "6893-1", "6893-2", "6893-3", "6893-4", "6893-5", "6893-6", "6893-8", "6893-9",
+            "6893-14", "6893-15", "6893-16",
+        ],
     )
     .await;
 }
@@ -559,5 +625,343 @@ async fn invalid_validity_rejects_a_different_observation_sequence() {
         .position(|record| record["key"] == "invalid-item")
         .unwrap();
     records.swap(valid, invalid);
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-6: operation.frontier.groups length")]
+async fn joint_filing_via_rejects_supplier_grouping_for_the_carrier_read() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-6")
+        .unwrap();
+    fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.frontier" && step.args["group_by"] == "via")
+        .unwrap()
+        .args["group_by"] = json!("supplier");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-5: operation.frontier.steps[1].units[1].basis is missing")]
+async fn joint_filing_inference_rejects_an_outcome_after_the_requested_time() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-5")
+        .unwrap();
+    fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.record")
+        .unwrap()
+        .args["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|record| record["key"] == "issue-1")
+        .unwrap()["observed_at"] = json!("2030-01-02T10:00:00Z");
+    fixture.cases[index].setup.last_mut().unwrap().expect = Expect::Ok {
+        ok: json!({"steps":[{}, {"units":[{}, {"basis":"inferred"}]}, {}, {}]}),
+    };
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathCheck {
+    path: String,
+    #[serde(default)]
+    equals: Option<Value>,
+    #[serde(default)]
+    not_equals: Option<Value>,
+}
+
+fn split_path_segments(path: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (idx, ch) in path.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                segments.push(&path[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&path[start..]);
+    segments
+}
+
+fn value_matches_selector(value: &Value, want: &str) -> bool {
+    match value {
+        Value::String(s) => s == want,
+        Value::Number(n) => n.to_string() == want,
+        Value::Bool(b) => b.to_string() == want,
+        _ => false,
+    }
+}
+
+fn resolve_path<'a>(root: &'a Value, path: &str, row: &str) -> &'a Value {
+    let mut current = root;
+    for segment in split_path_segments(path) {
+        if let Some((field, rest)) = segment.split_once('[') {
+            let selector = rest
+                .strip_suffix(']')
+                .unwrap_or_else(|| panic!("{row}: malformed selector in {path}"));
+            if !field.is_empty() {
+                current = current
+                    .get(field)
+                    .unwrap_or_else(|| panic!("{row}: unresolved {path} at {field}"));
+            }
+            let items = current
+                .as_array()
+                .unwrap_or_else(|| panic!("{row}: {path} at {field} is not an array"));
+            if let Some((key, want)) = selector.split_once('=') {
+                let mut matches = items.iter().filter(|item| {
+                    item.get(key)
+                        .is_some_and(|v| value_matches_selector(v, want))
+                });
+                let first = matches.next().unwrap_or_else(|| {
+                    panic!("{row}: unresolved {path}: no item with {key}={want}")
+                });
+                assert!(
+                    matches.next().is_none(),
+                    "{row}: ambiguous {path}: multiple items with {key}={want}"
+                );
+                current = first;
+            } else {
+                let index: usize = selector
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{row}: invalid index {selector} in {path}"));
+                current = items
+                    .get(index)
+                    .unwrap_or_else(|| panic!("{row}: index {index} out of bounds in {path}"));
+            }
+        } else {
+            current = current
+                .get(segment)
+                .unwrap_or_else(|| panic!("{row}: unresolved {path} at {segment}"));
+        }
+    }
+    current
+}
+
+fn bind_setup_values_with_saved(
+    args: &mut Value,
+    previous: &Value,
+    saved: &BTreeMap<String, Value>,
+    document: &Value,
+    row: &str,
+) {
+    match args {
+        Value::String(s) if s == "$document" => *args = document.clone(),
+        Value::String(s) if s.starts_with("$prev.") => {
+            *args = resolve_path(previous, &s["$prev.".len()..], row).clone();
+        }
+        Value::String(s) if s.starts_with("$saved.") => {
+            let rest = &s["$saved.".len()..];
+            let (name, path) = rest
+                .split_once('.')
+                .unwrap_or_else(|| panic!("{row}: unresolved {s}"));
+            let root = saved
+                .get(name)
+                .unwrap_or_else(|| panic!("{row}: unknown saved step {name} in {s}"));
+            *args = resolve_path(root, path, row).clone();
+        }
+        Value::Object(object) => {
+            for value in object.values_mut() {
+                bind_setup_values_with_saved(value, previous, saved, document, row);
+            }
+        }
+        Value::Array(array) => {
+            for value in array {
+                bind_setup_values_with_saved(value, previous, saved, document, row);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn assert_path_checks(
+    row: &str,
+    verb: &str,
+    actual: &Value,
+    checks: &[PathCheck],
+    previous: &Value,
+    saved: &BTreeMap<String, Value>,
+    document: &Value,
+) {
+    for check in checks {
+        assert!(
+            check.equals.is_some() || check.not_equals.is_some(),
+            "{row}: {verb}: check for {} needs equals or not_equals",
+            check.path
+        );
+        let value = resolve_path(actual, &check.path, row);
+        if let Some(expected) = &check.equals {
+            let mut want = expected.clone();
+            bind_setup_values_with_saved(&mut want, previous, saved, document, row);
+            assert_fields(row, &format!("{verb}.{}", check.path), value, &want);
+        }
+        if let Some(unexpected) = &check.not_equals {
+            let mut unwanted = unexpected.clone();
+            bind_setup_values_with_saved(&mut unwanted, previous, saved, document, row);
+            assert_ne!(
+                value, &unwanted,
+                "{row}: {verb}.{} must differ from {unwanted}",
+                check.path
+            );
+        }
+    }
+}
+
+fn assert_no_forbidden_strings(row: &str, path: &str, actual: &Value, forbidden: &[String]) {
+    if forbidden.is_empty() {
+        return;
+    }
+    match actual {
+        Value::String(text) => {
+            for needle in forbidden {
+                assert!(
+                    !text.contains(needle.as_str()),
+                    "{row}: {path} exposed forbidden string {needle:?}: {text:?}"
+                );
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                assert_no_forbidden_strings(row, &format!("{path}[{index}]"), item, forbidden);
+            }
+        }
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                for needle in forbidden {
+                    assert!(
+                        !name.contains(needle.as_str()),
+                        "{row}: {path} exposed forbidden key {needle:?}: {name:?}"
+                    );
+                }
+                assert_no_forbidden_strings(row, &format!("{path}.{name}"), value, forbidden);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+#[should_panic(expected = "must differ")]
+fn path_checks_reject_an_unchanged_digest() {
+    let mut saved = BTreeMap::new();
+    saved.insert(
+        "v1".into(),
+        json!({"parts": [{"part": "requirement:R1", "digest": "same-digest"}]}),
+    );
+    let actual = json!({"parts": [{"part": "requirement:R1", "digest": "same-digest"}]});
+    let checks = vec![PathCheck {
+        path: "parts[part=requirement:R1].digest".into(),
+        equals: None,
+        not_equals: Some(json!("$saved.v1.parts[part=requirement:R1].digest")),
+    }];
+    assert_path_checks(
+        "test-row",
+        "operation.contract",
+        &actual,
+        &checks,
+        &Value::Null,
+        &saved,
+        &Value::Null,
+    );
+}
+
+#[test]
+#[should_panic(expected = "exposed forbidden string")]
+fn forbid_strings_rejects_an_exposed_identity_or_value() {
+    let actual = json!({
+        "elements": [{"fields_before": ["applicant-secret-1"]}]
+    });
+    assert_no_forbidden_strings(
+        "test-row",
+        "operation.trace",
+        &actual,
+        &["applicant-secret-1".into()],
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-8: operation.contract.approved")]
+async fn revised_requirement_rejects_an_unchanged_requirement_part() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-8")
+        .unwrap();
+    let v2 = fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| {
+            step.verb == "operation.define"
+                && step.args["document"]["operation_types"][0]["version"] == 2
+        })
+        .unwrap();
+    v2.args["document"]["operation_types"][0]["requirements"][0]["level"] = json!("hard");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-14: operation.trace.elements[0].act_type")]
+async fn untyped_trace_rejects_a_different_act_type_in_its_signature() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-14")
+        .unwrap();
+    let trace_step = fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.trace")
+        .unwrap();
+    let Expect::Ok { ok } = &mut trace_step.expect else {
+        panic!("expected ok trace step");
+    };
+    ok["elements"][0]["act_type"] = json!("submit");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-15: operation.conform.departures[sequence=4].kind")]
+async fn typing_bind_rejects_a_mismatched_departure_kind() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-15")
+        .unwrap();
+    let conform_step = fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.conform")
+        .unwrap();
+    let check = conform_step
+        .checks
+        .iter_mut()
+        .find(|check| check.path == "departures[sequence=4]")
+        .unwrap();
+    check.equals.as_mut().unwrap()["kind"] = json!("before_precondition");
     setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
 }

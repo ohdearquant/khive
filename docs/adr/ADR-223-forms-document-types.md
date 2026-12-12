@@ -479,3 +479,880 @@ no behavior and no response.
 **Acceptance cases, held with this proposal.** Include a scoped rule-only field with no printed item, successful keyed evidence, an unrelated field refusal, ambiguous-form refusal and a stating-line refusal.
 
 This clause returns for a decision with the real form that needs it. A2.4's accepted subject scope does not change answer placement or authorize this exception.
+
+## Amendment 3 (2026-12-08): a replay too large for one write
+
+Status: Accepted 2026-12-08 (#7581). Refs #7558.
+
+### Context
+
+`forms.replay` writes a whole export as one atomic unit, and A2.7 says a failed replay leaves no
+partial nodes, keys or edges. ADR-099 Amendment 9 caps one forms write at 16,000 operations, about
+1.9 s of writer hold. Replay stages one operation per node, per key claim, per edge, per log note
+and per note link, so an export past that size cannot be replayed at all, however it is retried.
+
+Replay also refuses a namespace that already holds a field (`replay_namespace_holds_fields`). If a
+replay were split into several writes and stopped after the first, that refusal would block the
+only way to finish it.
+
+A resumed replay has to find what an earlier write of it stored. Content keys cannot do that for
+every kind the export carries. Every node of an export lists a content key, and replay checks it
+against `node_content_key` (`crates/khive-pack-forms/src/store.rs:295-337`) for the ten forms types:
+issuer, form, section, item, field, field value, rule, subject, term and document type. Two kinds
+are not found by key once stored:
+
+- a field value's key is made from the name of the field that contains it
+  (`store.rs:313-317`), which `Graph::key` reads through the field's `contains` edge
+  (`store.rs:810-818`). Edges are planned after nodes, so a unit boundary can store a value
+  before its edge, and until then the value has no key;
+- a log entry is a note written by `Writes::create_note` with an id drawn at random and no key
+  (`store.rs:1162-1182`). Edges, too, get random ids (`Writes::link`, `store.rs:1184-1186`) and
+  no key.
+
+So a resumed replay finds its rows by id, and the ids of a replay of more than one unit are derived,
+not drawn.
+
+### Decision
+
+1. **Units.** Before any write, replay validates the whole document exactly as today (format
+   version, necessity, premises, origin, content keys, shared wordings, clashes, fields only into a
+   namespace that holds none). It then plans the document into units from the document alone: its
+   nodes in the order the document lists them, then its edges in that order, then its log entries,
+   cut into consecutive units of at most the forms maximum less the operations the marker below
+   takes. A node's key claims go in its node's unit, and a log entry's `annotates` links go in its
+   entry's unit. The same document always gives the same units. A document that fits in one unit
+   is replayed as one write, as today, with random ids and no marker.
+2. **The digest.** The digest of a document is the lowercase hexadecimal SHA-256 of
+   `khive_types::canonical_json_bytes` of the document value (`crates/khive-types/src/canonical_json.rs:25`):
+   object members sorted recursively by key, array order kept, no insignificant whitespace, string
+   escapes and number form as `serde_json` writes them. Two runs given the same document value get
+   the same bytes.
+3. **The marker.** A replay of more than one unit writes, in the same transaction as its first
+   unit, one marker entity in the namespace, of the forms type `forms_replay`, with an id drawn at
+   random (the replay id), holding the digest, the number of units, the number written and a state
+   (`replaying`), and claiming the keys `forms/replay/<digest>` and `forms/replay`. The second key
+   is one per namespace, so of two replays that start at once, each having read no marker, only one
+   first unit commits; the other loses that key and writes nothing. Every later unit raises the
+   count in the same transaction as its writes, guarded by the marker's revision, so two runs of
+   one replay cannot both write a unit. The last unit deletes the marker in its transaction. A namespace holds
+   a replay in progress exactly while it holds a marker.
+4. **Ids.** In a replay of more than one unit, every row the replay writes gets the id made of the
+   first 16 bytes of SHA-256 over the ASCII string `khive-forms-replay-v1`, a zero byte, the 16 bytes
+   of the replay id, and then: for a node, `node:` and its content key as the document lists it; for
+   an edge, `edge:` and its index in the document's edge list; for a log entry, `log:` and its index
+   in the log; for a log entry's link, `log-link:`, the entry's index, `:` and the link's index. The
+   version bits are set to 8 and the variant bits to RFC 9562's. Every reference inside the document
+   (an edge's ends, a `means`, a premise target, a log link) names the id of the node it points to,
+   made the same way, so a later unit names a node an earlier unit wrote without reading it.
+5. **What a reader sees between units.** While a marker is present, every forms verb on the
+   namespace except `forms.replay` refuses with `forms_replay_in_progress` and writes nothing. The
+   check at dispatch names the digest, the state and how many of how many units are written. That
+   covers the read verbs (`forms.neighbourhood`, `forms.lint`, `forms.export`, `forms.terms`, `forms.subjects`,
+   `forms.check`, `forms.resolve`), every write verb, and the operation pack's reads of forms,
+   which go through those verbs. A reader therefore never answers from a half-written namespace
+   through the forms pack. The kg pack's own verbs still read the rows written so far; they carry
+   no forms meaning. Each non-replay forms write also checks for the namespace's `forms/replay`
+   key in its write transaction: a write that passed the earlier check cannot commit while the
+   marker is present. A refusal at this later check reports `forms_replay_in_progress` without
+   marker details, since the marker may change after the transaction rolls back.
+6. **A second run.** `forms.replay` of a document whose digest equals the marker's, with the marker
+   in state `replaying`, resumes it: it validates the whole document again, reads the replay id
+   from the marker, makes the ids of Decision 4, and refuses with `forms_replay_diverged`, writing
+   nothing, if a row of a written unit is missing, has another type, or a row of an unwritten unit
+   is already present. Otherwise it writes the remaining units in order, each with its marker
+   update. It writes no unit twice: a unit and its count commit together, so the count says exactly
+   which units are in the store. The holds-fields refusal counts only fields outside the written
+   units. A replay of another document into a namespace with a marker refuses with
+   `forms_replay_in_progress` and writes nothing.
+7. **A way out.** `forms.replay` of the same document with `abandon: true` removes the replay: it
+   sets the marker's state to `abandoning` in its first write, then deletes the rows of the written
+   units (nodes, key claims, edges, log entries and their links) in units of the same size, last
+   written first, lowering the count on the marker in each, and deletes the marker in the last one.
+   It refuses a document whose digest is not the marker's, and it needs no `forms_replay_diverged`
+   check: it deletes those of the derived ids that are present. A stopped abandon is finished by
+   the same call; a resume without `abandon` refuses while the state is `abandoning`. With no
+   replay in progress, `abandon: true` refuses with `forms_replay_not_in_progress` and writes
+   nothing. If the
+   document is lost, the marker and the rows written so far are removed through the kg pack by hand
+   (the marker's properties name the digest and the counts); the refusal is not permanent.
+
+### Alternatives considered
+
+- _One transaction with a larger maximum._ Rejected: the writer hold grows with the export, and an
+  export past any fixed maximum still cannot be replayed.
+- _Units with no marker, and replay skipping what is already present._ Rejected: a reader cannot
+  tell a half-done replay from a populated namespace, and the holds-fields refusal cannot either.
+- _Units by form._ Rejected: fields, values, subjects and document types are shared between forms,
+  and one form can itself pass the maximum.
+- _Find earlier units by content key._ Rejected: field values, edges and log entries have no key a
+  resumed run can read (Context).
+- _Ids derived from the digest alone._ Rejected: an abandoned replay leaves deleted rows, and a
+  second replay of the same document would reuse their ids. The replay id makes each replay's ids
+  its own.
+
+### Consequences
+
+- A2.7's sentence that a failed replay leaves no partial nodes holds per unit: a failed unit
+  writes nothing, and the units before it stay, marked as a replay in progress, until the replay
+  finishes or is abandoned.
+- `forms_replay` is a forms type no export lists and no other verb writes.
+- A replay of one unit is unchanged, ids included.
+
+Acceptance:
+
+1. A document of three units replays in three writes; after it, the namespace holds no marker and
+   exports equal to the document.
+2. The same document with the run stopped after unit one: the marker reads one of three; every
+   forms read verb refuses `forms_replay_in_progress`; a load refuses and writes nothing; a replay
+   of another document refuses; an operation verb that reads forms refuses and names the replay. A
+   second run of the same document writes units two and three and no row twice, and the export
+   equals the document.
+3. Resume across a unit boundary, one arm per kind: for each of the ten node types, for an edge and
+   for a log entry with its link, a document whose boundary falls just after a row of that kind
+   and before a row that references it; stopped after the first unit, the second run finishes and
+   the export equals the document. The field value arm puts the value and its `contains` edge in
+   different units.
+4. Stopped after unit one, then one node of unit one deleted through the kg pack: the second run
+   refuses `forms_replay_diverged` and writes nothing.
+5. Abandon: stopped after unit one, `abandon: true` with the same document; the namespace then
+   exports as it did before the replay, holds no marker, and a load succeeds. An abandon stopped
+   halfway is finished by the same call, and a resume without `abandon` refuses in between.
+6. Digest: the same document with its object members in another order gets the same digest and
+   resumes the same replay.
+7. Control: a document of one unit writes no marker and replays as today, including the
+   holds-fields refusal on a namespace that holds a field.
+8. Two runs of the same document at once: no unit is written twice, and each run either finishes
+   the replay or ends refused as a lost write, with the namespace equal to the document after the
+   one that finishes.
+
+## Amendment 4 (2026-12-09): printed number and edition
+
+Status: Accepted 2026-12-09. Refs #7587.
+
+The form's printed number and edition identify the paper form and can differ from the `form_id`
+and `revision` used to identify its loaded revision. A `forms.load` document may give either as
+`printed_number` and `printed_edition`. Each is text, retained exactly as supplied, including
+whitespace and empty strings. An omitted or null member is absent; a non-string value is refused.
+
+The properties belong to the form revision and appear in its views when present. Export keeps
+them as form properties and replay restores them unchanged. Replay refuses a non-null, non-text
+value for either property. These optional properties alone do not change the export format from
+`khive.forms/1`. A revision loaded without them reads as before; the existing rule for loading an
+already loaded revision is unchanged.
+
+## Amendment 5 (2026-12-09): an option added to a loaded form names its value
+
+Status: Accepted 2026-12-09. Refs #7586.
+
+`forms.add_item` accepts `value: {field, value}` to bind an option item to an existing
+choice value. The named field must be bound to an item on that form revision, and the value
+must belong to that field. A request with an unknown field or value, or a value belonging to
+another field, is refused without writing. `value` is given without `field` or `same_as`. The item
+view and export carry the binding as they do for a loaded option. A non-choice item bound to a value is
+kept with a warning, and the field's role restriction applies as it does at load. The existing
+omitted-value behavior is unchanged.
+
+## Amendment 6 (2026-12-09): necessity for a printed case
+
+**Status**: Accepted 2026-12-09 (#7588). This does not change the status of the base ADR or earlier
+amendments.
+
+A printed rule may give an optional `necessity`, using the same values as a line. It applies
+to each item the rule directly enables. When a line is asked, the strongest necessity supplied
+by a holding printed rule that directly enables it applies; if no such rule supplies one,
+the line's own necessity applies. The strength order is `required`, `at_least_one_row`,
+`one_of`, `not_stated`, then `optional`. A rule's `one_of` uses the item's existing group;
+the line's existing group validation remains in force. Rules that enable a section or subject
+continue to gate its lines, and their necessity applies to items they directly enable.
+Learned rules remain advisory.
+
+A line with enabling rules but no holding rule is not asked and gives no missing finding.
+An unconditional line keeps its own necessity. A requiring line's effective necessity is
+reported in `forms.check` when it is asked. Each asking line `missing` finding reports the
+effective necessity of the obligation in its `necessity` field. Export and replay preserve the
+rule property; a document carrying it uses `khive.forms/2`, and replay refuses it under version 1.
+
+Acceptance: a line required by its case is missing when the case holds and gives no missing
+finding when it does not; an unconditional line keeps its existing behavior; when two holding
+rules give different necessities to one line, the stronger applies. Export and replay retain
+the necessity and its behavior.
+
+## Amendment 7 (2026-12-09): the words printed at an item
+
+**Status**: Accepted 2026-12-09 (#7608). It does not change the status of the base ADR.
+
+An item may carry an optional `description` containing the exact text the form prints at it.
+`forms.load` and `forms.add_item` accept it on the item. Store it on the `form_item` entity,
+show it in item views when present, and preserve it through export and replay. An item without
+a description keeps its existing view shape. A line is an item on a form revision; the existing
+`constraints.lines` input key remains unchanged.
+
+The export format stays unchanged: descriptions already use a node field in both formats.
+Earlier replay implementations trim descriptions and refuse empty or whitespace-only text, so
+they cannot preserve every item description written under this amendment.
+
+## Amendment 8 (2026-12-09): boolean and list fields
+
+**Status**: Accepted 2026-12-09 (#7609, #7622). It does not change the status of the base ADR.
+
+Fields also accept `value_type` of `boolean` and `list`, in addition to the five types in
+A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
+A false boolean and an empty array are answers. A value of any other JSON type given for a
+boolean or list field is not an answer: it is listed under `unresolved_answers` with the reason,
+and the line reads as unanswered. Choice values remain available only to `choice` fields. Field views retain
+the declared type, and export and replay preserve it.
+Typed comparison applies only to answers on boolean and list fields. In a list, text items use
+the field's comparison and other items keep their type. Key comparisons compare the supplied keys
+while preserving the answer's type on these fields. Under `digits`, an answer with no digit
+anywhere is unchecked. An empty list is empty while a list containing the text `[]` is not.
+Nested arrays and objects compare structurally and do not compare equal to text containing their
+JSON representation. On a line with `selects`, only text and number members of a list name subjects,
+and an empty list counts as an answer.
+
+An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
+alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older
+replay copies field properties without validating the value type, while older checking does not
+interpret these answers the same way. Version 3 therefore prevents an older reader from silently
+accepting the new semantics. Version 3 also carries the version 2 features described in A2.7;
+documents without these field types or proposals of them retain the existing version selection.
+An export with a proposed field of either new type also uses version 3. All readers of a
+shared store must support the new types before they are loaded.
+
+## Amendment 9 (2026-12-10): complete exact lookup of fields by name
+
+**Status**: Accepted 2026-12-10 (#7646). Refs #7632. It does not change the status of the base ADR or
+earlier amendments.
+
+`forms.resolve` mixes field hits with labels and other kinds, returns at most 100 hits with no way
+to read the rest, and treats a `form` context as ranking rather than as a limit. It refuses text
+with no letter or digit, although `forms.load` accepts a field named only with punctuation. A
+caller that needs every field a wording names has no read that gives the whole set.
+
+### A9.1 The verb
+
+`forms.fields` is a read verb of the forms pack. It takes `text`, and at most one of `form` and
+`without_form`, and returns fields only. `without_form: false` is the same as leaving it out. `forms.resolve`, `forms.check`, `forms.neighbourhood` and
+the field lookup of ADR-222 Amendment 32 are unchanged; moving any of them onto this verb is a
+separate decision.
+
+### A9.2 What matches
+
+A field matches when `text` names it by its canonical name or by one of its `aliases`, compared
+the way field wordings are compared today: lowercase letters and digits, words joined by single
+spaces (`normalize` in `crates/khive-pack-forms/src/text.rs`). A field appears once however many
+of its wordings match. Each hit carries:
+
+- `full_id`, the field's full UUID, present under every presentation beside any shortened `id`;
+- `name`, its canonical name;
+- `matched_by`, `name` when the canonical name matches and `alias` otherwise;
+- `matched`, every stored spelling of the field that matched, exactly as stored, the name first
+  and then aliases in stored order. The name stored again as an alias is one spelling.
+
+Text that parses as a UUID is read as wording, never as an id. Text that is empty after trimming
+whitespace, or not a string, is refused. A general field is returned as itself, without the
+fields it contains. Item labels, choice value names and near matches are not candidates.
+
+### A9.3 Wordings with no letter or digit
+
+Text with no letter or digit, and not blank, matches every field with a nonblank name or alias that
+also has no letter or digit. This is one equivalence, the comparison forms already applies when it
+finds one field by its canonical name (`find_field` in `crates/khive-pack-forms/src/store.rs`), here
+extended to aliases, so `"..."` finds a field named `"---"`. Because each hit lists the spellings it matched, a
+caller that wants one exact spelling filters the reply itself. A stored alias that is blank never
+matches.
+
+### A9.4 Scope
+
+`form` takes a full form UUID, a `form_id` or `form_id@revision`, resolved by the rule forms
+already uses (`find_form`): a `form_id` loaded at several revisions is refused, naming them. A form
+the caller cannot read is refused exactly as a form that is not loaded.
+
+With `form`, a field is in scope when an item reached from that form's UUID by `contains` edges,
+through its sections, binds it by `variant_of`, or binds one of its choice values. Asking and
+stating items both count; a field a printed rule names but no item binds does not. Only the named
+form's own graph counts: another form with the same `form_id@revision` in another namespace adds
+nothing.
+
+Every step of that path is one the caller reads: each section, the binding item, each `contains`
+and `variant_of` edge, and the choice value. A field the caller reads that is bound only through a
+section, item, edge or choice value the caller does not read is not in that form's scope, is not
+counted in that form's row under A9.5, and nothing in any reply shows that the binding exists.
+
+With `without_form: true`, a field is in scope when it is in scope, under the two paragraphs above,
+for no form the caller reads. Such a field can exist for a caller: what ties a field to a form is
+an item's `variant_of` edge, and the field can sit in a namespace the caller reads while the item
+that binds it sits in one the caller does not read. This record does not depend on whether the
+forms verbs alone ever write a field with no item at all. So every matching field the caller reads
+is in scope for at least one readable form or for `without_form`, and never for neither.
+
+### A9.5 Completeness
+
+Every reply holds `complete`, a boolean.
+
+A complete reply (`complete: true`) holds `count`, the number of matching fields in scope, and
+`fields`, all of them, ordered by the compared form of the canonical name and then by `full_id`.
+`count` is the signal for an empty reply, so an empty `fields` left out by a presentation loses
+nothing.
+
+The encoded `fields` array is bounded to 1 MiB (1,048,576 bytes): the length in bytes of its
+compact JSON encoding, including array brackets and commas. A reply at the budget is accepted;
+one byte over is past it.
+
+- A call with `form` or `without_form` returns a complete reply when its encoded fields fit the
+  budget. Past it, the call is refused as `forms_fields_budget_exceeded`, naming the number of
+  matching fields (`total`) and the byte budget, rather than failing at the transport frame.
+- A call with neither returns a complete reply when it holds at most 1000 fields and its encoded
+  fields fit the budget. Past either bound it returns no fields. That reply holds `complete: false`,
+  `total`, an integer, the number of matching fields the call would have returned, and `scopes`, an
+  array of objects:
+  - one for each readable form with at least one matching field in scope under A9.4:
+    `{"form": <full form UUID, string>, "form_key": <"form_id@revision", string>, "count":
+    <integer, at least 1>}`, ordered by `form_key` and then by `form`;
+  - last, exactly one `{"without_form": true, "count": <integer>}`, present even when its count is 0.
+
+  The form rows are the longest ordered prefix that fits both 1000 rows and 1 MiB (1,048,576 bytes)
+  for the compact JSON encoding of the entire `scopes` array, including its brackets and commas.
+  The `without_form` row is always kept and does not count toward the 1000 form-row cap, but does
+  count toward the byte budget. When any form rows are omitted, `scopes_truncated` gives their
+  number. If the first form row alone cannot fit with the `without_form` row, no form rows are
+  returned. The reply holds no `fields` and no `count`. A field on several forms is counted in each
+  of their rows, so the counts can sum past `total`. The caller can read the fields in each listed
+  scope by a scoped call; a truncated scope list does not name the omitted forms. There is no cursor.
+
+The unscoped reply past either bound is an answered read, not an error. A runtime error carries at most eight
+string pairs of detail (`Details` in `crates/khive-types/src/khive_error.rs`), which cannot hold
+the rows; an answered reply carries them through the MCP request surface like any read result,
+the way a search answered by some of its backends returns `status: "partial"` rather than
+failing. A caller that reads `fields` without checking `complete` finds neither `fields` nor
+`count`, never a set that looks empty.
+
+Counts, rows and replies cover only what the caller reads, under A9.4: a form, section, item,
+edge or field outside the read set is never named or counted.
+
+### A9.6 Registration
+
+The verb is registered as a read of the forms pack, with help that states the bounds and the
+reply past them. Table presentation escapes and may shorten a cell; use `format=json` to read exact
+spellings. Published verb totals that count forms verbs grow by one.
+
+### A9.7 Acceptance
+
+1. A field whose name is also stored as its first alias gives one hit, `matched_by: name`, one
+   spelling. A field found by an alias gives `matched_by: alias`. Two fields sharing a wording
+   both appear. A field matched by its name and an alias lists both spellings.
+2. Fields named `"..."` and `"---"` both answer `"..."`, each with its own spelling, and a field
+   whose only punctuation wording is a Unicode mark answers too. Empty and whitespace-only text is
+   refused. A blank stored alias never matches.
+3. A form loaded at two revisions: the `form_id` alone is refused naming both, and each
+   `form_id@revision` returns only its own fields. Two forms with the same `form_id@revision` in
+   two namespaces: each UUID returns only its own fields. A field bound only through a choice
+   value is in scope. A missing form and an unreadable form are refused with the same text.
+   In a readable form, a field bound only by an item the caller does not read, and a field bound
+   by a readable item reached only through a section or `contains` edge the caller does not
+   read, is not in that form's scope or row; when the caller reads the field, it answers
+   `without_form: true`.
+4. Through the MCP request surface, under the default presentation: 1000 matches without scope
+   return `complete: true` and all of them. 1001 matches spread over at least two forms and over
+   fields no readable form holds return `complete: false`, `total: 1001`, no `fields`, and in
+   `scopes` one row per form with its full UUID, `form_key` and count, then the `without_form`
+   row; the scoped calls those rows name, together with the `without_form` call, return fields
+   whose `full_id`s, taken as a set, number `total`. When every matching field is on a readable
+   form, the `without_form` row is present with `count: 0`.
+5. Text shaped like a UUID is read as wording. Two fields whose UUIDs share their first eight
+   characters keep distinct `full_id`s under the default presentation, and a reply with no match
+   reads as `count: 0` under it.
+6. `forms.resolve`, `forms.check`, `forms.neighbourhood` and the ADR-222 frontier keep their
+   current behavior, their existing tests passing unchanged.
+7. An unscoped fields array at the byte budget is complete; one byte over is incomplete with
+   `total` and `scopes`. Scoped calls at the budget are complete, and one byte over are refused
+   as `forms_fields_budget_exceeded`, naming the total and budget. Removing the fields byte check
+   makes the over-budget unscoped control fail.
+8. An incomplete reply with 1000 matching form rows keeps them all and the `without_form` row;
+   one with 1001 keeps the first 1000 and reports `scopes_truncated: 1`. An overlong first form
+   key that cannot fit in the encoded scopes budget leaves no form rows and reports all omitted,
+   still keeping `without_form`. Removing the scopes row cap makes the 1001-form control fail;
+   removing the scopes byte check makes the overlong-key control fail.
+9. JSON under default and agent presentation keeps each `full_id` and each `matched` spelling
+   byte-exact, including timestamp-shaped text and colliding eight-character UUID prefixes. Table
+   presentation carries `full_id` and `matched`; its cells may be escaped or shortened.
+
+## Amendment 10 (2026-12-10): issuer classes carried by a role
+
+**Status**: Accepted 2026-12-10 (#7648). It does not change the status of the base ADR. This amendment
+adds issuer classes to Forms role declarations for ADR-222 Amendment 35.
+
+### A10.1 The declaration
+
+An entry of `terms.roles` may be a name, as today, or an object with `name` and optional
+`issuer_classes`, alongside the existing optional `definition` and `aliases`. `issuer_classes` is
+an array of issuer-class strings. The strings are compared exactly as ADR-223 stores a document
+type's `issuer_class`; they are not role names or aliases. A role may carry several classes, and a
+class may be carried by several roles. A plain role name contributes no class. Existing term-name,
+alias and duplicate-wording validation remains in force.
+
+The declaration belongs to the Forms role term and the form revision that declares it. For a
+caller, a role's classes are the union of the declarations on current revisions of the forms that
+caller can read in the namespace. A plain declaration does not remove a class another current,
+readable form declares. An unreadable form contributes no class; a failed or malformed read is an
+error. `forms.terms` returns each role's visible `issuer_classes` so the untyped Operation frontier
+can read the mapping as the caller. It does not expose which hidden form declared a role or class.
+
+### A10.2 Persistence and compatibility
+
+`forms.load` retains the role's classes with the form revision that gives them; an export and replay
+preserve those declarations and their form-revision association. An export holding any role with
+`issuer_classes` uses `khive.forms/4` (and so, under Amendment 11, does any export holding a form),
+as Amendment 8 selects `khive.forms/3` for the field types it adds; an export holding none keeps the format it selects today. `khive.forms/4` carries
+everything `khive.forms/3` and `khive.forms/2` carry, and an export uses the highest format that any
+feature it holds requires, as it does today between versions 2 and 3: an export holding both a
+boolean or list field and a role with `issuer_classes` is `khive.forms/4`. `forms.replay` reads
+`khive.forms/4` and refuses `issuer_classes` in versions 1 to 3, so no reader of an older format
+loads a document carrying the declarations and drops them. A later current revision that no
+longer declares a class no longer contributes it, without rewriting the earlier revision. A role
+loaded as a plain name, or an existing role with no class declaration, carries no class from that
+declaration. Existing role aliases and the treatment of terms without `issuer_classes` are
+unchanged. No Operation binding, document or history payload is changed.
+
+### A10.3 Acceptance
+
+- Load one role with several classes, and two roles carrying one class; `forms.terms` returns the
+  visible union. A plain role, and a role object without `issuer_classes`, contribute none.
+- Two current readable forms may contribute classes to one role. A later current revision that
+  drops a class removes that form's contribution; another readable current form can keep it. A form
+  the caller cannot read contributes nothing and is not disclosed. Failed and malformed reads are
+  errors, not empty declarations.
+- Export and replay preserve the class declarations and their revision association. Existing
+  no-class documents, aliases and term validation keep their prior behavior. ADR-222 A35.5 tests
+  the resulting issuer matching, fallback and history cuts through the public calls.
+
+## Amendment 11 (2026-12-10): which revision of a form is current
+
+**Status**: Accepted 2026-12-10 (#7674). It does not change the status of the base ADR. This
+amendment replaces the current-revision rule of ADR-222 A15.11 for every reader of that rule, and amends A10.2's format
+rule. Serves #7649.
+
+### A11.1 Context
+
+The current revision of a form is the one with the greatest stored creation time, ties broken by
+the greater revision string in byte order, a missing revision string ranking below a present one
+(ADR-222 A15.11). `forms.export` writes no creation time and lists its nodes in content-key order,
+and `forms.replay` writes them in that order. A form's key ends in its revision string, so after a
+replay the revision whose key sorts last is current, whether the writes are ordered in time or share
+one creation time and fall to the revision-string tie rule. That can be another revision than the
+one current in the store the export came from. Every reader of the current revision then reads another revision: `forms.subjects`
+without a revision, `places` and `stated_in_part` (ADR-222 A15.11), requiring lines read under a
+step (ADR-222 A8.3), the untyped frontier (ADR-222 A32.2), the issuer of a document on untyped work
+(ADR-222 A35) and a role's issuer classes (A10.1).
+
+### A11.2 The order
+
+Each stored form revision carries `load_order`, a positive integer, counted among the stored
+revisions of the same form ID in its namespace. `forms.load` of a revision that is not yet stored
+gives it one more than the greatest `load_order` among the stored revisions of that form ID in the
+namespace it writes, or 1 when there is none, read and written in the load's own write transaction.
+A load that finds the revision already stored writes nothing and leaves its `load_order`, and so the
+current revision, unchanged, as A15.11 has it today. `load_order` is a property of the form node. It
+is not part of the form's content key, and no verb other than `forms.load` and `forms.replay`
+writes it.
+
+### A11.3 One comparator
+
+The current revision of a form is the one with the greatest `load_order`. Where two revisions of
+the form share it, the greater revision string in byte order is current, and a revision with no
+revision string ranks below one that has one. A revision with no `load_order` ranks as 0. Stored
+creation time no longer takes part, and no time a caller supplies does. Every reader named in A11.1
+reads the current revision by this comparator, and replay restores the order it compares, so one
+rule decides the current revision in the store a document came from and in the store it is
+replayed into.
+
+`load_order` is counted per namespace, so it orders the revisions of one namespace only. A read
+whose read set holds the same form ID in more than one namespace (`forms.subjects` loads every
+namespace the call reads and selects by form ID; since #7673 a declared verb's nested read takes the
+named namespace beside the default read set) first takes, in each namespace, the revision this
+comparator makes current there. Among those, the one with the greatest stored creation time is
+current, then the greater revision string in byte order, then the namespace name in byte order. For
+a store never replayed this is today's answer: in each namespace the migration of A11.4 numbers the
+revisions in creation-time order, so each namespace's revision is its newest, and the newest of those
+is the newest overall. Comparing `load_order` across namespaces would compare two unrelated counts.
+
+### A11.4 Revisions stored before this amendment
+
+A migration, run once when a store first opens with this amendment's code, gives `load_order` to
+every stored form revision, per namespace and form ID, numbering the revisions 1, 2 and on in the
+order of A15.11's rule (creation time, then revision string, a missing revision string first). It
+replaces any `load_order` a revision already carries. Before this amendment no build reads the
+property, and the only way a revision can carry one is a replay by such a build of a document that
+holds it (A11.6), which stored it unread while that build read the current revision by creation
+time. Keeping such a value could change the current revision, and could repeat a number the
+migration gives a revision without one. The current revision of every form is the same after the
+migration as before it. The migration writes no other property and no other node.
+
+### A11.5 Export and replay
+
+`forms.export` writes each form node's `load_order` with its other properties. A document holding a
+form node with `load_order` uses `khive.forms/4`; this amends A10.2, under which a role with
+`issuer_classes` alone selects version 4. Since every stored revision carries `load_order` after
+A11.4, every export holding a form is `khive.forms/4`, and an export holding none keeps the format it
+selects today.
+
+Before any write, `forms.replay` checks, for each form ID in the document, that every form node of
+that ID carries `load_order` or none does, that each value given is a positive integer, and that no
+two revisions of the form ID give the same value. A document that fails any of these is refused as
+`invalid_input`, naming the form ID, and nothing is written. Replay stores the values as given,
+subject to the raise below. Where the form nodes of a form ID carry none, in a version 4 document or
+in any document of versions 1 to 3, replay gives that form ID's revisions `load_order` 1, 2 and on
+in ascending byte order of the revision string, a missing revision string first: the order today's
+replay leaves current.
+
+Whenever the namespace written holds a revision of the form ID that this replay did not write,
+every value of that form ID, given or assigned, is raised by the greatest `load_order` stored for
+it. The replayed revisions keep their order among themselves and follow the stored ones, as loads of
+them would (A11.2), and the latest replayed revision is current, as it is today by creation time.
+Revisions this replay wrote in an earlier unit (Amendment 3) are its own, not stored ones. A replayed
+revision whose content key is already stored is refused as already present, so replay never writes a
+second copy of a stored revision.
+`forms.replay` refuses `load_order` in versions 1 to 3, as A10.2 refuses `issuer_classes` there. A
+replay of more than one unit (Amendment 3) writes each node's `load_order` with the node, so a
+resumed replay ends with the same order.
+
+### A11.6 Compatibility
+
+No `khive.forms/4` document could be written outside a test before the code of ADR-222 A35 and
+A10 merged (#7657): the version 4 marker and its selection arrived there, and release 0.28.0 was
+cut before it. A build of `main` from that merge to this amendment's code writes version 4 for role
+issuer classes with no `load_order`; A11.5's rule for a version 4 document without it replays such a
+document. A build in that window that replays a version 4 document carrying `load_order` stores the
+property and reads the current revision by creation time, so a release cut between the two merges
+would read such documents that way. No Operation record, binding or history payload changes.
+
+A build without this amendment's code, release 0.28.0 included, refuses every export holding a
+form that a build with it writes: such an export is always `khive.forms/4` (A11.5), and an older
+replay refuses a format marker it does not implement (A2.7). Before this amendment that held only
+for exports carrying role issuer classes. It is the cost of carrying the order instead of dropping
+it on export.
+
+### A11.7 Acceptance
+
+- Load revisions `2`, `10` and `1` of one form, in that order. `forms.subjects` without a revision
+  names `1`. Export, replay into an empty namespace: `forms.subjects` names `1`, and every revision
+  has the `load_order` it had. Control: with replay ignoring `load_order`, the replayed store names
+  `2`, the revision whose key sorts last.
+- Reloading a stored revision writes nothing and changes neither its `load_order` nor the current
+  revision.
+- After the migration, a store whose revisions were loaded before it reads the same current revision
+  for every form, including revisions that share a creation time and a revision with no revision
+  string.
+- A store where a build without this code replayed revisions `1`, `2` and `3` carrying
+  `load_order` 2, 3 and 1: there `3` is current, by creation time or, where the three share one, by
+  revision string. After the migration they carry 1, 2 and 3 in that order and `3` is still current.
+  Control: a migration that keeps the stored values names `2`. With revision `4` then loaded by that
+  build, carrying none, `4` carries 4 after the migration and is current, and no two revisions of
+  the form share a value.
+- Replay refuses, writing nothing: two revisions of a form ID with the same `load_order`; a zero, a
+  negative, a fractional or a non-number value; a form ID whose nodes carry it on some revisions and
+  not others; `load_order` in a version 1, 2 or 3 document.
+- A version 3 document and a version 4 document without `load_order` replay with the order of
+  ascending revision string.
+- On the replayed store, `places`, requiring lines under a step, the untyped frontier, the issuer of
+  a document on untyped work and a role's issuer classes read the same revision as on the source.
+- A replay of three units, stopped after the first and resumed, ends with the same `load_order` on
+  every revision as a replay of one unit.
+- One form ID in two namespaces of one read set: revisions `1` then `2` loaded in the first, later
+  revision `3` loaded once in the second. A read over both names `3`, the newer of the two
+  namespaces' current revisions. Control: comparing `load_order` across namespaces names `2`.
+- A namespace holding revision `1` of a form: replaying a document with revisions `2` and `3` of
+  that form (`load_order` 1 and 2) stores them with 2 and 3, and `3` is current. The same with a
+  document carrying no `load_order`: the assigned 1 and 2 are raised to 2 and 3. Both hold as well
+  when the namespace holds a field and the document carries none.
+
+## Amendment 12 (2026-12-10): computed lines
+
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR or of any accepted
+amendment.
+
+### A12.1 Context
+
+#6892 section 2.2 point 16 asks for a computed line: "its value follows from another (subject,
+field). An age band from a date of birth." The pack records what a form prints and checks answers
+against it; it computes no value (#6892 section 0: "It performs nothing and decides nothing"). This
+amendment declares which lines a computed line follows from, what `forms.load` and `forms.add_item`
+check and refuse, and what `forms.check`, `forms.lint`, the read verbs, export and replay do with
+it. How a value is computed is left out: there is no expression and no evaluation.
+
+### A12.2 The declaration
+
+A line gains the relation `computes`, beside `asks`, `states` and `requires`, and the member
+`computed_from`:
+
+```json
+{
+  "label": "Age band",
+  "page": 1,
+  "order": 5,
+  "item_kind": "choice",
+  "about": "applicant",
+  "field": "Age band",
+  "relation": "computes",
+  "computed_from": [{ "subject": "applicant", "field": "Date of birth" }]
+}
+```
+
+- `computed_from` is a list of 1 to 16 objects, each with exactly two non-empty string members:
+  `subject`, a subject the same revision declares, and `field`, a field wording or name resolved as
+  a line's own `field` is. There is no `state` and no `row` member: a source names a subject and a
+  field, as a rule premise does (A2.4).
+- A computing line names its `about` subject and binds one field, as every line with a field does,
+  and `refuse_role` checks the subject's role against the field's roles. Its `item_kind` is `text`
+  or `choice`.
+- Like a stating line, a computing line is never asked: it takes no `filled_by`, `necessity`,
+  `group`, `known_to`, `document_type` or `selects`.
+- `computed_from` is stored as a property of the item, in declared order, each `field` as the bound
+  field's id. The item keeps its `variant_of` edge to its own field. No entity type, edge relation or
+  edge rule is added.
+
+### A12.3 What load and add_item check
+
+`forms.load` and `forms.add_item` run one validator over a computing line, before the write
+transaction; a refusal writes nothing. It refuses:
+
+- `relation: "computes"` without `computed_from`, with an empty list or with more than 16 entries;
+  `computed_from` on a line of any other relation; an entry that is not an object, has a missing,
+  blank or unknown member, or repeats a (subject, field) of the same list after the subject is
+  folded and the field resolved;
+- a computing line on a revision that declares no subjects, or on a form of a `system` document
+  type, whose lines only state;
+- a computing line with `item_kind` `signature` or `attachment`, a field that resolves to a field
+  value, or any member a stating line refuses (above);
+- a computing line whose own field or any source field does not resolve now to one field: an
+  unresolved or pending wording is refused, not deferred;
+- a source (subject, field) that no `asks`, `states` or `computes` line of the same revision carries
+  for that subject and field, including one carried only on another revision or only by a
+  `requires` line; for `forms.add_item` the source line must already be on the revision;
+- a (subject, field) carried by a computing line and by any other line of the same revision, so a
+  computed value is never also asked;
+- a cycle among the revision's computing lines, a line computed from itself included, naming the
+  lines of the cycle. Two lines computed from one shared source are not a cycle.
+
+### A12.4 What check reports
+
+- A computing line is never asked: it gives no `missing` finding and does not make `consistent`
+  false.
+- An answer keyed to a computing line's (subject, field) is not placed. It comes back unplaced with
+  the reason that the line is computed from its sources, as an answer keyed to a stating line does,
+  and it satisfies no rule premise.
+- The reply gains `computed_lines`, empty when no checked form has a computing line in force. Each
+  entry is `{item, form, label, about, field, computed_from, evaluated, missing_sources}`, with
+  `computed_from` in declared order and field names in place of ids. `evaluated` is always `false`:
+  `forms.check` gives no value for a computed line. `missing_sources` lists the entries of
+  `computed_from` that are not available in this call. An asking source is available when it has an
+  accepted answer, and a stating source always is. A computing source is available when it is in
+  force and its own `missing_sources` is empty; that says its inputs are present, and no call gives
+  its value (A12.7). So a computing line's `missing_sources` names its direct sources only: in a
+  chain it names the computing source that waits, not the asked answer that source waits on. A computing line
+  that rule gating takes out of force is not listed.
+- A computing line never makes a source line required. A source that is required and unanswered is
+  reported missing by its own line.
+- A printed rule with a premise on a computed (subject, field) loads, and `forms.check` does not
+  evaluate it: it is listed under `rules_unchecked` with the entry shape that list has, `{rule,
+  form, page, pending, message, when?, pending_groups?}`, where `pending` is empty, plus `reason:
+  "computed_premise"` and `computed`, the premises' (subject, field) pairs. The message says the rule
+  waits on a computed line no call evaluates. A constraint that names a computed line gives no
+  finding and is listed under `constraints_unchecked` with its reason.
+
+### A12.5 Reads, lint and the operation pack
+
+- Item and form reads give `relation: "computes"` and `computed_from` with field names, and none of
+  the members a computing line refuses. `forms.fields` lists a computed line's field as it lists any
+  line's.
+- `forms.lint` does not ask a computing line for `filled_by`. It reports a stored `computed_from`
+  that is malformed, names a missing subject, field or source line, collides with another line or
+  closes a cycle, and sets `clean` to false.
+- `khive-pack-operation` reads a computing line as neither asking nor requiring.
+
+### A12.6 Stored revisions, upgrade and format
+
+- No migration. A revision loaded before this amendment has no computing line and reads, checks,
+  lints and exports as before, with `computed_lines` empty. `forms.add_item` may add a computing
+  line to such a revision under A12.3.
+- An export format marks a document, not a live store: a build that predates this amendment reads a
+  computing line as an asking line. Every serving forms and operation reader of a store is upgraded
+  before the first computing line is loaded into it, and the release notes of the first release that
+  carries computed lines say so.
+- An export that holds a computing line selects `khive.forms/5`, which carries everything
+  `khive.forms/1` to `khive.forms/4` carry. A document with no computing line keeps the format it
+  selects today. Export writes each `computed_from` field as its content key and replay maps it to
+  the replayed field's id, as premises are mapped. Replay reads `khive.forms/5`, refuses a computing
+  line or a `computed_from` in any earlier format, and runs A12.3's validator on every revision
+  before it writes, refusing the whole document on the first failure.
+
+### A12.7 What stays out
+
+No expression, no evaluation and no computed value on any reply. No source on another form or
+another revision: that is form-to-form mapping, #6892 section 6 point 5. No `state` or `row` in a
+source. No computed fact on an operation, which ADR-222 keeps out of its record.
+
+### A12.8 Acceptance
+
+On a revision declaring subject `applicant`, an asking line `Date of birth` and a computing line
+`Age band` from (applicant, Date of birth):
+
+- It loads; the item read gives `relation: "computes"` and `computed_from` with the field name, and
+  no `filled_by` or `necessity`.
+- A revision with `A` asked, `B` and `C` computed from `A` and `D` computed from `B` and `C` loads,
+  and so does a computing line whose source is a stating line.
+- Each refusal of A12.3 is refused and writes nothing, through `forms.load` and through
+  `forms.add_item`, among them a self-cycle, a two-line cycle and a three-line cycle.
+- With no answers, `Date of birth` is missing, `Age band` is not, and `computed_lines` lists `Age
+  band` with `evaluated: false` and `missing_sources` naming (applicant, Date of birth). Answering
+  it empties `missing_sources`, through the chain in the four-line revision as well. In that
+  revision with `A` unanswered, `B` and `C` each list `A` and `D` lists `B` and `C`; with `A`
+  answered, all four lists are empty and every entry still reads `evaluated: false`.
+- An answer for (applicant, Age band) comes back unplaced with its reason and satisfies no premise.
+- A rule with a premise on `Age band` is listed under `rules_unchecked` with `reason:
+  "computed_premise"`, not evaluated as false.
+- A computing line in a section rule gating removes is absent from `computed_lines`.
+- `forms.lint` reads the revision clean, and flags a stored `computed_from` naming a missing field.
+- A revision with no computing line exports in the format it exports in today. The fixture exports
+  as `khive.forms/5` with content keys and no local ids, replays into an empty namespace with the
+  same reads and the same `forms.check` reply, and the same document marked `khive.forms/4` is
+  refused before any write.
+
+## Amendment 13 (2026-12-10): channel premises
+
+**Status**: Accepted 2026-12-10 (#7691). It does not change the status of the base ADR or of any accepted
+amendment.
+
+### A13.1 Context
+
+#6892 section 2.2 point 17: "The same form's requirements differ on paper, by electronic signature
+and through a portal. A rule's premise can name the channel, as it can name a field value." This
+amendment lets a rule premise name a submission channel, lets `forms.check` say which channel a
+check is for, and says what a rule with a channel premise does when the call names none. It is a
+forms pack change only; the operation pack does not read channels under it. The operation pack
+passes no channel to `forms.check`, so a revision with a channel rule gives a `channel_not_given`
+entry in every check the operation pack makes: the untyped frontier (ADR-222 A32.2) counts it in
+`forms_uncertainty` and reads the forms assessment as `incomplete`, and neither frontier asks the
+lines such a rule would enable. The entry holds no step and no act. Carrying the channel to
+`forms.check` is a separate change.
+
+### A13.2 The channel list
+
+`channels` is a term list the caller loads, as `purposes` is (A1.1): `forms.load` takes it beside
+`kinds`, `roles`, `relations`, `counting_qualifiers` and `purposes`, and each channel is stored as a
+form term of list `channel`. The list is open: a deployment loads `paper`, `electronic signature`,
+`portal` or any other channel it needs, with no code change. Channel names are compared after the
+folding every term list uses.
+
+### A13.3 The channel leaf
+
+A premise leaf may be `{"channel": "<term>"}`, in `depends_on` and in `when.any[].all[]` alike,
+beside A2.4's field leaves:
+
+```json
+{
+  "when": {
+    "any": [
+      { "all": [{ "channel": "paper" }] },
+      {
+        "all": [
+          { "channel": "electronic signature" },
+          { "field": "Applicant is under 18", "value": "Yes", "subject": "applicant" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- A leaf names a channel or a field, never both; a channel leaf takes no `value` and no `subject`,
+  because the channel belongs to the submission and not to a subject.
+- The channel must be a term of the `channel` list, stored or loaded in the same call. An unknown
+  channel refuses the load; it never waits as a pending wording does.
+- A rule with a channel leaf is stored as grouped premises under A2.5's bounds (at most 16 groups
+  and 128 leaves, channel and field leaves counted together). The leaf is stored in the rule's
+  `premise_groups` and adds no edge: no `depends_on` edge points at a term.
+- Two different channels in one `all` group are accepted as written. Such a group never holds,
+  and `forms.check` reads it that way.
+- A learned rule (A2.6) may carry channel leaves and stays advisory in `learned_rules`.
+- Reads of a rule give each channel leaf as `{"channel": "<term>"}` in its group.
+
+### A13.4 The channel of a check
+
+`forms.check` takes an optional `channel`. Absent or null, the call names no channel. Given, it must
+be a term of the `channel` list in the call's read set, or the call is refused as invalid input.
+The channel is a parameter of the call only: no form, document type or rule stores a default, the
+check never guesses one, and nothing writes it. It is not an answer key, and an answer that carries
+`channel` is refused as any unknown answer key is. When given, the reply names it. The channel is
+the caller's statement, as every answer is: `forms.check` attests nothing about how a document was
+submitted.
+
+With a channel given, a channel leaf holds when it names that channel, and rules are evaluated as
+A2.5 evaluates them.
+
+### A13.5 A rule with a channel premise and no channel
+
+When the call names no channel, a rule in force with at least one channel leaf is neither met nor
+failed, whatever its other groups hold: like a rule with an unresolved wording under A2.5, it fires
+nothing, asks nothing through its targets and gives no finding. Unlike such a rule, its entry
+leaves `consistent` as it is when it waits on nothing else (`pending` empty); an entry that also
+waits on a wording makes `consistent` false, as A2.5's does. It is listed under `rules_unchecked` with the entry shape that list has, `{rule, form, page,
+pending, message, when?, pending_groups?}`, plus `reason: "channel_not_given"` and `channels`, the
+channels its leaves name in order of first appearance. `pending` keeps any wordings the rule also
+waits on. Rules without a channel leaf are evaluated as before. A learned rule stays in
+`learned_rules` whether or not a channel is given.
+
+A rule with a channel leaf and a premise on a computed line (A12.4) is listed under
+`rules_unchecked` with `reason: "computed_premise"` on every call, channel given or not, because no
+channel makes it evaluable; when the call names no channel, its entry also carries `channels`.
+
+### A13.6 Revisions loaded before this amendment
+
+No migration. A rule loaded before this amendment has no channel leaf, so it applies on every
+channel. A check of such a revision gives the reply it gives today, with or without a channel.
+
+### A13.7 Refusals
+
+Each refusal writes nothing.
+
+- `forms.load` refuses a leaf with `channel` beside `field`, `value` or `subject`; a `channel` that
+  is not a non-empty string; a channel that is not a term of the `channel` list; and a rule over
+  A2.5's bounds.
+- `forms.check` refuses a `channel` that is not null or a non-empty string, or that is not a term
+  of the list.
+- `forms.replay` refuses a channel term or a channel leaf in a format before the one below, a
+  channel leaf that names no channel term of the document, and a rule whose `depends_on` edges do
+  not equal its bound field leaves (a rule with only channel leaves has none).
+
+### A13.8 Format and upgrade
+
+An export that holds a channel term or a channel leaf selects `khive.forms/6`, which carries
+everything the earlier formats carry, A12's `khive.forms/5` included. A document with neither keeps
+the format it selects today. Export and replay keep channel leaves as written; they name a term, not
+a node id. A stored premise leaf rejects unknown members, so a build that predates this amendment
+fails to read a rule with a channel leaf: every serving reader of a store is upgraded before the
+first channel leaf is loaded into it, and the release notes of the first release that carries
+channel premises say so.
+
+### A13.9 Acceptance
+
+On a revision declaring subject `applicant` and an asking choice line `Applicant is under 18` with
+values `Yes` and `No`:
+
+- A load with `channels: ["paper", "electronic signature", "portal"]` and the rule of A13.3 stores
+  the terms and the rule; the rule's read gives both groups with the channel leaves, and the rule
+  has `depends_on` edges to its field leaves' targets only.
+- With `channel: "paper"`, the rule fires and its section is asked. With `channel: "portal"` and
+  the answer `Yes` for (applicant, Applicant is under 18), it does not fire. With
+  `channel: "electronic signature"` and that answer, it fires.
+- With no channel, the rule is under `rules_unchecked` with `reason: "channel_not_given"` and
+  `channels: ["paper", "electronic signature"]`, its section is not asked, and `consistent` is
+  unaffected; a rule with no channel leaf on the same form is evaluated.
+- A rule with a channel leaf and a premise on a computed line (A12) is under `rules_unchecked` with
+  `reason: "computed_premise"` both with `channel: "paper"` and with no channel, and its entry
+  carries `channels` only when the call names none.
+- A group naming `paper` and `portal` loads, and never holds.
+- Each refusal of A13.7 is refused and writes nothing, among them an unknown channel at load, an
+  unknown channel at check and a channel inside an answer.
+- A revision with no channel leaf checks the same with and without a channel. The fixture exports
+  as `khive.forms/6`, replays into an empty namespace with the same `forms.check` replies, and the
+  same document marked `khive.forms/5` is refused before any write.

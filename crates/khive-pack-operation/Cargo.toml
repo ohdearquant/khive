@@ -12,20 +12,26 @@ categories.workspace = true
 description = "Operation pack: published operation types, operations recorded against them, and the frontier of what is owed"
 
 [dependencies]
-khive-changeset = { version = "0.26.0", path = "../khive-changeset" }
-khive-types = { version = "0.26.0", path = "../khive-types", features = ["serde"] }
-khive-runtime = { version = "0.26.0", path = "../khive-runtime" }
-khive-storage = { version = "0.26.0", path = "../khive-storage" }
+khive-changeset = { version = "0.28.0", path = "../khive-changeset" }
+khive-types = { version = "0.28.0", path = "../khive-types", features = ["serde"] }
+khive-runtime = { version = "0.28.0", path = "../khive-runtime" }
+khive-storage = { version = "0.28.0", path = "../khive-storage" }
 inventory = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 
+[features]
+default = []
+postgres = []
+
 [dev-dependencies]
 # Path-only: the tests install kg and forms beside operation; cargo strips them at publish.
+khive-db-postgres = { path = "../khive-db-postgres", features = ["postgres"] }
 khive-pack-forms = { path = "../khive-pack-forms" }
 khive-pack-kg = { path = "../khive-pack-kg" }
 tokio = { workspace = true, features = ["full"] }

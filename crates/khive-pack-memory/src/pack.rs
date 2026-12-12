@@ -14,7 +14,9 @@ use khive_types::{HandlerDef, IdResolutionMode, Pack, ParamDef, VerbCategory, Vi
 
 use khive_brain_core::BalancedRecallState;
 
-use crate::ann::{new_shared_for_role, SharedAnn, MEMORY_SCHEMA_PLAN_STMTS};
+use crate::ann::{
+    new_shared_for_role, SharedAnn, MEMORY_POSTGRES_MIGRATIONS, MEMORY_SCHEMA_PLAN_STMTS,
+};
 use crate::config::RecallConfig;
 use crate::query_cache::QueryEmbeddingCache;
 
@@ -101,17 +103,31 @@ impl Pack for MemoryPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "memory",
         statements: &MEMORY_SCHEMA_PLAN_STMTS,
+        postgres: &MEMORY_POSTGRES_MIGRATIONS,
     });
 }
 
 // Illocutionary classification (Searle 1976):
 //   Commissive — commits caller to a persistent change
 //   Assertive  — retrieves/presents state of affairs
-static MEMORY_HANDLERS: [HandlerDef; 11] = [
+static MEMORY_HANDLERS: [HandlerDef; 12] = [
+    HandlerDef {
+        name: "memory.supersede_census",
+        description: "Read one page of stored supersedes whose local target namespace differs from the edge or carrier namespace and local, including declared owned namespaces. Examines at most 1000 rows across all work; an empty findings page may still have a cursor. Reads only the caller's visible edge/carrier namespaces and changes no domain records. Remote targets and dangling local edges are reported without endpoint details.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[ParamDef {
+            name: "cursor",
+            param_type: "string",
+            required: false,
+            description: "Opaque continuation from the preceding page, valid for the same process, backend and effective read scope. Omit to start; restart without it when unavailable or when its source changed.",
+            resolution_mode: IdResolutionMode::NotApplicable,
+        }],
+    },
     // Commissive: commits a memory to the namespace
     HandlerDef {
         name: "memory.remember",
-        description: "Create a memory note with salience and decay",
+        description: "Create a memory note with salience and decay. When an embedding is written, recall can include the new vector immediately through its fresh-tail scan; a process able to build indexes can update the index in the background. The scan can be disabled or unavailable, and without a serving index it covers only a bounded recent tail, so immediate vector visibility is not guaranteed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -405,6 +421,13 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
+                name: "exclude_ids",
+                param_type: "array",
+                required: false,
+                description: "Exclude full memory UUIDs before fusion, ranking and limit. Prefixes and names are refused; IDs are not resolved or looked up. Empty or omitted means no exclusions. Candidate windows widen for excluded hits within the existing round, candidate and deadline bounds.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
                 name: "prefer_tags",
                 param_type: "array",
                 required: false,
@@ -415,7 +438,7 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 name: "include_source_id",
                 param_type: "boolean",
                 required: false,
-                description: "When true every hit carries source_id: the UUID the memory annotates (its source_id at remember time), or null when it has none. Default false.",
+                description: "When true every hit carries source_id: the UUID of the record the memory annotates (its source_id at remember time). source_id is null when the memory annotates nothing, or when that record is deleted or stored outside every namespace the caller can read (an explicit namespace argument does not narrow that set). Default false.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -543,7 +566,7 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 name: "rows",
                 param_type: "array",
                 required: true,
-                description: "1 to 200 rows, each an object {id?, part = 1, action, content?, memory_type?, salience?, properties?, tags?}; unknown fields are refused. Each create row without id needs a distinct part within the call. Omitted part defaults to 1, so multiple creates that omit it share a key and all rows with that key are refused as duplicate-key, even if their content differs. action is one of: supersede (id is the full id of the old row; writes a new memory and a supersedes edge from it to the old row, and leaves the old row unchanged), create (no id; writes a new memory with no edge), skip (id; writes nothing), delete-candidate (id; writes nothing and lists the row). Rows are written in the caller's own namespace through the memory.remember path. supersede and create rows need content and properties.who; a stored salience above 0.4 needs properties.verified (true, or a non-empty string naming what was checked), and a semantic row that gives no salience is stored at its default 0.5; a supersede row whose old row is in the shared namespace needs properties.source_ids; properties may not contain batch, supersedes or batch_row, which the verb adds (batch_row is the SHA-256 of the row's canonical JSON). The old row must be a memory in the caller's namespace or the shared one. The result has one entry per row in input order, {id, part, action, outcome, old_namespace, new_id, reason}, with outcome one of planned, written, deduped, skipped, listed, refused, failed, and counts per outcome. A refused row carries reason {code, message} and never stops the others; codes: invalid-row, id-missing, id-not-allowed, old-unresolved, old-not-memory, old-namespace, content-invalid, salience-range, salience-unverified, who-missing, source-ids-missing, reserved-property, duplicate-key (all rows sharing a key in this call are refused), duplicate-payload (a new supersede row matches another row's complete typed payload apart from part; existing keyed replays are preserved, otherwise the earliest matching new row is kept; the reason names the matched row's zero-based index and part), secret-detected (the key, content, properties or tags hold credential-shaped text; the same scans the write runs), dedupe-name-taken (the key is taken by a row with a different batch_row). A row whose write was refused by the store after passing every check is failed with code write-failed or link-failed and can be re-run. A key already taken by an identical row is deduped and its supersedes edge is asserted again.",
+                description: "1 to 200 rows, each an object {id?, part = 1, action, content?, memory_type?, salience?, properties?, tags?}; unknown fields are refused. Each create row without id needs a distinct part within the call. Omitted part defaults to 1, so multiple creates that omit it share a key and all rows with that key are refused as duplicate-key, even if their content differs. action is one of: supersede (id is the full id of the old row; writes a new memory and a supersedes edge from it to the old row, and leaves the old row unchanged), create (no id; writes a new memory with no edge), skip (id; writes nothing), delete-candidate (id; writes nothing and lists the row). Rows are written in the caller's own namespace through the memory.remember path. supersede and create rows need content and properties.who; a stored salience above 0.4 needs properties.verified (true, or a non-empty string naming what was checked), and a semantic row that gives no salience is stored at its default 0.5; a supersede row whose old row is in the shared namespace needs properties.source_ids; properties may not contain batch, supersedes or batch_row, which the verb adds (batch_row is the SHA-256 of the row's canonical JSON). The old row must be a memory in the caller's namespace, the shared namespace, or a declared owned namespace. An unreadable target outside these namespaces is reported as old-unresolved. The result has one entry per row in input order, {id, part, action, outcome, old_namespace, new_id, reason}, with outcome one of planned, written, deduped, skipped, listed, refused, failed, and counts per outcome. A refused row carries reason {code, message} and never stops the others; codes: invalid-row, id-missing, id-not-allowed, old-unresolved, old-not-memory, old-namespace, content-invalid, salience-range, salience-unverified, who-missing, source-ids-missing, reserved-property, duplicate-key (all rows sharing a key in this call are refused), duplicate-payload (a new supersede row matches another row's complete typed payload apart from part; existing keyed replays are preserved, otherwise the earliest matching new row is kept; the reason names the matched row's zero-based index and part), secret-detected (the key, content, properties or tags hold credential-shaped text; the same scans the write runs), dedupe-name-taken (the key is taken by a row with a different batch_row). A row whose write was refused by the store after passing every check is failed with code write-failed or link-failed and can be re-run. A key already taken by an identical row is deduped and its supersedes edge is asserted again.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -583,6 +606,35 @@ impl PackRuntime for MemoryPack {
             tracing::warn!(target: "khive.boot", "{notice}");
         }
         Ok(())
+    }
+
+    /// `memory.remember` and `memory.apply_batch` write the caller's own namespace
+    /// rather than the dispatch token's; each handler finds its target through the
+    /// function answered with here.
+    fn write_namespace(
+        &self,
+        verb: &str,
+        params: &Value,
+        token: &NamespaceToken,
+    ) -> Option<khive_runtime::Namespace> {
+        match verb {
+            "memory.remember" => crate::handlers::remember_write_namespace(
+                token,
+                params.get("namespace").and_then(Value::as_str),
+            )
+            .ok()
+            .flatten(),
+            "memory.apply_batch" => crate::handlers::actor_namespace(token).ok(),
+            _ => None,
+        }
+    }
+
+    /// `memory.recall` with `include_source_id` names a hit's source when the
+    /// source is stored anywhere in the caller's whole read set, the default
+    /// read set beside a named namespace included, so that is the set it reads.
+    fn reads_default_read_set(&self, verb: &str, params: &Value) -> bool {
+        verb == "memory.recall"
+            && params.get("include_source_id").and_then(Value::as_bool) == Some(true)
     }
 
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn KindHook>> {
@@ -660,6 +712,7 @@ impl PackRuntime for MemoryPack {
     ) -> Result<Value, RuntimeError> {
         match verb {
             "memory.remember" => self.handle_remember(token, params).await,
+            "memory.supersede_census" => self.handle_supersede_census(token, params).await,
             "memory.feedback" => self.handle_feedback(token, params, registry).await,
             "memory.recall" => {
                 self.handle_recall_with_deadline(token, params, registry)

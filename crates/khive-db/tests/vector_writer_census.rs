@@ -124,6 +124,261 @@ const EXPECTED: &[(&str, &str, &str, &str, usize)] = &[
 // Other production dynamic-table DML. Count these too so a new generic SQL
 // writer cannot evade the vec0 census merely by using an unremarkable name.
 const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
+    // The Postgres store names each table through a schema-qualified
+    // placeholder, so every one of its statements is dynamic-table DML here.
+    // It has no vector table.
+    (
+        "khive-db-postgres/src/entity.rs",
+        "delete_entity_in_tx",
+        "DELETE",
+        "{entities}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/entity.rs",
+        "delete_entity_in_tx",
+        "UPDATE",
+        "{entities}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/entity.rs",
+        "execute_entity_upsert",
+        "INSERT",
+        "{entities}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/entity.rs",
+        "insert_entity_if_absent_in_tx",
+        "INSERT",
+        "{entities}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/entity.rs",
+        "replace_entity_if_unchanged_in_tx",
+        "UPDATE",
+        "{entities}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/event.rs",
+        "execute_event_insert",
+        "INSERT",
+        "{events}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/event.rs",
+        "execute_event_insert",
+        "INSERT",
+        "{observations}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "delete_edge_in_tx",
+        "DELETE",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "delete_edge_in_tx",
+        "UPDATE",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "execute_edge_upsert",
+        "INSERT",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "execute_edge_upsert",
+        "UPDATE",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "insert_edge_if_absent_in_tx",
+        "INSERT",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "purge_incident_edges_in_tx",
+        "DELETE",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/graph.rs",
+        "replace_edge_if_unchanged_in_tx",
+        "UPDATE",
+        "{edges}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "assign_note_key_if_unset_in_tx",
+        "UPDATE",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "delete_note_in_tx",
+        "DELETE",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "delete_note_in_tx",
+        "UPDATE",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "execute_note_upsert",
+        "INSERT",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "insert_note_if_absent_in_tx",
+        "INSERT",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "replace_note_if_unchanged_in_tx",
+        "UPDATE",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "set_note_property_in_tx",
+        "UPDATE",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "try_insert_note_in_tx",
+        "INSERT",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/note.rs",
+        "update_note_properties_in_tx",
+        "UPDATE",
+        "{notes}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/pack_schema.rs",
+        "apply_pending_pack_migrations",
+        "INSERT",
+        "{ledger}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/store.rs",
+        "apply",
+        "INSERT",
+        "{ledger}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/transfer.rs",
+        "import_ndjson",
+        "INSERT",
+        "{aliases_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/transfer.rs",
+        "import_ndjson",
+        "INSERT",
+        "{edges_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/transfer.rs",
+        "import_ndjson",
+        "INSERT",
+        "{entities_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/transfer.rs",
+        "import_ndjson",
+        "INSERT",
+        "{events_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/transfer.rs",
+        "import_ndjson",
+        "INSERT",
+        "{keys_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/transfer.rs",
+        "import_ndjson",
+        "INSERT",
+        "{notes_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/transfer.rs",
+        "import_ndjson",
+        "INSERT",
+        "{obs_tbl}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/writer_claim.rs",
+        "release_writer_claim",
+        "DELETE",
+        "{table}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/writer_claim.rs",
+        "renew_writer_claim_in_tx",
+        "UPDATE",
+        "{table}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/writer_claim.rs",
+        "take_writer_claim",
+        "INSERT",
+        "{table}",
+        1,
+    ),
+    (
+        "khive-db-postgres/src/writer_claim.rs",
+        "take_writer_claim",
+        "UPDATE",
+        "{table}",
+        1,
+    ),
     (
         "khive-db/src/backend.rs",
         "ensure_fts_rowid_map_backfilled",
@@ -322,6 +577,18 @@ const LEXICAL_FALSE_POSITIVES: &[(&str, &str, &str, &str, usize)] = &[
         1,
     ),
 ];
+
+// DML inside modules compiled only for tests that the scan still reads, because their
+// files carry no test-only name. `entity_filter_tests` is declared
+// `#[cfg(all(test, feature = "vectors"))]` in stores/vectors.rs; its `seed` writes the
+// fixture rows the entity-filter tests search, and no build without `test` contains it.
+const TEST_MODULE_FIXTURES: &[(&str, &str, &str, &str, usize)] = &[(
+    "khive-db/src/stores/vectors/entity_filter_tests/support.rs",
+    "seed",
+    "INSERT",
+    "vec_entity_filter",
+    1,
+)];
 
 const TEST_SUPPORT: &[(&str, &str, &str, &str, usize)] = &[
     (
@@ -613,6 +880,7 @@ fn raw_vec0_writer_census_includes_note_vectors_apply() {
         .iter()
         .chain(NON_VEC0)
         .chain(LEXICAL_FALSE_POSITIVES)
+        .chain(TEST_MODULE_FIXTURES)
         .map(|(path, function, operation, table, count)| {
             (format!("{path}::{function}::{operation}::{table}"), *count)
         })

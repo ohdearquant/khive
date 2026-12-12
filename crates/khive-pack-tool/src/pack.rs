@@ -36,6 +36,7 @@ impl Pack for ToolPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: PACK_NAME,
         statements: &TOOL_SCHEMA_PLAN_STMTS,
+        postgres: &[],
     });
     const SCHEMA_COLUMN_ADDITIONS: &'static [PackColumnAddition] = &TOOL_SCHEMA_COLUMN_ADDITIONS;
 }

@@ -64,6 +64,16 @@ default across the runtime.
   pack registration contract that lets a pack declare verbs, note kinds, and
   additional edge endpoint rules.
 
+`HandlerDef::presentation_policy()` resolves presentation metadata by exact
+registered handler name. `VerbPresentationPolicy::structural_root_arrays()`
+identifies collection members of a result's root object, including wrappers
+used only for limits, paging or recall timings. These declarations let a renderer
+retain an existing empty root array without creating absent fields or preserving
+same-named nested fields. They do not declare cursor or optional diagnostic
+fields. Specialized receipt, GTD, agenda, session and recall policies retain their
+existing modes; `AlwaysVerbose` continues to preserve the entire result.
+`HandlerDef` keeps its existing five-field public struct-literal API.
+
 ## Where this sits
 
 `khive-types` is the base of khive's dependency chain — every other crate

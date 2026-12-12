@@ -29,7 +29,8 @@ async fn partner(
         ));
     }
     let note = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .get_note(id)
         .await?
         .filter(|note| note.deleted_at.is_none())
@@ -156,12 +157,6 @@ pub fn transition_statement(
     if let Some(id) = duplicate_of {
         validate_judgment(snapshot, target, new_props, id)?;
     }
-    // Every lifecycle write is fenced on the snapshot's version as well as its
-    // update time, so a version checked at preparation still holds at the write
-    // even when a concurrent change left updated_at where it was.
-    let param = statement.params.len() + 1;
-    statement.sql.push_str(&format!(" AND version = ?{param}"));
-    statement.params.push(SqlValue::Integer(snapshot.version));
     if let Some(id) = duplicate_of {
         require_partner(&mut statement, id);
     }

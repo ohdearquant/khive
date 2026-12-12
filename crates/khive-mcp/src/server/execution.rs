@@ -178,6 +178,9 @@ impl KhiveMcpServer {
     pub async fn serve_stdio(mut self) -> anyhow::Result<()> {
         use rmcp::transport::{async_rw::AsyncRwTransport, stdio};
 
+        self.ensure_projects_ready()?;
+        crate::daemon::ensure_stdio_pack_compatibility(&self.config_id, &self.default_namespace)
+            .await?;
         let _ = bridge_instance_id();
         self.stdio_bridge = true;
         self.bridge_executable = crate::daemon::executable::BridgeExecutable::current()
@@ -232,6 +235,7 @@ impl KhiveMcpServer {
     pub async fn serve_stdio(mut self) -> anyhow::Result<()> {
         use rmcp::transport::{async_rw::AsyncRwTransport, stdio};
 
+        self.ensure_projects_ready()?;
         let _ = bridge_instance_id();
         self.stdio_bridge = true;
         let root = tokio_util::sync::CancellationToken::new();
@@ -548,9 +552,16 @@ impl KhiveMcpServer {
             max_batch_concurrency,
             from_wire,
             identity,
+            op_read_timeout,
             ..
         } = context;
         debug_assert!(max_batch_concurrency > 0);
+        // Only a flat batch of independent ops (the typed ops-file seam) carries a per-op
+        // read deadline; chains and bracketed units keep the request's one.
+        debug_assert!(
+            op_read_timeout.is_none()
+                || (mode != ExecutionMode::Chain && ranges.iter().all(|range| range.len() == 1))
+        );
         let response_budget = if mode == ExecutionMode::Parallel && enforce_response_budget {
             BATCH_RESPONSE_BUDGET_BYTES
         } else {
@@ -649,6 +660,11 @@ impl KhiveMcpServer {
                     effective_modes[i] = Some(effective_mode);
                     let task_tool = op.tool.clone();
                     let parse_content = parse_content[i];
+                    // ADR-099 Amendment 8: under `--serial` the op's own read deadline, from
+                    // the setting and the op's own `comm.inbox` wait, started when it starts.
+                    let op_read_deadline = op_read_timeout.map(|setting| {
+                        (setting, crate::request_policy::op_read_timeout(&op, setting))
+                    });
                     BatchTask::checked_inline_size(BatchTask {
                         index: i,
                         tool: task_tool,
@@ -666,7 +682,7 @@ impl KhiveMcpServer {
                             op_index: u32::try_from(i).expect("parser bounds operation count"),
                             ref_resolution: khive_types::RefResolution::Literal,
                         };
-                        let mut entry = khive_storage::operation_context::scope_operation_attribution(
+                        let attributed = khive_storage::operation_context::scope_operation_attribution(
                             operation,
                             khive_runtime::usage::scope(usage_ctx.clone(), khive_runtime::op_receipt::scope(receipt_slot.clone(), async {
                         let tool = op.tool.clone();
@@ -839,8 +855,14 @@ impl KhiveMcpServer {
                                 DispatchFailure::from_dispatch(&tool, error).into_entry()
                             }
                         }
-                        })))
-                        .await;
+                        })));
+                        let mut entry = match op_read_deadline {
+                            Some((setting, timeout)) => {
+                                khive_storage::scope_request_read_ceiling(setting, timeout, attributed)
+                                    .await
+                            }
+                            None => attributed.await,
+                        };
                         stamp_usage(&mut entry, &usage_ctx);
                         receipt_slot.stamp(&mut entry);
                         entry

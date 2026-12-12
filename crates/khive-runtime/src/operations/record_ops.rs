@@ -148,7 +148,8 @@ impl KhiveRuntime {
         token: &NamespaceToken,
         id: Uuid,
     ) -> RuntimeResult<Option<khive_storage::note::Note>> {
-        self.notes(token)?
+        self.notes_async(token)
+            .await?
             .get_note_including_deleted(id)
             .await
             .map_err(Into::into)
@@ -490,7 +491,8 @@ impl KhiveRuntime {
             }
             .with_default_note_status(NoteStatusSelector::Active);
             let page = self
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .query_notes_filtered_count_free(
                     token.namespace().as_str(),
                     &filter,
@@ -511,7 +513,8 @@ impl KhiveRuntime {
         }
         .with_default_note_status(NoteStatusSelector::Active);
         let page = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,
@@ -536,7 +539,7 @@ impl KhiveRuntime {
         after: Option<Uuid>,
         limit: u32,
     ) -> RuntimeResult<(Vec<Note>, Option<Uuid>)> {
-        let store = self.notes(token)?;
+        let store = self.notes_async(token).await?;
         let after = match after {
             Some(id) => {
                 let note = self
@@ -581,7 +584,8 @@ impl KhiveRuntime {
             .map(|namespace| namespace.as_str().to_owned())
             .collect();
         Ok(self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .count_notes_in_namespaces(&namespaces, kind)
             .await?)
     }

@@ -496,10 +496,10 @@ jobs:
       # The workspace test suite is nextest-partitioned 2-way per OS (see the
       # "Workspace tests" step below). Non-partitioned phases run exactly once
       # per OS: the daemon recovery flake gate and the production audit batch
-      # run on shard 2, the lints and the no-default-features check on shard 1.
+      # run on shard 2, the lints on shard 1.
       # The release build with the checks that run its binary, the channel
-      # feature tests, and Clippy with the forward-deployed checks run in their
-      # own jobs (release-checks, channel-tests, clippy-checks) beside the
+      # feature tests, and Clippy with the forward-deployed and
+      # no-default-features checks run in their own jobs (release-checks, channel-tests, clippy-checks) beside the
       # shards, so none of them sits on a shard's critical path.
       #
       # On a pull request CI_SUITE is `macos-pr` for macOS, and every
@@ -529,7 +529,7 @@ jobs:
       # so every branch names every job it produces.
       matrix:
         include: ${{ fromJSON(github.event_name == 'pull_request'
-          && (startsWith(github.head_ref, 'codex/')
+          && (startsWith(github.head_ref, 'work/')
           || startsWith(github.head_ref, 'split/')
           || startsWith(github.head_ref, 'app/')
           || startsWith(github.head_ref, 'docs/'))
@@ -601,7 +601,8 @@ jobs:
           # Cache key bump: artifacts built with full debuginfo predate the
           # line-tables-only profile; restoring them would defeat the disk cap.
           # Sharded into the key: the shards build different profiles and
-          # features (the no-default-features check runs on shard 1). With
+          # features (doctests on shard 1, the production-feature audit batch
+          # on Linux shard 2). With
           # one shared key the first shard to finish saved and the other's
           # artifacts never reached the cache.
           key: line-tables-shard${{ matrix.shard }}
@@ -730,9 +731,6 @@ jobs:
         if: env.CI_SUITE == 'full' && matrix.shard == 2
         timeout-minutes: 25
         run: ../scripts/ci.sh daemon-recovery-flake
-      - name: No-default-features check
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
-        run: ../scripts/ci.sh no-default-features
       # The pull-request scope step runs this kkernel to ingest the workspace map (ADR-205 D4). It is the
       # debug build the workspace tests just ran, published only by a main push run whose shard 1 passed
       # every step above, with its debug sections stripped.
@@ -937,6 +935,7 @@ jobs:
 
   # Clippy (default and all features) and the forward-deployed crate checks, moved off shard 2: about 10
   # of that shard's 37 minutes, compiled in check mode, so they share no artifacts with the test build.
+  # The no-default-features Clippy build runs here too, moved off shard 1.
   clippy-checks:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Clippy and forward-deployed checks (${{ matrix.os }})
     needs: [resolve-revision, changed-paths]
@@ -1017,6 +1016,10 @@ jobs:
         run: ../scripts/ci.sh forward-deployed
       - name: Clippy
         run: ../scripts/ci.sh clippy
+      # The no-default-features Clippy build, moved off the ci job's shard 1, where on a cold cache it
+      # pushed the macOS shard past its time limit. It builds in check mode, like the steps above.
+      - name: No-default-features check
+        run: ../scripts/ci.sh no-default-features
 
   khive-py:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Python client tests
@@ -1086,7 +1089,7 @@ jobs:
       - name: No-stub placeholder scan (before any cargo)
         run: scripts/ci.sh no-stubs-scan
       - name: Build debug kkernel
-        run: cargo build --manifest-path crates/Cargo.toml --locked -p kkernel --bin kkernel
+        run: cargo build --manifest-path crates/Cargo.toml --locked -p kkernel --bin kkernel --features full
       - name: Install dependencies and run Python tests
         # pytest exits nonzero when no tests are collected; no separate floor is needed.
         run: |
@@ -1268,6 +1271,8 @@ jobs:
         run: python3 scripts/tests/test_coverage_profile_diagnostics.py
       - name: Local artifact verifier and install target tests
         run: python3 scripts/tests/test_verify_local_artifact.py
+      - name: Python wheel packaging tests
+        run: python3 scripts/tests/test_python_wheels.py
 
   secret-scan:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Secret scan (gitleaks)
@@ -1909,6 +1914,160 @@ jobs:
             kill "$(cat "$RUNNER_TEMP/minio.pid")" || true
           fi
 
+  # Postgres comes from the PGDG apt repository rather than a container image, because
+  # Docker Hub refuses anonymous pulls (see the MinIO job's comment). PgBouncer runs in
+  # transaction mode with max_prepared_statements = 0, so a client that relied on a
+  # named prepared statement or any session state would fail here, as it would behind
+  # a hosted transaction-mode pooler.
+  #
+  # The test role owns its database (so it may create schemas) and is not a superuser.
+  postgres-store:
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Postgres store (ADR-228)
+    needs: [resolve-revision, changed-paths]
+    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crates
+    env:
+      PG_USER: khive_test
+      PG_PASSWORD: khive_test
+      PG_DATABASE: khive_test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
+      - name: Determine whether the Postgres store changed
+        id: changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA" ;;
+            push) base="$PUSH_BEFORE_SHA" ;;
+            *) base="" ;;
+          esac
+          if [[ "$base" =~ ^[0-9a-fA-F]{40}$ ]] \
+             && [ "$base" != "0000000000000000000000000000000000000000" ] \
+             && ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags --depth=1 origin "$base"; then
+              echo "base fetch failed -- checking whether it is available locally"
+            fi
+          fi
+          if ! [[ "$base" =~ ^[0-9a-fA-F]{40}$ ]] \
+             || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "no comparable base SHA -- running the Postgres leg to be safe"
+            exit 0
+          fi
+          if git diff --quiet --no-renames "$base" HEAD -- \
+            ':(top)crates/khive-db-postgres/' \
+            ':(top)crates/khive-storage/' \
+            ':(top,glob)docs/adr/ADR-228*' \
+            ':(top).github/workflows/ci.yml' \
+            ':(top)scripts/ci-install-postgres.sh' \
+            ':(top)crates/Cargo.toml' \
+            ':(top)crates/Cargo.lock'; then
+            run=false
+          else
+            run=true
+          fi
+          echo "postgres path comparison ${base}..HEAD: run=${run}"
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@1.95.0
+        if: steps.changed.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changed.outputs.run == 'true'
+        with:
+          workspaces: crates
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Postgres 17 and PgBouncer
+        if: steps.changed.outputs.run == 'true'
+        working-directory: .
+        run: scripts/ci-install-postgres.sh
+      - name: Start Postgres 17 on 5432 and PgBouncer in transaction mode on 6432
+        if: steps.changed.outputs.run == 'true'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          pg_lsclusters --no-header | while read -r version cluster _; do
+            sudo pg_dropcluster --stop "$version" "$cluster"
+          done
+          sudo pg_createcluster 17 ci --port 5432 --start -- --auth-local=peer --auth-host=scram-sha-256
+          # CREATEROLE: the live tests make a second login role to check what a role that does
+          # not own the tables may write. The role is still not a superuser.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE ${PG_USER} LOGIN PASSWORD '${PG_PASSWORD}' NOSUPERUSER NOCREATEDB CREATEROLE" \
+            -c "CREATE DATABASE ${PG_DATABASE} OWNER ${PG_USER}"
+          mkdir -p "$RUNNER_TEMP/pgbouncer"
+          printf '"%s" "%s"\n' "$PG_USER" "$PG_PASSWORD" > "$RUNNER_TEMP/pgbouncer/users.txt"
+          cat > "$RUNNER_TEMP/pgbouncer/pgbouncer.ini" <<EOF
+          [databases]
+          ${PG_DATABASE} = host=127.0.0.1 port=5432 dbname=${PG_DATABASE}
+          [pgbouncer]
+          listen_addr = 127.0.0.1
+          listen_port = 6432
+          unix_socket_dir =
+          auth_type = scram-sha-256
+          auth_file = $RUNNER_TEMP/pgbouncer/users.txt
+          pool_mode = transaction
+          max_prepared_statements = 0
+          default_pool_size = 20
+          logfile = $RUNNER_TEMP/pgbouncer/pgbouncer.log
+          pidfile = $RUNNER_TEMP/pgbouncer/pgbouncer.pid
+          EOF
+          pgbouncer -d "$RUNNER_TEMP/pgbouncer/pgbouncer.ini"
+          for port in 5432 6432; do
+            for _ in $(seq 1 30); do
+              pg_isready -h 127.0.0.1 -p "$port" -d "$PG_DATABASE" && break
+              sleep 1
+            done
+            pg_isready -h 127.0.0.1 -p "$port" -d "$PG_DATABASE"
+          done
+          PGPASSWORD="$PG_PASSWORD" psql -h 127.0.0.1 -p 6432 -U "$PG_USER" -d "$PG_DATABASE" \
+            -v ON_ERROR_STOP=1 -tAc 'SELECT version()'
+      - name: Store unit tests
+        if: steps.changed.outputs.run == 'true'
+        run: cargo test --locked -p khive-db-postgres --features postgres --lib
+      - name: Store integration tests on the server's port
+        if: steps.changed.outputs.run == 'true'
+        env:
+          KHIVE_TEST_POSTGRES_REQUIRED: "1"
+        run: |
+          export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}?sslmode=disable"
+          cargo test --locked -p khive-db-postgres --features postgres --test live
+      - name: Store integration tests through the transaction pooler
+        if: steps.changed.outputs.run == 'true'
+        env:
+          KHIVE_TEST_POSTGRES_REQUIRED: "1"
+        run: |
+          export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:6432/${PG_DATABASE}?sslmode=disable"
+          cargo test --locked -p khive-db-postgres --features postgres --test live
+      - name: A default build pulls in no Postgres crate
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          pattern='^(tokio-postgres|postgres-protocol|postgres-types|tokio-postgres-rustls|khive-db-postgres) '
+          control=$(cargo tree --locked -p khive-db-postgres --features postgres -e normal --prefix none)
+          grep -qE "$pattern" <<<"$control" || { echo "control: the postgres feature tree lists no Postgres crate"; exit 1; }
+          for package in khive-db khive-runtime; do
+            tree=$(cargo tree --locked -p "$package" -e normal,build --prefix none)
+            test -n "$tree"
+            if grep -E "$pattern" <<<"$tree"; then
+              echo "$package pulls in a Postgres crate in its default build"
+              exit 1
+            fi
+          done
+      - name: PgBouncer log
+        if: always() && steps.changed.outputs.run == 'true'
+        working-directory: .
+        run: cat "$RUNNER_TEMP/pgbouncer/pgbouncer.log" || true
+
   # Required by ci-gate after the successful main observation week.
   # Sequential feature checks reuse one Linux runner without hiding later failures.
   core-only:
@@ -1964,6 +2123,14 @@ jobs:
         if: steps.model-cache.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
         run: scripts/warm-model-cache.sh all-minilm-l6-v2
+      - name: Build and boot each default pack set
+        run: |
+          cargo build -p kkernel --bin kkernel --no-default-features --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg
+          cargo build -p kkernel --bin kkernel --no-default-features --features operations --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,forms,operation
+          cargo build -p kkernel --bin kkernel --no-default-features --features full --locked
+          python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg,gtd,memory,brain,comm,schedule,knowledge,session,tool,exec,git,code,workspace,blob,charter,forms,operation,projects
       - name: Compile every target without the optional packs
         run: cargo check -p kkernel -p khive-mcp --no-default-features --all-targets --locked
       - name: Keep Git's normal dependency graph independent of Exec and Tool
@@ -1981,29 +2148,34 @@ jobs:
         run: cargo test -p kkernel -p khive-mcp --no-default-features --lib --locked
       # These integration tests assert which packs are linked and selectable. Their
       # feature-off branches are what catch a core crate linking an optional pack.
-      - name: Run the pack composition tests without the optional packs
-        run: cargo test -p kkernel --no-default-features --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers
-      # The default features leave the agent, telemetry and web packs out, so the ci
-      # job runs only their feature-off branches. These three steps run the
-      # feature-on branches and the suites that need an optional pack.
-      - name: Run the library tests with every optional pack
-        run: cargo test -p kkernel -p khive-mcp --features pack-agent,pack-telemetry,pack-web --lib --locked
-      - name: Run the pack composition tests with every optional pack
-        run: cargo test -p kkernel --features pack-agent,pack-telemetry,pack-web --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture --test mounts
+      - name: Run all available kkernel tests without the optional packs
+        run: cargo test -p kkernel --no-default-features --locked
+      # Exercise these individually selectable packs and their feature-on suites.
+      - name: Run the library tests with all packs
+        run: cargo test -p kkernel -p khive-mcp --features full --lib --locked
+      - name: Run the pack composition tests with all packs
+        run: cargo test -p kkernel --features full --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture
+      # The mount suite selects the agent pack in every scenario, and the agent pack is
+      # not part of `full`, so it is named here. The suite starts the fixture binary
+      # built beside it, so the fixture is named in the same command.
+      - name: Run the kkernel mount suite with the agent pack
+        run: cargo test -p kkernel --features full,pack-agent --locked --test mount_fixture --test mounts
       - name: Run the server suites that need an optional pack
         run: cargo test -p khive-mcp --features pack-agent,pack-telemetry,pack-web --locked --test mcp_mount_fixture --test mounts --test telemetry_activation --test web_backend_routing
+      - name: Run full-pack server catalog and namespace census
+        run: cargo test -p khive-mcp --features full --locked --test namespace_move_pack_census --test verb_surface_conformance
       # kg-adapters and repo-showcase are off by default, so the ci job runs only the
       # refusal side of kg import and none of the repo commands. This step runs the
       # import adapter and repository showcase suites with both features on.
       - name: Run the kg import adapter and repository showcase suites
-        run: cargo test -p kkernel --features kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
+        run: cargo test -p kkernel --features full,kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
       # The install gate probes the operator build with an isolated config, and a pack
       # that refuses to register under that config fails every install. This step
       # builds kkernel with the build-local feature set and runs the same probe on it,
       # so that refusal fails the pull request instead.
       - name: Probe a kkernel built with the operator feature set
         run: |
-          cargo build -p kkernel --bin kkernel --locked --features channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
+          cargo build -p kkernel --bin kkernel --locked --features full,channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
           make -C .. fleet-check FLEET_ARTIFACT="$PWD/target/debug/kkernel"
 
       - name: Check each optional pack independently
@@ -2011,7 +2183,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          for feature in pack-agent pack-telemetry pack-web pack-formal pack-moodboard; do
+          for feature in pack-gtd pack-memory pack-brain pack-comm pack-schedule pack-code pack-knowledge pack-session pack-tool pack-exec pack-git pack-blob pack-workspace pack-charter pack-forms pack-operation pack-projects pack-agent pack-telemetry pack-web pack-formal pack-moodboard; do
             started=$SECONDS
             if cargo check -p kkernel --no-default-features --features "$feature" --locked; then
               result=passed
@@ -2200,7 +2372,16 @@ jobs:
       available: ${{ steps.compute_coverage.outcome == 'success' }}
       current: ${{ steps.compute_coverage.outputs.current }}
     env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # No debug info. Coverage maps live in the sections the instrumentation
+      # writes, not in DWARF, and on Linux every test binary links the line
+      # tables of everything it depends on, so the build tree carries them once
+      # per test binary. The test profile is named as well because it would
+      # otherwise follow any later change to the dev profile.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # The target dir is not cached between runs, so the incremental caches of
+      # the workspace crates are disk this job writes and never reads again.
+      CARGO_INCREMENTAL: "0"
       # See the model cache steps below: with this set the cache is load-bearing.
       LATTICE_OFFLINE: "1"
     steps:
@@ -2212,6 +2393,15 @@ jobs:
       # normal target dir, overflowing the ubuntu runner's ~21GB and surfacing as
       # `No space left on device`. The matrix `ci` job already purges the unused
       # preinstalled toolchains to reclaim ~25GB; this gate needs the same purge.
+      #
+      # Even after the purge, the measurement took the root volume, the only
+      # volume on this runner, from 112 GiB free to about 1 GiB, and the store's
+      # own free-space floor refused test writes under /tmp. Measured, that
+      # space is the instrumented build tree: 105 GiB 22 minutes in, when the
+      # raw profiles and /tmp held under 0.1 GiB. The job env above takes
+      # debug info and incremental caches out of that tree; the step after the
+      # measurement records how the rest splits. The floor itself is not
+      # changed.
       - name: Free runner disk (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -2329,10 +2519,31 @@ jobs:
           else
             echo "coverage profile diagnostics unavailable; running the original coverage command" >&2
           fi
+          # The free space before the measurement; the step below prints it
+          # again after, so every run's margin is in its log.
+          df -h /
           cargo llvm-cov --workspace --summary-only --json > /tmp/cov.json
           CURRENT=$(jq -r '.data[0].totals.lines.percent' /tmp/cov.json)
           echo "Current line coverage: ${CURRENT}%"
           echo "current=${CURRENT}" >> "$GITHUB_OUTPUT"
+      # What the measurement left on the root volume, split three ways: the
+      # instrumented build, the raw profiles and the temporary files. The build
+      # is split again by directory, with the count and size of the test
+      # binaries and the ten largest files in deps.
+      - name: Disk after coverage
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: crates
+        run: |
+          df -h /
+          target="${CARGO_LLVM_COV_TARGET_DIR-${CARGO_TARGET_DIR-$PWD/target}/llvm-cov-target}"
+          du -sh "$target" || true
+          du -sh "$target"/debug/* || true
+          find "$target/debug/deps" -maxdepth 1 -type f -perm -u+x -printf '%s\n' | awk '{n += 1; s += $1} END {printf "test binaries: %d files, %.1f GiB\n", n, s / 1073741824}'
+          find "$target/debug/deps" -maxdepth 1 -type f -printf '%s %f\n' | sort -rn | head -10
+          find "$target" -maxdepth 1 -name '*.profraw' -printf '%s\n' | awk '{n += 1; s += $1} END {printf "raw profiles: %d files, %.1f GiB\n", n, s / 1073741824}'
+          du -sxh /tmp 2>/dev/null || true
       - name: Collect failed coverage profiles
         if: always() && steps.compute_coverage.outcome == 'failure' && steps.compute_coverage.outputs.profile_diagnostics != ''
         continue-on-error: true
@@ -2448,6 +2659,7 @@ jobs:
       - wasm-parity
       - vamana-portability
       - minio-blob-compat
+      - postgres-store
       - core-only
       - release-checks
       - channel-tests
@@ -2485,7 +2697,7 @@ jobs:
                   and .["changed-paths"].outputs.docs_only == "true"
                then ["ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
                      "dependency-review", "coverage-measurement", "coverage-ratchet",
-                     "wasm-parity", "vamana-portability", "minio-blob-compat",
+                     "wasm-parity", "vamana-portability", "minio-blob-compat", "postgres-store",
                      "core-only", "release-checks", "channel-tests",
                      "s3-blob-tests", "clippy-checks"]
                else [] end) as $docs_lane_skips

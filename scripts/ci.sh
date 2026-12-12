@@ -122,6 +122,7 @@ phase_lint() {
 
     echo "=== CI Workflow Contract Tests ==="
     python3 "$SCRIPT_DIR/tests/test_ci_workflows.py"
+    python3 "$SCRIPT_DIR/tests/test_python_wheels.py"
     python3 "$SCRIPT_DIR/tests/test_ci_clippy.py"
     python3 "$SCRIPT_DIR/tests/test_ci_infra_retry.py"
 
@@ -365,21 +366,29 @@ phase_tests() {
             return 0
         fi
         echo "scope: testing$packages"
+        # Keep the pack-backed test targets in scoped runs too, without enabling
+        # a feature on a package outside the selected scope.
+        pack_features=""
+        if in_scope kkernel; then
+            pack_features="--features kkernel/full"
+        elif in_scope khive-mcp; then
+            pack_features="--features khive-mcp/full"
+        fi
         if [ -n "${NEXTEST_PARTITION:-}" ]; then
             # shellcheck disable=SC2086
-            run_with_store_sentinel cargo nextest run $packages --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
+            run_with_store_sentinel cargo nextest run $packages $pack_features --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
         else
             # shellcheck disable=SC2086
-            run_with_store_sentinel cargo test $packages
+            run_with_store_sentinel cargo test $packages $pack_features
         fi
         return
     fi
     if [ -n "${NEXTEST_PARTITION:-}" ]; then
         # --no-fail-fast: one red test must not cancel the rest of the shard, so a
         # head reports every failure it has.
-        run_with_store_sentinel cargo nextest run --workspace --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
+        run_with_store_sentinel cargo nextest run --workspace --features kkernel/full --no-fail-fast --partition "count:${NEXTEST_PARTITION}"
     else
-        run_with_store_sentinel cargo test --workspace
+        run_with_store_sentinel cargo test --workspace --features kkernel/full
     fi
 }
 
@@ -418,7 +427,9 @@ phase_channel_email() {
     # external side effects and must execute tests, not merely type-check in
     # the all-features clippy pass.
     if in_scope khive-mcp; then
-        cargo test -p khive-mcp --features channel-email,channel-telegram
+        # `full` links the packs some of these tests name (gtd, operation); the channel
+        # features alone link only kg and comm, and tests gated on another pack would not run.
+        cargo test -p khive-mcp --features full,channel-email,channel-telegram
     else
         echo "scope: khive-mcp is not under test; channel feature tests skipped"
     fi
@@ -530,14 +541,10 @@ phase_release() {
     scope_skips kkernel && return 0
     KKERNEL_BINARY="$(kkernel_binary_path)"
     export KKERNEL_BINARY
-    # pack-formal is an optional dependency, so a default build does not link it.
-    # smoke_test.py's formal section spawns the binary with `--pack formal` to
-    # cover the pack's additive EntityOfType endpoint rules, and an unlinked pack
-    # is UnknownPack at startup, not a skip. Link it here so that coverage
-    # survives. pack-moodboard is deliberately NOT linked: it registers verbs,
-    # and test_documented_verb_counts.py asserts the verb surface in this same
-    # phase.
-    cargo build --workspace --release --features kkernel/pack-formal
+    # The smoke suites exercise packs beyond the kg-only default build. pack-formal
+    # is not in `full`; smoke_test.py's formal section starts the binary with
+    # `--pack formal`, and an unlinked pack is UnknownPack at startup, not a skip.
+    cargo build --workspace --release --features kkernel/full,kkernel/pack-formal
 }
 
 phase_contract_tests() {

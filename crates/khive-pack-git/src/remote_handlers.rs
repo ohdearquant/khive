@@ -12,8 +12,10 @@ use crate::local_handlers::{
     checked_policy, denied, gate_reason, oid, optional, required, validate_keys, Failure,
 };
 use crate::receipts::{self, Disposition, Receipt};
+use crate::remote_refusal::RefusalStep;
 use crate::remote_transport::{
-    ApiRequest, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest, RemoteError,
+    ApiRequest, FetchFailure, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest,
+    RemoteError,
 };
 use crate::sql::sql;
 use crate::write_argv::{reject_force, validate_ref_name, validate_repo_path};
@@ -25,6 +27,7 @@ impl Failure {
             reason,
             ambiguous: true,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -37,6 +40,7 @@ impl From<RemoteError> for Failure {
                 reason: "remote_rate_limited",
                 ambiguous: false,
                 detail: reset.map(|at| format!("the allowance returns at epoch second {at}")),
+                remote_refusal: None,
             },
             RemoteError::Unavailable => Self::refused("remote_unavailable"),
             RemoteError::InvalidResponse => Self::refused("remote_response"),
@@ -63,9 +67,31 @@ fn push_refusal(receipt: &mut Receipt, refusal: PushRefusal) -> Failure {
     failure
 }
 
+fn fetch_failure(receipt: &mut Receipt, failure: FetchFailure) -> Failure {
+    match failure {
+        FetchFailure::Remote(error) => error.into(),
+        FetchFailure::Transport(diagnostic) => {
+            let class = diagnostic.class().as_str();
+            let mut transport = json!({"class":class});
+            if let Some(status) = diagnostic.http_status() {
+                transport["http_status"] = json!(status);
+            }
+            receipt.result["transport"] = transport;
+            let mut failure = Failure::refused("remote_unavailable");
+            failure.detail = Some(match diagnostic.http_status() {
+                Some(status) => format!("transport_class={class} http_status={status}"),
+                None => format!("transport_class={class}"),
+            });
+            failure
+        }
+    }
+}
+
 fn keys(verb: &str) -> &'static [&'static str] {
     match verb {
         "git.issue_open" => &["repo", "title", "body", "session_id"],
+        "git.issue_comment" => &["repo", "number", "body", "session_id"],
+        "git.issue_close" => &["repo", "number", "session_id"],
         "git.push" => &[
             "repo",
             "branch",
@@ -110,7 +136,9 @@ fn keys(verb: &str) -> &'static [&'static str] {
             "expected_head",
             "session_id",
         ],
-        "git.pr_close" | "git.pr_ready" => &["repo", "number", "expected_head", "session_id"],
+        "git.pr_close" | "git.pr_ready" | "git.pr_update_branch" => {
+            &["repo", "number", "expected_head", "session_id"]
+        }
         _ => &[],
     }
 }
@@ -144,6 +172,7 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
             reason: "force_denied",
             ambiguous: false,
             detail: Some(error.to_string()),
+            remote_refusal: None,
         })?;
     }
     validate_repo_path(Path::new(required(params, "repo")?))
@@ -161,14 +190,14 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
             None => {
                 return Err(Failure::invalid(
                     "expected_remote is required; use null only for an absent remote branch",
-                ))
+                ));
             }
             Some(Value::Null) => {}
             Some(Value::String(sha)) => oid(sha)?,
             _ => {
                 return Err(Failure::invalid(
                     "expected_remote must be a 40-hex SHA or null",
-                ))
+                ));
             }
         }
     } else if verb == "git.fetch" {
@@ -180,12 +209,17 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
             _ => {
                 return Err(Failure::invalid(
                     "expected_remote must be a 40-hex SHA when given",
-                ))
+                ));
             }
         }
     } else if verb == "git.issue_open" {
         issue_open::validate(params)?;
-    } else if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
+    } else if matches!(verb, "git.issue_comment" | "git.issue_close") {
+        issue_write::validate(verb, params)?;
+    } else if matches!(
+        verb,
+        "git.pr_edit" | "git.pr_close" | "git.pr_ready" | "git.pr_update_branch"
+    ) {
         oid(required(params, "expected_head")?)?;
         pr_edit::validate(verb, params)?;
     } else {
@@ -487,7 +521,7 @@ impl GitPack {
         body: Option<Value>,
     ) -> Result<Value, Failure> {
         self.remote_transport()
-            .api(secret, ApiRequest { method, path, body })
+            .api_reported(secret, ApiRequest { method, path, body })
             .await
             .map_err(Failure::from)
     }
@@ -580,12 +614,17 @@ impl GitPack {
             return Err(Failure::refused("repository_identity"));
         }
         let account = match identity.identity_proof {
-            GitIdentityProof::User => self.api(secret, "GET", "user".into(), None).await?,
+            GitIdentityProof::User => self
+                .api(secret, "GET", "user".into(), None)
+                .await
+                .map_err(|error| error.at_pr_step(verb, RefusalStep::IdentityRead))?,
             GitIdentityProof::Installation => self
                 .remote_transport()
-                .viewer(secret)
+                .viewer_reported(secret)
                 .await
-                .map_err(Failure::from)?,
+                .map_err(|error| {
+                    Failure::from(error).at_pr_step(verb, RefusalStep::IdentityRead)
+                })?,
         };
         let login = observed_string(&account, "/login")?;
         if !login.eq_ignore_ascii_case(&identity.platform_identity) {
@@ -593,7 +632,8 @@ impl GitPack {
         }
         let remote = self
             .api(secret, "GET", format!("repos/{}", target.slug), None)
-            .await?;
+            .await
+            .map_err(|error| error.at_pr_step(verb, RefusalStep::RepositoryRead))?;
         if observed_string(&remote, "/full_name")? != target.slug
             || observed_string(&remote, "/visibility")? != target.visibility
         {
@@ -602,6 +642,16 @@ impl GitPack {
         if verb == "git.issue_open" {
             return self
                 .open_issue(secret, &target, login, params, receipt)
+                .await;
+        }
+        if matches!(verb, "git.issue_comment" | "git.issue_close") {
+            let caller = issue_write::Caller {
+                secret,
+                target: &target,
+                login,
+            };
+            return self
+                .change_issue(token, registry, verb, params, receipt, caller)
                 .await;
         }
         if verb == "git.pr_open" {
@@ -615,7 +665,8 @@ impl GitPack {
                 endpoint(&target.slug, &format!("pulls/{n}")),
                 None,
             )
-            .await?;
+            .await
+            .map_err(|error| error.at_pr_step(verb, RefusalStep::PullRequestRead))?;
         let head = observed_sha(&pr, "/head/sha")?;
         let expected = required(params, "expected_head")?.to_ascii_lowercase();
         if head != expected {
@@ -632,7 +683,10 @@ impl GitPack {
         if observed_string(&pr, "/base/repo/full_name")? != target.slug {
             return Err(Failure::refused("repository_identity_mismatch"));
         }
-        if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
+        if matches!(
+            verb,
+            "git.pr_edit" | "git.pr_close" | "git.pr_ready" | "git.pr_update_branch"
+        ) {
             let opened = pr_edit::Opened {
                 secret,
                 target: &target,
@@ -698,7 +752,8 @@ impl GitPack {
                         json!({"event":verdict, "body":text(params,"body")?, "commit_id":expected}),
                     ),
                 )
-                .await?;
+                .await
+                .map_err(|error| error.at_step(RefusalStep::ReviewSubmit))?;
             let sha = observed_sha(&reply, "/commit_id").map_err(after_effect)?;
             let state = observed_string(&reply, "/state")
                 .map_err(after_effect)?
@@ -752,8 +807,9 @@ impl GitPack {
         }
         let review = self
             .remote_transport()
-            .review_decision(secret, &target.slug, n)
-            .await?;
+            .review_decision_reported(secret, &target.slug, n)
+            .await
+            .map_err(|error| Failure::from(error).at_step(RefusalStep::ReviewDecisionRead))?;
         receipt.result["review_decision"] = json!({
             "source":"github.pullRequest.reviewDecision",
             "value":review.get("reviewDecision"),
@@ -771,7 +827,7 @@ impl GitPack {
         receipt.result["slug"] = json!(target.slug);
         receipt.result["remote"] = json!(target.remote);
         receipts::persist(self.runtime(), receipt).await?;
-        let merged = self.api(secret, "PUT", endpoint(&target.slug, &format!("pulls/{n}/merge")), Some(json!({"merge_method":params["method"], "commit_title":params["subject"], "commit_message":params["body"], "sha":expected}))).await?;
+        let merged = self.api(secret, "PUT", endpoint(&target.slug, &format!("pulls/{n}/merge")), Some(json!({"merge_method":params["method"], "commit_title":params["subject"], "commit_message":params["body"], "sha":expected}))).await.map_err(|error| error.at_step(RefusalStep::Merge))?;
         match merged.get("merged").and_then(Value::as_bool) {
             Some(true) => {}
             Some(false) => return Err(Failure::refused("merge_refused")),
@@ -883,7 +939,7 @@ impl GitPack {
         receipts::persist(self.runtime(), receipt).await?;
         let fetched = self
             .remote_transport()
-            .fetch(
+            .fetch_reported(
                 secret,
                 FetchRequest {
                     repo: repo.clone(),
@@ -893,7 +949,8 @@ impl GitPack {
                     expected: expected.clone(),
                 },
             )
-            .await?;
+            .await
+            .map_err(|failure| fetch_failure(receipt, failure))?;
         let sha = match fetched {
             Fetched::Commit(sha) => sha,
             Fetched::Mismatch(sha) => {
@@ -953,7 +1010,8 @@ impl GitPack {
                 endpoint(&target.slug, &format!("git/ref/heads/{}", segment(head))),
                 None,
             )
-            .await?;
+            .await
+            .map_err(|error| error.at_step(RefusalStep::HeadRefRead))?;
         if observed_sha(&branch, "/object/sha")? != expected {
             return Err(Failure::refused("expected_head_mismatch"));
         }
@@ -970,7 +1028,8 @@ impl GitPack {
                 endpoint(&target.slug, "pulls"),
                 Some(request),
             )
-            .await?;
+            .await
+            .map_err(|error| error.at_step(RefusalStep::Create))?;
         let sha = observed_sha(&reply, "/head/sha").map_err(after_effect)?;
         let n = reply
             .get("number")
@@ -1134,7 +1193,8 @@ impl GitPack {
                     ),
                     None,
                 )
-                .await?;
+                .await
+                .map_err(|error| error.at_step(RefusalStep::ReviewListRead))?;
             let rows = rows
                 .as_array()
                 .ok_or_else(|| Failure::refused("remote_response"))?;
@@ -1293,11 +1353,18 @@ mod listing;
 
 #[path = "issue_open.rs"]
 mod issue_open;
+#[path = "issue_write.rs"]
+mod issue_write;
 #[path = "pr_edit.rs"]
 mod pr_edit;
+#[path = "pr_update_branch.rs"]
+pub(crate) mod pr_update_branch;
 
 #[path = "check_log.rs"]
 mod check_log;
+
+#[path = "check_runs.rs"]
+mod check_runs;
 
 #[path = "inline_diff.rs"]
 pub(crate) mod inline_diff;

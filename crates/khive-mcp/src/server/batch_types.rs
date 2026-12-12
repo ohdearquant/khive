@@ -132,6 +132,10 @@ pub(super) struct RunParsedContext<'a> {
     pub(super) identity: Option<&'a khive_runtime::RequestIdentity>,
     pub(super) batch_format: OutputFormat,
     pub(super) format_per_op: Option<&'a [Option<OutputFormat>]>,
+    /// The configured read timeout each op is scoped to on its own, from its own start
+    /// (ADR-099 Amendment 8, `--serial`); `None` when the request holds one read deadline
+    /// for all its ops.
+    pub(super) op_read_timeout: Option<std::time::Duration>,
 }
 
 impl RunParsedContext<'_> {
@@ -148,6 +152,9 @@ impl RunParsedContext<'_> {
 pub(super) struct ParsedDispatchPolicy {
     pub(super) strict_refusals: bool,
     pub(super) max_batch_concurrency: usize,
+    /// Each op gets its own read deadline instead of the request one for all of them
+    /// (ADR-099 Amendment 8).
+    pub(super) read_deadline_per_op: bool,
 }
 
 impl ParsedDispatchPolicy {
@@ -155,6 +162,7 @@ impl ParsedDispatchPolicy {
         Self {
             strict_refusals,
             max_batch_concurrency: MAX_BATCH_CONCURRENCY,
+            read_deadline_per_op: false,
         }
     }
 
@@ -162,6 +170,7 @@ impl ParsedDispatchPolicy {
         Self {
             strict_refusals,
             max_batch_concurrency: 1,
+            read_deadline_per_op: true,
         }
     }
 }
@@ -205,14 +214,22 @@ impl DispatchFailure {
             error if error.is_stream_policy_refusal() => Some(RefusalReason::PolicyRefusal),
             _ => None,
         };
-        Self {
-            entry: khive_runtime::failure_entry_parts(khive_runtime::FailureEntrySource::Runtime {
+        let read_deadline = matches!(
+            error.refusal_source(),
+            RuntimeError::Storage(khive_storage::StorageError::Timeout { .. })
+        )
+        .then(khive_storage::request_read_ceiling_passed)
+        .flatten();
+        let mut entry =
+            khive_runtime::failure_entry_parts(khive_runtime::FailureEntrySource::Runtime {
                 error,
                 boundary: disposition,
             })
-            .into_entry(tool),
-            reason,
+            .into_entry(tool);
+        if let Some(ceiling) = read_deadline {
+            name_read_deadline(&mut entry, ceiling);
         }
+        Self { entry, reason }
     }
 
     /// A request the selector refuses before any registry sees it, shaped as
@@ -234,6 +251,40 @@ impl DispatchFailure {
         }
         self.entry
     }
+}
+
+/// Say in a read timeout's message that its read deadline (the request's, or under
+/// `--serial` the op's own) stopped it: its seconds, the setting that sets it (and that a
+/// `comm.inbox` wait widened it past the setting, when one did), and that the read named
+/// before it was running. The error's kind,
+/// code and disposition are left as they are.
+fn name_read_deadline(entry: &mut Value, ceiling: khive_storage::PassedReadCeiling) {
+    let Some(error) = entry.get_mut("error").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let said = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("timeout")
+        .to_owned();
+    let khive_storage::PassedReadCeiling { secs, setting_secs } = ceiling;
+    let max = khive_storage::request_context::MAX_REQUEST_READ_TIMEOUT_SECS;
+    let source = if secs > setting_secs {
+        format!(
+            "it is the KHIVE_REQUEST_READ_TIMEOUT_SECS setting of {setting_secs} s (1 to {max} s), \
+             widened for a comm.inbox wait"
+        )
+    } else {
+        format!("KHIVE_REQUEST_READ_TIMEOUT_SECS sets it, from 1 to {max} s")
+    };
+    error.insert(
+        "message".into(),
+        json!(format!(
+            "{said}: the read deadline of {secs} s passed while this read was running; \
+             {source}"
+        )),
+    );
+    error.insert("read_deadline_secs".into(), json!(secs));
 }
 
 /// One constructor for per-op failures. Moving values avoids recursively

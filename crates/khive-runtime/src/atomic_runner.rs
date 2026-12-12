@@ -195,6 +195,20 @@ impl AtomicOpFailure {
             _ => None,
         }
     }
+
+    /// Return the guard's fixed refusal when a build without the GTD pack
+    /// encounters a task dependency cycle at the SQLite schema guards.
+    pub fn schema_guard_refusal(&self) -> Option<&'static str> {
+        let Self::SqlError { message, .. } = self else {
+            return None;
+        };
+        [
+            "task properties.depends_on dependency cycle",
+            "task depends_on edge dependency cycle",
+        ]
+        .into_iter()
+        .find(|phrase| message.contains(*phrase))
+    }
 }
 
 /// A failure as a caller may read it: the variant, the record and the statement label.
@@ -496,6 +510,19 @@ pub(crate) async fn apply_plan_preserving_storage(
             return Err(AtomicOpFailure::NoteConflict(conflict).into());
         }
         if let Some(target) = &guard.supersede_target {
+            // Creation-only target validation cannot override the current keyed
+            // holder's replay/conflict answer. This is the same transaction and
+            // comparison used when the guarded INSERT finds that holder.
+            if guard.create_key.is_some() {
+                if let Some(conflict) = guard.classify_refusal(writer).await.map_err(|error| {
+                    PlanExecutionFailure::Storage {
+                        statement_label: Some("note-write-guard".into()),
+                        source: error,
+                    }
+                })? {
+                    return Err(AtomicOpFailure::NoteConflict(conflict).into());
+                }
+            }
             if let Some(message) =
                 target
                     .refusal(writer)
@@ -883,3 +910,7 @@ mod failure_display_tests;
 #[cfg(test)]
 #[path = "atomic_rollback_logging_tests.rs"]
 mod rollback_logging_tests;
+
+#[cfg(test)]
+#[path = "atomic_direct_logging_tests.rs"]
+mod direct_logging_tests;

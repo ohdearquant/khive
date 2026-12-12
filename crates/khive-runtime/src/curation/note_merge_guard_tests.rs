@@ -1758,7 +1758,7 @@ async fn merge_within_limits(
         writer.transaction(|conn| {
             merge_note_sql(
                 conn,
-                "local".to_string(),
+                NamespaceToken::local(),
                 "fts_notes".to_string(),
                 Vec::new(),
                 into,

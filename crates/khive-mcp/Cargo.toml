@@ -17,35 +17,35 @@ exclude = ["tests/plan_conformance.rs"]
 bench = false
 
 [dependencies]
-khive-mounts = { version = "0.26.0", path = "../khive-mounts" }
-khive-pack-agent = { version = "0.26.0", path = "../khive-pack-agent", optional = true }
-khive-db = { version = "0.26.0", path = "../khive-db" }
-khive-fs = { version = "0.26.0", path = "../khive-fs" }
-khive-runtime = { version = "0.26.0", path = "../khive-runtime" }
-khive-storage = { version = "0.26.0", path = "../khive-storage" }
-khive-types = { version = "0.26.0", path = "../khive-types", features = ["serde"] }
-khive-request = { version = "0.26.0", path = "../khive-request" }
-khive-pack-kg = { version = "0.26.0", path = "../khive-pack-kg" }
-khive-pack-gtd = { version = "0.26.0", path = "../khive-pack-gtd" }
-khive-pack-memory = { version = "0.26.0", path = "../khive-pack-memory" }
-khive-pack-brain = { version = "0.26.0", path = "../khive-pack-brain" }
-khive-pack-comm = { version = "0.26.0", path = "../khive-pack-comm" }
-khive-pack-schedule = { version = "0.26.0", path = "../khive-pack-schedule" }
-khive-pack-knowledge = { version = "0.26.0", path = "../khive-pack-knowledge" }
-khive-pack-session = { version = "0.26.0", path = "../khive-pack-session" }
-khive-pack-tool = { version = "0.26.0", path = "../khive-pack-tool" }
-khive-pack-exec = { version = "0.26.0", path = "../khive-pack-exec" }
-khive-pack-git = { version = "0.26.0", path = "../khive-pack-git" }
-khive-pack-code = { version = "0.26.0", path = "../khive-pack-code" }
-khive-pack-web = { version = "0.26.0", path = "../khive-pack-web", optional = true }
-khive-pack-telemetry = { version = "0.26.0", path = "../khive-pack-telemetry", optional = true }
-khive-pack-blob = { version = "0.26.0", path = "../khive-pack-blob" }
-khive-pack-moodboard = { version = "0.26.0", path = "../khive-pack-moodboard", optional = true }
-khive-pack-workspace = { version = "0.26.0", path = "../khive-pack-workspace" }
-khive-pack-charter = { version = "0.26.0", path = "../khive-pack-charter" }
-khive-pack-forms = { version = "0.26.0", path = "../khive-pack-forms" }
-khive-pack-operation = { version = "0.26.0", path = "../khive-pack-operation" }
-khive-pack-projects = { version = "0.26.0", path = "../khive-pack-projects" }
+khive-mounts = { version = "0.28.0", path = "../khive-mounts" }
+khive-pack-agent = { version = "0.28.0", path = "../khive-pack-agent", optional = true }
+khive-db = { version = "0.28.0", path = "../khive-db" }
+khive-fs = { version = "0.28.0", path = "../khive-fs" }
+khive-runtime = { version = "0.28.0", path = "../khive-runtime" }
+khive-storage = { version = "0.28.0", path = "../khive-storage" }
+khive-types = { version = "0.28.0", path = "../khive-types", features = ["serde"] }
+khive-request = { version = "0.28.0", path = "../khive-request" }
+khive-pack-kg = { version = "0.28.0", path = "../khive-pack-kg" }
+khive-pack-gtd = { version = "0.28.0", path = "../khive-pack-gtd", optional = true }
+khive-pack-memory = { version = "0.28.0", path = "../khive-pack-memory", optional = true }
+khive-pack-brain = { version = "0.28.0", path = "../khive-pack-brain", optional = true }
+khive-pack-comm = { version = "0.28.0", path = "../khive-pack-comm", optional = true }
+khive-pack-schedule = { version = "0.28.0", path = "../khive-pack-schedule", optional = true }
+khive-pack-knowledge = { version = "0.28.0", path = "../khive-pack-knowledge", optional = true }
+khive-pack-session = { version = "0.28.0", path = "../khive-pack-session", optional = true }
+khive-pack-tool = { version = "0.28.0", path = "../khive-pack-tool", optional = true }
+khive-pack-exec = { version = "0.28.0", path = "../khive-pack-exec", optional = true }
+khive-pack-git = { version = "0.28.0", path = "../khive-pack-git", optional = true }
+khive-pack-code = { version = "0.28.0", path = "../khive-pack-code", optional = true }
+khive-pack-web = { version = "0.28.0", path = "../khive-pack-web", optional = true }
+khive-pack-telemetry = { version = "0.28.0", path = "../khive-pack-telemetry", optional = true }
+khive-pack-blob = { version = "0.28.0", path = "../khive-pack-blob", optional = true }
+khive-pack-moodboard = { version = "0.28.0", path = "../khive-pack-moodboard", optional = true }
+khive-pack-workspace = { version = "0.28.0", path = "../khive-pack-workspace", optional = true }
+khive-pack-charter = { version = "0.28.0", path = "../khive-pack-charter", optional = true }
+khive-pack-forms = { version = "0.28.0", path = "../khive-pack-forms", optional = true }
+khive-pack-operation = { version = "0.28.0", path = "../khive-pack-operation", optional = true }
+khive-pack-projects = { version = "0.28.0", path = "../khive-pack-projects", optional = true }
 uuid = { workspace = true }
 inventory = { workspace = true }
 # The computer bridge implements its own HTTP client over reqwest with bounded
@@ -72,19 +72,39 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 libc = { workspace = true }
 sha2 = { workspace = true }
+blake3 = { workspace = true }
 chrono = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 lattice-embed = { workspace = true, optional = true }
-khive-channel = { version = "0.26.0", path = "../khive-channel" }
-khive-channel-email = { version = "0.26.0", path = "../khive-channel-email", optional = true }
-khive-channel-telegram = { version = "0.26.0", path = "../khive-channel-telegram", optional = true }
+khive-channel = { version = "0.28.0", path = "../khive-channel" }
+khive-channel-email = { version = "0.28.0", path = "../khive-channel-email", optional = true }
+khive-channel-telegram = { version = "0.28.0", path = "../khive-channel-telegram", optional = true }
 
 [features]
 blob-s3 = ["khive-runtime/blob-s3"]
-# The default set links only the core packs. The agent, telemetry and web packs
-# are optional and off by default, like moodboard.
+# The default build links kg. Other packs can be selected individually or
+# together with the operations and full feature sets.
 default = []
+pack-gtd = ["dep:khive-pack-gtd"]
+pack-memory = ["dep:khive-pack-memory"]
+pack-brain = ["dep:khive-pack-brain"]
+pack-comm = ["dep:khive-pack-comm"]
+pack-schedule = ["dep:khive-pack-schedule"]
+pack-knowledge = ["dep:khive-pack-knowledge"]
+pack-session = ["dep:khive-pack-session"]
+pack-tool = ["dep:khive-pack-tool"]
+pack-blob = ["dep:khive-pack-blob"]
+pack-exec = ["dep:khive-pack-exec", "pack-tool", "pack-blob"]
+pack-git = ["dep:khive-pack-git"]
+pack-code = ["dep:khive-pack-code"]
+pack-workspace = ["dep:khive-pack-workspace", "pack-git", "pack-gtd", "pack-session"]
+pack-charter = ["dep:khive-pack-charter"]
+pack-forms = ["dep:khive-pack-forms"]
+pack-operation = ["dep:khive-pack-operation", "pack-forms"]
+pack-projects = ["dep:khive-pack-projects"]
+operations = ["pack-forms", "pack-operation"]
+full = ["pack-gtd", "pack-memory", "pack-brain", "pack-comm", "pack-schedule", "pack-knowledge", "pack-session", "pack-tool", "pack-exec", "pack-git", "pack-code", "pack-workspace", "pack-blob", "pack-charter", "pack-forms", "pack-operation", "pack-projects"]
 # pack-agent, pack-telemetry, pack-web: link the agent, telemetry and web packs.
 # Without one of them the pack is neither linked nor registered, so it is absent
 # from the pack list the server reports and selecting it is refused as unknown.
@@ -96,16 +116,15 @@ pack-web = ["khive-pack-web"]
 bench-embedder = ["lattice-embed"]
 # channel-email: enable the SMTP/IMAP email polling loop.
 # Requires KHIVE_EMAIL_* environment variables at runtime; does nothing when unset.
-channel-email = ["khive-channel-email"]
+channel-email = ["khive-channel-email", "pack-comm"]
 # channel-telegram: enable the Telegram Bot API polling + outbox loop.
 # Requires KHIVE_TELEGRAM_* environment variables at runtime; does nothing when unset.
 # Coexists with channel-email (ChannelRegistry keys by (kind, slug), #606).
-channel-telegram = ["khive-channel-telegram"]
+channel-telegram = ["khive-channel-telegram", "pack-comm"]
 # pack-moodboard: link the opt-in, experimental khive-pack-moodboard crate
 # (visual-asset ingest, exact descriptor-space retrieval, and calibrated
-# pairwise preference learning). Off by default — the pack is not in
-# RuntimeConfig::built_in_packs() and must still be selected explicitly via
-# KHIVE_PACKS/--pack at runtime even when this feature is compiled in. With
+# pairwise preference learning). Off by default; when linked it participates
+# in the default runtime selection. With
 # this feature off, V21's attachment cutover fails closed instead of
 # migrating legacy moodboard preference models — see attachment_cutover.rs.
 pack-moodboard = ["khive-pack-moodboard"]
@@ -120,12 +139,25 @@ test-channel-timing = ["channel-telegram", "khive-channel-telegram/test-support"
 
 [dev-dependencies]
 criterion = { workspace = true }
-khive-db = { version = "0.26.0", path = "../khive-db", features = ["test-support"] }
-khive-score = { version = "0.26.0", path = "../khive-score" }
+khive-pack-blob = { version = "0.28.0", path = "../khive-pack-blob" }
+khive-pack-brain = { version = "0.28.0", path = "../khive-pack-brain" }
+khive-pack-code = { version = "0.28.0", path = "../khive-pack-code" }
+khive-pack-comm = { version = "0.28.0", path = "../khive-pack-comm" }
+khive-pack-exec = { version = "0.28.0", path = "../khive-pack-exec" }
+khive-pack-forms = { version = "0.28.0", path = "../khive-pack-forms" }
+khive-pack-git = { version = "0.28.0", path = "../khive-pack-git" }
+khive-pack-gtd = { version = "0.28.0", path = "../khive-pack-gtd" }
+khive-pack-memory = { version = "0.28.0", path = "../khive-pack-memory" }
+khive-pack-schedule = { version = "0.28.0", path = "../khive-pack-schedule" }
+khive-pack-session = { version = "0.28.0", path = "../khive-pack-session" }
+khive-pack-tool = { version = "0.28.0", path = "../khive-pack-tool" }
+khive-pack-workspace = { version = "0.28.0", path = "../khive-pack-workspace" }
+khive-db = { version = "0.28.0", path = "../khive-db", features = ["test-support"] }
+khive-score = { version = "0.28.0", path = "../khive-score" }
 tokio = { workspace = true, features = ["test-util"] }
 lattice-embed = { workspace = true }
-khive-runtime = { version = "0.26.0", path = "../khive-runtime", features = ["fault-injection", "test-internals"] }
-khive-storage = { version = "0.26.0", path = "../khive-storage", features = ["test-support"] }
+khive-runtime = { version = "0.28.0", path = "../khive-runtime", features = ["fault-injection", "test-internals"] }
+khive-storage = { version = "0.28.0", path = "../khive-storage", features = ["test-support"] }
 rmcp = { workspace = true, features = [
     "server",
     "transport-io",
@@ -139,7 +171,7 @@ hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 async-trait = { workspace = true }
 serial_test = { workspace = true }
-khive-pack-knowledge = { version = "0.26.0", path = "../khive-pack-knowledge" }
+khive-pack-knowledge = { version = "0.28.0", path = "../khive-pack-knowledge" }
 rusqlite = { workspace = true, features = ["bundled", "hooks"] }
 syn = { workspace = true, features = ["visit"] }
 
@@ -160,6 +192,34 @@ required-features = ["pack-telemetry"]
 [[test]]
 name = "web_backend_routing"
 required-features = ["pack-web"]
+
+[[test]]
+name = "missing_object_errors"
+required-features = ["pack-exec"]
+
+[[test]]
+name = "agenda_continuation"
+required-features = ["pack-comm", "pack-schedule"]
+
+[[test]]
+name = "brain_event_page"
+required-features = ["pack-brain", "pack-gtd"]
+
+[[test]]
+name = "brain_event_page_transport"
+required-features = ["pack-brain"]
+
+[[test]]
+name = "operation_presentation"
+required-features = ["pack-operation"]
+
+[[test]]
+name = "gtd_page_presentation"
+required-features = ["pack-gtd"]
+
+[[test]]
+name = "component_start_order"
+required-features = ["pack-schedule"]
 
 [[bench]]
 name = "serve_startup"

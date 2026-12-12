@@ -988,3 +988,149 @@ Acceptance:
    non-zero.
 3. Controls: a fully committed unit exits zero; a committed unit with an injected post-commit reindex
    failure exits zero with `status = "committed_degraded"`.
+
+## Amendment 8 (2026-12-08): a read deadline per serial op
+
+Status: Accepted 2026-12-08 (#7562). Refs #7558.
+
+### Context
+
+Amendment 4 says the request read deadline "remains one absolute deadline around the complete
+logical batch" and that serial mode does not renew it per operation. The code applies it per chunk,
+not per file. `kkernel exec --ops-file` submits each chunk of at most 100 ops and 32 MiB as one
+request, and the request dispatcher scopes that request to one read deadline of
+`KHIVE_REQUEST_READ_TIMEOUT_SECS` seconds (30 by default, 1 to 86400), started when the chunk
+starts and widened only for `comm.inbox` waits (`parsed_read_timeout` in
+`crates/khive-mcp/src/request_policy.rs`). Every op of the chunk shares it, with `--serial` or
+without. Once it has passed, each later read in that chunk is refused with a storage timeout, and
+the next chunk starts a deadline of its own.
+
+Under `--serial` this makes a chunk's later ops pay for its earlier ones: an op that would finish
+well inside the deadline on its own is refused because the ops before it in the same chunk used the
+time. Serial mode exists for resources that take one slow op at a time (Amendment 4), so it is the
+mode where a chunk's shared deadline runs out first.
+
+### Decision
+
+1. Under `--serial`, each op gets its own read deadline: the one the request policy computes for
+   that op alone, from `KHIVE_REQUEST_READ_TIMEOUT_SECS` and that op's own `comm.inbox` wait,
+   started when the op starts. In serial mode the chunk's request installs no chunk-wide read
+   deadline, because a nested scope keeps the earlier deadline and a chunk deadline would cap every
+   op at it.
+2. Without `--serial`, a chunk keeps one read deadline from its start, shared by its ops, as today.
+   Its ops run concurrently, at most eight at a time, so the chunk's deadline is already the wall
+   time each of them waits within. Inline `exec`, the MCP `request` tool and the daemon frame keep
+   one read deadline per request.
+3. A deadline refusal does not poison later ops. In serial mode an op refused at its own deadline
+   is a failed op of the file like any other: the next op starts with a full deadline of its own,
+   and the file goes on in order. The failed entry names the deadline that stopped it: its seconds,
+   the setting that sets it, and the read that was running.
+4. No read deadline bounds a whole file. A serial file's reads can take up to its op count times the
+   per-op deadline, and a default file's up to its chunk count times the chunk deadline. A file's
+   size is bounded (512 MiB, the chunk limits, the single aggregate response budget); its time is
+   bounded only by its op count and the lifetime of the `kkernel` process. A caller that needs a
+   wall-clock bound for a whole file sets it around the process.
+
+The deadline is a read deadline and stays one: it bounds how long a read may run, and a write an op
+makes is not stopped by it.
+
+### Alternatives considered
+
+- _Keep one deadline per chunk under `--serial` and document it._ Rejected: the operator's only
+  remedy is a deadline long enough for the slowest whole chunk, which also lets one stuck read hold
+  the chunk for that long.
+- _One deadline per op in every mode._ Rejected: in a default chunk the ops overlap, so per-op
+  deadlines would let a full chunk of 100 ops run for up to 13 deadlines, one per wave of eight,
+  where today it runs for one, with no read stopped any earlier.
+- _One deadline for the whole file._ Rejected: it is what Amendment 4's wording described, but a
+  file has no request of its own to carry it, and a long file would need a deadline sized to the
+  file rather than to a read.
+
+### Consequences
+
+- The code change is on the serial path (`dispatch_typed_json_batch_serial_local_for_exec` and
+  `ParsedDispatchPolicy::serial` in `crates/khive-mcp/src/server/request_dispatch.rs`): the chunk
+  scope drops its read deadline there and each op's dispatch is scoped to its own.
+- The `--ops-file` and `--serial` help text in `kkernel exec` changes in the same change, from the
+  chunk deadline it describes to the per-op one.
+- The MCP `request` wire contract, the daemon frame and the default ops-file scheduling are
+  unchanged.
+
+Acceptance:
+
+1. A serial ops file of three reads that each take two seconds, run with
+   `KHIVE_REQUEST_READ_TIMEOUT_SECS=3`: all three succeed. On the code before this amendment a
+   read still running when the chunk's three seconds pass is refused, and so is every read after
+   it.
+2. The same file where the second read alone takes four seconds: the second is refused naming the
+   3 s deadline, and the first and third succeed.
+3. Control: the first file without `--serial` keeps one chunk deadline; a read still running after
+   it passes is refused naming it.
+4. Control: an inline batch and a daemon request keep one deadline per request.
+
+## Amendment 9 (2026-12-08): a pack may pass its own operation maximum
+
+Status: Accepted 2026-12-08 (#7576). Refs #7558.
+
+### Context
+
+D2 bounds an `--atomic` ops file by a configurable maximum op count. The same bound,
+`ATOMIC_MAX_OPS_DEFAULT` (2,000), is applied by `prepare_canonical_changeset` in
+`crates/khive-runtime/src/canonical_apply.rs` to every canonical changeset a pack writes as one
+atomic unit, with no way for the caller to choose another.
+
+The forms pack writes each `forms.load` and each `forms.replay` as one canonical changeset, so the
+bound caps the size of a form and of a namespace export. A form stages about three operations per
+printed item or rule, so a form past about 515 items is refused, and a namespace whose export holds
+more than 2,000 nodes and edges cannot be replayed at all.
+
+Measured on a release build with a file-backed store and no other writer, for a synthetic form of N
+printed items and N/4 rules, the time the atomic unit holds the writer:
+
+| items | operations | writer hold |
+| ----: | ---------: | ----------: |
+|   512 |      1,933 |      201 ms |
+| 1,024 |      3,853 |      415 ms |
+| 2,048 |      7,693 |      899 ms |
+| 4,096 |     15,373 |    1,893 ms |
+
+The hold is linear at about 0.12 ms per operation. Replaying the same form's export stages the same
+number of operations and takes the same time within 5%. The hold under a concurrent writer was not
+measured.
+
+### Decision
+
+1. `prepare_canonical_changeset` keeps the 2,000-operation default. A sibling,
+   `prepare_canonical_changeset_within`, takes the caller's maximum, and the default form calls it
+   with `ATOMIC_MAX_OPS_DEFAULT`.
+2. The forms pack passes 16,000 for every forms write. Every forms write, `forms.load` and
+   `forms.replay` among them, reaches the runtime through one call, so one constant sets it.
+3. A changeset over the maximum is refused before any preparation, and the refusal names the
+   operation count and the maximum.
+4. The other callers of `prepare_canonical_changeset` (the kg pack's canonical apply, the operation
+   pack's graph writes and entity creation) keep the 2,000 default. `kkernel exec --atomic` keeps
+   its own `--atomic-max-ops`.
+
+A pack passes a maximum above the default only for a write that its own contract makes one unit.
+
+### Alternatives considered
+
+- _Raise the default._ Rejected: every caller would get the longer writer hold, including ones
+  whose writes could be split.
+- _Split a forms write into several units._ Rejected for `forms.load`: a form is loaded whole or
+  not at all. For `forms.replay` it is the right fix and changes replay's contract, so it is a
+  separate amendment; this one only moves replay's ceiling.
+
+### Consequences
+
+- A forms write at the maximum holds the writer for about two seconds, and other writers wait for
+  it.
+- A namespace whose export is over 16,000 nodes and edges still cannot be replayed.
+
+Acceptance:
+
+1. A form of 700 printed items and 175 rules, past 2,000 operations, loads, and its export replays
+   into an empty namespace and exports equal.
+2. Control: a caller without its own maximum is refused at 2,001 operations, naming 2,001 and
+   2,000.
+3. A caller's maximum admits a changeset at it and refuses one past it, naming both numbers.

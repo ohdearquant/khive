@@ -21,6 +21,8 @@ use crate::topics::{
 /// adapter using its own configured mailbox address for the analogous slot).
 const BOT_SELF_ADDRESS: &str = "telegram:bot";
 
+type TopicCreationLocks = HashMap<(i64, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
+
 /// Telegram channel adapter implementing `Channel` via the Bot API
 /// `sendMessage`/`getUpdates` methods.
 ///
@@ -48,6 +50,9 @@ pub struct TelegramChannel {
     /// yet, by chat and topic slug. A send retried after a failed bind binds the
     /// topic created for it instead of creating another.
     created_unbound: Mutex<HashMap<(i64, String), i64>>,
+    /// Only active creators/waiters own a strong reference. New keys discard
+    /// expired entries so completed topic slugs do not accumulate here.
+    topic_creation: Mutex<TopicCreationLocks>,
 }
 
 impl TelegramChannel {
@@ -71,6 +76,7 @@ impl TelegramChannel {
             pending_offset: Mutex::new(None),
             topics: None,
             created_unbound: Mutex::new(HashMap::new()),
+            topic_creation: Mutex::new(HashMap::new()),
         }
     }
 
@@ -135,6 +141,15 @@ impl TelegramChannel {
             self.created_unbound().remove(&key);
             return Ok(thread);
         }
+        // Coordinate only creation/binding, not message delivery. Re-read the
+        // durable binding after waiting: another sender may have completed it.
+        // Dropping a cancelled future releases its guard and strong reference.
+        let creation = self.topic_creation_lock(&key);
+        let _creation = creation.lock().await;
+        if let Some(thread) = topics.thread_for(chat, topic_slug).await? {
+            self.created_unbound().remove(&key);
+            return Ok(thread);
+        }
         let Some(bound_by) = envelope
             .metadata
             .get(SENDER_ACTOR_METADATA)
@@ -185,6 +200,20 @@ impl TelegramChannel {
             self.created_unbound().remove(&key);
         }
         bound
+    }
+
+    fn topic_creation_lock(&self, key: &(i64, String)) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .topic_creation
+            .lock()
+            .expect("topic_creation mutex is never poisoned");
+        if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     fn created_unbound(&self) -> MutexGuard<'_, HashMap<(i64, String), i64>> {

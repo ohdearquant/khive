@@ -15,7 +15,7 @@ use super::lines::{
 };
 use super::params::{self, Args};
 use super::views::{field_reply, nearest};
-use super::{rule_origin, Ctx};
+use super::{computed, rule_origin, Ctx};
 
 #[path = "write_item_selector.rs"]
 mod item_selectors;
@@ -23,17 +23,24 @@ mod item_selectors;
 mod proposed;
 #[path = "replay_necessity.rs"]
 pub(super) mod replay_necessity;
+#[path = "write_replay_stage.rs"]
+mod replay_stage;
+#[path = "write_replay_units.rs"]
+mod replay_units;
 #[path = "write_premises.rs"]
 mod rule_premises;
 #[path = "write_sections.rs"]
 mod sections;
+#[path = "write_split.rs"]
+mod split_verb;
+#[path = "write_attempts.rs"]
+mod write_attempts;
 use crate::store::{
     aliases, document_type_entity_key, document_type_key, field_name_key, form_key,
     form_revision_entity_key, invalid, is_general, is_system, issuer_entity_key, known_as_of,
-    known_as_pairs, known_as_value, label, lost_error, lost_on, node_content_key, pending_premise,
-    pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
-    staged_property_text, strings, type_of, wording_key, wordings, Graph, Writes,
-    FORM_KEY_SEPARATOR, GRAPH_RELATIONS, WORDING_KEY_PREFIX,
+    known_as_value, label, lost_error, pending_premise, pending_premises, prop, prop_text, props,
+    quoted_names, scalar, strings, type_of, wording_key, wordings, DocumentReads, Graph, Writes,
+    FORM_KEY_SEPARATOR, GRAPH_RELATIONS,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -41,7 +48,14 @@ use crate::vocab::{
     FORM_SECTION, FORM_SUBJECT, FORM_TERM, ITEM_KINDS, LINE_RELATIONS, ORIGINS, TERM_LISTS,
     VALUE_TYPES,
 };
+use replay_stage::stage_replay;
+pub(crate) use replay_units::refuse_while_replaying;
+use replay_units::{ReplayIds, ReplayLimits};
 use sections::stage_sections;
+pub(crate) use split_verb::split;
+#[cfg(test)]
+use split_verb::split_from;
+use write_attempts::{attempts, attempts_reading};
 
 /// The format tag of an export document, checked by replay.
 pub(crate) const FORMAT: &str = "khive.forms/1";
@@ -62,67 +76,6 @@ pub(crate) const LOG_KEYS: [&str; 7] = [
 /// linked, so the bound keeps one load's links (48 values: 1,128) well inside
 /// one transaction.
 pub(crate) const MAX_EXCLUSIVE_VALUES: usize = 48;
-
-/// The most times a forms write reads the namespace and tries again after a
-/// concurrent write changed what it read.
-const WRITE_ATTEMPTS: usize = 3;
-
-/// Run `attempt` on a fresh read of the namespace until it commits or is
-/// refused. An attempt that a concurrent write beat wrote nothing, so the
-/// next one sees that write as a later call would. After `WRITE_ATTEMPTS`
-/// such attempts the write is refused as `forms_write_contended`.
-async fn attempts<F, Fut>(ctx: &Ctx<'_>, mut attempt: F) -> Result<Value, RuntimeError>
-where
-    F: FnMut(Graph) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, RuntimeError>>,
-{
-    let mut last = String::new();
-    for _ in 0..WRITE_ATTEMPTS {
-        let graph = Graph::load_written(ctx.runtime, ctx.token).await?;
-        let result = attempt(graph).await;
-        match result.as_ref().err().and_then(lost_on) {
-            Some(what) => last = what,
-            None => return result,
-        }
-    }
-    Err(contended(ctx, &last).await)
-}
-
-/// `forms_write_contended`: every attempt lost to a concurrent write. It names
-/// what the last attempt lost on, and for a wording the wording and the
-/// field holding it where the caller may see it.
-async fn contended(ctx: &Ctx<'_>, lost: &str) -> RuntimeError {
-    let disclose = ctx
-        .registry
-        .allows_entity_key_disclosure(ctx.token, "concept");
-    // A row a write lost on is named by its entity id, which the caller sees only where it
-    // may see a wording holder's.
-    let lost = match lost.strip_prefix("entity ") {
-        Some(_) if !disclose => "an entity the write updates",
-        _ => lost,
-    };
-    let mut pairs = vec![
-        ("reason", "forms_write_contended".to_owned()),
-        ("lost_on", lost.to_owned()),
-    ];
-    if let Some(wording) = lost.strip_prefix(WORDING_KEY_PREFIX) {
-        pairs.push(("wording", wording.to_owned()));
-        if disclose {
-            if let Ok(Some(holder)) = ctx
-                .runtime
-                .get_entity_by_key(ctx.token, "concept", lost)
-                .await
-            {
-                pairs.push(("existing_id", holder.id.to_string()));
-            }
-        }
-    }
-    KhiveError::conflict(format!(
-        "forms_write_contended: {WRITE_ATTEMPTS} attempts lost to concurrent writes on {lost}; nothing was written"
-    ))
-    .with_details(Details::new_owned(pairs))
-    .into()
-}
 
 /// An entity other than the field being written that holds the claim on a
 /// wording.
@@ -705,6 +658,7 @@ fn stage_field(
 
 struct ItemSpec {
     label: String,
+    description: Option<String>,
     page: Value,
     order: Value,
     item_kind: String,
@@ -719,6 +673,11 @@ struct ItemSpec {
 }
 
 fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
+    let description = match obj.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(invalid("description must be a string")),
+    };
     let widget = match obj.get("widget") {
         None | Some(Value::Null) => None,
         Some(widget @ Value::Object(_)) => Some(widget.clone()),
@@ -760,6 +719,32 @@ fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
                 )));
             }
         }
+        "computes" => {
+            // A computing line follows from other lines of its revision: nobody
+            // fills it in, so it is never asked (ADR-223 A12.2).
+            for (key, why) in [
+                ("filled_by", "no subject fills it in"),
+                ("necessity", "it has no necessity"),
+                ("group", "it belongs to no one_of group"),
+                (
+                    "known_to",
+                    "no subject holds its value apart from the document",
+                ),
+                ("document_type", "it takes no attached document"),
+                ("selects", "it is never answered, so it selects nothing"),
+            ] {
+                if given(key) {
+                    return Err(invalid(format!(
+                        "item \"{label}\" computes its field, so {why}; drop {key}"
+                    )));
+                }
+            }
+            if item_kind != "text" && item_kind != "choice" {
+                return Err(invalid(format!(
+                    "item \"{label}\" computes a field, so it is a text or choice item, not {item_kind}"
+                )));
+            }
+        }
         "requires" => {
             if item_kind != "attachment" {
                 return Err(invalid(format!(
@@ -781,11 +766,12 @@ fn item_spec(obj: &Args) -> Result<ItemSpec, RuntimeError> {
         }
     }
     let filled_by = match relation.as_str() {
-        "states" => None,
+        "states" | "computes" => None,
         _ => Some(params::text(obj, "filled_by")?),
     };
     Ok(ItemSpec {
         label,
+        description,
         page: params::number(obj, "page")?,
         order: params::number(obj, "order")?,
         item_kind,
@@ -1092,18 +1078,46 @@ fn loaded_revision(form: &Entity, key: &str, source_sha256: &str) -> Result<Valu
 
 /// forms.load: one form revision from one document, all or nothing.
 pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    attempts(ctx, |graph| load_from(ctx, params.clone(), graph)).await
+    let reads = document_reads(&params);
+    attempts_reading(ctx, Some(&reads), |graph| {
+        load_from(ctx, params.clone(), graph)
+    })
+    .await
 }
 
-/// forms.load against `graph`, the namespace as read before the write. A
+/// What forms.load reads for `params`: every text of its document, and the document types
+/// the document names, its own and each one a line requires. A document the load goes on to
+/// refuse is read the same way.
+fn document_reads(params: &Value) -> DocumentReads {
+    let Some(document) = params.get("document") else {
+        return DocumentReads::new(&Value::Null, Vec::new());
+    };
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+    let own = text(document.get("document_type").and_then(|t| t.get("id")))
+        .or_else(|| text(document.get("form_id")));
+    let required = document
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| text(item.get("document_type")));
+    let mut document_types: Vec<String> = own.into_iter().chain(required).collect();
+    document_types.sort();
+    document_types.dedup();
+    DocumentReads::new(document, document_types)
+}
+
+/// forms.load against `graph`, what the load reads of the namespace before the write. A
 /// concurrent load may commit after that read; the revision claim then
 /// decides which load wrote.
 async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
+    let reads = document_reads(&params);
     let args = params::args(params)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     let form_id = params::text(doc, "form_id")?;
     let revision = params::text(doc, "revision")?;
     let title = params::text(doc, "title")?;
+    params::validate_printed_identifiers(doc)?;
     let source = params::object(doc, "source")?
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
@@ -1130,6 +1144,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         let revision_key = form_revision_entity_key(&key)?;
         let mut writes = Writes::new(ctx.token);
         writes.add_key(existing.id, revision_key.clone());
+        graph.answered_from_reads()?;
         match writes
             .commit_tracking_key(
                 ctx.runtime,
@@ -1154,6 +1169,29 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // form; both are checked below, before anything is written.
     let purposes = params::string_list(doc, "purposes")?;
     let constraints = constraint_specs(doc)?;
+    let (terms, carrying) = term_specs(doc)?;
+    let known_roles = graph.terms("role");
+    let mut role_issuer_classes = Vec::new();
+    for term in terms.iter().filter(|term| term.issuer_classes_declared) {
+        let mut owners: Vec<&str> = term
+            .wordings()
+            .iter()
+            .filter_map(|wording| known_roles.get(wording).map(|role| role.name.as_str()))
+            .collect();
+        owners.sort_unstable();
+        owners.dedup();
+        if owners.len() > 1 {
+            return Err(invalid(format!(
+                "terms: \"{}\" and its aliases name more than one loaded role: {}",
+                term.name,
+                owners.join(", ")
+            )));
+        }
+        role_issuer_classes.push(json!({
+            "role": owners.first().copied().unwrap_or(term.name.as_str()),
+            "issuer_classes": &term.issuer_classes,
+        }));
+    }
     let mut form_properties = map([
         ("form_id", json!(form_id)),
         ("revision", json!(revision)),
@@ -1161,6 +1199,14 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         ("source_url", json!(source_url)),
         ("source_sha256", json!(source_sha256)),
     ]);
+    if !role_issuer_classes.is_empty() {
+        form_properties.insert("role_issuer_classes".to_owned(), json!(role_issuer_classes));
+    }
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = doc.get(key).filter(|value| value.is_string()) {
+            form_properties.insert(key.to_owned(), value.clone());
+        }
+    }
     if !purposes.is_empty() {
         form_properties.insert("purposes".to_owned(), json!(purposes));
     }
@@ -1310,7 +1356,6 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     }
 
     // The term lists first, so the subjects below can name what they load.
-    let (terms, carrying) = term_specs(doc)?;
     let mut known: KnownTerms = HashMap::new();
     for (_, list) in TERM_LISTS {
         for (wording, term) in graph.terms(list) {
@@ -1689,8 +1734,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // and its folded state, for the constraints below.
     let mut printed: Vec<(Option<String>, Uuid, Option<String>)> = Vec::new();
     let mut items = item_selectors::Items::default();
+    let mut item_rule_properties = HashMap::new();
     let mut pending_links = Vec::new();
     let mut item_replies = Vec::new();
+    // Every line of the revision, for the computed-line checks after the loop.
+    let mut revision_lines: Vec<computed::Line> = Vec::new();
     for item in params::list(doc, "items")? {
         let obj = params::entry(item, "item")?;
         let spec = item_spec(obj)?;
@@ -1733,6 +1781,55 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             spec.filled_by.as_deref(),
             &declared,
         )?);
+        if spec.relation == computed::COMPUTES {
+            if value_name.is_some() {
+                return Err(invalid(format!(
+                    "item \"{}\" computes its field, so it binds the field and not one of its values; drop value",
+                    spec.label
+                )));
+            }
+            if !matches!(slot, Some(Some(_))) {
+                return Err(invalid(format!(
+                    "computed_line_unbound: item \"{}\" computes its field, so it names a field that resolves now to one field",
+                    spec.label
+                )));
+            }
+        }
+        let sources = computed::parse(obj, &spec.label, &spec.relation, &declared, |wording| {
+            match document_field(&fields, &graph, wording)? {
+                Some((field, _)) => Ok((
+                    field,
+                    graph
+                        .get(field)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| wording.to_owned()),
+                )),
+                None => Err(invalid(format!(
+                    "item \"{}\" computes from field \"{wording}\", which waits for forms.same or forms.split; a source resolves now to one field",
+                    spec.label
+                ))),
+            }
+        })?;
+        if !sources.is_empty() {
+            item_properties.insert(
+                "computed_from".to_owned(),
+                Value::Array(sources.iter().map(computed::Source::stored).collect()),
+            );
+        }
+        revision_lines.push(computed::Line {
+            label: spec.label.clone(),
+            relation: spec.relation.clone(),
+            about: item_properties
+                .get("about")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            field: match &slot {
+                Some(Some((field, _))) => Some(*field),
+                _ => None,
+            },
+            field_name: field_name.clone(),
+            computed_from: sources,
+        });
         if let (Some(name), Some(Some((field, _)))) = (&field_name, &slot) {
             let roles = match field_roles.get(field) {
                 Some(roles) => roles.clone(),
@@ -1768,7 +1865,17 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             };
             printed.push((folded("about"), *field, folded("state")));
         }
-        let id = writes.create_entity(FORM_ITEM, &spec.label, None, item_properties)?;
+        let accepts_necessity = spec.relation != "states"
+            && spec.relation != computed::COMPUTES
+            && (vocab::item_needs_field(&spec.item_kind) || spec.relation == "requires");
+        let has_group = item_properties.contains_key("group");
+        let id = writes.create_entity(
+            FORM_ITEM,
+            &spec.label,
+            spec.description.as_deref(),
+            item_properties,
+        )?;
+        item_rule_properties.insert(id, (accepts_necessity, has_group));
         writes.link(parent, EdgeRelation::Contains, id);
         counts.items += 1;
 
@@ -1796,7 +1903,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                         Some(value_name) => {
                             let value = values.get(&normalize(&value_name)).ok_or_else(|| {
                                 invalid(format!(
-                                    "item \"{}\" names value \"{value_name}\", which field \"{field_name}\" does not list",
+                                    "item \"{}\" names value \"{value_name}\", which field \"{field_name}\" does not list; name one of the field's values (forms.neighbourhood shows a loaded field's values), or list the field under document.fields with \"{value_name}\" among its values",
                                     spec.label
                                 ))
                             })?;
@@ -1834,6 +1941,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         })?;
         writes.link(source, EdgeRelation::LinksTo, target);
     }
+    computed::check_revision(&revision_lines)?;
 
     // Each end of a constraint is a line the form prints, and both ends
     // compare their answers one way.
@@ -1901,9 +2009,16 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             &graph,
             &blocked,
             &declared,
+            &known,
             &mut warnings,
         )?;
+        let necessity = params::opt_text(obj, "necessity")?
+            .map(|n| params::one_of(n, "necessity", &vocab::NECESSITIES))
+            .transpose()?;
         let mut rule_properties = map([("text", json!(text)), ("form_key", json!(key))]);
+        if let Some(necessity) = &necessity {
+            rule_properties.insert("necessity".to_owned(), json!(necessity));
+        }
         rule_properties.extend(provenance);
         if !built.pending.is_empty() {
             rule_properties.insert("premises_pending".to_owned(), json!(built.pending));
@@ -1920,6 +2035,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             }
         }
         linked.clear();
+        let mut enables_item = false;
         for conclusion in params::list(obj, "enables")? {
             let conclusion = params::entry(conclusion, "conclusion")?;
             let target = if let Some(section) = params::opt_text(conclusion, "section")? {
@@ -1947,9 +2063,27 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                     "each conclusion of rule \"{text}\" names a section, an item, a subject or a form"
                 )));
             };
+            if let Some((accepts_necessity, has_group)) = item_rule_properties.get(&target) {
+                enables_item = true;
+                if necessity.is_some() && !accepts_necessity {
+                    return Err(invalid(format!(
+                        "rule \"{text}\" gives a necessity to a line that has none"
+                    )));
+                }
+                if necessity.as_deref() == Some("one_of") && !has_group {
+                    return Err(invalid(format!(
+                        "rule \"{text}\" gives one_of to a line without a group"
+                    )));
+                }
+            }
             if linked.insert(target) {
                 writes.link(id, EdgeRelation::Enables, target);
             }
+        }
+        if necessity.is_some() && !enables_item {
+            return Err(invalid(format!(
+                "rule \"{text}\" gives a necessity but enables no line"
+            )));
         }
     }
 
@@ -2020,6 +2154,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     }
     counts.relations_completed = relations_completed.len();
 
+    graph.answered_from_reads()?;
     let committed = match writes
         .commit_tracking_key(
             ctx.runtime,
@@ -2031,7 +2166,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     {
         Ok(committed) => committed,
         Err(failure) if failure.tracked_key_held => {
-            let latest = Graph::load_written(ctx.runtime, ctx.token).await?;
+            let latest = Graph::load_for_document(ctx.runtime, ctx.token, &reads).await?;
             if let Some(winner) = latest.form_by_key(&key).filter(|form| {
                 prop_text(form, "form_id").as_deref() == Some(form_id.as_str())
                     && prop_text(form, "revision").as_deref() == Some(revision.as_str())
@@ -2298,11 +2433,25 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     let item_obj = params::object(&args, "item")?.ok_or_else(|| invalid("item is required"))?;
     let spec = item_spec(item_obj)?;
     let field = params::object(&args, "field")?;
+    let value_binding = params::object(&args, "value")?;
     let same_as = params::opt_text(&args, "same_as")?;
+    if value_binding.is_some() && (field.is_some() || same_as.is_some()) {
+        return Err(invalid("pass value with its field, not field or same_as"));
+    }
     if field.is_some() && same_as.is_some() {
         return Err(invalid("pass field or same_as, not both"));
     }
-    if field.is_none() && same_as.is_none() && vocab::item_needs_field(&spec.item_kind) {
+    if spec.relation == computed::COMPUTES && same_as.is_none() {
+        return Err(invalid(format!(
+            "item \"{}\" computes its field, so it binds a loaded field now: pass same_as, not field or value",
+            spec.label
+        )));
+    }
+    if field.is_none()
+        && same_as.is_none()
+        && value_binding.is_none()
+        && vocab::item_needs_field(&spec.item_kind)
+    {
         return Err(invalid(format!(
             "a {} item means a field: pass field with the proposed field, or same_as",
             spec.item_kind
@@ -2339,6 +2488,40 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
             .ok_or_else(|| invalid(format!("{key} has no section \"{section}\"")))?,
     };
 
+    let value_target = if let Some(binding) = value_binding {
+        let field_name = params::text(binding, "field")?;
+        let value_name = params::text(binding, "value")?;
+        let field = graph.find_field(&field_name)?;
+        refuse_general(&graph, field)?;
+        let on_form = graph.of_type(FORM_ITEM).into_iter().any(|item| {
+            prop_text(item, "form_key").as_deref() == Some(key.as_str())
+                && graph
+                    .out(item.id, EdgeRelation::VariantOf)
+                    .into_iter()
+                    .any(|target| {
+                        target == field.id
+                            || (graph.is(target, FIELD_VALUE)
+                                && graph.parent_field(target) == Some(field.id))
+                    })
+        });
+        if !on_form {
+            return Err(invalid(format!("field \"{field_name}\" is not on {key}")));
+        }
+        let value = graph
+            .values_of_field(field.id)
+            .into_iter()
+            .filter_map(|id| graph.get(id))
+            .find(|v| normalize(&v.name) == normalize(&value_name))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "value \"{value_name}\" does not belong to field \"{field_name}\""
+                ))
+            })?;
+        Some((field, value))
+    } else {
+        None
+    };
+
     let own_type = graph
         .document_type_of(form.id)
         .and_then(|t| prop_text(t, "document_type_id"))
@@ -2361,6 +2544,45 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
         .get("about")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let sources = computed::parse(
+        item_obj,
+        &spec.label,
+        &spec.relation,
+        &declared,
+        |wording| {
+            let field = graph.find_field(wording)?;
+            Ok((field.id, field.name.clone()))
+        },
+    )?;
+    // The computed-line checks run over the revision with the new line on it
+    // whenever the revision has a computing line or the new line is one.
+    let mut revision_lines = computed::stored_lines(&graph, &key)?;
+    if spec.relation == computed::COMPUTES
+        || revision_lines
+            .iter()
+            .any(|l| l.relation == computed::COMPUTES)
+    {
+        let bound = match (&value_target, same_as.as_deref()) {
+            (Some((field, _)), _) => Some(*field),
+            (None, Some(target)) => Some(graph.find_field(target)?),
+            (None, None) => None,
+        };
+        revision_lines.push(computed::Line {
+            label: spec.label.clone(),
+            relation: spec.relation.clone(),
+            about: about.clone(),
+            field: bound.map(|f| f.id),
+            field_name: bound.map(|f| f.name.clone()),
+            computed_from: sources.clone(),
+        });
+        computed::check_revision(&revision_lines)?;
+    }
+    if !sources.is_empty() {
+        properties.insert(
+            "computed_from".to_owned(),
+            Value::Array(sources.iter().map(computed::Source::stored).collect()),
+        );
+    }
 
     let proposed_field = if let Some(field) = field {
         let proposed = field_spec(field)?;
@@ -2378,13 +2600,39 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     };
     let mut writes = Writes::new(ctx.token);
     let mut warnings = Vec::new();
-    let item = writes.create_entity(FORM_ITEM, &spec.label, None, properties)?;
+    let item = writes.create_entity(
+        FORM_ITEM,
+        &spec.label,
+        spec.description.as_deref(),
+        properties,
+    )?;
     writes.link(parent, EdgeRelation::Contains, item);
 
     let mut reply = json!({
         "item": {"id": item.to_string(), "label": spec.label, "form": key},
     });
-    if let Some(target) = same_as {
+    if let Some((field, value)) = value_target {
+        refuse_role(
+            &declared,
+            &spec.label,
+            about.as_deref(),
+            &field.name,
+            &roles_of(field),
+        )?;
+        if spec.item_kind != "choice" {
+            warnings.push(format!(
+                "item \"{}\" has kind \"{}\" but binds a choice value of field \"{}\" with value_type \"{}\"",
+                spec.label,
+                spec.item_kind,
+                field.name,
+                prop_text(field, "value_type").as_deref().unwrap_or("unknown")
+            ));
+        }
+        writes.link(item, EdgeRelation::VariantOf, value.id);
+        reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
+        reply["value"] = json!({"id": value.id.to_string(), "name": value.name});
+        reply["status"] = json!("bound");
+    } else if let Some(target) = same_as {
         let field = graph.find_field(&target)?;
         refuse_general(&graph, field)?;
         refuse_role(
@@ -2570,423 +2818,88 @@ async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     Ok(reply)
 }
 
-/// forms.split: the item's wording names a different field than the live
-/// field of that name. One transaction, logged.
-pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    attempts(ctx, |graph| split_from(ctx, params.clone(), graph)).await
-}
-
-/// forms.split against `graph`, the namespace as read before the write.
-async fn split_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
-    let args = params::args(params)?;
-    let field_spec_text = params::text(&args, "field")?;
-    let item_spec_text = params::text(&args, "item")?;
-    let existing_name = params::text(&args, "existing_name")?;
-    let new_name = params::text(&args, "new_name")?;
-    let new_definition = params::text(&args, "new_definition")?;
-    let existing_definition = params::opt_text(&args, "existing_definition")?;
-    let general_definition = params::opt_text(&args, "general_definition")?;
-
-    let field = graph.find_field(&field_spec_text)?;
-    refuse_general(&graph, field)?;
-    let item = item_of(&graph, &item_spec_text)?;
-    refuse_bound(&graph, item)?;
-
-    // A field selector can be a UUID or the canonical name even when the
-    // item's proposal matched an alias. Older unbound items may only carry
-    // the pending wording or their printed label.
-    let held_wordings = alias_list(&field.name, &aliases(field));
-    let shared = [
-        prop_text(item, "matched_field_wording"),
-        prop_text(item, "field_pending"),
-        Some(label(item)),
-        Some(field_spec_text),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|wording| {
-        let folded = normalize(&wording);
-        held_wordings
-            .iter()
-            .find(|held| normalize(held) == folded)
-            .cloned()
-    })
-    .unwrap_or_else(|| field.name.clone());
-    let shared_folded = normalize(&shared);
-    let existing_folded = normalize(&existing_name);
-    let new_folded = normalize(&new_name);
-    if existing_folded == new_folded {
-        return Err(invalid("existing_name and new_name must differ"));
-    }
-    if existing_folded == shared_folded || new_folded == shared_folded {
-        return Err(invalid(format!(
-            "the new names must differ from the shared wording \"{shared}\""
-        )));
-    }
-    for (name, except) in [(&existing_name, Some(field.id)), (&new_name, None)] {
-        let owners = graph.owners(name, except);
-        if !owners.is_empty() {
-            return Err(invalid(format!(
-                "field_name_taken: \"{name}\" already names {}",
-                quoted_names(&owners)
-            )));
-        }
-        refuse_former_name(ctx, &graph, name, except).await?;
-    }
-    let others = graph.owners(&shared, Some(field.id));
-    if !others.is_empty() {
-        return Err(invalid(format!(
-            "shared_wording_ambiguous: \"{shared}\" also names {}; resolve that first",
-            quoted_names(&others)
-        )));
-    }
-    let value_type = prop_text(field, "value_type").unwrap_or_else(|| "text".to_owned());
-    let form = prop_text(item, "form_key").unwrap_or_default();
-    let item_label = label(item);
-
-    let mut writes = Writes::new(ctx.token);
-
-    let mut properties = props(field);
-    let mut kept = vec![existing_name.clone()];
-    for alias in aliases(field) {
-        let folded = normalize(&alias);
-        if folded != shared_folded
-            && folded != existing_folded
-            && !kept.iter().any(|k| normalize(k) == folded)
-        {
-            kept.push(alias);
-        }
-    }
-    properties.insert("aliases".to_owned(), json!(kept));
-    let mut former = strings(properties.get("former_names"));
-    let old_name = normalize(&field.name);
-    if old_name != shared_folded && old_name != existing_folded {
-        former.push(field.name.clone());
-    }
-    former.push(shared.clone());
-    properties.insert("former_names".to_owned(), json!(former));
-    if let Some(definition) = &existing_definition {
-        properties.insert("definition".to_owned(), json!(definition));
-    }
-    writes.update_entity(field, Some(&existing_name), None, Some(properties))?;
-    // A name with no word in it folds to nothing and claims nothing, as for a
-    // new field.
-    if !existing_folded.is_empty() {
-        writes.add_key(field.id, wording_key(&existing_name));
-    }
-
-    let (narrow, _) = stage_field(
-        &mut writes,
-        &FieldSpec {
-            name: new_name.clone(),
-            definition: new_definition,
-            value_type: value_type.clone(),
-            aliases: Vec::new(),
-            values: Vec::new(),
-            exclusive: false,
-            comparison: prop_text(field, "comparison"),
-            known_as: Vec::new(),
-            narrows: None,
-            roles: Vec::new(),
-        },
-    )?;
-    writes.link(item.id, EdgeRelation::VariantOf, narrow);
-    if !new_folded.is_empty() {
-        writes.add_key(narrow, wording_key(&new_name));
-    }
-    let mut warnings = Vec::new();
-    let settled = settle_pending(
-        &graph,
-        &mut writes,
-        item,
-        "forms.split",
-        narrow,
-        &HashMap::new(),
-        &mut warnings,
-    )?;
-
-    let general = writes.create_entity(
-        FIELD,
-        &shared,
-        None,
-        map([
-            (
-                "definition",
-                json!(general_definition
-                    .unwrap_or_else(|| format!("Any of: {existing_name}; {new_name}."))),
-            ),
-            ("value_type", json!(value_type)),
-            ("aliases", json!([shared])),
-            ("general", json!(true)),
-            ("means", json!([field.id.to_string(), narrow.to_string()])),
-        ]),
-    )?;
-    writes.link(general, EdgeRelation::Contains, field.id);
-    writes.link(general, EdgeRelation::Contains, narrow);
-
-    decision_note(
-        &mut writes,
-        &format!(
-            "The wording \"{shared}\" names two fields: the items that already meant it now mean \"{existing_name}\", and the item \"{item_label}\" on {form} means \"{new_name}\"."
-        ),
-        map([
-            ("verb", json!("forms.split")),
-            ("shared_name", json!(shared)),
-            ("existing_name", json!(existing_name)),
-            ("new_name", json!(new_name)),
-            ("form", json!(form)),
-        ]),
-        general,
-    )?;
-
-    let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
-    warnings.extend(committed.index_warning);
-    Ok(json!({
-        "rules_settled": settled,
-        "status": "split",
-        "general": {"id": general.to_string(), "name": shared},
-        "existing": {"id": field.id.to_string(), "name": existing_name},
-        "new": {"id": narrow.to_string(), "name": new_name},
-        "item": {"id": item.id.to_string(), "label": item_label, "form": form},
-        "warnings": warnings,
-    }))
-}
-
-fn check_replay_key(
-    name: &str,
-    supplied: &str,
-    computed: Option<String>,
-) -> Result<(), RuntimeError> {
-    match computed {
-        Some(key) if key == supplied => Ok(()),
-        Some(key) => Err(invalid(format!(
-            "replay_key_mismatch: node {name:?} has supplied key {supplied:?}, recomputed key {key:?}"
-        ))),
-        None => Err(invalid(format!(
-            "replay_key_mismatch: node {name:?} has supplied key {supplied:?}, but its content key cannot be computed"
-        ))),
-    }
-}
-
-/// forms.replay: rebuild an exported graph in one transaction.
+/// forms.replay: rebuild an exported graph, in one transaction when it fits in one forms write
+/// and in units otherwise (ADR-223 Amendment 3).
 pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    attempts(ctx, |graph| replay_from(ctx, params.clone(), graph)).await
+    replay_within(ctx, params, ReplayLimits::default()).await
+}
+
+/// forms.replay with its units cut, and the run stopped, as `limits` says.
+async fn replay_within(
+    ctx: &Ctx<'_>,
+    params: Value,
+    limits: ReplayLimits,
+) -> Result<Value, RuntimeError> {
+    attempts(ctx, |graph| {
+        replay_units_from(ctx, params.clone(), graph, limits)
+    })
+    .await
 }
 
 /// forms.replay against `graph`, the namespace as read before the write.
+#[cfg(test)]
 async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
+    replay_units_from(ctx, params, graph, ReplayLimits::default()).await
+}
+
+/// forms.replay against `graph`: validate the whole document, then write it as one write, start
+/// a replay of several units, resume the one the namespace's marker names, or, with `abandon`,
+/// remove it.
+async fn replay_units_from(
+    ctx: &Ctx<'_>,
+    params: Value,
+    graph: Graph,
+    limits: ReplayLimits,
+) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
+    let abandon = replay_units::abandon_requested(&args)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     replay_necessity::check(doc)?;
     super::replay_premises::check(doc)?;
+    super::replay_computed::check(doc)?;
     rule_origin::replay(doc)?;
-    let nodes = params::list(doc, "nodes")?;
-    let edges = params::list(doc, "edges")?;
-    let log = params::list(doc, "log")?;
-
-    let present: HashSet<String> = graph.nodes().filter_map(|n| graph.key(n.id)).collect();
-
-    let mut ids: HashMap<String, Uuid> = HashMap::new();
-    let mut clashes = Vec::new();
-    for node in nodes {
-        let key = params::text(params::entry(node, "node")?, "key")?;
-        if present.contains(&key) {
-            clashes.push(key.clone());
+    let digest = replay_units::digest(doc)?;
+    match replay_units::marker(ctx).await? {
+        Some(marker) if abandon && marker.abandons(&digest) => {
+            let replay = marker.replay_id();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::abandon(ctx, staged, &digest, &marker, limits).await
         }
-        if ids.insert(key.clone(), Uuid::new_v4()).is_some() {
-            return Err(invalid(format!("the document lists node {key} twice")));
+        None if abandon => Err(replay_units::not_in_progress(&digest)),
+        Some(marker) if !abandon && marker.resumes(&digest) => {
+            let replay = marker.replay_id();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::resume(ctx, staged, &digest, replay, marker.written(), limits).await
         }
-    }
-    let id_of = |key: &str| -> Result<Uuid, RuntimeError> {
-        ids.get(key).copied().ok_or_else(|| {
-            invalid(format!(
-                "the document refers to {key}, which it does not list"
-            ))
-        })
-    };
-
-    let mut writes = Writes::new(ctx.token);
-    let mut fields = HashMap::new();
-    let mut field_values = Vec::new();
-    // The field of the document that answers to each folded wording.
-    let mut wording_fields: HashMap<String, String> = HashMap::new();
-    for node in nodes {
-        let node = params::entry(node, "node")?;
-        let key = node
-            .get("key")
-            .and_then(scalar)
-            .ok_or_else(|| invalid("key is required"))?;
-        let entity_type = params::text(node, "type")?;
-        if !vocab::ALL_TYPES.contains(&entity_type.as_str()) {
-            return Err(invalid(format!(
-                "node {key} has type \"{entity_type}\", not a forms type"
-            )));
-        }
-        let id = id_of(key.trim())?;
-        let name = params::text(node, "name")?;
-        let mut properties = params::object(node, "properties")?
-            .cloned()
-            .unwrap_or_default();
-        proposed::validate_replay(&entity_type, &properties)?;
-        if entity_type == FORM {
-            if let Some(pending) = properties.get("relations_pending") {
-                check_replay_pending(key.trim(), pending)?;
-            }
-        }
-        if let Some(means) = properties.get("means") {
-            let mapped = strings(Some(means))
-                .iter()
-                .map(|k| id_of(k).map(|id| id.to_string()))
-                .collect::<Result<Vec<_>, _>>()?;
-            properties.insert("means".to_owned(), json!(mapped));
-        }
-        if let Some(groups) = properties.get("premise_groups") {
-            let mapped =
-                super::premises::map_targets(groups, |key| id_of(key).map(|id| id.to_string()))?;
-            properties.insert("premise_groups".to_owned(), mapped);
-        }
-        // A field's names in vocabularies are keys as well as a property.
-        if entity_type == FIELD {
-            for (vocabulary, name) in known_as_pairs(properties.get("known_as")) {
-                writes.add_key(id, field_name_key(&vocabulary, &name));
-            }
-        }
-        // A field claims its name and each alias, as forms.load claims them, and
-        // a general field claims none.
-        let general = properties.get("general").and_then(Value::as_bool) == Some(true);
-        if entity_type == FIELD && !general {
-            let aliases = strings(properties.get("aliases"));
-            let mut seen = HashSet::new();
-            for wording in std::iter::once(&name).chain(&aliases) {
-                let folded = normalize(wording);
-                if folded.is_empty() || !seen.insert(folded.clone()) {
-                    continue;
+        Some(marker) => Err(replay_units::in_progress(&marker)),
+        None => {
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Drawn)?;
+            if replay_units::units(&staged.rows, limits.unit_capacity()).len() == 1 {
+                let mut writes = Writes::new(ctx.token);
+                for row in staged.rows {
+                    writes.append(row.writes);
                 }
-                if let Some(other) = wording_fields.insert(folded, name.clone()) {
-                    return Err(invalid(format!(
-                        "replay_wording_shared: fields \"{other}\" and \"{name}\" of the document both answer to \"{wording}\", nothing was written"
-                    )));
-                }
-                writes.add_key(id, wording_key(wording));
+                let committed = writes
+                    .commit_replay(ctx.runtime, ctx.registry, ctx.token)
+                    .await?;
+                return Ok(json!({
+                    "replayed": true,
+                    "counts": staged.counts,
+                    "warnings": committed.index_warning.into_iter().collect::<Vec<_>>(),
+                }));
             }
-        }
-        let properties = property_map(properties)?;
-        if entity_type != FIELD_VALUE {
-            check_replay_key(
-                &name,
-                &key,
-                node_content_key(
-                    &entity_type,
-                    &name,
-                    |key| properties.get(key).and_then(staged_property_text),
-                    || None,
-                ),
-            )?;
-        }
-        // A document type and an issuer claim what identifies them, as forms.load claims them.
-        let identity_claim = match entity_type.as_str() {
-            DOCUMENT_TYPE => properties
-                .get("document_type_id")
-                .and_then(staged_property_text)
-                .map(|type_id| document_type_entity_key(&type_id)),
-            FORM_ISSUER => Some(issuer_entity_key(&name)),
-            _ => None,
-        };
-        writes.create_entity_with_id(
-            id,
-            &entity_type,
-            &name,
-            params::opt_text(node, "description")?.as_deref(),
-            properties,
-        );
-        if let Some(claim) = identity_claim {
-            writes.add_key(id, claim);
-        }
-        match entity_type.as_str() {
-            FORM => writes.add_key(id, form_revision_entity_key(&key)?),
-            FIELD => {
-                fields.insert(id, name);
-            }
-            FIELD_VALUE => field_values.push((id, name, key)),
-            _ => {}
+            replay_units::refuse_oversized_rows(&staged.rows, limits)?;
+            let replay = Uuid::new_v4();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::write_units(ctx, staged, &digest, replay, 0, limits).await
         }
     }
-    // Export chooses the first containing field by name (UUID only breaks ties).
-    let mut parent_fields = HashMap::<Uuid, &str>::new();
-    for edge in edges {
-        let edge = params::entry(edge, "edge")?;
-        let source = id_of(&params::text(edge, "source")?)?;
-        let relation = relation_named(&params::text(edge, "relation")?)?;
-        let target = id_of(&params::text(edge, "target")?)?;
-        if relation == EdgeRelation::Contains {
-            if let Some(name) = fields.get(&source).map(String::as_str) {
-                parent_fields
-                    .entry(target)
-                    .and_modify(|held| *held = (*held).min(name))
-                    .or_insert(name);
-            }
-        }
-        writes.link(source, relation, target);
-    }
-    for (id, name, key) in field_values {
-        check_replay_key(
-            &name,
-            &key,
-            node_content_key(
-                FIELD_VALUE,
-                &name,
-                |_| None,
-                || parent_fields.get(&id).copied(),
-            ),
-        )?;
-    }
-    if !clashes.is_empty() {
-        clashes.sort();
-        return Err(invalid(format!(
-            "{} node(s) of the document are already present, nothing was written: {}",
-            clashes.len(),
-            clashes
-                .iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-    // A replayed field claims its wordings, and a field already here may answer
-    // to one of them or keep it as a former name.
-    if !fields.is_empty() {
-        let held = graph.of_type(FIELD).len();
-        if held > 0 {
-            return Err(invalid(format!(
-                "replay_namespace_holds_fields: the namespace holds {held} field(s); forms.replay writes fields only into a namespace that holds none, nothing was written"
-            )));
-        }
-    }
-    for entry in log {
-        let entry = params::entry(entry, "log entry")?;
-        let properties: Map<String, Value> = params::object(entry, "properties")?
-            .map(|p| {
-                p.iter()
-                    .filter(|(k, _)| LOG_KEYS.contains(&k.as_str()))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let note = writes.create_note(DECISION, &params::text(entry, "content")?, properties)?;
-        for target in params::string_list(entry, "annotates")? {
-            writes.link(note, EdgeRelation::Annotates, id_of(&target)?);
-        }
-    }
-
-    let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
-    Ok(json!({
-        "replayed": true,
-        "counts": {"nodes": nodes.len(), "edges": edges.len(), "log": log.len()},
-        "warnings": committed.index_warning.into_iter().collect::<Vec<_>>(),
-    }))
 }
 
 #[cfg(test)]
 #[path = "write_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "replay_measurement_tests.rs"]
+mod replay_measurement_tests;

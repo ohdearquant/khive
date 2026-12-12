@@ -3,7 +3,10 @@
 //! Wraps `StorageBackend` and query compilation into a single Rust API surface.
 
 mod canonical_apply;
-pub use canonical_apply::prepare_canonical_changeset;
+pub use canonical_apply::{
+    canonical_edge_record, canonical_entity_record, canonical_note_record,
+    prepare_canonical_changeset, prepare_canonical_changeset_within,
+};
 
 #[cfg(test)]
 mod test_process;
@@ -73,6 +76,13 @@ pub mod hooks;
 mod index_repair;
 #[cfg(feature = "native-rerank")]
 pub mod native_reranker;
+mod query_expansion;
+mod query_expansion_config;
+pub use query_expansion::{
+    ExpansionBudget, ExpansionCharge, ExpansionParentStop, ExpansionScope, ExpansionSeedPolicy,
+    QueryExpander, QueryExpansionRequest,
+};
+pub use query_expansion_config::{ExpansionLimits, QueryExpanderIdentity, QueryExpansionPolicy};
 mod query_tuple_limit;
 pub use index_repair::IndexRepairReport;
 pub mod channel_section;
@@ -198,11 +208,12 @@ pub use engine_config::{
     BlobConfig, BrainSectionConfig, CodeIngestSectionConfig, CodeMapConfig, ComputerEndpoint,
     ComputerKey, ComputerKeyError, ComputerKeyRefusal, ComputerSectionConfig, ConfigError,
     EngineConfig, GateSectionConfig, GitDigestSectionConfig, GitRepoAccess, GitWriteEntryConfig,
-    GitWriteSectionConfig, KhiveConfig, KnowledgeSectionConfig, MemorySectionConfig, PackConfig,
-    ResolvedWalCeiling, ShareSectionConfig, ShareTargetConfig, StorageSectionConfig,
-    COMMAND_RUNNING_PACKS, COMPUTER_ROUTABLE_PACKS, DEFAULT_COMPUTER_CALL_TIMEOUT_S,
-    DEFAULT_SHARE_FILES, DEFAULT_SHARE_TOTAL_BYTES, MAX_COMPUTER_CALL_TIMEOUT_S,
-    MAX_COMPUTER_KEY_BYTES, MAX_SHARE_FILES, MAX_SHARE_FILE_BYTES, MAX_SHARE_TOTAL_BYTES,
+    GitWriteSectionConfig, KhiveConfig, KnowledgeSectionConfig, MemorySectionConfig,
+    NamespaceBindingRow, PackConfig, PostgresBackendSettings, ResolvedWalCeiling,
+    ShareSectionConfig, ShareTargetConfig, StorageSectionConfig, COMMAND_RUNNING_PACKS,
+    COMPUTER_ROUTABLE_PACKS, DEFAULT_COMPUTER_CALL_TIMEOUT_S, DEFAULT_SHARE_FILES,
+    DEFAULT_SHARE_TOTAL_BYTES, MAX_COMPUTER_CALL_TIMEOUT_S, MAX_COMPUTER_KEY_BYTES,
+    MAX_SHARE_FILES, MAX_SHARE_FILE_BYTES, MAX_SHARE_TOTAL_BYTES,
 };
 pub use error::{
     fts_text_leg_or_err, AdmissionFailureContext, AuditObligationFailure, AuditObligationReason,
@@ -230,6 +241,10 @@ pub use event_store_guard::EventAttribution;
 pub use fusion::FusionStrategy;
 pub use graph_traversal::PathNode;
 pub use kg_read::{KgNeighborRead, KgNeighborWindow};
+mod memory_census;
+mod neighbor_cursor;
+mod opaque_cursor;
+mod supersede_reference;
 pub use khive_db::env::{env_flag, env_parse_or};
 pub use khive_db::{
     checkpoint_once, run_checkpoint_task, run_migrations, stores::event::event_insert_statements,
@@ -238,15 +253,23 @@ pub use khive_db::{
 pub use khive_gate::{
     classify_operation, is_valid_mailbox_actor_label, split_stamped_label, ActorRef, AllowAllGate,
     AuditDecision, AuditEvent, CallerEnrollmentGate, Gate, GateContext, GateDecision, GateError,
-    GateRef, GateRequest, MailboxPolicyError, MailboxReadGate, Obligation, OperationAccess,
-    CLASSIFIED_OPERATIONS, OPERATION_CLASSIFIER_VERSION, RUNTIME_STAMPED_ACTOR_KINDS,
+    GateRef, GateRequest, MailboxPolicyError, MailboxReadGate, NamespaceBinding,
+    NamespaceBindingMode, NamespaceBindings, Obligation, OperationAccess, WouldRefuse,
+    WouldRefuseById, CLASSIFIED_OPERATIONS, OPERATION_CLASSIFIER_VERSION,
+    RUNTIME_STAMPED_ACTOR_KINDS,
 };
 pub use khive_storage::types::TraversalOptions;
 pub use khive_storage::{EventObservation, EventView, ObservationRole, ReferentKind};
 pub use khive_types::namespace::Namespace;
 pub use mailbox_view::MailboxView;
+pub use memory_census::{
+    CensusNamespace, MemoryCensusError, MemoryCensusFinding, MemoryCensusPage, MemoryCensusScope,
+};
 #[cfg(feature = "native-rerank")]
 pub use native_reranker::RuntimeRerankDocumentResolver;
+pub use neighbor_cursor::{
+    KgNeighborScan, NeighborContinuation, NeighborCursorQuery, NeighborCursorScope,
+};
 pub use note_create::{effective_create_tags, EffectiveCreateTags};
 pub use note_patch::NotePatchOutcome;
 pub use objectives::{
@@ -262,20 +285,22 @@ pub use operations::{
 };
 pub use operations::{
     base_entity_endpoint_rules, base_entity_rule_allows, endpoint_matches,
-    entity_carries_create_payload, entity_key_add_plans, entity_key_conflict,
-    hex_prefix_to_uuid_pattern, keyed_replay_assertion_plan, merge_entry_metadata,
-    same_create_payload, uuid_prefix_bounds, validate_entity_alias, ConditionalInsertStage,
-    EdgeEndpointKind, EntityAliasChange, EntityAliasReport, EntityCreateSpec, EntityKeyAdd,
-    KeyedEntityCreate, KeyedEntityReload, LinkSpec, NoteCreateSpec, NoteSearchHit,
-    NoteSearchOutcome, PendingEntityId, PostCommitDegradation, PrefixScope, QueryResult, Resolved,
-    ENTITY_KEY_ADD_HELD_LABEL, ENTITY_KEY_ADD_LIVE_LABEL,
+    entity_carries_create_payload, entity_key_absence_plan, entity_key_add_plans,
+    entity_key_conflict, hex_prefix_to_uuid_pattern, keyed_replay_assertion_plan,
+    merge_entry_metadata, same_create_payload, uuid_prefix_bounds, validate_entity_alias,
+    ConditionalInsertStage, EdgeEndpointKind, EntityAliasChange, EntityAliasReport,
+    EntityCreateSpec, EntityKeyAdd, KeyedEntityCreate, KeyedEntityReload, LinkSpec, NoteCreateSpec,
+    NoteSearchHit, NoteSearchOutcome, PendingEntityId, PostCommitDegradation, PrefixScope,
+    QueryResult, Resolved, ENTITY_KEY_ABSENCE_LABEL, ENTITY_KEY_ADD_HELD_LABEL,
+    ENTITY_KEY_ADD_LIVE_LABEL,
 };
 pub use pack::{
-    resolve_explicit_namespace, ChannelIngestCapability, DispatchHook, HandlerDef,
+    resolve_explicit_namespace, CallScope, ChannelIngestCapability, DispatchHook, HandlerDef,
     IdResolutionMode, IngestAuditStore, InterceptedDispatchResult, KindHook, NoteEmbeddingPolicy,
     NoteEmbeddingPolicySpec, NoteKindSpec, NoteLifecycleSpec, NoteUpdateEffect, PackByIdResolver,
-    PackFactory, PackInstall, PackLoadError, PackMetadataRegistry, PackRegistration, PackRegistry,
-    PackRuntime, PackSchemaCollisionError, PackSchemaPlan, ParamDef, RequestIdentity, SchemaPlan,
+    PackFactory, PackInstall, PackLoadError, PackMetadataRegistry, PackPostgresMigration,
+    PackPostgresMigrationError, PackRegistration, PackRegistry, PackRuntime,
+    PackSchemaCollisionError, PackSchemaPlan, ParamDef, RequestIdentity, RequestScope, SchemaPlan,
     VerbCategory, VerbPresentationPolicy, VerbRegistry, VerbRegistryBuilder, VerifiedActor,
     Visibility, AUDIT_PERSISTENCE_SKIPPED_READ_ONLY,
 };

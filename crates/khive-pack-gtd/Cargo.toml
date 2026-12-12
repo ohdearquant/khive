@@ -14,11 +14,15 @@ description = "GTD verb pack — task lifecycle (assign/next/complete/transition
 [lib]
 bench = false
 
+[features]
+default = []
+postgres = []
+
 [dependencies]
-khive-types = { version = "0.26.0", path = "../khive-types", features = ["serde"] }
-khive-runtime = { version = "0.26.0", path = "../khive-runtime" }
+khive-types = { version = "0.28.0", path = "../khive-types", features = ["serde"] }
+khive-runtime = { version = "0.28.0", path = "../khive-runtime" }
 inventory = { workspace = true }
-khive-storage = { version = "0.26.0", path = "../khive-storage" }
+khive-storage = { version = "0.28.0", path = "../khive-storage" }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -28,9 +32,13 @@ uuid = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-khive-runtime = { version = "0.26.0", path = "../khive-runtime", features = ["test-internals"] }
+khive-db = { version = "0.28.0", path = "../khive-db", features = ["test-support"] }
+khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres", features = ["postgres"] }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+khive-runtime = { version = "0.28.0", path = "../khive-runtime", features = ["test-internals"] }
 tokio = { workspace = true, features = ["full"] }
-khive-pack-kg = { version = "0.26.0", path = "../khive-pack-kg" }
+khive-pack-kg = { version = "0.28.0", path = "../khive-pack-kg" }
 criterion = { workspace = true }
 lattice-embed = { workspace = true }
 

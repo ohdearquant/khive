@@ -44,7 +44,9 @@ fn memory_backend() -> StorageBackend {
         vector_tables_ready: Default::default(),
         text_tables_ready: Default::default(),
         sparse_tables_ready: Default::default(),
-        notes_seq_repair_runs: AtomicUsize::new(0),
+        notes_seq_repair_runs: Arc::new(AtomicUsize::new(0)),
+        notes_init_attempts: Default::default(),
+        notes_init_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         store_schemas: std::array::from_fn(|_| Arc::new(StoreSchemaGate::default())),
     }
 }

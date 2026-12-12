@@ -93,7 +93,8 @@ pub(crate) enum RuleStatus {
 }
 
 /// One condition of a rule or a requirement: a fact test, a step's completion, an observation
-/// of a status word, or the latest result of a check (ADR-222 A3.1).
+/// of a status word, the latest result of a check (ADR-222 A3.1), or whether a slot is bound
+/// (A37.4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Term {
@@ -102,23 +103,43 @@ pub(crate) enum Term {
     Step(StepTerm),
     Observation(ObservationTerm),
     Check(CheckTerm),
+    Slot(SlotTerm),
+}
+
+/// Holds when slot `name` has at least one binding at the as-of time (`bound: true`) or none
+/// (`bound: false`). A history holds the bindings made and no record that one was not made, so
+/// the term is never missing. It may name a repeating slot anywhere a term is read: whether such
+/// a slot has any binding is one answer for the operation (A37.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlotTerm {
+    pub name: String,
+    pub bound: bool,
 }
 
 mod gap_codes;
 pub(crate) use gap_codes::{InputGapCode, RequirementGapCode};
 
+pub(crate) mod contract_parts;
+pub(crate) mod part_diff;
+
 mod conditions;
 pub(crate) use conditions::Condition;
 use conditions::{condition_leaves, parse_conditions, ConditionInput};
 
+mod field_names;
+pub(crate) use field_names::{named_fields, write_canonical_field_names};
+
 /// Holds when an observation with `word`, about the subject, applies at the as-of time. The
-/// subject is found as for a fact term.
+/// subject is found as for a fact term; `by`, when given, names the producing identity's slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ObservationTerm {
     pub word: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// Holds when the latest result of check `name` about the subject is `result`, or one of
@@ -374,6 +395,8 @@ struct DocumentInput {
     goal_list: Option<Value>,
     #[serde(default)]
     word_list: Option<Value>,
+    #[serde(default)]
+    approver_list: Option<Value>,
 }
 
 /// The deployment's order between the places a value can be read from (ADR-222 A2.6): document
@@ -409,6 +432,39 @@ pub(crate) struct Goal {
 pub(crate) struct WordList {
     pub version: i64,
     pub words: Vec<Word>,
+}
+
+/// The roles each actor holds in a namespace for approving contract parts (ADR-222 A25.1). A
+/// namespace holds one list, versioned like a source order, and the newest is in force. Actor
+/// ids are kept as the calls' tokens carry them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApproverList {
+    pub version: i64,
+    pub approvers: Vec<Approver>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approver {
+    pub actor: String,
+    pub roles: Vec<String>,
+}
+
+impl ApproverList {
+    /// Whether the list gives any actor a role.
+    pub(crate) fn gives_any(&self) -> bool {
+        self.approvers
+            .iter()
+            .any(|approver| !approver.roles.is_empty())
+    }
+
+    /// Whether the list gives `actor` the role `role`.
+    pub(crate) fn holds(&self, actor: &str, role: &str) -> bool {
+        self.approvers
+            .iter()
+            .any(|approver| approver.actor == actor && approver.roles.iter().any(|r| r == role))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +585,8 @@ struct StepTypeInput {
     act: Option<String>,
     by: String,
     #[serde(default)]
+    via: Option<String>,
+    #[serde(default)]
     quantifier: Option<Quantifier>,
     #[serde(default)]
     requires: Vec<Requirement>,
@@ -571,6 +629,8 @@ struct TypeInput {
     reopens: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     facts: Option<Vec<FactField>>,
+    #[serde(default, deserialize_with = "contract_parts::given_approvers")]
+    approvers: Option<contract_parts::Approvers>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,6 +691,8 @@ struct StepInput {
     act: Option<String>,
     #[serde(default)]
     by: Option<String>,
+    #[serde(default)]
+    via: Option<String>,
     #[serde(default)]
     step_type: Option<PinInput>,
     #[serde(default)]
@@ -717,6 +779,12 @@ pub(crate) struct OperationType {
     /// before it keeps its digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<Vec<FactField>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "contract_parts::given_approvers"
+    )]
+    pub approvers: Option<contract_parts::Approvers>,
 }
 
 impl OperationType {
@@ -787,6 +855,10 @@ pub(crate) struct StepType {
     pub name: String,
     pub act: String,
     pub by: String,
+    /// The non-repeating slot whose system carries the act (ADR-222 A3.4).
+    /// Omission preserves the canonical bytes of step types published before `via`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantifier: Option<Quantifier>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -848,8 +920,8 @@ pub(crate) struct Compiled {
 pub(crate) type Available = BTreeMap<(String, i64), (StepType, String)>;
 
 /// What one document publishes: the step types it gives on their own, then its operation
-/// types with the step types given inside them, and the namespace's source order, goal list
-/// and word list where it gives them.
+/// types with the step types given inside them, and the namespace's source order, goal list,
+/// word list and approver list where it gives them.
 #[derive(Debug)]
 pub(crate) struct Document {
     pub step_types: Vec<Stored>,
@@ -857,6 +929,7 @@ pub(crate) struct Document {
     pub source_order: Option<(Stored, SourceOrder)>,
     pub goal_list: Option<(Stored, GoalList)>,
     pub word_list: Option<(Stored, WordList)>,
+    pub approver_list: Option<(Stored, ApproverList)>,
 }
 
 /// The step types a document names by id and version, those it gives and those its steps
@@ -897,17 +970,18 @@ pub(crate) fn compile_document(
     document: &Value,
     published: &Available,
 ) -> Result<Document, Refusal> {
-    let input: DocumentInput = serde_json::from_value(document.clone())
-        .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let input: DocumentInput =
+        parse_member(document, "").map_err(|e| Refusal::new("invalid_document", e))?;
     if input.operation_types.is_empty()
         && input.step_types.is_empty()
         && input.source_order.is_none()
         && input.goal_list.is_none()
         && input.word_list.is_none()
+        && input.approver_list.is_none()
     {
         return Err(Refusal::new(
             "invalid_document",
-            "the document lists no operation type, no step type, no source order, no goal list and no word list",
+            "the document lists no operation type, no step type, no source order, no goal list, no word list and no approver list",
         ));
     }
     let source_order = input
@@ -925,11 +999,16 @@ pub(crate) fn compile_document(
         .as_ref()
         .map(compile_word_list)
         .transpose()?;
+    let approver_list = input
+        .approver_list
+        .as_ref()
+        .map(compile_approver_list)
+        .transpose()?;
     let mut available = published.clone();
     let mut step_types = Vec::with_capacity(input.step_types.len());
     let mut seen_steps = BTreeSet::new();
-    for source in &input.step_types {
-        let (stored, step_type) = compile_step_type(source)?;
+    for (index, source) in input.step_types.iter().enumerate() {
+        let (stored, step_type) = compile_step_type(source, &format!("step_types[{index}]"))?;
         let key = (stored.id.clone(), stored.version);
         if !seen_steps.insert(key.clone()) {
             return Err(Refusal::new(
@@ -956,8 +1035,8 @@ pub(crate) fn compile_document(
     }
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(input.operation_types.len());
-    for source in &input.operation_types {
-        let compiled = compile_type(source, &available)?;
+    for (index, source) in input.operation_types.iter().enumerate() {
+        let compiled = compile_type(source, &available, &format!("operation_types[{index}]"))?;
         let key = (compiled.definition.id.clone(), compiled.definition.version);
         if !seen.insert(key) {
             return Err(Refusal::new(
@@ -976,6 +1055,26 @@ pub(crate) fn compile_document(
         source_order,
         goal_list,
         word_list,
+        approver_list,
+    })
+}
+
+/// `value` read as `T`. When a member does not fit, the message names it by its path from `at`,
+/// such as `operation_types[0].steps: invalid type: map, expected a sequence`.
+fn parse_member<T: serde::de::DeserializeOwned>(value: &Value, at: &str) -> Result<T, String> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        let inner = error.path().to_string();
+        let path = match (at, inner.as_str()) {
+            (at, ".") => at.to_owned(),
+            ("", inner) => inner.to_owned(),
+            (at, inner) if inner.starts_with('[') => format!("{at}{inner}"),
+            (at, inner) => format!("{at}.{inner}"),
+        };
+        if path.is_empty() {
+            error.inner().to_string()
+        } else {
+            format!("{path}: {}", error.inner())
+        }
     })
 }
 
@@ -995,8 +1094,8 @@ fn check_version_number(source: &Value, owner: &str) -> Result<(), Refusal> {
 /// is written.
 fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal> {
     check_version_number(source, "source_order")?;
-    let order: SourceOrder = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", format!("source_order: {e}")))?;
+    let order: SourceOrder =
+        parse_member(source, "source_order").map_err(|e| Refusal::new("invalid_document", e))?;
     if order.version < 1 {
         return Err(Refusal::new(
             "invalid_version",
@@ -1041,6 +1140,9 @@ fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal
     Ok((stored, order))
 }
 
+const MAX_NAMESPACE_LIST_ENTRIES: usize = 1024;
+const MAX_NAMESPACE_LIST_BYTES: usize = 256 * 1024;
+
 /// The checks a goal list and a word list share: an integer version of 1 or more, at least one
 /// entry, and each name non-empty with no surrounding space and named once, two names that
 /// fold to one being the same name.
@@ -1061,6 +1163,15 @@ fn check_namespace_list<'a>(
         return Err(Refusal::new(
             "invalid_document",
             format!("{list} lists no {entry}"),
+        ));
+    }
+    if names.len() > MAX_NAMESPACE_LIST_ENTRIES {
+        return Err(Refusal::new(
+            "namespace_list_too_many_entries",
+            format!(
+                "{list} has {} entries; the limit is {MAX_NAMESPACE_LIST_ENTRIES}",
+                names.len()
+            ),
         ));
     }
     let mut seen = BTreeSet::new();
@@ -1084,8 +1195,8 @@ fn check_namespace_list<'a>(
 /// A goal list (ADR-222 A15.2): a version and the goals operations of the namespace may name.
 fn compile_goal_list(source: &Value) -> Result<(Stored, GoalList), Refusal> {
     check_version_number(source, "goal_list")?;
-    let list: GoalList = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", format!("goal_list: {e}")))?;
+    let list: GoalList =
+        parse_member(source, "goal_list").map_err(|e| Refusal::new("invalid_document", e))?;
     check_namespace_list(
         "goal_list",
         list.version,
@@ -1098,7 +1209,7 @@ fn compile_goal_list(source: &Value) -> Result<(Stored, GoalList), Refusal> {
     }
     let value =
         serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
-    let stored = store("goal_list", "goal_list", list.version, &value, source)?;
+    let stored = store_namespace_list("goal_list", list.version, &value, source)?;
     Ok((stored, list))
 }
 
@@ -1106,8 +1217,8 @@ fn compile_goal_list(source: &Value) -> Result<(Stored, GoalList), Refusal> {
 /// observations use, each with what it means.
 fn compile_word_list(source: &Value) -> Result<(Stored, WordList), Refusal> {
     check_version_number(source, "word_list")?;
-    let list: WordList = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", format!("word_list: {e}")))?;
+    let list: WordList =
+        parse_member(source, "word_list").map_err(|e| Refusal::new("invalid_document", e))?;
     check_namespace_list(
         "word_list",
         list.version,
@@ -1117,16 +1228,93 @@ fn compile_word_list(source: &Value) -> Result<(Stored, WordList), Refusal> {
     )?;
     let value =
         serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
-    let stored = store("word_list", "word_list", list.version, &value, source)?;
+    let stored = store_namespace_list("word_list", list.version, &value, source)?;
     Ok((stored, list))
 }
 
+/// An approver list (ADR-222 A25.1): a version and the roles each actor holds in the namespace.
+/// Unlike a goal list it may be empty, giving no actor a role, and an actor id is compared exactly,
+/// as the calls' tokens carry it, so two ids are one only when they are the same text.
+fn compile_approver_list(source: &Value) -> Result<(Stored, ApproverList), Refusal> {
+    check_version_number(source, "approver_list")?;
+    let list: ApproverList =
+        parse_member(source, "approver_list").map_err(|e| Refusal::new("invalid_document", e))?;
+    if list.version < 1 {
+        return Err(Refusal::new(
+            "invalid_version",
+            format!(
+                "approver_list: version must be 1 or more, got {}",
+                list.version
+            ),
+        ));
+    }
+    if list.approvers.len() > MAX_NAMESPACE_LIST_ENTRIES {
+        return Err(Refusal::new(
+            "namespace_list_too_many_entries",
+            format!(
+                "approver_list has {} entries; the limit is {MAX_NAMESPACE_LIST_ENTRIES}",
+                list.approvers.len()
+            ),
+        ));
+    }
+    let mut actors = BTreeSet::new();
+    for approver in &list.approvers {
+        let actor = approver.actor.as_str();
+        if actor.trim().is_empty() || actor.trim() != actor {
+            return Err(Refusal::new(
+                "invalid_name",
+                format!(
+                    "approver_list: actor {actor:?} must be non-empty with no surrounding space"
+                ),
+            ));
+        }
+        if !actors.insert(actor) {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!("approver_list names the actor {actor:?} twice"),
+            ));
+        }
+        let mut roles = BTreeSet::new();
+        for role in &approver.roles {
+            check_name("approver role", role)?;
+            if !roles.insert(role.as_str()) {
+                return Err(Refusal::new(
+                    "invalid_document",
+                    format!("approver_list gives the actor {actor:?} the role {role:?} twice"),
+                ));
+            }
+        }
+    }
+    let value =
+        serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let stored = store_namespace_list("approver_list", list.version, &value, source)?;
+    Ok((stored, list))
+}
+
+fn store_namespace_list(
+    kind: &'static str,
+    version: i64,
+    value: &Value,
+    source: &Value,
+) -> Result<Stored, Refusal> {
+    let stored = store(kind, kind, version, value, source)?;
+    let bytes = stored.bytes.len().max(stored.source.len());
+    if bytes > MAX_NAMESPACE_LIST_BYTES {
+        return Err(Refusal::new(
+            "namespace_list_too_large",
+            format!("{kind} has {bytes} JSON bytes; the limit is {MAX_NAMESPACE_LIST_BYTES} bytes"),
+        ));
+    }
+    Ok(stored)
+}
+
 /// A step type published on its own. Its `by` and the slots its values are about are slot
-/// names; an operation type that pins it must declare them.
-fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
+/// names; an operation type that pins it must declare them. `at` is where `source` sits in the
+/// document, and a member that does not fit is refused by its path from there.
+fn compile_step_type(source: &Value, at: &str) -> Result<(Stored, StepType), Refusal> {
     check_version_number(source, "step_types[]")?;
-    let input: StepTypeInput = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let input: StepTypeInput =
+        parse_member(source, at).map_err(|e| Refusal::new("invalid_document", e))?;
     check_name("step type id", &input.id)?;
     if input.version < 1 {
         return Err(Refusal::new(
@@ -1140,6 +1328,9 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
     let name = input.name.unwrap_or_else(|| input.id.clone());
     check_name("step", &name)?;
     check_name("slot", &input.by)?;
+    if let Some(via) = &input.via {
+        check_name("via slot", via)?;
+    }
     let act = input.act.unwrap_or_else(|| name.clone());
     check_name("act", &act)?;
     check_known_as(&format!("step type {}", input.id), &input.known_as)?;
@@ -1164,6 +1355,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         name,
         act,
         by: input.by,
+        via: input.via,
         quantifier: input.quantifier,
         requires: input.requires,
         gap_codes: input.gap_codes,
@@ -1252,6 +1444,7 @@ struct StepSpec {
     name: String,
     act: Option<String>,
     by: String,
+    via: Option<String>,
     after: Vec<String>,
     quantifier: Option<Quantifier>,
     activated_by: Vec<Vec<Term>>,
@@ -1284,6 +1477,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
         name: step.name,
         act: step.act,
         by: String::new(),
+        via: step.via,
         after: step.after,
         quantifier: step.quantifier,
         activated_by: step.activated_by,
@@ -1303,6 +1497,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
     match (step.step_type, step.by) {
         (Some(pin), by) => {
             if by.is_some()
+                || spec.via.is_some()
                 || spec.act.is_some()
                 || spec.quantifier.is_some()
                 || !spec.requires.is_empty()
@@ -1314,7 +1509,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 return Err(Refusal::new(
                     "pinned_step_shape",
                     format!(
-                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, gap_codes, produces, document_type and documents_required",
+                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, via, act, quantifier, requires, gap_codes, produces, document_type and documents_required",
                         spec.name, pin.id, pin.version
                     ),
                 ));
@@ -1331,6 +1526,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
             };
             spec.act = Some(step_type.act.clone());
             spec.by = step_type.by.clone();
+            spec.via = step_type.via.clone();
             spec.quantifier = step_type.quantifier;
             spec.requires = step_type.requires.clone();
             spec.gap_codes = step_type.gap_codes.clone();
@@ -1526,6 +1722,7 @@ impl Scope<'_> {
                 match what {
                     "fact" => "a fact",
                     "observation" => "an observation",
+                    "observation.by" => "an observation's producer",
                     _ => "a check result",
                 }
             ),
@@ -1551,7 +1748,8 @@ impl Scope<'_> {
                         ),
                     ));
                 }
-                self.check_term_slot(governing, "observation", &observation.slot)
+                self.check_term_slot(governing, "observation", &observation.slot)?;
+                self.check_term_slot(governing, "observation.by", &observation.by)
             }
             Term::Check(check) => {
                 let tests =
@@ -1637,6 +1835,21 @@ impl Scope<'_> {
                         format!(
                             "{}: step term names {}, which the type does not declare",
                             self.type_id, step.name
+                        ),
+                    ))
+                }
+            }
+            // Whether a slot has any binding is one answer for the operation, so a slot term
+            // may name a repeating slot under any governing place (A37.4).
+            Term::Slot(slot) => {
+                if self.slots.contains_key(slot.name.as_str()) {
+                    Ok(())
+                } else {
+                    Err(Refusal::new(
+                        "unknown_slot",
+                        format!(
+                            "{}: slot term names slot {}, which the type does not declare",
+                            self.type_id, slot.name
                         ),
                     ))
                 }
@@ -1765,6 +1978,15 @@ fn check_slot_shape(
             check_name(what, term)?;
         }
     }
+    if slot.kind.as_deref().is_some_and(|kind| kind.contains(':')) {
+        return Err(Refusal::new(
+            "invalid_name",
+            format!(
+                "{type_id}: slot {}: identity kind must not contain ':'",
+                slot.name
+            ),
+        ));
+    }
     let shape = |message: String| Err(Refusal::new("slot_shape", message));
     if slot.role.is_some() != slot.kind.is_some() {
         return shape(format!(
@@ -1812,147 +2034,6 @@ pub(crate) fn fold(text: &str) -> String {
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Visit each field name a document gives: the field of every requirement and product of its
-/// step types and of the steps of its operation types, and the `field` and `as` of every
-/// supply. `visit` is told whether the name is a supply's.
-fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)) {
-    let mut visit_step = |step: &mut Value| {
-        for (list, keys) in [
-            ("requires", &["field"][..]),
-            ("gap_codes", &["field"][..]),
-            ("produces", &["field"][..]),
-            ("supplies", &["field", "as"][..]),
-        ] {
-            let entries = step
-                .get_mut(list)
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten();
-            for entry in entries {
-                for key in keys {
-                    if let Some(name) = entry.get_mut(*key) {
-                        visit(name, list == "supplies");
-                    }
-                }
-            }
-        }
-    };
-    let step_types = document
-        .get_mut("step_types")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten();
-    for step_type in step_types {
-        visit_step(step_type);
-    }
-    let types = document
-        .get_mut("operation_types")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten();
-    for type_ in types {
-        let steps = type_
-            .get_mut("steps")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten();
-        for step in steps {
-            visit_step(step);
-        }
-    }
-    // A requirement links to each field it reads as a fact (ADR-222 A3.7), so those fields
-    // are named as a step's requirements are.
-    let types = document
-        .get_mut("operation_types")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten();
-    for type_ in types {
-        // Only conditions reached from requirements or variants participate in their Forms
-        // field lookup. A rule or unused condition may read other facts.
-        let required = conditions::required_condition_indices(type_);
-        if let Some(conditions) = type_.get_mut("conditions").and_then(Value::as_array_mut) {
-            for index in required {
-                if let Some(terms) = conditions[index]
-                    .get_mut("holds")
-                    .and_then(Value::as_array_mut)
-                {
-                    for term in terms {
-                        if let Some(field) =
-                            term.get_mut("fact").and_then(|fact| fact.get_mut("field"))
-                        {
-                            visit(field, false);
-                        }
-                    }
-                }
-            }
-        }
-        for (list, conjunction) in [("requirements", "holds"), ("variants", "when")] {
-            let terms = type_
-                .get_mut(list)
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry.get_mut(conjunction))
-                .filter_map(Value::as_array_mut)
-                .flatten();
-            for term in terms {
-                if let Some(name) = term.get_mut("fact").and_then(|fact| fact.get_mut("field")) {
-                    visit(name, false);
-                }
-            }
-        }
-    }
-    // A declared fact names a loaded field (ADR-222 A4.1).
-    let types = document
-        .get_mut("operation_types")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten();
-    for type_ in types {
-        let entries = type_
-            .get_mut("facts")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten();
-        for entry in entries {
-            if let Some(name) = entry.get_mut("field") {
-                visit(name, false);
-            }
-        }
-    }
-}
-
-/// The field names a document's requirements and products give, as written.
-pub(crate) fn named_fields(document: &Value) -> BTreeSet<String> {
-    let mut document = document.clone();
-    let mut named = BTreeSet::new();
-    each_field_name(&mut document, &mut |name, supply| {
-        if let (false, Some(name)) = (supply, name.as_str()) {
-            named.insert(name.to_owned());
-        }
-    });
-    named
-}
-
-/// Write each field name of a document, a supply's included, as the canonical name in
-/// `canonical` (keyed by folded name) that it folds to, so that a requirement, a product and a
-/// supply naming one field in another case or spacing compare equal and the stored bytes carry
-/// the canonical name. A name that folds to none is left as written.
-pub(crate) fn write_canonical_field_names(
-    document: &mut Value,
-    canonical: &BTreeMap<String, String>,
-) {
-    each_field_name(document, &mut |name, _| {
-        if let Some(canonical) = name
-            .as_str()
-            .and_then(|written| canonical.get(&fold(written)))
-        {
-            *name = Value::String(canonical.clone());
-        }
-    });
 }
 
 /// The first slot, in name order, whose chain of `defined_by` relations returns to it.
@@ -2035,7 +2116,7 @@ fn compile_requirement(
         if entry.is_array() || entry.get("any_of").is_some() {
             return Err(alternatives());
         }
-        let term: Term = serde_json::from_value(entry.clone()).map_err(|e| {
+        let term: Term = parse_member(entry, "").map_err(|e| {
             Refusal::new(
                 "invalid_term",
                 format!("{type_id}: requirement {name} holds a term that does not parse: {e}"),
@@ -2244,15 +2325,17 @@ fn check_facts(
     Ok(())
 }
 
-fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refusal> {
+/// `at` is where `source` sits in the document; a member that does not fit is refused by its
+/// path from there.
+fn compile_type(source: &Value, available: &Available, at: &str) -> Result<Compiled, Refusal> {
     check_version_number(source, "operation_types[]")?;
     if let Some(steps) = source.get("steps").and_then(Value::as_array) {
         for pin in steps.iter().filter_map(|step| step.get("step_type")) {
             check_version_number(pin, "operation_types[].steps[].step_type")?;
         }
     }
-    let mut input: TypeInput = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let mut input: TypeInput =
+        parse_member(source, at).map_err(|e| Refusal::new("invalid_document", e))?;
     check_name("operation type id", &input.id)?;
     check_known_as(&input.id, &input.known_as)?;
     if input.version < 1 {
@@ -2457,6 +2540,26 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 ),
             ));
         };
+        if let Some(via) = &step.via {
+            let Some(carrier) = scope.slots.get(via.as_str()) else {
+                return Err(Refusal::new(
+                    "unknown_slot",
+                    format!(
+                        "{}: step {} is via {via}, which the type does not declare",
+                        input.id, step.name
+                    ),
+                ));
+            };
+            if carrier.repeats {
+                return Err(Refusal::new(
+                    "via_repeats",
+                    format!(
+                        "{}: step {} is via {via}, which must hold one identity",
+                        input.id, step.name
+                    ),
+                ));
+            }
+        }
         if step.quantifier.is_some() && !slot.repeats {
             return Err(Refusal::new(
                 "quantifier_without_repeat",
@@ -2781,6 +2884,13 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         ));
     }
 
+    contract_parts::validate_approvers(
+        input.approvers.as_ref(),
+        requirements
+            .iter()
+            .map(|requirement| requirement.name.as_str()),
+        specs.iter().map(|step| step.by.as_str()),
+    )?;
     let mut step_types = Vec::with_capacity(specs.len());
     let mut step_refs = Vec::with_capacity(specs.len());
     for step in &specs {
@@ -2798,6 +2908,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     name: step.name.clone(),
                     act: step.act.clone().unwrap_or_else(|| step.name.clone()),
                     by: step.by.clone(),
+                    via: step.via.clone(),
                     quantifier: slot_repeats.then(|| step.quantifier.unwrap_or(Quantifier::AllOf)),
                     requires: step.requires.clone(),
                     gap_codes: step.gap_codes.clone(),
@@ -2857,6 +2968,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         requirements,
         reopens: input.reopens.clone(),
         facts: input.facts.clone(),
+        approvers: input.approvers.clone(),
     };
     let value = serde_json::to_value(&definition)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -2872,3 +2984,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
 mod tests;
 
 mod variants;
+
+#[cfg(test)]
+#[path = "definition/via_tests.rs"]
+mod via_tests;

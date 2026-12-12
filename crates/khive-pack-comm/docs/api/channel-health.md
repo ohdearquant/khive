@@ -361,10 +361,24 @@ object contains:
   and backlog are separate reads, so concurrent queue changes can make their
   counts differ. Both observations retain their dates and values after a
   failed query; they are not a live count at the health response's `as_of`.
+- `held_external_id_unverifiable_rows` and `held_delivery_unknown_rows`: counts
+  of the two outbound hold kinds from the same successful snapshot as the
+  backlog. These rows are excluded from `undelivered_rows` and `backoff_rows`.
+  Observed empty counts are numeric zero. Historical rows and successful scans
+  that did not measure holds report null; a failed scan retains the previous
+  counts and their `backlog_observed_at` timestamp.
+- `unrecorded_delivery_unknown_results`: sends with an unknown result whose
+  delivery-unknown hold could not be written, as the running outbox loop counts
+  them at the start of the scan. Such a row still reads as pending in the
+  store, so the loop skips it for the rest of the process instead of sending
+  it again. The count and the skip live in memory only: a restart clears both,
+  and the first pass after a restart can send such a message again. It is null
+  whenever the hold counts are null.
 
 The aggregate reads metadata on the same comm backend and namespace as delivery.
-It excludes terminal, delivered and held rows, unrelated recipients and other
-channel slugs. Missing slugs are eligible only with one configured adapter of
+It excludes terminal and delivered rows, unrelated recipients and other
+channel slugs. Held rows contribute only to their separate hold counters.
+Missing slugs are eligible only with one configured adapter of
 that kind; null and blank slugs are not missing. It returns scalar observations
 without loading message bodies, but still reads the matching backlog metadata.
 Older heartbeat rows have null aggregate fields until a successful new scan.
@@ -388,6 +402,14 @@ is stored and read in that scanned message namespace. Inbound polls retain
 their existing namespace convention, so deployments with separate operational
 and message namespaces must read each scope explicitly. No fallback to `local`
 is performed.
+
+`record_outbox_scan_with_holds` accepts the same scan and optional
+`OutboundHoldCounts` from the runtime's `outbound_channel_health` snapshot.
+The existing helper remains available and supplies no hold observation. On a
+new successful scan without counts, both hold fields become null rather than
+carrying an earlier measurement under a newer backlog timestamp. Failure
+ignores supplied counts and preserves the last successful snapshot. Neither
+helper releases a hold, changes delivery policy, or clears prior scan errors.
 
 `resource` (ADR-103 Stage 1, issue #723 ask 2): a process-level self-report of
 this process's own cumulative CPU time, current RSS, and lifetime peak RSS plus the names of any background

@@ -404,7 +404,8 @@ impl KgPack {
             KindSpec::Note { specific } => {
                 let note = self
                     .runtime
-                    .notes(token)?
+                    .notes_async(token)
+                    .await?
                     .get_note(id)
                     .await
                     .map_err(RuntimeError::Storage)?;
@@ -625,7 +626,8 @@ impl KgPack {
                 } else {
                     target
                         .runtime
-                        .notes(token)?
+                        .notes_async(token)
+                        .await?
                         .get_note(id)
                         .await
                         .map_err(RuntimeError::Storage)?

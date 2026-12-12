@@ -64,7 +64,7 @@ pub(super) async fn validate_bulk_read_targets(
             continue;
         }
 
-        let store = runtime.notes(token)?;
+        let store = runtime.notes_async(token).await?;
         match store.get_notes_batch(&ids).await {
             Ok(notes) => {
                 let notes: HashMap<Uuid, Note> =
@@ -209,7 +209,7 @@ pub(super) async fn mark_read_targets_atomic(
 ) -> Result<Value, RuntimeError> {
     // Fixed dotted-path patch (`$.read`) — no caller input reaches the
     // top-level properties object, so the reserved key is unreachable here.
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let ids: Vec<Uuid> = targets.iter().map(|(id, _)| *id).collect();
     let filter = read_recheck_filter(token);
     let updated_at = Utc::now().timestamp_micros();
@@ -329,7 +329,7 @@ pub(super) async fn validate_read_target(
         .resolve_uuid_or_prefix_for_verb(token, raw, "read")
         .await?;
 
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let note = store
         .get_note(id)
         .await?
@@ -503,7 +503,7 @@ pub(super) async fn mark_read_target(
 ) -> Result<Value, RuntimeError> {
     // Patch via one atomic JSON-property `UPDATE`, not a get/replace cycle or
     // `upsert_note` (#1483, #780). See docs/api/message-lifecycle.md#handlersrshandle_read
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
 
     // `orig_props` is kept as the stored `Option<Value>` (a SQL-NULL
     // properties column is a real, distinct state from `{}`) so a degraded

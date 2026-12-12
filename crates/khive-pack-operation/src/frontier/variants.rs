@@ -1,6 +1,7 @@
 use super::*;
 
 /// A choice at this read, or the first undecided selector / all failed selectors.
+#[derive(Clone)]
 pub(super) struct Selection {
     pub name: Option<String>,
     by: Option<&'static str>,
@@ -11,7 +12,7 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    fn pending(definition: &OperationType) -> Self {
+    pub(super) fn pending(definition: &OperationType) -> Self {
         Self {
             name: None,
             by: None,
@@ -28,6 +29,12 @@ impl Selection {
 
     pub fn asks(&self, step: &str) -> bool {
         !self.excluded.contains(step)
+    }
+
+    /// The kind of the gap that left no variant selected: `variant_undecided` or
+    /// `variant_none`; none once one is selected.
+    pub fn gap_kind(&self) -> Option<&str> {
+        self.gap.as_ref().and_then(|gap| gap["kind"].as_str())
     }
 
     fn choose(&mut self, definition: &OperationType, name: &str) -> Result<(), String> {
@@ -135,6 +142,18 @@ pub(super) fn select(
     rules: &HashMap<&str, Vec<(usize, &Rule)>>,
     order: &[String],
 ) -> Result<Selection, String> {
+    select_with_exclusions(definition, step_types, state, records, rules, order, None)
+}
+
+pub(super) fn select_with_exclusions(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    state: &State,
+    records: &[Applied],
+    rules: &HashMap<&str, Vec<(usize, &Rule)>>,
+    order: &[String],
+    excluded: Option<&inference::Excluded>,
+) -> Result<Selection, String> {
     let mut selection = Selection::pending(definition);
     if definition.variants.is_empty() {
         return Ok(selection);
@@ -156,6 +175,10 @@ pub(super) fn select(
         return Ok(selection);
     }
     let mut common = HashMap::new();
+    let mut inference = inference::Index::new(definition, step_types, state, records, &selection)?;
+    if let Some(excluded) = excluded {
+        inference.exclude(excluded);
+    }
     let mut failed = Vec::new();
     for variant in &definition.variants {
         let mut missing = Vec::new();
@@ -176,6 +199,7 @@ pub(super) fn select(
                                 &mut common,
                                 name,
                                 &selection,
+                                &inference,
                             )?;
                         }
                         if *name == step.name {

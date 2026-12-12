@@ -21,6 +21,10 @@ use crate::pool::ConnectionPool;
 use crate::sql_bridge::bind_params;
 use crate::writer_task::WriterTaskHandle;
 
+#[path = "attachment_fence.rs"]
+mod fence;
+pub use fence::{is_attachment_blob_sweep_fence, ATTACHMENT_BLOB_SWEEP_FENCE_MESSAGE};
+
 fn map_err(error: rusqlite::Error, operation: &'static str) -> StorageError {
     StorageError::driver(StorageCapability::Attachments, operation, error)
 }

@@ -59,6 +59,7 @@ khive-gate-rego = 2
 khive-rule-evaluator = 2
 khive-storage = 2
 khive-db = 3
+khive-db-postgres = 3
 khive-hnsw = 3
 khive-capability = 4
 khive-retrieval = 4

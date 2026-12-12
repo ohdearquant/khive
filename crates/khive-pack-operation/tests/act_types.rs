@@ -253,6 +253,36 @@ async fn an_act_by_act_type_rides_with_no_other_new_record_on_a_type_with_varian
     );
 }
 
+#[tokio::test]
+async fn an_act_naming_its_step_can_share_a_call_with_a_fact_on_a_type_with_variants() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    let before = store.frontier(&operation, D3).await["records_applied"]
+        .as_u64()
+        .expect("records_applied");
+    let recorded = store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "town", "field": "town", "value": "A", "observed_at": D1},
+                {"kind": "act", "key": "review", "step": "local", "observed_at": D1}
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded["recorded"].as_array().unwrap().len(),
+        2,
+        "{recorded}"
+    );
+    assert_eq!(recorded["recorded"][0]["replayed"], false, "{recorded}");
+    assert_eq!(recorded["recorded"][1]["replayed"], false, "{recorded}");
+    let frontier = store.frontier(&operation, D3).await;
+    assert_eq!(frontier["records_applied"], json!(before + 2), "{frontier}");
+    assert_eq!(frontier["variant"]["name"], "town", "{frontier}");
+    assert_eq!(status(&frontier, "local"), "done", "{frontier}");
+}
+
 /// A3.6: the steps considered are the type's and its resolved variant's, or those common to
 /// every variant while it is undecided; a step an activate rule conditions is never chosen; an
 /// act that fits nothing, or names a slot the type lacks, is refused with nothing written. A

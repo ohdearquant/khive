@@ -24,7 +24,7 @@ impl KhiveRuntime {
         id: Uuid,
         external_id: String,
     ) -> RuntimeResult<khive_storage::note::Note> {
-        let store = self.notes(token)?;
+        let store = self.notes_async(token).await?;
         let note = store
             .get_note(id)
             .await?
@@ -234,7 +234,8 @@ impl KhiveRuntime {
             ..Default::default()
         };
         let page = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,
@@ -257,7 +258,8 @@ impl KhiveRuntime {
         id: Uuid,
     ) -> RuntimeResult<khive_storage::note::Note> {
         let note = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_note(id)
             .await?
             .ok_or_else(|| RuntimeError::NotFound(format!("note {id}")))?;
@@ -302,7 +304,7 @@ impl KhiveRuntime {
         );
 
         // Delivery outcomes preserve transport-owned route fields from the loaded snapshot.
-        let store = self.raw_notes(token)?;
+        let store = self.raw_notes_async(token).await?;
         let persisted = store
             .replace_note_if_unchanged(snapshot, expected_updated_at, expected_deleted_at)
             .await?;
@@ -335,7 +337,7 @@ impl KhiveRuntime {
         );
         // Owner operations preserve any transport evidence on the snapshot.
         // Re-running the public full-row guard would reject that existing evidence.
-        let store = self.raw_notes(token)?;
+        let store = self.raw_notes_async(token).await?;
         if !store
             .replace_note_if_unchanged(snapshot, expected_updated_at, expected_deleted_at)
             .await?
@@ -608,12 +610,16 @@ impl KhiveRuntime {
         crate::secret_gate::check_at(&reason, "message", "delivery_hold_reason")?;
         let snapshot = self.outbound_message(token, id).await?;
         let props = snapshot.properties.as_ref().and_then(Value::as_object);
-        if props
+        if let Some(hold) = props
             .and_then(|p| p.get("delivery_hold"))
-            .and_then(Value::as_str)
-            == Some("external_id_unverifiable")
+            .filter(|value| !value.is_null())
         {
-            return Ok(snapshot);
+            if hold.as_str() == Some("external_id_unverifiable") {
+                return Ok(snapshot);
+            }
+            return Err(RuntimeError::InvalidInput(format!(
+                "outbound message {id} already has a different delivery hold"
+            )));
         }
         if Self::outbound_delivery_is_terminal(props)
             || props
@@ -641,6 +647,74 @@ impl KhiveRuntime {
             Value::String("external_id_unverifiable".into()),
         );
         properties.insert("delivery_hold_reason".into(), Value::String(reason));
+        properties.insert(
+            "delivery_hold_at".into(),
+            Value::String(chrono::Utc::now().to_rfc3339()),
+        );
+        self.replace_outbound_message_properties_as_owner(token, snapshot, properties)
+            .await
+    }
+
+    /// Park an outbound message after an SMTP body attempt with an unknown
+    /// outcome (ADR-122 Amendment 5). The hold applies to the current note
+    /// snapshot and excludes it from the ordinary outbox scan.
+    pub async fn hold_outbound_message_delivery_unknown(
+        &self,
+        token: &NamespaceToken,
+        id: Uuid,
+    ) -> RuntimeResult<khive_storage::note::Note> {
+        let snapshot = self.outbound_message(token, id).await?;
+        self.hold_outbound_message_delivery_unknown_from_snapshot(token, snapshot)
+            .await
+    }
+
+    async fn hold_outbound_message_delivery_unknown_from_snapshot(
+        &self,
+        token: &NamespaceToken,
+        snapshot: khive_storage::note::Note,
+    ) -> RuntimeResult<khive_storage::note::Note> {
+        let id = snapshot.id;
+        let props = snapshot.properties.as_ref().and_then(Value::as_object);
+        if Self::outbound_delivery_is_terminal(props)
+            || props
+                .and_then(|p| p.get("delivered_at"))
+                .is_some_and(|value| !value.is_null())
+        {
+            return Err(RuntimeError::InvalidInput(format!(
+                "outbound message {id} is no longer pending delivery"
+            )));
+        }
+        if props
+            .and_then(|p| p.get("external_id"))
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(RuntimeError::InvalidInput(format!(
+                "outbound message {id} has no nonempty external_id to hold"
+            )));
+        }
+        if let Some(hold) = props
+            .and_then(|p| p.get("delivery_hold"))
+            .filter(|value| !value.is_null())
+        {
+            if hold.as_str() == Some("delivery_unknown") {
+                return Ok(snapshot);
+            }
+            return Err(RuntimeError::InvalidInput(format!(
+                "outbound message {id} already has a different delivery hold"
+            )));
+        }
+
+        let mut properties = props.cloned().unwrap_or_default();
+        properties.remove("next_attempt_at");
+        properties.insert(
+            "delivery_hold".into(),
+            Value::String("delivery_unknown".into()),
+        );
+        properties.insert(
+            "delivery_hold_reason".into(),
+            Value::String("SMTP body attempt did not establish a final delivery outcome".into()),
+        );
         properties.insert(
             "delivery_hold_at".into(),
             Value::String(chrono::Utc::now().to_rfc3339()),
@@ -683,7 +757,8 @@ impl KhiveRuntime {
             ..Default::default()
         };
         Ok(self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,
@@ -849,5 +924,176 @@ impl KhiveRuntime {
         properties.insert("last_error".into(), Value::String(last_error));
         self.replace_outbound_message_properties_as_owner(token, snapshot, properties)
             .await
+    }
+}
+
+#[cfg(test)]
+mod delivery_unknown_tests {
+    use khive_storage::note::Note;
+    use serde_json::json;
+
+    use super::*;
+
+    fn message(properties: Value) -> Note {
+        let mut note = Note::new("local", "message", "body");
+        note.properties = Some(properties);
+        note
+    }
+
+    #[tokio::test]
+    async fn unknown_hold_is_idempotent_and_excludes_the_message_from_delivery() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let token = NamespaceToken::local();
+        let store = runtime.raw_notes(&token).unwrap();
+        let pending = message(json!({
+            "direction": "outbound",
+            "to_actor": "email:recipient@example.test",
+            "external_id": "<message@example.test>",
+            "delivery_hold": null,
+            "delivery_attempts": 3,
+            "next_attempt_at": "2000-01-01T00:00:00Z",
+            "last_error": "temporary refusal",
+            "unrelated": true,
+        }));
+        let control = message(json!({
+            "direction": "outbound",
+            "to_actor": "email:other@example.test",
+        }));
+        for note in [pending.clone(), control.clone()] {
+            store.upsert_note(note).await.unwrap();
+        }
+        assert!(runtime
+            .list_undelivered_outbound_messages(&token, Some("email:"), 2)
+            .await
+            .unwrap()
+            .iter()
+            .any(|note| note.id == pending.id));
+
+        let held = runtime
+            .hold_outbound_message_delivery_unknown(&token, pending.id)
+            .await
+            .unwrap();
+        let mut expected = pending.properties.unwrap();
+        expected.as_object_mut().unwrap().remove("next_attempt_at");
+        expected["delivery_hold"] = json!("delivery_unknown");
+        expected["delivery_hold_reason"] =
+            json!("SMTP body attempt did not establish a final delivery outcome");
+        let held_at = held.properties.as_ref().unwrap()["delivery_hold_at"]
+            .as_str()
+            .unwrap();
+        chrono::DateTime::parse_from_rfc3339(held_at).unwrap();
+        expected["delivery_hold_at"] = json!(held_at);
+        assert_eq!(held.properties.as_ref(), Some(&expected));
+        assert_eq!(held.content, pending.content);
+        assert_eq!(
+            runtime
+                .hold_outbound_message_delivery_unknown(&token, pending.id)
+                .await
+                .unwrap(),
+            held
+        );
+        assert_eq!(store.get_note(pending.id).await.unwrap().unwrap(), held);
+        let eligible = runtime
+            .list_undelivered_outbound_messages(&token, Some("email:"), 2)
+            .await
+            .unwrap();
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].id, control.id);
+    }
+
+    #[tokio::test]
+    async fn unknown_hold_refuses_conflicting_or_nonpending_rows_without_writing() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let token = NamespaceToken::local();
+        let store = runtime.raw_notes(&token).unwrap();
+        for (case, (kind, properties, expected)) in [
+            (
+                "message",
+                json!({"delivery_hold": "external_id_unverifiable"}),
+                "different delivery hold",
+            ),
+            (
+                "message",
+                json!({"delivery_hold": true}),
+                "different delivery hold",
+            ),
+            (
+                "message",
+                json!({"delivery": "failed", "delivery_hold": "delivery_unknown"}),
+                "no longer pending",
+            ),
+            (
+                "message",
+                json!({"delivered_at": "2000-01-01T00:00:00Z"}),
+                "no longer pending",
+            ),
+            (
+                "message",
+                json!({"external_id": "", "delivery_hold": "delivery_unknown"}),
+                "no nonempty external_id",
+            ),
+            (
+                "message",
+                json!({"direction": "inbound"}),
+                "not an outbound message",
+            ),
+            ("observation", json!({}), "not a live message note"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Each case is its own message, so each needs its own external id.
+            let external_id = format!("<message-{case}@example.test>");
+            let mut body = json!({"direction": "outbound", "external_id": external_id});
+            body.as_object_mut()
+                .unwrap()
+                .extend(properties.as_object().unwrap().clone());
+            let mut candidate = Note::new("local", kind, "body");
+            candidate.properties = Some(body);
+            let id = candidate.id;
+            store.upsert_note(candidate).await.unwrap();
+            let before = store.get_note(id).await.unwrap().unwrap();
+            let error = runtime
+                .hold_outbound_message_delivery_unknown(&token, id)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, RuntimeError::InvalidInput(message) if message.contains(expected)),
+                "{error}"
+            );
+            assert_eq!(store.get_note(id).await.unwrap().unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_hold_cannot_overwrite_a_changed_bookkeeping_snapshot() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let token = NamespaceToken::local();
+        let store = runtime.raw_notes(&token).unwrap();
+        let pending = message(json!({
+            "direction": "outbound",
+            "external_id": "<message@example.test>",
+        }));
+        let id = pending.id;
+        store.upsert_note(pending).await.unwrap();
+        let stale = runtime.outbound_message(&token, id).await.unwrap();
+        let newer = runtime
+            .mark_outbound_message_transient_failure(
+                &token,
+                id,
+                chrono::Utc::now(),
+                "newer delivery attempt".into(),
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+
+        let error = runtime
+            .hold_outbound_message_delivery_unknown_from_snapshot(&token, stale)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), stale_note_snapshot_error(id).to_string());
+        assert_eq!(store.get_note(id).await.unwrap().unwrap(), newer);
     }
 }

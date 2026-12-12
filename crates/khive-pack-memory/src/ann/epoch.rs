@@ -53,6 +53,14 @@ pub(crate) async fn maybe_check_durable_epoch(rt: &KhiveRuntime, ann: &SharedAnn
 pub(crate) const MEMORY_SCHEMA_PLAN_STMTS: [&str; 1] =
     [::khive_runtime::sql!("memory_ann_epoch_create")];
 
+/// Pack-owned Postgres migrations for the durable ANN corpus epoch table.
+pub(crate) const MEMORY_POSTGRES_MIGRATIONS: [khive_types::PackPostgresMigration; 1] =
+    [khive_types::PackPostgresMigration {
+        version: 1,
+        name: "memory_ann_epoch",
+        text: include_str!("../../sql/postgres/001-memory-ann-epoch.pgsql"),
+    }];
+
 /// Idempotently create the durable epoch table; never called from the hot read path.
 pub(crate) async fn ensure_epoch_schema(rt: &KhiveRuntime) -> Result<(), RuntimeError> {
     let sql = rt.sql();

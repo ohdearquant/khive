@@ -2,7 +2,9 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::time::Instant;
 
 use async_trait::async_trait;
 
@@ -51,6 +53,136 @@ impl TopLevelMaintenance {
             Self::WalCheckpointTruncate => "PRAGMA wal_checkpoint(TRUNCATE);",
         }
     }
+}
+
+/// The SQL dialect a store reads and writes (ADR-228).
+///
+/// A statement builder that writes dialect-specific text is chosen by the
+/// dialect of the store it is given, so a store never receives text written
+/// for another dialect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SqlDialect {
+    /// SQLite, the dialect of every store khive-db opens.
+    #[default]
+    Sqlite,
+    /// Postgres.
+    Postgres,
+}
+
+pub use khive_types::PackPostgresMigration;
+
+/// Why a pack's Postgres migration list failed validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackPostgresMigrationError {
+    /// Versions must start at 1 and advance by 1 with no gaps or duplicates.
+    #[error(
+        "pack Postgres migration at index {index} has version {found}; expected {expected} (versions must be contiguous starting at 1)"
+    )]
+    NonContiguousVersion {
+        index: usize,
+        expected: u32,
+        found: u32,
+    },
+    /// A migration name was empty or whitespace-only.
+    #[error("pack Postgres migration version {version} has an empty name")]
+    EmptyName { version: u32 },
+    /// Two migrations in the same pack declared the same name.
+    #[error("duplicate pack Postgres migration name {name:?} at version {version}")]
+    DuplicateName { version: u32, name: String },
+    /// A migration's SQL text was empty or whitespace-only.
+    #[error("pack Postgres migration {version} ({name}) has empty SQL text")]
+    EmptyText { version: u32, name: String },
+    /// A migration's SQL text referenced `search_path`, which Postgres stores never alter.
+    #[error("pack Postgres migration {version} ({name}) must not reference search_path")]
+    ContainsSearchPath { version: u32, name: String },
+    /// A `{schema}` in the SQL text was not followed by `.`: the token has no escape, and
+    /// migration text names every object `{schema}.<name>`.
+    #[error(
+        "pack Postgres migration {version} ({name}) has a {{schema}} token not followed by `.` at byte {offset}"
+    )]
+    BareSchemaToken {
+        version: u32,
+        name: String,
+        offset: usize,
+    },
+}
+
+/// Validate a pack's forward-only Postgres migration list.
+///
+/// Checks that versions are contiguous starting at `1`, names are non-empty
+/// and unique within the list, SQL text is non-empty, SQL text contains
+/// no `search_path` (case-insensitive), and every `{schema}` in the text is
+/// followed by `.`, including inside string literals and function bodies,
+/// because the migrator replaces every occurrence.
+pub fn validate_pack_postgres_migrations(
+    migrations: &[PackPostgresMigration],
+) -> Result<(), PackPostgresMigrationError> {
+    let mut seen_names = std::collections::HashSet::with_capacity(migrations.len());
+    for (index, migration) in migrations.iter().enumerate() {
+        let expected = u32::try_from(index + 1).map_err(|_| {
+            PackPostgresMigrationError::NonContiguousVersion {
+                index,
+                expected: u32::MAX,
+                found: migration.version,
+            }
+        })?;
+        if migration.version != expected {
+            return Err(PackPostgresMigrationError::NonContiguousVersion {
+                index,
+                expected,
+                found: migration.version,
+            });
+        }
+        if migration.name.trim().is_empty() {
+            return Err(PackPostgresMigrationError::EmptyName {
+                version: migration.version,
+            });
+        }
+        if !seen_names.insert(migration.name) {
+            return Err(PackPostgresMigrationError::DuplicateName {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if migration.text.trim().is_empty() {
+            return Err(PackPostgresMigrationError::EmptyText {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if migration.text.to_ascii_lowercase().contains("search_path") {
+            return Err(PackPostgresMigrationError::ContainsSearchPath {
+                version: migration.version,
+                name: migration.name.to_owned(),
+            });
+        }
+        if let Some(offset) = bare_schema_token_offset(migration.text) {
+            return Err(PackPostgresMigrationError::BareSchemaToken {
+                version: migration.version,
+                name: migration.name.to_owned(),
+                offset,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Byte offset of the first `{schema}` in `text` that is not followed by `.`, if any.
+fn bare_schema_token_offset(text: &str) -> Option<usize> {
+    const TOKEN: &str = "{schema}";
+    text.match_indices(TOKEN)
+        .find(|(offset, _)| !text[offset + TOKEN.len()..].starts_with('.'))
+        .map(|(offset, _)| offset)
+}
+
+/// A completed storage-layer copy (ADR-100, 2026-10-24 amendment).
+///
+/// Only a successful return establishes completeness; an interrupted process
+/// can leave an incomplete destination that must not be reused automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseCopy {
+    pub destination: PathBuf,
+    pub size_bytes: u64,
 }
 
 /// Owned state for consuming one SQL result in statement order.
@@ -221,6 +353,11 @@ pub trait SqlWriter: SqlReader + Send + 'static {
 /// Base SQL access capability.
 #[async_trait]
 pub trait SqlAccess: Send + Sync + 'static {
+    /// The SQL dialect this store reads and writes. SQLite unless the backend says otherwise.
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Sqlite
+    }
+
     /// Canonical filesystem identity for this SQL database, when file-backed.
     ///
     /// Cross-resource operations use this only to derive advisory coordination
@@ -230,6 +367,31 @@ pub trait SqlAccess: Send + Sync + 'static {
     /// silently degrade. The method performs no I/O.
     fn database_path(&self) -> Option<std::path::PathBuf> {
         None
+    }
+
+    /// Copy a file-backed database to an exclusively owned destination.
+    ///
+    /// ADR-100's 2026-10-24 amendment requires an absolute destination with an
+    /// existing parent and an explicit monotonic deadline. The implementation
+    /// owns a separate read connection, registers a named source-database WAL
+    /// holder for its lifetime, and never acquires a writer or pooled reader.
+    /// It refuses existing destination/sidecar entries and source aliases,
+    /// cleans only its own partial output on failure, and bounds the copy's
+    /// snapshot lifetime. In-memory and unsupported backends refuse this call.
+    ///
+    /// Governed code maps remain excluded under the 2026-11-16 amendment;
+    /// this primitive does not replace the backup configuration-load refusal.
+    /// Scheduling, retention and off-host transfer are outside this capability.
+    async fn copy_database(
+        &self,
+        _destination: &Path,
+        _deadline: Instant,
+    ) -> StorageResult<DatabaseCopy> {
+        Err(StorageError::Unsupported {
+            capability: crate::StorageCapability::Sql,
+            operation: "copy_database".into(),
+            message: "this backend does not support database copies".into(),
+        })
     }
 
     /// Acquire a read-only connection from the pool.

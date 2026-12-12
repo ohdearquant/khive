@@ -142,7 +142,7 @@ impl KhiveRuntime {
         let vec_tables = embedding_plan.vector_tables();
         let pack_rules = self.pack_edge_rules();
 
-        let note_store = self.notes(token)?;
+        let note_store = self.notes_async(token).await?;
         let into_note = note_store
             .get_note(into_id)
             .await?
@@ -193,12 +193,13 @@ impl KhiveRuntime {
             event_id: None,
         };
 
+        let target_scope = token.clone();
         let (mut summary, updated_note) = if let Some(writer_task) = writer_task {
             writer_task
                 .send(move |conn| {
                     merge_note_sql(
                         conn,
-                        ns,
+                        target_scope,
                         fts_table,
                         vec_tables,
                         into_id,
@@ -226,7 +227,7 @@ impl KhiveRuntime {
                 let result = guard.transaction(|conn| {
                     merge_note_sql(
                         conn,
-                        ns,
+                        target_scope,
                         fts_table,
                         vec_tables,
                         into_id,

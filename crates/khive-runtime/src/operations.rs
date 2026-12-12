@@ -39,6 +39,7 @@ use khive_db::stores::graph::{
 
 use khive_db::stores::text::insert_document_statements;
 
+mod note_creation;
 mod note_search;
 mod quarantine_note_retention;
 mod supersede_scope;
@@ -384,7 +385,8 @@ mod entity_bulk;
 mod entity_create;
 mod entity_key_add;
 pub use entity_key_add::{
-    entity_key_add_plans, EntityKeyAdd, ENTITY_KEY_ADD_HELD_LABEL, ENTITY_KEY_ADD_LIVE_LABEL,
+    entity_key_absence_plan, entity_key_add_plans, EntityKeyAdd, ENTITY_KEY_ABSENCE_LABEL,
+    ENTITY_KEY_ADD_HELD_LABEL, ENTITY_KEY_ADD_LIVE_LABEL,
 };
 mod entity_keys;
 pub(crate) use entity_keys::validate_entity_key;
@@ -1059,7 +1061,8 @@ impl KhiveRuntime {
                 }
                 result?
             } else {
-                self.raw_notes(token)?
+                self.raw_notes_async(token)
+                    .await?
                     .try_insert_note_with_attachments(
                         note.clone(),
                         vec![Attachment::from_new(
@@ -1072,7 +1075,10 @@ impl KhiveRuntime {
                     .await?
             }
         } else {
-            self.raw_notes(token)?.try_insert_note(note.clone()).await?
+            self.raw_notes_async(token)
+                .await?
+                .try_insert_note(note.clone())
+                .await?
         };
         if !inserted {
             return Ok(None);
@@ -1271,19 +1277,34 @@ impl KhiveRuntime {
         if let Some(p) = properties {
             note = note.with_properties(p);
         }
+        let supersede_target = crate::note_write::NoteSupersedeTarget::prepare_create(
+            token,
+            kind,
+            ns,
+            note.properties.as_ref(),
+        )?;
         let notes = if web_receipt {
-            self.raw_notes(token)?
+            self.raw_notes_async(token).await?
         } else {
-            self.notes(token)?
+            self.notes_async(token).await?
         };
         // The upsert is its own writer request: when it rolls back, nothing of
         // this note was written.
-        if let Err(error) = notes.upsert_note(note.clone()).await {
+        let inserted = match supersede_target {
+            Some(target) => {
+                Box::pin(self.insert_created_memory(notes.as_ref(), &note, target)).await
+            }
+            None => notes
+                .upsert_note(note.clone())
+                .await
+                .map_err(RuntimeError::from),
+        };
+        if let Err(error) = inserted {
             return Err(note_creation_storage_failure(
                 &note,
                 "note-upsert",
                 true,
-                error.into(),
+                error,
             ));
         }
 
@@ -1784,7 +1805,12 @@ impl KhiveRuntime {
         token: &NamespaceToken,
         id: Uuid,
     ) -> RuntimeResult<Option<(Note, bool)>> {
-        let Some(note) = self.notes(token)?.get_note_including_deleted(id).await? else {
+        let Some(note) = self
+            .notes_async(token)
+            .await?
+            .get_note_including_deleted(id)
+            .await?
+        else {
             return Ok(None);
         };
         if note.namespace != token.namespace().as_str() {
@@ -1795,7 +1821,8 @@ impl KhiveRuntime {
         }
         if let Some(key) = note.key.as_deref() {
             if let Some(holder) = self
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_live_notes_by_key(&note.namespace, key, Some(&note.kind))
                 .await?
                 .into_iter()
@@ -1898,7 +1925,8 @@ impl KhiveRuntime {
             ))) => {
                 if let Some(key) = note.key.as_deref() {
                     if let Some(holder) = self
-                        .notes(token)?
+                        .notes_async(token)
+                        .await?
                         .get_live_notes_by_key(&note.namespace, key, Some(&note.kind))
                         .await?
                         .into_iter()

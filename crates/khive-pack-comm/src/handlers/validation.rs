@@ -88,7 +88,7 @@ pub(super) async fn require_existing_thread_root(
         }],
         ..Default::default()
     };
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let page = store
         .query_notes_filtered_count_free(
             token.namespace().as_str(),

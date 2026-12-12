@@ -13,14 +13,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod conformance;
 mod forms;
+mod placement;
+pub(crate) use conformance::{measure, measure_pinned, project_for_read, selected_variant};
+mod conformance_budget;
+pub(crate) use conformance_budget::check_work;
 mod gap_codes;
+mod unit_view;
+mod via;
 use forms::{
-    asked_requiring, document_holds, document_items, owed_suppliers, value_items, LeftOut,
+    asked_requiring, document_holds, document_items, issuer_unmapped, owed_suppliers, value_items,
+    LeftOut,
 };
 pub(crate) use forms::{
     check_findings, document_types_sought, form_answers, read_check_reply, subjects_revision,
 };
+pub(crate) use placement::ActPlacement;
+
+pub(crate) mod untyped;
+pub(crate) mod untyped_provenance;
 
 use crate::definition::{
     parse_max_age, Action, Condition, FactField, OperationType, ProducedClass, Quantifier,
@@ -39,9 +51,19 @@ pub(crate) struct Identity {
     pub entity_id: Option<String>,
 }
 
+/// The identity of a person or thing, excluding display metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct IdentityKey(String, String);
+
+impl std::fmt::Display for IdentityKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:{}", self.0, self.1)
+    }
+}
+
 impl Identity {
-    pub fn reference(&self) -> String {
-        format!("{}:{}", self.kind, self.key)
+    pub(crate) fn identity_key(&self) -> IdentityKey {
+        IdentityKey(self.kind.clone(), self.key.clone())
     }
 }
 
@@ -88,13 +110,15 @@ pub(crate) enum Payload {
     Variant {
         variant: String,
     },
-    /// A dated statement by `producer` that a status word holds, about the operation or about
-    /// `identity`; with `check`, a result of that check (ADR-222 A3.1).
+    /// A dated statement that a status word holds, about the operation or about `identity`;
+    /// `by` names its producing identity, and `check` names a check result (ADR-222 A3.1).
     Observation {
         word: String,
         producer: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Identity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +152,16 @@ pub(crate) enum Payload {
     /// owed for a goal, so the frontier and the check read past it.
     Goal {
         goal: String,
+    },
+    /// The published version an operation opened with no type is typed by from this record on
+    /// (ADR-222 A15.9): the namespace that publishes it, its id, its version and its digest,
+    /// resolved and approved when the record was written. An operation holds at most one.
+    Typing {
+        namespace: String,
+        #[serde(rename = "type")]
+        type_id: String,
+        version: i64,
+        digest: String,
     },
 }
 
@@ -165,60 +199,7 @@ pub(crate) fn place_act(
     records: &[Applied],
     placed: &Placed,
 ) -> Result<Placement, String> {
-    let state = State::apply(records, &definition.reopens);
-    let order = evaluation_order(definition)?;
-    let mut rules_by_step: HashMap<&str, Vec<(usize, &Rule)>> = HashMap::new();
-    for (index, rule) in definition.rules.iter().enumerate() {
-        if rule.status == RuleStatus::Active {
-            rules_by_step
-                .entry(&rule.step)
-                .or_default()
-                .push((index, rule));
-        }
-    }
-    let selection = variants::select(
-        definition,
-        step_types,
-        &state,
-        records,
-        &rules_by_step,
-        &order,
-    )?;
-    let fitting: Vec<&String> = order
-        .iter()
-        .filter(|name| selection.asks(name))
-        .filter(|name| {
-            step_types.get(name.as_str()).is_some_and(|step_type| {
-                step_type.act == placed.act_type
-                    && match (&placed.by, &placed.role) {
-                        (Some(by), _) => step_type.by == *by,
-                        (None, Some(role)) => definition
-                            .slot(&step_type.by)
-                            .is_some_and(|slot| slot.role.as_ref() == Some(role)),
-                        (None, None) => false,
-                    }
-            })
-        })
-        .collect();
-    if fitting.is_empty() {
-        return Ok(Placement::Unplaced);
-    }
-    let activated = |name: &str| {
-        rules_by_step.get(name).is_some_and(|rules| {
-            rules
-                .iter()
-                .any(|(_, rule)| rule.action == Action::Activate)
-        })
-    };
-    let unconditioned: Vec<String> = fitting
-        .iter()
-        .filter(|name| !activated(name))
-        .map(|name| (*name).clone())
-        .collect();
-    if unconditioned.is_empty() {
-        return Ok(Placement::Ambiguous(fitting.into_iter().cloned().collect()));
-    }
-    Ok(Placement::On(unconditioned))
+    Ok(ActPlacement::new(definition, step_types, records)?.place(placed))
 }
 
 impl Payload {
@@ -243,6 +224,7 @@ impl Payload {
             Self::Observation { .. } => "observation",
             Self::Document { .. } => "document",
             Self::Goal { .. } => "goal",
+            Self::Typing { .. } => "typing",
         }
     }
 }
@@ -325,6 +307,7 @@ pub(crate) struct RequiringLine {
 pub(crate) struct Requiring {
     pub lines: HashMap<String, Vec<RequiringLine>>,
     pub issuer_classes: HashMap<String, Option<String>>,
+    pub issuer_roles: Vec<untyped::IssuerRole>,
     /// One `forms.check` reply per form revision of those document types (ADR-222 A12.1).
     pub checks: Vec<FormCheck>,
     /// The place of each requiring line in its revision's outline, keyed by form, revision and
@@ -361,6 +344,8 @@ pub(crate) struct FormCheck {
     pub findings: Vec<Value>,
     pub requiring: Vec<Value>,
     pub not_asked: u64,
+    /// Parts of an untyped Forms assessment that could not be evaluated.
+    pub uncertainty: Vec<Value>,
 }
 
 impl FormCheck {
@@ -392,7 +377,9 @@ impl FormCheck {
             .filter(|item| {
                 item["about"].as_str().map(fold) == Some(fold(subject))
                     && item["state"].is_null()
-                    && item["relation"].as_str() != Some("requires")
+                    // A computed line is never asked (ADR-223 A12.5), and a requiring line
+                    // takes a document, not the field.
+                    && !matches!(item["relation"].as_str(), Some("requires" | "computes"))
             })
             .collect();
         let by_field: Vec<&&Value> = about
@@ -425,6 +412,7 @@ impl FormCheck {
 pub(crate) enum GroupBy {
     Supplier,
     By,
+    Via,
 }
 
 /// The latest value of a fact, with when it was observed and the record that holds it.
@@ -443,7 +431,8 @@ struct ActHeld {
 
 struct ObservationHeld {
     word: String,
-    identity: Option<String>,
+    identity: Option<IdentityKey>,
+    by: Option<Identity>,
     check: Option<String>,
     sequence: i64,
 }
@@ -460,7 +449,10 @@ struct DocumentHeld {
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<String, Vec<Identity>>,
-    facts: HashMap<(String, Option<String>), FactHeld>,
+    /// The sequence of the first binding record of each bound slot: a slot term that holds
+    /// because the slot is bound cites it (A37.4).
+    first_binding: BTreeMap<String, i64>,
+    facts: HashMap<(String, Option<IdentityKey>), FactHeld>,
     acts: HashMap<String, Vec<ActHeld>>,
     observations: Vec<ObservationHeld>,
     /// The `document` records that apply, in the order they apply (A8.3).
@@ -473,7 +465,7 @@ impl State {
     /// naming its identity; a unit of a slot that does not repeat takes an act naming its
     /// identity or none; a unit with no identity takes any act. The frontier and
     /// `operation.check` both match a unit to its act here.
-    fn unit_act(&self, step: &str, unit: Option<&str>, repeats: bool) -> Option<&ActHeld> {
+    fn unit_act(&self, step: &str, unit: Option<&IdentityKey>, repeats: bool) -> Option<&ActHeld> {
         self.acts
             .get(step)
             .into_iter()
@@ -481,7 +473,7 @@ impl State {
             .filter(|act| act.voided_by.is_none())
             .find(|act| match (unit, &act.identity) {
                 (None, _) => true,
-                (Some(unit), Some(acted)) => unit == acted.reference(),
+                (Some(unit), Some(acted)) => *unit == acted.identity_key(),
                 (Some(_), None) => !repeats,
             })
     }
@@ -490,6 +482,8 @@ impl State {
     /// them applied before it that is not void yet: all of them, or, when it names an
     /// identity, that identity's and those naming none.
     fn apply(records: &[Applied], reopens: &BTreeMap<String, Vec<String>>) -> Self {
+        #[cfg(test)]
+        crate::placement_work_tests::state_replay();
         let mut state = Self::default();
         for Applied {
             sequence,
@@ -501,10 +495,11 @@ impl State {
         {
             match record {
                 Payload::Binding { slot, identity, .. } => {
+                    state.first_binding.entry(slot.clone()).or_insert(*sequence);
                     let bound = state.bindings.entry(slot.clone()).or_default();
                     if !bound
                         .iter()
-                        .any(|held| held.reference() == identity.reference())
+                        .any(|held| held.identity_key() == identity.identity_key())
                     {
                         bound.push(identity.clone());
                     }
@@ -515,7 +510,7 @@ impl State {
                     identity,
                 } => {
                     state.facts.insert(
-                        (field.clone(), identity.as_ref().map(Identity::reference)),
+                        (field.clone(), identity.as_ref().map(Identity::identity_key)),
                         FactHeld {
                             value: value.clone(),
                             observed_us: *observed_us,
@@ -537,19 +532,20 @@ impl State {
                             });
                     }
                 }
-                Payload::Variant { .. } | Payload::Goal { .. } => {}
+                Payload::Variant { .. } | Payload::Goal { .. } | Payload::Typing { .. } => {}
                 Payload::Observation {
                     word,
                     identity,
+                    by,
                     check,
                     ..
                 } => {
-                    let about = identity.as_ref().map(Identity::reference);
+                    let about = identity.as_ref().map(Identity::identity_key);
                     for step in reopens.get(word).into_iter().flatten() {
                         for act in state.acts.get_mut(step).into_iter().flatten() {
                             let reached = match (&about, &act.identity) {
                                 (None, _) | (_, None) => true,
-                                (Some(about), Some(acted)) => *about == acted.reference(),
+                                (Some(about), Some(acted)) => *about == acted.identity_key(),
                             };
                             if reached && act.voided_by.is_none() {
                                 act.voided_by = Some(*sequence);
@@ -559,6 +555,7 @@ impl State {
                     state.observations.push(ObservationHeld {
                         word: word.clone(),
                         identity: about,
+                        by: by.clone(),
                         check: check.clone(),
                         sequence: *sequence,
                     });
@@ -581,16 +578,16 @@ impl State {
     }
 
     /// Whether the identity `reference` names is bound to `slot`.
-    fn is_bound(&self, slot: &str, reference: &str) -> bool {
+    fn is_bound(&self, slot: &str, reference: &IdentityKey) -> bool {
         self.bindings
             .get(slot)
-            .is_some_and(|bound| bound.iter().any(|held| held.reference() == reference))
+            .is_some_and(|bound| bound.iter().any(|held| held.identity_key() == *reference))
     }
 
     /// The latest result of `check` about `subject`: the last applied observation naming it.
     fn latest_result(&self, check: &str, subject: &Subject) -> Option<&ObservationHeld> {
         self.observations.iter().rev().find(|held| {
-            held.check.as_deref() == Some(check) && subject.matches(held.identity.as_deref())
+            held.check.as_deref() == Some(check) && subject.matches(held.identity.as_ref())
         })
     }
 }
@@ -612,7 +609,10 @@ struct Activation {
 struct Unit {
     identity: Option<Identity>,
     asked: Asked,
+    /// Effective completion sequence. When `inferred` is absent, a sequence is an own act.
     act: Option<i64>,
+    /// Present only for an asked unit with no own live act; own acts always take precedence.
+    inferred: Option<inference::Evidence>,
     activation: Option<Activation>,
 }
 
@@ -669,10 +669,10 @@ enum Subject {
 impl Subject {
     /// Whether a record about `about` (an identity reference, or none for the operation) is
     /// about this subject.
-    fn matches(&self, about: Option<&str>) -> bool {
+    fn matches(&self, about: Option<&IdentityKey>) -> bool {
         match self {
             Self::Operation => about.is_none(),
-            Self::Identity { identity, .. } => about == Some(identity.reference().as_str()),
+            Self::Identity { identity, .. } => about == Some(&identity.identity_key()),
             Self::Unbound { .. } => false,
         }
     }
@@ -736,7 +736,7 @@ impl Context<'_> {
     fn fact(&self, field: &str, subject: &Subject) -> Option<&FactHeld> {
         let about = match subject {
             Subject::Operation => None,
-            Subject::Identity { identity, .. } => Some(identity.reference()),
+            Subject::Identity { identity, .. } => Some(identity.identity_key()),
             Subject::Unbound { .. } => return None,
         };
         self.state.facts.get(&(field.to_owned(), about))
@@ -805,8 +805,21 @@ impl Context<'_> {
             }
             Term::Observation(observation) => {
                 let subject = self.subject(&observation.slot, asked, unit);
+                let producer = observation
+                    .by
+                    .as_ref()
+                    .map(|_| self.subject(&observation.by, asked, unit));
                 let Some(held) = self.state.observations.iter().find(|held| {
-                    held.word == observation.word && subject.matches(held.identity.as_deref())
+                    held.word == observation.word
+                        && subject.matches(held.identity.as_ref())
+                        && producer.as_ref().is_none_or(|producer| match producer {
+                            Subject::Identity { identity, .. } => {
+                                held.by.as_ref().is_some_and(|by| {
+                                    by.kind == identity.kind && by.key == identity.key
+                                })
+                            }
+                            Subject::Operation | Subject::Unbound { .. } => false,
+                        })
                 }) else {
                     return false;
                 };
@@ -822,6 +835,15 @@ impl Context<'_> {
                     return false;
                 };
                 Some(held.sequence)
+            }
+            // Bound cites the record that first bound the slot; unbound holds by absence and
+            // cites none (A37.4).
+            Term::Slot(slot) => {
+                let first = self.state.first_binding.get(&slot.name).copied();
+                if first.is_some() != slot.bound {
+                    return false;
+                }
+                first
             }
         };
         if let Some(records) = records {
@@ -929,7 +951,7 @@ impl Context<'_> {
         let asked = requirement.per.as_deref();
         let mut judged = Judged::default();
         match term {
-            Term::Step(_) | Term::Observation(_) | Term::Condition { .. } => {
+            Term::Step(_) | Term::Observation(_) | Term::Condition { .. } | Term::Slot(_) => {
                 judged.failing = !self.holds(term, asked, unit);
             }
             Term::Check(check) => {
@@ -1171,7 +1193,7 @@ fn missing_inputs(
                 None => state.facts.contains_key(&(sought.to_owned(), None)),
                 Some(Some(identity)) => state
                     .facts
-                    .contains_key(&(sought.to_owned(), Some(identity.reference()))),
+                    .contains_key(&(sought.to_owned(), Some(identity.identity_key()))),
                 Some(None) => false,
             };
             if present {
@@ -1254,6 +1276,18 @@ fn requirement_items(
         Some(per) => bindings.get(per).into_iter().flatten().map(Some).collect(),
         None => vec![None],
     };
+    requirement_items_for_units(context, requirement, as_of_us, units)
+}
+
+/// The same requirement judgments for caller-selected identities. Conformance supplies the
+/// actual acting identity when its binding did not yet exist at that historical prefix.
+fn requirement_items_for_units(
+    context: &Context<'_>,
+    requirement: &TypeRequirement,
+    as_of_us: i64,
+    units: Vec<Option<&Identity>>,
+) -> Vec<Value> {
+    let bindings = &context.state.bindings;
     let resolver_repeats = context
         .definition
         .slot(&requirement.resolved_by)
@@ -1383,7 +1417,21 @@ fn evaluate_steps<'a>(
     step_types: &HashMap<String, StepType>,
     records: &[Applied],
 ) -> Result<Evaluated<'a>, String> {
-    let state = State::apply(records, &definition.reopens);
+    evaluate_steps_with_selection(definition, step_types, records, None, false, None)
+}
+
+fn evaluate_steps_with_selection<'a>(
+    definition: &'a OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    selected: Option<&variants::Selection>,
+    sent_back_keys: bool,
+    excluded: Option<&inference::Excluded>,
+) -> Result<Evaluated<'a>, String> {
+    let mut state = State::apply(records, &definition.reopens);
+    if sent_back_keys {
+        conformance::void_sent_back(&mut state, records);
+    }
     let order = evaluation_order(definition)?;
     let mut rules_by_step: HashMap<&str, Vec<(usize, &Rule)>> = HashMap::new();
     for (index, rule) in definition.rules.iter().enumerate() {
@@ -1395,14 +1443,22 @@ fn evaluate_steps<'a>(
         }
     }
     let mut evals: HashMap<String, StepEval> = HashMap::new();
-    let selection = variants::select(
-        definition,
-        step_types,
-        &state,
-        records,
-        &rules_by_step,
-        &order,
-    )?;
+    let selection = match selected {
+        Some(selection) => selection.clone(),
+        None => variants::select_with_exclusions(
+            definition,
+            step_types,
+            &state,
+            records,
+            &rules_by_step,
+            &order,
+            excluded,
+        )?,
+    };
+    let mut inference = inference::Index::new(definition, step_types, &state, records, &selection)?;
+    if let Some(excluded) = excluded {
+        inference.exclude(excluded);
+    }
     for name in &order {
         if selection.asks(name) {
             steps::evaluate_step(
@@ -1413,6 +1469,7 @@ fn evaluate_steps<'a>(
                 &mut evals,
                 name,
                 &selection,
+                &inference,
             )?;
         }
     }
@@ -1456,6 +1513,7 @@ pub(crate) fn evaluate(
         rules_by_step,
         selection,
     } = evaluate_steps(definition, step_types, records)?;
+    let issuer_unmapped = issuer_unmapped(definition, step_types, &evals, requiring);
     // A requiring line that A12.4 leaves out is neither met nor missing (A12.5): every read of
     // requiring lines below sees only the lines asked.
     let mut left_out = LeftOut::default();
@@ -1519,6 +1577,7 @@ pub(crate) fn evaluate(
     let mut held: Vec<(String, Vec<String>)> = Vec::new();
     let mut not_asked: Vec<Value> = Vec::new();
     let mut steps_view: Vec<Value> = Vec::new();
+    let mut acts = unit_view::Counts::default();
     for step in &definition.steps {
         let (Some(eval), Some(step_type)) = (evals.get(&step.name), step_types.get(&step.name))
         else {
@@ -1550,7 +1609,9 @@ pub(crate) fn evaluate(
         } else {
             eval.status
         };
-        let mut view = json!({"step": step.name, "status": status.as_str()});
+        let carrier = via::carrier(step_type, &state);
+        let mut view = json!({"step": step.name, "status": status.as_str(),
+            "units": unit_view::rows(&eval.units, carrier.as_ref(), &mut acts)});
         // Items have their unit's evidence. The shared step row uses the first activated unit.
         if let Some(activation) = eval.units.iter().find_map(|unit| unit.activation.as_ref()) {
             view["activated"] = json!(activation);
@@ -1566,6 +1627,9 @@ pub(crate) fn evaluate(
                 let mut entry = json!({"sequence": act.sequence, "voided_by": voided_by});
                 if let Some(identity) = &act.identity {
                     entry["identity"] = json!(identity);
+                }
+                if let Some(carrier) = &carrier {
+                    entry["via"] = carrier.clone();
                 }
                 Some(entry)
             })
@@ -1726,11 +1790,12 @@ pub(crate) fn evaluate(
     items.extend(requirements.into_iter().flat_map(|(_, items)| items));
     items.extend(selection.item(places, &opener));
 
+    via::annotate_items(step_types, &state, &mut items);
     let uncoded = gap_codes::annotate(definition, step_types, &mut items);
 
     let group_key = |supplier: &Value| -> Value {
         match group_by {
-            GroupBy::Supplier => supplier.clone(),
+            GroupBy::Supplier | GroupBy::Via => supplier.clone(),
             GroupBy::By => match supplier.get("slot") {
                 Some(slot) => json!({"slot": slot}),
                 None => supplier.clone(),
@@ -1740,7 +1805,9 @@ pub(crate) fn evaluate(
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
     for item in &items {
         let mut keys: Vec<Value> = Vec::new();
-        if item["kind"] == "act_blocked" {
+        if group_by == GroupBy::Via && item.get("via").is_some() {
+            keys.push(item["via"].clone());
+        } else if item["kind"] == "act_blocked" {
             for wait in item["waits_on"].as_array().into_iter().flatten() {
                 for supplier in wait["suppliers"].as_array().into_iter().flatten() {
                     keys.push(group_key(supplier));
@@ -1777,6 +1844,7 @@ pub(crate) fn evaluate(
         "complete": complete,
         "outcome_step": outcome,
         "items": items,
+        "issuer_unmapped": issuer_unmapped,
         "groups": groups
             .into_iter()
             .map(|(supplier, items)| json!({"supplier": supplier, "items": items}))
@@ -1791,6 +1859,7 @@ pub(crate) fn evaluate(
             "row_unbound",
         ]),
         "steps": steps_view,
+        "acts": acts,
     });
     if let Some(uncoded) = uncoded {
         view["uncoded"] = json!(uncoded);
@@ -1846,7 +1915,7 @@ pub(crate) fn check_operation(
         else {
             continue;
         };
-        let about = identity.as_ref().map(Identity::reference);
+        let about = identity.as_ref().map(Identity::identity_key);
         for entry in &ordered {
             let declared = entry.field == *field
                 && match (&entry.slot, &about) {
@@ -1864,24 +1933,19 @@ pub(crate) fn check_operation(
                 let (Some(eval), Some(step_type)) = (evals.get(step), step_types.get(step)) else {
                     return Err(format!("step {step} is missing from its type"));
                 };
-                let repeats = definition
-                    .slot(&step_type.by)
-                    .is_some_and(|slot| slot.repeats);
                 // A fact about an identity bound to the slot the step is asked per is compared
                 // with that identity's unit alone, any other fact with every asked unit. A unit
                 // a rule skips or does not activate is not compared.
                 let own = about
-                    .as_deref()
+                    .as_ref()
                     .filter(|about| state.is_bound(&step_type.by, about));
                 for unit in eval.units.iter().filter(|unit| unit.asked == Asked::Yes) {
-                    let unit_ref = unit.identity.as_ref().map(Identity::reference);
-                    if own.is_some_and(|own| unit_ref.as_deref() != Some(own)) {
+                    let unit_ref = unit.identity.as_ref().map(Identity::identity_key);
+                    if own.is_some_and(|own| unit_ref.as_ref() != Some(own)) {
                         continue;
                     }
                     // The unit's act, matched to the unit as the frontier matches it.
-                    let earliest = state
-                        .unit_act(step, unit_ref.as_deref(), repeats)
-                        .and_then(|act| place.get(&act.sequence).copied());
+                    let earliest = unit.act.and_then(|sequence| place.get(&sequence).copied());
                     if earliest.is_some_and(|at| at < index) {
                         continue;
                     }
@@ -1932,5 +1996,22 @@ mod reply_shape_tests;
 #[cfg(test)]
 #[path = "gap_codes_tests.rs"]
 mod gap_codes_tests;
+mod inference;
 mod steps;
 mod variants;
+
+#[cfg(test)]
+#[path = "frontier/via_tests.rs"]
+mod via_tests;
+
+#[cfg(test)]
+#[path = "frontier/unit_view_tests.rs"]
+mod unit_view_tests;
+
+#[cfg(test)]
+#[path = "frontier/inference_public_tests.rs"]
+mod inference_public_tests;
+
+#[cfg(test)]
+#[path = "frontier/computed_line_tests.rs"]
+mod computed_line_tests;

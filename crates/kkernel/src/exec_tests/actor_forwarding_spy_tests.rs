@@ -31,7 +31,7 @@ std::thread_local! {
 #[cfg(unix)]
 fn spy_forward_records_call<'a>(
     _frame: &'a DaemonRequestFrame,
-    _config: Option<PathBuf>,
+    _config: Option<khive_mcp::daemon::DaemonConfigSelection>,
     _db: Option<&'a str>,
     _packs: Vec<String>,
 ) -> super::ForwardFuture<'a> {
@@ -102,6 +102,7 @@ async fn strict_mode_spy_confirms_enforce_fires_before_forward() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
+#[cfg(feature = "pack-comm")]
 async fn strict_mode_spy_forward_reached_when_actor_configured() {
     if crate::test_process::run_in_child() {
         return;

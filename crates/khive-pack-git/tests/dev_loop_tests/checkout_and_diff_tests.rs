@@ -16,6 +16,10 @@ async fn checkout_preserves_status_index_and_raw_content() {
         .call("git.checkout", json!({"repo":f.repo,"ref":f.base}))
         .await;
     assert_eq!(result["commit"], f.base);
+    assert_eq!(
+        result["git_tree"],
+        f.git_text(&["rev-parse", &format!("{}^{{tree}}", f.base)])
+    );
     assert_eq!(f.git_bytes(&["status", "--porcelain=v1", "-z"]), status);
     assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
     let manifest = f

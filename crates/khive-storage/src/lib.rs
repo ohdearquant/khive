@@ -14,14 +14,17 @@ pub mod event;
 pub mod graph;
 pub mod note;
 pub mod operation_context;
+pub mod postgres_url;
 pub mod request_context;
 pub mod secret_scan;
 pub mod sparse;
 pub mod sql;
+pub mod sql_render;
 pub mod telemetry;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod text;
+pub mod transfer;
 pub mod tx_registry;
 pub mod types;
 pub mod usage;
@@ -54,19 +57,27 @@ pub use khive_types::vector::{
     decode_f32_le, decode_f32_native, encode_f32_le, encode_f32_native, VectorCodecError,
 };
 pub use note::{FilterOp, Note, NoteFilter, NoteStore, NoteVisibility, SortDir};
+pub use postgres_url::{
+    validate_postgres_schema_name, PostgresSchemaNameError, PostgresUrl, PostgresUrlError,
+    DEFAULT_POSTGRES_PORT, MAX_POSTGRES_IDENTIFIER_BYTES,
+};
 pub use request_context::{
     await_request_read_phase, capture_request_read_context, current_request_client_cwd,
     current_request_id, effective_request_read_deadline, ensure_request_read_active,
-    inherit_request_read_cancellation, inherit_request_read_context, request_read_is_cancelled,
-    request_read_timeout_from_env, scope_request_client_cwd, scope_request_id,
-    scope_request_read_cancellation, scope_request_read_deadline, scope_request_read_deadline_at,
-    wait_for_request_read_cancellation, RequestReadContext, RequestReadDeadline,
+    inherit_request_read_cancellation, inherit_request_read_context, request_read_ceiling_passed,
+    request_read_is_cancelled, request_read_timeout_from_env, scope_request_client_cwd,
+    scope_request_id, scope_request_read_cancellation, scope_request_read_ceiling,
+    scope_request_read_deadline, scope_request_read_deadline_at,
+    wait_for_request_read_cancellation, PassedReadCeiling, RequestReadContext, RequestReadDeadline,
     RequestReadStopReason, DEFAULT_REQUEST_READ_TIMEOUT_SECS,
 };
 pub use sparse::{SparseStore, SparseStoreFactory};
 pub use sql::{
-    AtomicUnitOp, BoxFuture, SqlAccess, SqlReader, SqlRowConsumer, SqlWriter, TopLevelMaintenance,
+    validate_pack_postgres_migrations, AtomicUnitOp, BoxFuture, DatabaseCopy,
+    PackPostgresMigration, PackPostgresMigrationError, SqlAccess, SqlDialect, SqlReader,
+    SqlRowConsumer, SqlWriter, TopLevelMaintenance,
 };
+pub use sql_render::{quote_postgres_ident, render_sql, SqlRenderError};
 pub use telemetry::{
     ChannelBackoffArmedPayload, ChannelBackoffResetPayload, ChannelHeartbeatPersistFailedPayload,
     ChannelPollFailedPayload, ChannelPollStartedPayload, ChannelPollSucceededPayload,
@@ -74,6 +85,10 @@ pub use telemetry::{
     PhaseCompletedPayload, PhaseStartedPayload,
 };
 pub use text::{TextSearch, TextSearchFactory};
+pub use transfer::{
+    parity_report, parity_report_from_ndjson, parity_report_from_parsed, ParityReport, TableParity,
+    TransferStore, TransferSummary, TransferTable,
+};
 pub use types::StorageResult;
 pub use vectors::{VectorStore, VectorStoreFactory};
 

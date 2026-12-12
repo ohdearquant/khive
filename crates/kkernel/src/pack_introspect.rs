@@ -327,6 +327,7 @@ mod tests {
 
         let expected: std::collections::BTreeSet<&str> = DECLARED.iter().copied().collect();
         let unexpected: Vec<&str> = seen.difference(&expected).copied().collect();
+        #[cfg(feature = "full")]
         let retired: Vec<&str> = expected.difference(&seen).copied().collect();
         assert!(
             unexpected.is_empty(),
@@ -334,6 +335,7 @@ mod tests {
              {unexpected:?}. Add the spelling to DECLARED only after checking it is not \
              another way to write one already there"
         );
+        #[cfg(feature = "full")]
         assert!(
             retired.is_empty(),
             "DECLARED lists spellings nothing declares any more: {retired:?}. Remove them \
@@ -351,6 +353,7 @@ mod tests {
     /// here, and it also proves a pack-supplied schema still wins.
     #[test]
     #[serial]
+    #[cfg(feature = "pack-git")]
     fn derived_schemas_stay_open_while_authored_ones_keep_their_own_shape() {
         let (registry, _runtime) = build_registry().expect("introspection registry");
 
@@ -387,6 +390,7 @@ mod tests {
     /// regression, not a security improvement.
     #[test]
     #[serial]
+    #[cfg(feature = "pack-comm")]
     fn introspection_registry_builds_under_strict_mode_without_actor() {
         if crate::test_process::run_in_child() {
             return;
@@ -674,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "pack-memory")]
     fn memory_pack_subhandlers_carry_subhandler_visibility() {
         let info = pack_handler("memory")
             .expect("pack_handler succeeds")
@@ -772,6 +777,7 @@ mod tests {
                 "rejected outright because this field stores",
             ),
             // UnscopedFullUuidOnly
+            #[cfg(feature = "pack-memory")]
             (
                 "memory.feedback",
                 "id",
