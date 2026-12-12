@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use khive_db::ConnectionPool;
 
-use crate::{KhiveRuntime, RegisteredProject, VerbRegistry};
+use crate::{KhiveRuntime, RegisteredProject, RuntimeError, VerbRegistry};
 
 /// One registered project as the server serves it: the validated entry, the
 /// runtime over its store file, and a registry holding the kg pack over that
@@ -82,6 +82,35 @@ impl ProjectServing {
                 .map(|(project, stage)| (project.name().to_string(), (project, stage))),
         );
         self
+    }
+
+    /// Resolve one named project for the maintainer channel (ADR-226 D3/D4).
+    /// Only a maintainer of this entry may learn its installation status.
+    pub fn admit_maintainer<'a>(
+        serving: Option<&'a Self>,
+        name: &str,
+        actor: &str,
+        verb: &str,
+    ) -> Result<&'a ProjectInstall, RuntimeError> {
+        let denied =
+            || RuntimeError::permission_denied(verb, "caller does not hold the maintainer role");
+        let serving = serving.ok_or_else(denied)?;
+        if let Some(install) = serving.get(name) {
+            return install
+                .project()
+                .is_maintainer(actor)
+                .then_some(install)
+                .ok_or_else(denied);
+        }
+        let (_, stage) = serving
+            .unserved
+            .get(name)
+            .filter(|(project, _)| project.is_maintainer(actor))
+            .ok_or_else(denied)?;
+        Err(RuntimeError::InvalidInput(format!(
+            "project {name:?} is registered, not served: its install failed at {stage}; the \
+             server log carries the error"
+        )))
     }
 
     /// The install stage that failed for a registered project that is not

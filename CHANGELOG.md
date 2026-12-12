@@ -182,6 +182,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Server, configuration and CLI
 
+- Project selectors and `projects.describe` report installation status only to that project's maintainers.
 - **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
   flag set only the namespace the gate saw, and an operation that named no namespace still read
   and wrote `local`. Now every operation that names no `namespace` is sent with `namespace=<ns>`

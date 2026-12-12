@@ -345,7 +345,12 @@ async fn attaching_runtime_preserves_an_explicit_programmatic_project_selector()
         .with_runtime(runtime);
     let answer = request(&server, r#"list(kind="project", project="alpha")"#).await;
     assert_eq!(answer["ok"], false, "{answer}");
-    assert!(answer.to_string().contains("unknown project"), "{answer}");
+    assert!(
+        answer
+            .to_string()
+            .contains("caller does not hold the maintainer role"),
+        "{answer}"
+    );
 }
 
 struct ProjectClient;
