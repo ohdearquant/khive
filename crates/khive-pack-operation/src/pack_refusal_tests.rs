@@ -50,7 +50,7 @@ fn a_storage_failure_is_no_refusal() {
 mod postgres {
     use std::time::Duration;
 
-    use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores};
+    use khive_db_postgres::{OpenMode, OpenOptions, PostgresStore, PostgresStores};
     use khive_storage::{AtomicUnitOp, PostgresUrl};
 
     use super::*;
@@ -70,45 +70,85 @@ mod postgres {
         }
     }
 
-    /// A unit run by the Postgres writer that refuses inside its transaction: the writer rolls
-    /// the transaction back and returns the unit's error, which is the refusal.
+    async fn schema_exists(store: &mut PostgresStore) -> bool {
+        // The schema name comes from the test's UUID and passes store validation.
+        let query = format!(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = '{}')",
+            store.schema()
+        );
+        let tx = store.read_transaction().await.expect("read the catalog");
+        let rows = tx
+            .query_typed(&query, &[])
+            .await
+            .expect("check the test schema");
+        tx.commit().await.expect("finish the catalog read");
+        rows[0].get(0)
+    }
+
+    async fn run_refusal(
+        url: PostgresUrl,
+        before_claim: fn(),
+    ) -> Result<StorageError, tokio::task::JoinError> {
+        let schema = format!("khive_op_refusal_{}", uuid::Uuid::new_v4().simple());
+        // Own a fresh schema and its cleanup connection before any writer setup can panic.
+        let mut cleanup = PostgresStore::create(&url, &schema, &OpenOptions::default())
+            .await
+            .expect("create the test schema");
+        let target = schema.clone();
+        let outcome = tokio::spawn(async move {
+            let store = PostgresStore::open(&url, &target, OpenMode::ReadWrite)
+                .await
+                .expect("open the store");
+            let stores = PostgresStores::new(store);
+            before_claim();
+            stores
+                .take_writer_claim(&target, "refusal-test", Duration::from_secs(60))
+                .await
+                .expect("writer claim");
+            let op: AtomicUnitOp = Box::new(|_writer| {
+                Box::pin(async move { Err(refuse("operation.import_records", held())) })
+            });
+            let Err(error) = stores.sql_access().atomic_unit(op).await else {
+                panic!("the unit refused and the writer committed it");
+            };
+            error
+        })
+        .await;
+
+        // The worker has released its store, including on unwind. Keep its result
+        // intact until the supervisor has dropped the schema and checked the catalog.
+        cleanup
+            .drop_schema_checked(&schema)
+            .await
+            .expect("drop the schema");
+        assert!(
+            !schema_exists(&mut cleanup).await,
+            "test schema survived cleanup"
+        );
+        outcome
+    }
+
+    /// The Postgres writer rolls back the unit and returns its original refusal.
     #[tokio::test]
     async fn a_refusal_inside_a_postgres_unit_is_the_refusal() {
         let Some(url) = live_url() else {
             return;
         };
-        let schema = format!("khive_op_refusal_{}", uuid::Uuid::new_v4().simple());
-        let store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        let error = run_refusal(url, || {})
             .await
-            .expect("open the store");
-        let stores = PostgresStores::new(store);
-        stores
-            .take_writer_claim(&schema, "refusal-test", Duration::from_secs(60))
-            .await
-            .expect("writer claim");
-        let op: AtomicUnitOp = Box::new(|_writer| {
-            Box::pin(async move { Err(refuse("operation.import_records", held())) })
-        });
-        let outcome = stores.sql_access().atomic_unit(op).await;
-
-        drop(stores);
-        let mut cleanup = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-            .await
-            .expect("open the store to drop the schema");
-        let drop_schema = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
-        let transaction = cleanup
-            .write_transaction("test_cleanup")
-            .await
-            .expect("cleanup transaction");
-        transaction
-            .batch_execute(&drop_schema)
-            .await
-            .expect("drop the schema");
-        transaction.commit().await.expect("commit the drop");
-
-        let Err(error) = outcome else {
-            panic!("the unit refused and the writer committed it");
-        };
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         assert_given(&error);
+    }
+
+    #[tokio::test]
+    async fn a_panic_before_the_writer_claim_leaves_no_test_schema() {
+        struct ClaimSetup;
+        let Some(url) = live_url() else {
+            return;
+        };
+        let error = run_refusal(url, || std::panic::panic_any(ClaimSetup))
+            .await
+            .expect_err("the claim setup must panic");
+        assert!(error.into_panic().is::<ClaimSetup>());
     }
 }
