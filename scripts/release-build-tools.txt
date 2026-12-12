@@ -1,0 +1,7 @@
+# Build tools the release workflows install on the ubuntu x86_64 runner (Python 3.12).
+# Installed with: pip install --require-hashes --only-binary=:all: -r scripts/release-build-tools.txt
+# Each hash is the sha256 PyPI lists for that file. A version bump means new hashes in the same change.
+ziglang==0.13.0 \
+    --hash=sha256:3ce0c9f16547e5d61b32e0d226926e9a2552ef4b91fccf7ab5ea1a623a77824b
+cargo-zigbuild==0.20.1 \
+    --hash=sha256:cb9508149ee63d60e5110ff24b527ab25ed418a6329252aa4f86868197c55bf6
