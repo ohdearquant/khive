@@ -2005,9 +2005,11 @@ jobs:
           # not own the tables may write. The role is still not a superuser.
           sudo -u postgres psql -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE ${PG_USER} LOGIN PASSWORD '${PG_PASSWORD}' NOSUPERUSER NOCREATEDB CREATEROLE" \
-            -c "CREATE DATABASE ${PG_DATABASE} OWNER ${PG_USER}"
+            -c "CREATE DATABASE ${PG_DATABASE} OWNER ${PG_USER}" \
+            -c "CREATE DATABASE ${PG_DATABASE}_novector OWNER ${PG_USER}"
           # pgvector is not a trusted extension, so the store's role cannot create it; an
-          # administrator creates it in the database, as on a managed server.
+          # administrator creates it in the database, as on a managed server. The second
+          # database is left without it, for the test of a store on a server that lacks it.
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${PG_DATABASE}" -c "CREATE EXTENSION vector"
           mkdir -p "$RUNNER_TEMP/pgbouncer"
           printf '"%s" "%s"\n' "$PG_USER" "$PG_PASSWORD" > "$RUNNER_TEMP/pgbouncer/users.txt"
@@ -2045,6 +2047,7 @@ jobs:
           KHIVE_TEST_POSTGRES_REQUIRED: "1"
         run: |
           export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}?sslmode=disable"
+          export KHIVE_TEST_POSTGRES_NO_VECTOR_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}_novector?sslmode=disable"
           cargo test --locked -p khive-db-postgres --features postgres --tests
           cargo test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads
       - name: Store integration tests through the transaction pooler
@@ -2053,6 +2056,8 @@ jobs:
           KHIVE_TEST_POSTGRES_REQUIRED: "1"
         run: |
           export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:6432/${PG_DATABASE}?sslmode=disable"
+          # the pooler lists one database, so the database without pgvector is reached on the server's port.
+          export KHIVE_TEST_POSTGRES_NO_VECTOR_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}_novector?sslmode=disable"
           # roles and writers log in as roles they create; the pooler's auth file lists only
           # the test user, so those two run on the server's port alone.
           cargo test --locked -p khive-db-postgres --features postgres \
