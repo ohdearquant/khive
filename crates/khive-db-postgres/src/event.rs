@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use futures::{pin_mut, Stream, TryStreamExt};
 use khive_storage::event::{
     EventGroupBy, EventOrderKey, EventPageQuery, EventPageRow, EventPageWindow,
 };
@@ -711,59 +712,16 @@ impl PostgresStores {
             self.table("events"),
             conditions.join(" AND ")
         );
-        let typed = as_typed_params(&params);
         let mut store = self.store().await?;
         let transaction = store.begin_read_transaction().await?;
         let rows = transaction
-            .query_typed(&sql, &typed)
+            .as_transaction()
+            .query_typed_raw(&sql, as_typed_params(&params))
             .await
             .map_err(failed(PAGE_OPERATION))?;
+        let page = collect_event_page(rows).await?;
         transaction.commit().await.map_err(failed(PAGE_OPERATION))?;
-
-        let mut result = Vec::new();
-        let mut raw_bytes = 0usize;
-        let mut budget_stop = None;
-        let get = failed(PAGE_OPERATION);
-        for row in &rows {
-            let row_bytes = event_row_raw_text_bytes(row, PAGE_OPERATION)?;
-            if raw_bytes.saturating_add(row_bytes) > MAX_EVENT_PAGE_RAW_TEXT_BYTES {
-                let physical_id: String = row.try_get(0).map_err(&get)?;
-                physical_uuid(&physical_id).ok_or_else(|| {
-                    invalid_input(PAGE_OPERATION, "invalid stored event page ordering key")
-                })?;
-                let created_at_us: i64 = row.try_get(15).map_err(&get)?;
-                budget_stop = Some(EventOrderKey {
-                    created_at_us,
-                    physical_id,
-                });
-                break;
-            }
-            raw_bytes += row_bytes;
-            let physical_id: String = row.try_get(0).map_err(&get)?;
-            let id = physical_uuid(&physical_id).ok_or_else(|| {
-                invalid_input(PAGE_OPERATION, "invalid stored event page ordering key")
-            })?;
-            let created_at_us: i64 = row.try_get(15).map_err(&get)?;
-            let event = read_event(row, PAGE_OPERATION)?;
-            if event.id != id || event.created_at != created_at_us {
-                return Err(invalid_input(
-                    PAGE_OPERATION,
-                    "event page row does not match its stored ordering key",
-                ));
-            }
-            result.push(EventPageRow {
-                order_key: EventOrderKey {
-                    created_at_us,
-                    physical_id,
-                },
-                event,
-            });
-        }
-
-        Ok(EventPageWindow {
-            rows: result,
-            budget_stop,
-        })
+        Ok(page)
     }
 
     async fn count_events_in_namespace(
@@ -877,6 +835,44 @@ fn physical_uuid(id: &str) -> Option<Uuid> {
         return None;
     }
     Uuid::parse_str(id).ok()
+}
+
+// Own the stream so a budget stop releases its receiver before COMMIT.
+async fn collect_event_page(
+    rows: impl Stream<Item = Result<Row, tokio_postgres::Error>>,
+) -> StorageResult<EventPageWindow> {
+    pin_mut!(rows);
+    let get = failed(PAGE_OPERATION);
+    let mut page = EventPageWindow {
+        rows: Vec::new(),
+        budget_stop: None,
+    };
+    let mut raw_bytes = 0usize;
+    while let Some(row) = rows.try_next().await.map_err(&get)? {
+        let size = event_row_raw_text_bytes(&row, PAGE_OPERATION)?;
+        let physical_id: String = row.try_get(0).map_err(&get)?;
+        let id = physical_uuid(&physical_id).ok_or_else(|| {
+            invalid_input(PAGE_OPERATION, "invalid stored event page ordering key")
+        })?;
+        let order_key = EventOrderKey {
+            created_at_us: row.try_get(15).map_err(&get)?,
+            physical_id,
+        };
+        raw_bytes = raw_bytes.saturating_add(size);
+        if raw_bytes > MAX_EVENT_PAGE_RAW_TEXT_BYTES {
+            page.budget_stop = Some(order_key);
+            break;
+        }
+        let event = read_event(&row, PAGE_OPERATION)?;
+        if event.id != id || event.created_at != order_key.created_at_us {
+            return Err(invalid_input(
+                PAGE_OPERATION,
+                "event page row does not match its stored ordering key",
+            ));
+        }
+        page.rows.push(EventPageRow { order_key, event });
+    }
+    Ok(page)
 }
 
 /// Sum the UTF-8 byte lengths of all non-null text columns in an [`EVENT_COLUMNS`] row.
@@ -1359,6 +1355,10 @@ impl EventStore for PgWriteUnit<'_> {
         Err(unserved(CAPABILITY, "count_events"))
     }
 }
+
+#[cfg(test)]
+#[path = "event_page_tests.rs"]
+mod page_tests;
 
 #[cfg(test)]
 mod tests {

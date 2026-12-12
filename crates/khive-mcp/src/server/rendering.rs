@@ -846,7 +846,23 @@ pub(super) fn rendered_response_daemon_frame_len(rendered: &str, served_config_i
 /// what `KHIVE_PACKS` or `--pack` could additionally select from this binary.
 /// Naming the linked set alone told callers that packs contributing nothing to
 /// the verb catalog were available, and every verb of theirs is refused.
-pub(super) fn build_instructions(loaded: &str, unloaded: &str) -> String {
+pub(super) fn build_instructions(
+    loaded: &str,
+    unloaded: &str,
+    verbosity: crate::args::CatalogVerbosity,
+) -> String {
+    // The index form carries one row per pack, so the sentence that tells a
+    // caller where verb names are must name `verbs(pack=...)` there.
+    let catalog = match verbosity {
+        crate::args::CatalogVerbosity::Index => {
+            "The `request` tool's description lists each loaded pack with its verb \
+             count; `verbs(pack=\"<pack>\")` lists that pack's verbs, one line each; "
+        }
+        crate::args::CatalogVerbosity::Full | crate::args::CatalogVerbosity::Compact => {
+            "The `request` tool's description lists every verb registered on this \
+             server, one line each; "
+        }
+    };
     let selectable = if unloaded.is_empty() {
         String::new()
     } else {
@@ -861,8 +877,7 @@ pub(super) fn build_instructions(loaded: &str, unloaded: &str) -> String {
          KHIVE_PACKS or --pack. Loaded on this server: {loaded}.{selectable} The kg pack's verbs are \
          unprefixed (create, get, list, search, link, neighbors, ...); every other pack's \
          verbs are written pack.verb. Read verbs return their record or hits directly \
-         unless the verb's help says it wraps them in an envelope. The `request` tool's \
-         description lists every verb registered on this server, one line each; \
+         unless the verb's help says it wraps them in an envelope. {catalog}\
          `verb(help=true)` returns that verb's full description and arguments. For \
          detailed usage of each verb, see the corresponding plugin's SKILL.md files.\n\
          Docs: https://ohdearquant.github.io/khive/ (hosted) or docs/*.md in the repo \

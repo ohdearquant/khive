@@ -174,6 +174,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search` on a Postgres backend reads the text index and vectors in the backend's schema. An
   entity search reads only entity documents and a note search only note documents, and the
   project's local SQLite files are not opened (#7697).
+- A `search` on a Postgres backend sends each returned hit's body over the connection only as a
+  window of at most `2 * snippet_chars + 2` characters around the match, and sends no body when
+  `snippet_chars` is 0. The body is read only for the hits returned, after ranking and `top_k`.
+  The snippet text is the same as before (#7826).
 - `link` on a Postgres backend writes the edge to the backend's schema and records its event in the
   backend's event log, without opening the project's local SQLite files. It checks both endpoints
   and any deleted edge with the same endpoints and relation inside the transaction that writes the
@@ -209,6 +213,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
+- **Changed: `kkernel mcp` advertises the pack index by default.** With no
+  `--catalog-verbosity`, the `request` tool description lists one row per pack with its verb
+  count and the `verbs(pack=...)` call that lists its verbs, instead of every verb's description.
+  The text before the catalog, `verbs`, `verb(help=true)` and dispatch are unchanged. Server
+  constructors that take no verbosity still serve the full catalog.
 - **Fixed: a message whose delivery-unknown hold could not be written leaves the outbox skip set
   once the hold is written.** Each outbox pass first retries the hold for every message it is
   skipping, before it reads the page of due messages. A message whose hold is now written, or was
@@ -235,6 +244,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **`kkernel mcp` lists packs, not verbs, unless told otherwise.** A client that reads verb names
+  from the `request` tool description now finds one row per pack; it calls `verbs(pack=...)` for
+  the names. To keep the full catalog, add `--catalog-verbosity full` to the client's `kkernel mcp`
+  arguments.
 - **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
   than `local` and relies on its operations writing to `local` now writes to `<ns>`, including
   each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name

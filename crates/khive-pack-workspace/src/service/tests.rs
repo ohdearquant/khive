@@ -20,6 +20,8 @@ const NAMESPACE: &str = "mirror-service-fixture";
 const ROOT_ENV: &str = "KHIVE_MIRROR_WORKSPACE_ROOT";
 const NAMESPACE_ENV: &str = "KHIVE_MIRROR_WORKSPACE_NAMESPACE";
 const POLL_ENV: &str = "KHIVE_MIRROR_WORKSPACE_POLL_SECS";
+const CHILD: &str = "KHIVE_WORKSPACE_SERVICE_TEST_CHILD";
+const INTERRUPT: &str = "KHIVE_WORKSPACE_SERVICE_TEST_INTERRUPT";
 
 struct Tree(PathBuf);
 impl Tree {
@@ -53,12 +55,15 @@ impl Drop for Tree {
 // Environment configuration and global tracking observations use a real isolated
 // test process. A completion marker prevents a misspelled selector passing zero tests.
 fn child(test: &str) -> bool {
-    const CHILD: &str = "KHIVE_WORKSPACE_SERVICE_TEST_CHILD";
     if std::env::var(CHILD).ok().as_deref() == Some(test) {
         return false;
     }
-    let home = Tree::new();
-    let marker = home.0.join("completed");
+    run_child(test, &Tree::new(), false);
+    true
+}
+
+fn run_child(test: &str, home: &Tree, interrupt: bool) {
+    let marker = home.0.join(if interrupt { "held" } else { "completed" });
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -68,6 +73,7 @@ fn child(test: &str) -> bool {
             "--test-threads=1",
         ])
         .env(CHILD, test)
+        .env(INTERRUPT, if interrupt { "1" } else { "0" })
         .env("KHIVE_WORKSPACE_SERVICE_TEST_DONE", &marker)
         .env("HOME", &home.0)
         .env("KHIVE_HOME", home.0.join(".khive"))
@@ -88,9 +94,15 @@ fn child(test: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = process.try_wait().unwrap() {
+            assert!(!interrupt, "child exited before interruption: {status}");
             assert!(status.success(), "service child failed: {status}");
             assert_eq!(std::fs::read_to_string(marker).unwrap(), test);
-            return true;
+            return;
+        }
+        if interrupt && std::fs::read_to_string(&marker).ok().as_deref() == Some(test) {
+            process.kill().unwrap();
+            assert!(!process.wait().unwrap().success());
+            return;
         }
         if Instant::now() >= deadline {
             let _ = process.kill();
@@ -552,6 +564,97 @@ async fn read_only_and_secondary_hosts_never_prepare_a_pass() {
     assert!(!khive_runtime::daemon::background_task_names()
         .iter()
         .any(|name| name == "workspace.mirror_pass"));
+    done(NAME);
+}
+
+#[tokio::test]
+async fn interrupted_pass_restarts_without_replaying_the_committed_file() {
+    const NAME: &str = "interrupted_pass_restarts_without_replaying_the_committed_file";
+    const FILES: [(&str, &str); 2] = [("one.md", "first document"), ("two.md", "second document")];
+    if std::env::var(CHILD).ok().as_deref() != Some(NAME) {
+        // The supervisor owns the files and SQLite sidecars across both child lifetimes.
+        let home = Tree::new();
+        let notes = home.0.join("repo/.khive/notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        for (name, body) in FILES {
+            std::fs::write(notes.join(name), body).unwrap();
+        }
+        run_child(NAME, &home, true);
+        run_child(NAME, &home, false);
+        return;
+    }
+    bounded(async {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let root = home.join("repo");
+        std::env::set_var(ROOT_ENV, &root);
+        std::env::set_var(NAMESPACE_ENV, NAMESPACE);
+        std::env::set_var(POLL_ENV, "1");
+        let interrupt = std::env::var(INTERRUPT).unwrap() == "1";
+        let (hook, _release) = hook_at(interrupt.then_some(2));
+        let (runtime, registry) = fixture_with_backend(
+            StorageBackend::sqlite(home.join("mirror.db")).unwrap(),
+            Arc::new(ObserveGate::default()),
+            hook.clone(),
+        );
+        let before = cursors(&runtime).await;
+        let original = documents(&runtime, NAMESPACE).await;
+        if interrupt {
+            assert!(before.is_empty());
+        } else {
+            assert_eq!(
+                before.len(),
+                1,
+                "only the completed file survived the interruption"
+            );
+        }
+        assert_eq!(original.len(), before.len());
+        let service = WorkspaceMirrorHost::new(runtime.clone())
+            .prepare()
+            .unwrap()
+            .unwrap();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let running = tokio::spawn(service.run(registry, async {
+            let _ = shutdown.await;
+        }));
+        if interrupt {
+            // The second document is inside real owner validation. Leave its writer
+            // blocked until the supervisor kills the process without draining it.
+            hook.entered.notified().await;
+            done(NAME);
+            std::future::pending::<()>().await;
+        }
+        while cursors(&runtime).await.len() < FILES.len() {
+            tokio::task::yield_now().await;
+        }
+        stop.send(()).unwrap();
+        running.await.unwrap();
+        let rows = cursors(&runtime).await;
+        let docs = documents(&runtime, NAMESPACE).await;
+        assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rows.len(), FILES.len());
+        assert_eq!(docs.len(), FILES.len());
+        assert!(rows.contains(&before[0]));
+        let saved = serde_json::to_value(&original[0]).unwrap();
+        assert!(docs
+            .iter()
+            .any(|doc| serde_json::to_value(doc).unwrap() == saved));
+        for (name, body) in FILES {
+            let path = root.join(".khive/notes").join(name);
+            let uri = crate::mirror::file_uri(&path).unwrap();
+            let key = crate::mirror::cursor_key(NAMESPACE, &uri);
+            let hash = khive_types::Hash32::from_blake3(body.as_bytes()).to_string();
+            assert!(rows
+                .iter()
+                .any(|row| row.path.as_deref() == Some(key.as_str())
+                    && row.last_hash.as_deref() == Some(hash.as_str())));
+            assert!(docs
+                .iter()
+                .any(|doc| doc.description.as_deref() == Some(body)
+                    && doc.properties.as_ref().unwrap()["source_uri"] == uri));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+        }
+    })
+    .await;
     done(NAME);
 }
 
