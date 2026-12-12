@@ -105,10 +105,12 @@ pub(super) fn below_gate_storage(path: &str) -> bool {
 /// notes outside the store traits: each is admitted because it refuses a store
 /// holding any row before its first insert and no production code outside the
 /// storage crates calls it (`check_restore_import_reach`), so it can fill an
-/// empty store and never rewrite a live one.
+/// empty store and never rewrite a live one. The Postgres entry is the private
+/// function holding the statements; the free `import_ndjson` and the
+/// `PostgresStores` method are its two callers, both named `import_ndjson`.
 pub(super) const RESTORE_IMPORTS: &[&str] = &[
     "khive-db/src/transfer.rs::import_ndjson",
-    "khive-db-postgres/src/transfer.rs::import_ndjson",
+    "khive-db-postgres/src/transfer.rs::import_ndjson_claimed",
 ];
 
 /// The name the restore imports and the `TransferStore` method share; a call

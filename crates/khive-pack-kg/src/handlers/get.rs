@@ -369,7 +369,7 @@ impl KgPack {
             }
         }
 
-        if let Some(event) = self.get_event_unfiltered_by_id(id).await? {
+        if let Some(event) = self.get_event_unfiltered_by_id(token, id).await? {
             return flatten_get_result("event", normalize_event_timestamps(to_json(&event)?));
         }
 
@@ -465,7 +465,15 @@ impl KgPack {
     /// lane's rows live only in the sidecar events database, so a miss on
     /// the legacy `events` table falls through to a read-only lookup there;
     /// otherwise a sidecar-only event would be reported as not found.
-    async fn get_event_unfiltered_by_id(&self, id: Uuid) -> Result<Option<Event>, RuntimeError> {
+    async fn get_event_unfiltered_by_id(
+        &self,
+        token: &NamespaceToken,
+        id: Uuid,
+    ) -> Result<Option<Event>, RuntimeError> {
+        // A bound core store reads an event by id in any namespace and holds every event row.
+        if self.runtime.core_store_binding().is_some() {
+            return Ok(self.runtime.events(token)?.get_event(id).await?);
+        }
         if let Some(event) = self
             .get_event_unfiltered_via(self.runtime.sql(), id)
             .await?
@@ -598,6 +606,11 @@ impl KgPack {
         token: &NamespaceToken,
         raw_id: &str,
     ) -> Result<Option<Value>, RuntimeError> {
+        // Proposals live in a kg table of the runtime's own SQLite store. A bound core store
+        // has no such table and serves no verb that writes one, so it holds no proposal.
+        if self.runtime.core_store_binding().is_some() {
+            return Ok(None);
+        }
         let ns = token.namespace().as_str().to_owned();
 
         let (sql_str, params) = if let Ok(id) = Uuid::from_str(raw_id) {

@@ -2009,3 +2009,116 @@ async fn second_project_claim_refuses_while_holding_and_succeeds_after_release()
     drop(stores_b);
     drop_schema(&mut admin).await;
 }
+
+#[tokio::test]
+async fn waiting_take_claims_once_a_stopped_holders_lease_runs_out() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_wait_stopped");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    // A holder that takes a 2 s claim and stops without renewing or releasing it.
+    let stopped = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open the stopped holder"),
+    );
+    stopped
+        .take_writer_claim("proj-wait", "stopped@host-a", Duration::from_secs(2))
+        .await
+        .expect("the stopped holder takes the claim");
+    drop(stopped);
+
+    let waiting = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open the waiting holder"),
+    );
+    let mut waited_on = Vec::new();
+    let lease = Duration::from_secs(10);
+    waiting
+        .take_writer_claim_waiting(
+            "proj-wait",
+            "waiting@host-b",
+            lease,
+            Duration::from_secs(20),
+            |refusal| waited_on.push(refusal.to_string()),
+        )
+        .await
+        .expect("the waiting take claims once the stopped lease runs out");
+    assert_eq!(waited_on.len(), 1, "{waited_on:?}");
+    assert!(
+        waited_on[0].contains("'stopped@host-a'"),
+        "the wait names the holder it waits on: {}",
+        waited_on[0]
+    );
+    held_holder(&waiting, "proj-wait", lease);
+
+    drop(waiting);
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn waiting_take_refuses_naming_a_holder_that_keeps_renewing() {
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("wc_wait_renewing");
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open admin");
+
+    let renewing = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open the renewing holder"),
+    );
+    renewing
+        .take_writer_claim("proj-renewing", "renewing@host-a", Duration::from_secs(2))
+        .await
+        .expect("the renewing holder takes the claim");
+    let renewal = renewing.spawn_writer_claim_renewal();
+
+    let waiting = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open the waiting holder"),
+    );
+    let mut waited_on = Vec::new();
+    let wait = Duration::from_secs(4);
+    let started = tokio::time::Instant::now();
+    let refused = waiting
+        .take_writer_claim_waiting(
+            "proj-renewing",
+            "waiting@host-b",
+            Duration::from_secs(10),
+            wait,
+            |refusal| waited_on.push(refusal.to_string()),
+        )
+        .await
+        .expect_err("a claim that keeps renewing outlasts the wait");
+    let elapsed = started.elapsed();
+    match refused {
+        StorageError::Conflict {
+            operation, message, ..
+        } => {
+            assert_eq!(operation, "take_writer_claim");
+            assert!(
+                message.contains("'renewing@host-a'"),
+                "the refusal names the holder: {message}"
+            );
+        }
+        other => panic!("expected Conflict naming the holder, got {other:?}"),
+    }
+    assert!(
+        elapsed >= wait,
+        "the take waited {elapsed:?}, less than {wait:?}"
+    );
+    assert_eq!(waited_on.len(), 1, "{waited_on:?}");
+    assert_eq!(waiting.writer_claim_status(), WriterClaimStatus::None);
+    assert!(renewing.writer_claim_status().is_held());
+
+    drop(waiting);
+    drop(renewing);
+    let _ = renewal.await;
+    drop_schema(&mut admin).await;
+}

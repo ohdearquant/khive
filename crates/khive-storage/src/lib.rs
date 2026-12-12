@@ -73,7 +73,7 @@ pub use request_context::{
 };
 pub use sparse::{SparseStore, SparseStoreFactory};
 pub use sql::{
-    validate_pack_postgres_migrations, AtomicUnitOp, BoxFuture, DatabaseCopy,
+    same_store, validate_pack_postgres_migrations, AtomicUnitOp, BoxFuture, DatabaseCopy,
     PackPostgresMigration, PackPostgresMigrationError, SqlAccess, SqlDialect, SqlReader,
     SqlRowConsumer, SqlWriter, TopLevelMaintenance,
 };

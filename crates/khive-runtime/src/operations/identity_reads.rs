@@ -111,58 +111,30 @@ impl KhiveRuntime {
             return Ok(None);
         };
 
-        let tables = [
-            ("entities", true),
-            ("notes", true),
-            ("events", false),
-            ("graph_edges", false),
-        ];
-
-        // A UUID can legitimately exist in more than one scanned table
-        // (e.g. an entity id string that also happens to be an edge id — the
-        // lookup is a text-prefix range across independent tables, not a
-        // substrate-exclusive lookup). Without dedup, a single record hit
-        // twice across tables inflated `matches.len()` past 1 and produced a
-        // false `AmbiguousPrefix` naming the SAME UUID twice. `seen` tracks
-        // UUIDs already pushed so `matches` (and thus every length check,
-        // including the early-exit below) reflects DISTINCT UUIDs only.
-        let mut matches: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut reader = self.sql().reader().await.map_err(RuntimeError::Storage)?;
-
-        for (table, has_deleted_at) in tables {
-            let sql = resolve_prefix_statement(
-                table,
-                has_deleted_at,
-                include_deleted,
-                namespaces,
-                &lower,
-                &upper,
-            );
-            match reader.query_all(sql).await {
-                Ok(rows) => {
-                    for row in rows {
-                        if let Some(col) = row.columns.first() {
-                            if let SqlValue::Text(s) = &col.value {
-                                if seen.insert(s.clone()) {
-                                    matches.push(s.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if !require_tables && msg.contains("no such table") {
-                        continue;
-                    }
-                    return Err(RuntimeError::Storage(e));
-                }
-            }
-            if matches.len() > 1 {
-                break;
-            }
+        // A bound core store answers the range itself: it holds every event row (the events
+        // split is a SQLite arrangement), so no sidecar read follows.
+        if let Some(binding) = self.core_store_binding() {
+            let matches = binding
+                .stores()
+                .ids_in_range(namespaces, &lower, &upper, include_deleted, require_tables)
+                .await
+                .map_err(RuntimeError::Storage)?;
+            return prefix_resolution(prefix, &matches);
         }
+
+        // Ids repeat across tables only as one record, so `matches` holds distinct ids and a
+        // record hit twice never reads as an ambiguous prefix.
+        let mut matches = crate::core_stores::ids_in_range_over_sql(
+            self.sql().as_ref(),
+            namespaces,
+            &lower,
+            &upper,
+            include_deleted,
+            require_tables,
+        )
+        .await
+        .map_err(RuntimeError::Storage)?;
+        let mut seen: std::collections::HashSet<String> = matches.iter().cloned().collect();
 
         // Sidecar-resident event rows (events-split lane) are invisible to the
         // main-store scan above; a prefix naming one must still resolve, and a
@@ -205,24 +177,7 @@ impl KhiveRuntime {
             }
         }
 
-        match matches.len() {
-            0 => Ok(None),
-            1 => {
-                let uuid = Uuid::from_str(&matches[0])
-                    .map_err(|e| RuntimeError::Internal(format!("stored UUID is invalid: {e}")))?;
-                Ok(Some(uuid))
-            }
-            _ => {
-                let uuids: Vec<uuid::Uuid> = matches
-                    .iter()
-                    .filter_map(|s| Uuid::from_str(s).ok())
-                    .collect();
-                Err(RuntimeError::AmbiguousPrefix {
-                    prefix: prefix.to_string(),
-                    matches: uuids,
-                })
-            }
-        }
+        prefix_resolution(prefix, &matches)
     }
 
     /// Resolve a UUID to its substrate kind with NO namespace filter.
@@ -380,6 +335,28 @@ impl KhiveRuntime {
         }
 
         Ok(None)
+    }
+}
+
+/// The id a prefix names, given the distinct ids its range holds: none, one, or an ambiguity.
+fn prefix_resolution(prefix: &str, matches: &[String]) -> RuntimeResult<Option<Uuid>> {
+    match matches {
+        [] => Ok(None),
+        [only] => {
+            let uuid = Uuid::from_str(only)
+                .map_err(|e| RuntimeError::Internal(format!("stored UUID is invalid: {e}")))?;
+            Ok(Some(uuid))
+        }
+        _ => {
+            let uuids: Vec<uuid::Uuid> = matches
+                .iter()
+                .filter_map(|s| Uuid::from_str(s).ok())
+                .collect();
+            Err(RuntimeError::AmbiguousPrefix {
+                prefix: prefix.to_string(),
+                matches: uuids,
+            })
+        }
     }
 }
 

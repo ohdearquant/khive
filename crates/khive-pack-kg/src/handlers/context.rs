@@ -776,6 +776,16 @@ impl KgPack {
                 "context requires at least one of `query` or `entity_ids`".into(),
             ));
         }
+        if has_query {
+            if let Some(binding) = self.runtime.core_store_binding() {
+                return Err(RuntimeError::ShapeUnserved {
+                    backend: binding.backend().to_owned(),
+                    verb: "context",
+                    shape: "query",
+                    needs: "text search",
+                });
+            }
+        }
 
         let hops = p.hops.unwrap_or(DEFAULT_HOPS).clamp(MIN_HOPS, MAX_HOPS);
         let budget_effective = p
