@@ -22,12 +22,15 @@ use uuid::Uuid;
 
 use crate::pool::WeakPostgresPool;
 use crate::schema::WRITER_CLAIM_TABLE;
-use crate::store::{check_writable, driver, OpenMode};
+use crate::store::{check_writable, driver, OpenMode, PostgresStore};
 use crate::stores::PostgresStores;
 
 pub(crate) const TAKE_WRITER_CLAIM: &str = "take_writer_claim";
 pub(crate) const RENEW_WRITER_CLAIM: &str = "renew_writer_claim";
 pub(crate) const RELEASE_WRITER_CLAIM: &str = "release_writer_claim";
+
+/// How often [`PostgresStores::take_writer_claim_waiting`] tries a refused take again.
+const WRITER_CLAIM_WAIT_POLL: Duration = Duration::from_secs(1);
 
 /// The writer-claim state currently remembered by a [`PostgresStores`] handle and shared across
 /// all of its clones.
@@ -386,6 +389,53 @@ pub(crate) async fn verify_writer_claim_in_tx(
     renew_writer_claim_in_tx(client, quoted_schema, project, holder, lease, operation).await
 }
 
+/// Check the handle's writer claim before sending any SQL, mark `store` with an open/unresolved
+/// transaction before starting the transaction with `begin_sql`, verify the claim inside that
+/// transaction, and mark the claim lost if verification observes the row is missing or held by
+/// another holder.
+///
+/// Refuses immediately with no database round-trip when the handle has no claim or its claim is
+/// already marked lost. On `Ok(())`, `store` remains marked until its caller receives `Ok(())`
+/// from `COMMIT` or `ROLLBACK`. When `begin_sql` or in-transaction verification fails, rolls back
+/// via [`PostgresStore::roll_back_abandoned_transaction`], clearing the mark only after the server
+/// answers `ROLLBACK` with `Ok(())` and leaving `store` marked if rollback fails or is cancelled.
+pub(crate) async fn begin_claimed_write_transaction(
+    claim: &WriterClaimCell,
+    store: &PostgresStore,
+    quoted_schema: &str,
+    begin_sql: &str,
+    operation: &'static str,
+    map_begin_err: impl FnOnce(tokio_postgres::Error) -> StorageError,
+) -> StorageResult<()> {
+    let (project, holder, lease) = claim.prepare_write_check(operation)?;
+    store.mark_abandoned_transaction();
+    if let Err(error) = store.client().batch_execute(begin_sql).await {
+        let _ = store.roll_back_abandoned_transaction().await;
+        return Err(map_begin_err(error));
+    }
+    match verify_writer_claim_in_tx(
+        store.client(),
+        quoted_schema,
+        &project,
+        &holder,
+        lease,
+        operation,
+    )
+    .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = store.roll_back_abandoned_transaction().await;
+            claim.mark_lost(&project, &holder);
+            Err(writer_claim_lost_error(operation, &project))
+        }
+        Err(error) => {
+            let _ = store.roll_back_abandoned_transaction().await;
+            Err(error)
+        }
+    }
+}
+
 struct WeakPostgresStores {
     pool: WeakPostgresPool,
     write_gate: Weak<AsyncMutex<()>>,
@@ -654,6 +704,48 @@ impl PostgresStores {
             operation: TAKE_WRITER_CLAIM.into(),
             message,
         })
+    }
+
+    /// [`Self::take_writer_claim`], waiting while another holder's live claim refuses it.
+    ///
+    /// While this handle holds no claim, a take that another holder's live claim refuses is
+    /// tried again every second until it succeeds or `wait` has passed since the first try, and
+    /// then the last refusal is returned; it names the holder. `on_wait` runs once, with the
+    /// first such refusal, so the caller can say whom it is waiting on. A claim this handle
+    /// already holds is renewed as [`Self::take_writer_claim`] renews it, with no wait, and every
+    /// other refusal returns at once.
+    pub async fn take_writer_claim_waiting(
+        &self,
+        project: &str,
+        label: &str,
+        lease: Duration,
+        wait: Duration,
+        on_wait: impl FnOnce(&StorageError),
+    ) -> StorageResult<()> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut on_wait = Some(on_wait);
+        loop {
+            // With no claim held here, a take can refuse with a conflict only because another
+            // holder's claim on `project` is live.
+            let held_here = self.writer_claim_status().is_held();
+            let error = match self.take_writer_claim(project, label, lease).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let held_by_other = !held_here
+                && matches!(
+                    &error,
+                    StorageError::Conflict { operation, .. } if operation == TAKE_WRITER_CLAIM
+                );
+            let now = tokio::time::Instant::now();
+            if !held_by_other || now >= deadline {
+                return Err(error);
+            }
+            if let Some(on_wait) = on_wait.take() {
+                on_wait(&error);
+            }
+            tokio::time::sleep(WRITER_CLAIM_WAIT_POLL.min(deadline - now)).await;
+        }
     }
 
     /// Extend the held writer claim's heartbeat and expiry on the database clock.

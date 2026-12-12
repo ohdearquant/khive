@@ -123,7 +123,8 @@ pub use runtime_config::{
 };
 
 use runtime_config::{
-    build_pack_runtime, build_single_backend_runtime_with_max_readers, opened_diagnostic_backends,
+    bind_declared_postgres_backend, build_pack_runtime,
+    build_single_backend_runtime_with_max_readers, opened_diagnostic_backends,
     prepare_core_schema_for_boot, prepare_single_backend_for_schema_admin,
 };
 
@@ -353,6 +354,7 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         backends,
         main_backend,
         shared_hydrator,
+        effective_backends,
     } = prepare_configured_storage_topology(
         base_config,
         khive_cfg,
@@ -401,18 +403,22 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
             // pack the main runtime's embedder wiring for core().
             rt_config.disable_embedding_models();
         }
-        per_pack_runtimes_local.insert(
-            pack_name.clone(),
-            build_pack_runtime(
-                backend,
-                backend_name,
-                rt_config,
-                &main_backend,
-                &default_runtime,
-                declared_backend_db_paths.clone(),
-                diagnostic_backends.clone(),
-            )?,
-        );
+        let runtime = build_pack_runtime(
+            backend,
+            backend_name,
+            rt_config,
+            &main_backend,
+            &default_runtime,
+            declared_backend_db_paths.clone(),
+            diagnostic_backends.clone(),
+        )?;
+        // Bind by the backend as opened: a `:memory:` override has made it in-memory.
+        let opened = effective_backends
+            .iter()
+            .find(|effective| effective.name == backend_name)
+            .unwrap_or(backend_config);
+        let runtime = bind_declared_postgres_backend(runtime, khive_cfg, opened, pack_name).await?;
+        per_pack_runtimes_local.insert(pack_name.clone(), runtime);
     }
 
     let gtd_event_coverage_gap = per_pack_runtimes_local

@@ -14,6 +14,10 @@ description = "KG verb pack — entity/note CRUD, graph traversal, hybrid search
 [lib]
 bench = false
 
+[features]
+# Live tests of a runtime bound to a Postgres project (ADR-228). Off by default.
+postgres = ["khive-runtime/postgres"]
+
 [dependencies]
 khive-changeset = { version = "0.28.0", path = "../khive-changeset" }
 khive-types = { version = "0.28.0", path = "../khive-types", features = ["serde", "blake3"] }
@@ -31,6 +35,7 @@ tracing = { workspace = true }
 base64 = { workspace = true }
 
 [dev-dependencies]
+khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres", features = ["test-support"] }
 khive-storage = { version = "0.28.0", path = "../khive-storage", features = ["test-support"] }
 khive-db = { version = "0.28.0", path = "../khive-db", features = ["test-support"] }
 rusqlite = { workspace = true, features = ["hooks"] }

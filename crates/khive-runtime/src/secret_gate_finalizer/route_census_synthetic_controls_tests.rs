@@ -360,17 +360,17 @@ fn storage_write_reach_holds_postgres_writes_behind_the_store_traits() {
     assert!(check_storage_write_reach(&[]).is_err());
     // A declared restore import is held by its own check, not by the traits,
     // and is not counted among the store writers.
-    let restore = "pub async fn import_ndjson(s: &str) { let notes_tbl = table(s, \"notes\"); let sql = format!(\"INSERT INTO {notes_tbl} (id, properties) VALUES ($1, $2)\"); }";
+    let restore = "async fn import_ndjson_claimed(s: &str) { let notes_tbl = table(s, \"notes\"); let sql = format!(\"INSERT INTO {notes_tbl} (id, properties) VALUES ($1, $2)\"); }";
     assert!(check_storage_write_reach(&[(
         "khive-db-postgres/src/transfer.rs".into(),
         restore.into()
     )])
     .unwrap()
     .is_empty());
-    // The same function under any other name is an ordinary `pub` writer.
+    // The same function under any other name is an ordinary writer.
     assert!(check_storage_write_reach(&[(
         "khive-db-postgres/src/transfer.rs".into(),
-        restore.replace("import_ndjson", "import_rows")
+        restore.replace("import_ndjson_claimed", "import_rows")
     )])
     .unwrap_err()
     .contains("transfer.rs::import_rows: reaches"));
@@ -386,7 +386,7 @@ fn restore_import_reach_refuses_a_call_from_outside_the_storage_crates() {
             ),
             (
                 "khive-db-postgres/src/transfer.rs".to_owned(),
-                "pub async fn import_ndjson(b: &mut P, s: &str) {}".to_owned(),
+                "pub async fn import_ndjson(b: &mut P, s: &str) { import_ndjson_claimed(b, s).await } async fn import_ndjson_claimed(b: &mut P, s: &str) {}".to_owned(),
             ),
             (
                 "khive-storage/src/transfer.rs".to_owned(),
@@ -468,7 +468,7 @@ fn restore_import_reach_refuses_a_call_from_outside_the_storage_crates() {
     assert!(check_restore_import_reach(&missing, &[])
         .unwrap_err()
         .contains(
-            "khive-db-postgres/src/transfer.rs::import_ndjson: declared restore import not found"
+            "khive-db-postgres/src/transfer.rs::import_ndjson_claimed: declared restore import not found"
         ));
     // Nothing read outside the storage crates is refused, never passed.
     let mut storage_only = declared();

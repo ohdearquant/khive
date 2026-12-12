@@ -67,7 +67,7 @@ The SQL dialect is a property of the access seam: `SqlAccess::dialect()` and `Ba
 
 The pack `SchemaPlan` gains a `postgres` migration list beside its SQLite one, and the same pack plan drives both backends. `ServiceSchemaPlan` is left as it is. Postgres migrations are forward-only and idempotent, recorded in a ledger table in the configured schema, and serialized across concurrent runners by a transaction-scoped advisory lock taken inside the migration transaction, so no lock outlives it.
 
-A pack migration runs as the role the store connects with, and that role is what keeps it inside the store schema: it is never a superuser and owns no object outside the store schema, so Postgres refuses a `DROP` or `ALTER` of another schema's objects. After each pending migration the runner reads the system catalogs and refuses, rolling the call back, when the migration created or changed an object outside the store schema or one with no schema. A dropped object leaves no catalog row, so that read cannot see a drop; the role is the control for drops. The read runs only when a migration is pending, so an open with every migration recorded runs no catalog query. A runner that refuses to migrate as a superuser or as the owner of another schema is follow-up work.
+A pack migration runs as the role the store connects with, and that role is what keeps it inside the store schema: it is never a superuser and owns no object outside the store schema, so Postgres refuses a `DROP` or `ALTER` of another schema's objects. After each pending migration the runner reads the system catalogs and refuses, rolling the call back, when the migration created or changed an object outside the store schema or one with no schema. A dropped object leaves no catalog row, so that read cannot see a drop; the role is the control for drops. Six catalogs can be read only by a superuser on Postgres 17 (`pg_authid`, `pg_largeobject`, `pg_statistic`, `pg_statistic_ext_data`, `pg_subscription` and `pg_user_mapping`): the read leaves out each of them the role cannot read and reads in its place the catalog that records the same writes, and it refuses the migration, naming the catalog, when the role cannot read any other one. Data written into a large object that already exists changes only `pg_largeobject`, so a role that cannot read it does not see that write. An `ALTER ROLE` that renames or changes the attributes of a role the migrating role administers changes only `pg_authid`, so that write is not seen either. The read runs only when a migration is pending, so an open with every migration recorded runs no catalog query. A runner that refuses to migrate as a superuser or as the owner of another schema is follow-up work.
 
 ### Connections (R5)
 
@@ -283,3 +283,17 @@ A pack reads and writes only its own binding's project. Reading a second project
 - Slice 1 adds the writer claim, read-only bindings, the pack migration list with its ledger and the statement rule, and the binding opened from configuration and from code.
 - Slice 6 follows the pack order above.
 - Each pack's move begins with its footprint at source: raw SQL sites, direct backend calls and single-writer sites.
+
+## Amendment 2 (2026-12-11): a bound runtime keeps an in-memory SQLite store
+
+- **Status:** Accepted 2026-12-11 (#7737)
+
+Slice 1 pull request 4 read:
+
+> Runtime composition: a Postgres runtime opens without building a SQLite store or running startup DDL in read-only mode, and `kg` reads are served; unserved verbs refuse by name.
+
+It now reads:
+
+> Runtime composition: a runtime bound to a Postgres project keeps an in-memory SQLite store with no file as its own backend, and a served verb that reaches that store is refused by name. It runs no DDL against the project in read-only mode, `kg` reads are served from the project, and unserved verbs refuse by name.
+
+Reason: the instance this serves has no shared local disk and needs every verb to work or refuse by name (R1); an in-memory store with no file behind that refusal meets both, and a runtime with no SQLite store at all is tracked in #7731. The in-memory store's startup DDL measured 19.8 ms of a 20.2 ms cold open to the first served read (median of 25 rounds, #7737).

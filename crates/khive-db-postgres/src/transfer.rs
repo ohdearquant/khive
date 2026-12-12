@@ -27,6 +27,7 @@ use tokio_postgres::types::Type;
 use crate::schema::quote_ident;
 use crate::store::PostgresStore;
 use crate::stores::PostgresStores;
+use crate::writer_claim::WriterClaimCell;
 
 fn failed(operation: &'static str) -> impl Fn(tokio_postgres::Error) -> StorageError {
     move |error| StorageError::driver(StorageCapability::Sql, operation, error)
@@ -322,9 +323,19 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
 }
 
 /// Import a newline-delimited JSON stream produced by [`export_ndjson`] into an empty
-/// schema. Refuses a non-empty schema before inserting any row.
+/// schema. Refuses a non-empty schema before inserting any row. A standalone store holds no
+/// writer claim, so none is checked.
 pub async fn import_ndjson(
     store: &mut PostgresStore,
+    ndjson: &str,
+) -> StorageResult<TransferSummary> {
+    import_ndjson_claimed(store, None, ndjson).await
+}
+
+/// [`import_ndjson`], with its write transaction checking `claim` when one is given.
+async fn import_ndjson_claimed(
+    store: &mut PostgresStore,
+    claim: Option<&WriterClaimCell>,
     ndjson: &str,
 ) -> StorageResult<TransferSummary> {
     let parsed = parse_ndjson(ndjson)?;
@@ -337,7 +348,9 @@ pub async fn import_ndjson(
     let events_tbl = table(&schema_quoted, "events");
     let obs_tbl = table(&schema_quoted, "event_observations");
 
-    let transaction = store.begin_write_transaction(IMPORT_NDJSON_OP).await?;
+    let transaction = store
+        .begin_write_transaction_claimed(claim, IMPORT_NDJSON_OP)
+        .await?;
 
     let non_empty_rows = transaction
         .query_typed(
@@ -627,7 +640,7 @@ impl PostgresStores {
     /// writer claim.
     pub async fn import_ndjson(&self, ndjson: &str) -> StorageResult<TransferSummary> {
         let mut store = self.store_for_write(IMPORT_NDJSON_OP).await?;
-        import_ndjson(&mut store, ndjson).await
+        import_ndjson_claimed(&mut store, Some(self.writer_claim()), ndjson).await
     }
 
     /// Compute a per-namespace, per-table parity report over the schema behind this handle.

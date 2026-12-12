@@ -37,8 +37,10 @@ pub(crate) enum Tls {
     VerifyFull,
 }
 
-/// A client configuration and the TLS it uses. Its `Debug` output prints no password.
-#[derive(Debug, Clone)]
+/// A client configuration and the TLS it uses. Its `Debug` output prints no password. Two
+/// settings are equal when every connection parameter, the TLS mode and the root certificate
+/// path are: [`crate::PostgresPools`] keeps one pool per distinct value.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) config: Config,
     pub(crate) tls: Tls,
