@@ -147,6 +147,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
 
+### Knowledge graph
+
+- `get` accepts `fields`, a nonempty list of unique top-level field names, and returns only those
+  fields of an entity, note or edge, always with the full `id` and `kind`; an absent optional
+  value is null. Visibility checks run before the projection. Explicit null, unknown or nested
+  names, `parse_content=true`, nonempty `hydrate`, and a projection of an event, proposal or
+  pack-private record are refused. Omitting `fields` returns the full record as before (#7558).
+
 ### Storage
 
 - **Postgres serves the `kg` pack's reads (ADR-228).** A `kkernel` built with the `postgres`

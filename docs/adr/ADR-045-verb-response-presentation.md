@@ -316,6 +316,10 @@ table for a NEW pack verb as a CI failure during pack registration.
 | `kg.commit` (future)     | AlwaysVerbose  | Same                                                          |
 | Everything else          | Standard       | Apply per-mode transform                                      |
 
+For an entity, note or edge, `get(fields=...)` selects unique top-level fields after
+visibility checks and record shaping. The result always retains the full `id` and `kind`
+and follows the same AlwaysVerbose policy as an unprojected read.
+
 The declaration lives in the pack's verb registration, not the handler body —
 it's metadata, not logic.
 
