@@ -708,14 +708,85 @@ async fn replace_observed_edge_in_tx(
     }))
 }
 
+/// Move the locked row `existing`, which holds `edge`'s id under another natural key, onto
+/// `edge`'s natural key, as the SQLite store's `ON CONFLICT (namespace, id)` arm does: the row
+/// keeps its id and creation time and takes `edge`'s endpoints, relation and payload. No edge held
+/// the new natural key, so the outcome is `Created` with no preimage, the outcome the SQLite store
+/// reports. A tombstone is moved only when `resurrect` is set; otherwise the call fails, as it does
+/// on SQLite. A concurrent insert of the same natural key fails this update on the natural-key
+/// constraint, and the call returns that error.
+async fn move_observed_edge_in_tx(
+    tx: &PgTx<'_>,
+    quoted_schema: &str,
+    operation: &'static str,
+    edge: &Edge,
+    existing: Edge,
+    resurrect: bool,
+) -> StorageResult<GuardedEdgeUpsertOutcome> {
+    if existing.deleted_at.is_some() && !resurrect {
+        return Err(StorageError::Conflict {
+            capability: CAPABILITY,
+            operation: operation.into(),
+            message: format!(
+                "edge id {} names a deleted edge under another natural key and resurrect is not set",
+                edge.id
+            ),
+        });
+    }
+    let edges = PostgresStores::table_for(quoted_schema, "graph_edges");
+    let sql = format!(
+        "UPDATE {edges} AS ge SET \
+           source_id = $3, target_id = $4, relation = $5, weight = $6, updated_at = $7, \
+           deleted_at = NULL, metadata = $8, target_backend = $9 \
+         WHERE ge.namespace = $1 AND ge.id = $2 \
+         RETURNING {EDGE_COLUMNS}"
+    );
+    let id = Uuid::from(existing.id).to_string();
+    let source_id = edge.source_id.to_string();
+    let target_id = edge.target_id.to_string();
+    let relation = edge.relation.to_string();
+    let updated_at = edge.updated_at.timestamp_micros();
+    let metadata = edge
+        .metadata
+        .as_ref()
+        .map(|value| serde_json::to_string(value).unwrap_or_default());
+    let rows = tx
+        .query_typed(
+            &sql,
+            &[
+                (&existing.namespace, Type::TEXT),
+                (&id, Type::TEXT),
+                (&source_id, Type::TEXT),
+                (&target_id, Type::TEXT),
+                (&relation, Type::TEXT),
+                (&edge.weight, Type::FLOAT8),
+                (&updated_at, Type::INT8),
+                (&metadata, Type::TEXT),
+                (&edge.target_backend, Type::TEXT),
+            ],
+        )
+        .await
+        .map_err(failed(operation))?;
+    let row = rows.first().ok_or_else(|| StorageError::Conflict {
+        capability: CAPABILITY,
+        operation: operation.into(),
+        message: format!("edge {id} left its locked row before the move"),
+    })?;
+    Ok(GuardedEdgeUpsertOutcome::Written(EdgeUpsertResult {
+        edge: read_edge(row, operation)?,
+        disposition: EdgeUpsertDisposition::Created,
+        previous: None,
+    }))
+}
+
 /// One observed edge upsert inside the caller's write transaction, with the outcome the SQLite
 /// store reports: an endpoint refusal (when `guard_endpoints`), a refusal to restore a tombstone
 /// without `resurrect`, or the written row with its disposition and preimage.
 ///
 /// A natural-key row is replaced in place. With none, the edge is inserted; an insert that loses
 /// a race to a concurrent insert of the same natural key reads that row on the next pass and
-/// replaces it. An edge id that already names a different edge is refused, where the SQLite
-/// store would move that edge onto the new endpoints.
+/// replaces it. An edge id that already names an edge under another natural key moves that edge
+/// onto the new one, as the SQLite store does.
 async fn observed_edge_upsert_in_tx(
     tx: &mut PgTx<'_>,
     quoted_schema: &str,
@@ -770,15 +841,18 @@ async fn observed_edge_upsert_in_tx(
                 previous: None,
             }));
         }
-        if edge_for_update_in_tx(tx, quoted_schema, operation, &edge, true)
-            .await?
-            .is_some()
+        if let Some(existing) =
+            edge_for_update_in_tx(tx, quoted_schema, operation, &edge, true).await?
         {
-            return Err(StorageError::Conflict {
-                capability: CAPABILITY,
-                operation: operation.into(),
-                message: format!("edge id {} already names a different edge", edge.id),
-            });
+            return move_observed_edge_in_tx(
+                tx,
+                quoted_schema,
+                operation,
+                &edge,
+                existing,
+                request.resurrect,
+            )
+            .await;
         }
     }
     Err(StorageError::Conflict {

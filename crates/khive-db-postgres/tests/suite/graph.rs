@@ -520,7 +520,8 @@ pub async fn seeded_reads_and_neighbors(
 
 /// The observed guarded upsert behind `link`: a missing or deleted endpoint is refused with the
 /// side named, a new natural key is created under the requested id, a live natural key is
-/// replaced in place keeping its id, and a tombstone is refused until `resurrect` is set.
+/// replaced in place keeping its id, a tombstone is refused until `resurrect` is set, and an id
+/// reused under another natural key moves its edge there.
 pub async fn seeded_guarded_observed_upsert(
     store: Box<dyn GraphStore>,
     seed: SeedData,
@@ -624,6 +625,38 @@ pub async fn seeded_guarded_observed_upsert(
         .as_ref()
         .is_some_and(|edge| edge.deleted_at.is_some()));
     assert!(store.get_edge(LinkId(first)).await?.is_some());
+
+    // The same id under another relation moves that edge onto the new natural key: it keeps its
+    // id and creation time, and no edge held the new key, so the outcome is a creation.
+    let moved = match store
+        .upsert_edge_guarded_observed(EdgeUpsertRequest {
+            edge: make_edge(
+                LinkId(first),
+                seed.entity_alpha,
+                seed.entity_beta,
+                EdgeRelation::DependsOn,
+                0.9,
+                14_000,
+            ),
+            resurrect: false,
+        })
+        .await?
+    {
+        GuardedEdgeUpsertOutcome::Written(result) => result,
+        other => panic!("expected a moved edge, got {other:?}"),
+    };
+    assert_eq!(moved.disposition, EdgeUpsertDisposition::Created);
+    assert!(moved.previous.is_none());
+    assert_eq!(moved.edge.id, LinkId(first));
+    assert_eq!(moved.edge.relation, EdgeRelation::DependsOn);
+    assert_eq!(moved.edge.weight, 0.9);
+    assert_eq!(moved.edge.created_at, ts(10_000));
+    assert_eq!(moved.edge.updated_at, ts(14_000));
+    let read = store
+        .get_edge(LinkId(first))
+        .await?
+        .expect("the moved edge is live");
+    assert_eq!(read.relation, EdgeRelation::DependsOn);
 
     Ok(())
 }
