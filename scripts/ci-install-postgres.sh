@@ -19,7 +19,7 @@ for f in /etc/apt/sources.list.d/*; do
   if grep -q 'packages\.microsoft\.com' "$f"; then sudo mv "$f" "$f.disabled"; fi
 done
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-# pgvector: the store's vector migration creates the `vector` extension.
+# pgvector: the store's vector migration needs the `vector` extension, which the job creates.
 sudo apt-get install --yes --no-install-recommends postgresql-17 postgresql-17-pgvector pgbouncer
 # The package starts a PgBouncer of its own on the default port; the job runs one with its settings.
 sudo systemctl stop pgbouncer || true

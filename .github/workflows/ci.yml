@@ -2006,6 +2006,9 @@ jobs:
           sudo -u postgres psql -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE ${PG_USER} LOGIN PASSWORD '${PG_PASSWORD}' NOSUPERUSER NOCREATEDB CREATEROLE" \
             -c "CREATE DATABASE ${PG_DATABASE} OWNER ${PG_USER}"
+          # pgvector is not a trusted extension, so the store's role cannot create it; an
+          # administrator creates it in the database, as on a managed server.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d "${PG_DATABASE}" -c "CREATE EXTENSION vector"
           mkdir -p "$RUNNER_TEMP/pgbouncer"
           printf '"%s" "%s"\n' "$PG_USER" "$PG_PASSWORD" > "$RUNNER_TEMP/pgbouncer/users.txt"
           cat > "$RUNNER_TEMP/pgbouncer/pgbouncer.ini" <<EOF
