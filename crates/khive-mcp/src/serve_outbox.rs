@@ -345,14 +345,11 @@ pub(super) async fn outbox_once(
 }
 
 /// Ids of messages whose send ended in an unknown result and whose delivery-unknown hold could
-/// not be written. Such a row stays pending in the store, so the loop that owns this set skips
-/// it for the rest of the process instead of sending it again, and channel health reports how
-/// many the set holds. The set lives in memory only: a restart clears it, and the first pass
-/// after a restart can send such a message again.
+/// not be written. The loop skips delivery until the hold is durable. A restart loses any
+/// remaining ids, so messages still pending in the store can then be sent again.
 pub(super) type UnrecordedUnknownHolds = std::collections::HashSet<uuid::Uuid>;
 
-/// One delivery pass under the routing rules above, skipping every message in `unrecorded`
-/// and adding each one whose unknown result it could not hold.
+/// One delivery pass under the routing rules above, retrying outstanding holds before paging.
 pub(super) async fn outbox_pass(
     channels: OutboxChannels<'_>,
     policy: OutboxPolicy<'_>,
@@ -379,6 +376,20 @@ pub(super) async fn outbox_pass(
         ComponentError::Permanent(error.to_string())
     })?;
     policy.retry_held_diagnostics(runtime, &token).await?;
+    // Snapshot the ids so cancellation mid-write cannot lose a skip. A durable hold
+    // excludes the row in SQL before it can take a place on the page.
+    for id in unrecorded.iter().copied().collect::<Vec<_>>() {
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if runtime
+            .hold_outbound_message_delivery_unknown(&token, id)
+            .await
+            .is_ok()
+        {
+            unrecorded.remove(&id);
+        }
+    }
     let mut cycle = CycleState::default();
     #[cfg(feature = "channel-email")]
     if matches!(&policy, OutboxPolicy::Email { .. }) {

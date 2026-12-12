@@ -209,6 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
+- **Fixed: a message whose delivery-unknown hold could not be written leaves the outbox skip set
+  once the hold is written.** Each outbox pass first retries the hold for every message it is
+  skipping, before it reads the page of due messages. A message whose hold is now written, or was
+  already written, leaves the set and is excluded by the store as a held row, so it no longer
+  takes a place on the page. Nothing is sent again and the attempt count is unchanged (#7703).
 
 ### Packaging
 
