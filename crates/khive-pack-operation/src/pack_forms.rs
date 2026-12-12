@@ -4,9 +4,10 @@ use serde_json::json;
 
 use super::{
     col_text, corrupt, fold, form_answers, read_check_reply, reads_form, resolve,
-    subjects_revision, Applied, BTreeMap, BTreeSet, Compiled, Document, FormCheck, HashMap, Loaded,
-    NamespaceToken, OperationPack, Params, Refusal, RequestIdentity, Requiring, RequiringLine,
-    RuntimeError, SqlRow, StepType, StorageResult, Subject, Terms, Value, VerbRegistry,
+    subjects_revision, Applied, BTreeMap, BTreeSet, Compiled, Document, FormCheck, HashMap,
+    Identity, Loaded, NamespaceToken, OperationPack, OperationType, Params, Payload, Prepared,
+    Refusal, RequestIdentity, Requiring, RequiringLine, RuntimeError, SqlRow, StepType,
+    StorageResult, Subject, Terms, Value, VerbRegistry,
 };
 
 /// A read of the forms pack, made as the caller. Inside a declared verb called with a namespace
@@ -723,4 +724,60 @@ impl OperationPack {
         }
         Ok((checks, read))
     }
+}
+
+/// The bindings among `items`, each as its slot and its identity.
+pub(super) fn bound(items: &[Prepared]) -> Vec<(&str, &Identity)> {
+    items
+        .iter()
+        .filter_map(|item| match &item.payload {
+            Payload::Binding { slot, identity, .. } => Some((slot.as_str(), identity)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Refuses, as `slot_kind_mismatch`, a binding whose identity is of another kind than its slot
+/// declares. Both kinds are read in the term lists of the namespace that publishes the type, so
+/// an alias of a kind names that kind. A slot that declares no kind takes an identity of any kind,
+/// and a slot the type does not declare is left to the check that refuses it by name. The term
+/// lists are read only when a binding names a slot that declares a kind. open, bind and record
+/// come here; import_records does not, so a binding it loads is kept as written.
+pub(super) async fn check_slot_kinds(
+    params: &Params,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    type_namespace: &str,
+    definition: &OperationType,
+    bindings: &[(&str, &Identity)],
+) -> Result<(), RuntimeError> {
+    let declared: Vec<(&str, &str, &Identity)> = bindings
+        .iter()
+        .filter_map(|(slot, identity)| {
+            Some((*slot, definition.slot(slot)?.kind.as_deref()?, *identity))
+        })
+        .collect();
+    if declared.is_empty() {
+        return Ok(());
+    }
+    let reply = forms_read(
+        registry,
+        token,
+        "forms.terms",
+        json!({ "namespace": type_namespace }),
+    )
+    .await?;
+    let terms = Terms::from_reply(&reply);
+    for (slot, kind, identity) in declared {
+        if terms.canonical("kind", kind) != terms.canonical("kind", &identity.kind) {
+            return Err(params.refused(Refusal::new(
+                "slot_kind_mismatch",
+                format!(
+                    "slot {slot} of {} is of kind {kind}, and the identity offered, {}, is of kind {}",
+                    definition.id, identity.key, identity.kind
+                ),
+            )));
+        }
+    }
+    Ok(())
 }

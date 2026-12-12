@@ -928,6 +928,38 @@ impl OperationPack {
                 )));
             }
         }
+        // An operation that says an approval stood behind the version it was opened on is taken
+        // only where that version is approved, as operation.open reads it: a claim of false the
+        // store this call writes cannot show is refused, and true or none is taken as written.
+        let mut approved: BTreeSet<(&str, &str, i64)> = BTreeSet::new();
+        for operation in &operations {
+            let (Some(pinned), Some(false)) = (&operation.definition, operation.opened_unapproved)
+            else {
+                continue;
+            };
+            let key = (
+                pinned.namespace.as_str(),
+                pinned.id.as_str(),
+                pinned.version,
+            );
+            if approved.contains(&key) {
+                continue;
+            }
+            let states = self
+                .version_states(&params, token, &pinned.id, &pinned.namespace, &namespace)
+                .await?;
+            let index = super::in_force::state_index(&states, &pinned.id, pinned.version)?;
+            if !states[index].approved {
+                return Err(params.refused(Refusal::new(
+                    "opened_unapproved_unproven",
+                    format!(
+                        "operation {} says an approval stood behind {} v{} of {} when it was opened, and that version is not approved in {namespace} (operation.contract); give opened_unapproved true, or import it after the version is approved there",
+                        operation.operation_id, pinned.id, pinned.version, pinned.namespace
+                    ),
+                )));
+            }
+            approved.insert(key);
+        }
 
         let verb = params.verb.clone();
         let ids: Vec<String> = operations

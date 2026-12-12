@@ -109,7 +109,22 @@ impl OperationPack {
                 vec![text(&operation_id)],
             ))
             .await?;
+        // Every record written adds one to the count, of whatever kind, so a reader that re-reads
+        // only the operations that changed compares the count and the last recorded time.
+        let mark = reader
+            .query_row(stmt(
+                include_str!("../sql/operation-header-mark.sql"),
+                vec![text(&operation_id)],
+            ))
+            .await?;
         drop(reader);
+        let (record_count, last_recorded_at) = match &mark {
+            Some(mark) => (
+                col_i64(mark, "records")?,
+                col_opt_i64(mark, "recorded_at_us")?.map_or(Value::Null, format_time),
+            ),
+            None => (0, Value::Null),
+        };
         let mut goals: Vec<String> = Vec::new();
         // The latest observation no record supersedes, in section 9's order: observed time,
         // then sequence.
@@ -198,6 +213,8 @@ impl OperationPack {
             "as_of": col_opt_i64(row, "opened_as_of_us")?.map_or(Value::Null, format_time),
             "goals": goals,
             "latest": latest,
+            "records": record_count,
+            "last_recorded_at": last_recorded_at,
         }))
     }
 
@@ -252,6 +269,8 @@ impl OperationPack {
             .opt_value("identity")
             .map(|identity| parse_read_identity(&params, "identity", identity))
             .transpose()?;
+        let type_id = params.opt_str("type")?;
+        let parent = params.opt_str("parent")?;
         let trace = params.opt_str("trace")?;
         if trace.is_none() && params.opt_value("voided").is_some() {
             return Err(params.invalid(
@@ -261,7 +280,7 @@ impl OperationPack {
         let voided = read_voided(&params)?;
         let (size, after) = read_page(&params)?;
 
-        // goal, the opened range, typed and identity are applied in the query; trace after
+        // goal, the opened range, typed, identity, type and parent are applied in the query; trace after
         // it (A24.2). Without trace the query reads one operation past the page to know whether
         // another follows; with it, one page traces at most MAX_TRACED_OPERATIONS (A24.3).
         let read = match trace {
@@ -292,6 +311,8 @@ impl OperationPack {
                         after
                             .as_ref()
                             .map_or(SqlValue::Null, |after| text(&after.id)),
+                        type_id.as_deref().map_or(SqlValue::Null, text),
+                        parent.as_deref().map_or(SqlValue::Null, text),
                         SqlValue::Integer(read as i64 + 1),
                     ],
                 ))

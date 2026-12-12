@@ -78,21 +78,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transaction that writes its records. Before, it arrived as kind `runtime_error` with no code, or,
   when raised inside that transaction, as kind `storage` with code `writer_task_request_failed`.
   The message text is unchanged (#7784).
+- **A slot that declares a kind takes an identity of that kind alone.** `operation.open`,
+  `operation.bind` and a binding item of `operation.record` refuse an identity of another kind as
+  `slot_kind_mismatch`, naming the slot, its kind and the kind offered. Both kinds are read in the
+  term lists of the namespace that publishes the type, so an alias of the slot's kind is taken. An
+  identity of a kind no list holds is refused, since `operation.define` takes a slot kind only
+  when a list holds it. A slot that declares no kind takes any identity, and a retried
+  item the operation already holds replays as before. `operation.import_records` keeps a binding
+  as written (#7784).
+- **A version 1 proposed from traces declares the status words its operations recorded.**
+  `operation.propose` puts every word an operation of the group observed in the candidate's
+  `status_words`, so an operation of the published type takes the word the traced operations
+  ended on, where it was refused as `unknown_status_word`. The candidate and its digest change for
+  every group whose operations observed a word; a proposal made before this release keeps the
+  candidate it holds (#7784).
+- **`operation.list` takes `type` and `parent`, and `operation.traces` takes `identity`.** `type`
+  selects the operations opened with that type id or typed by a typing record naming it, `parent`
+  the operations opened under that operation, and `identity` on `traces` the operations where a
+  binding record no record supersedes binds it, as `identity` on `list` already does. Each is
+  applied in the store's query, so `traces` counts its 10,000-operation limit after it (#7784).
+- **An operation's header carries `records` and `last_recorded_at`.** `operation.get` and
+  `operation.list` give the number of records the operation holds, of every kind, and the latest
+  recorded time among them, null when it holds none. Every record written adds one to `records`,
+  and a replay writes nothing, so a job that re-reads only the operations that changed compares
+  the two instead of calling `frontier` or `check` on each (#7784).
+- **`operation.import_records` checks `opened_unapproved: false`.** An operation of a type that
+  says an approval stood behind the version it was opened on is refused as
+  `opened_unapproved_unproven` unless that version is approved in the namespace the call writes,
+  as `operation.open` reads it. `true`, or no value, is taken as written.
+- **A version published again keeps the time it takes effect from.** `operation.define` given an
+  operation type version it already holds, with the same definition, lists it under
+  `already_published` with the `effective_from` the store holds. Given an `effective_from` other
+  than that one, it is refused as `version_conflict` with both times named and nothing written.
+  Before, the version kept its time while nothing in the reply said which (#7784).
+- **The order of acts on one document is read per document.** `operation.trace`,
+  `operation.traces` and `operation.propose` compare an act only with the other acts on its own
+  document, so a trace whose acts name many documents no longer costs a comparison per pair of
+  elements, and `operation.propose` finds an act between two acts on one document from each act's
+  successors rather than by scanning every pair. What they return is unchanged.
 - **`operation.open` with no `version` opens the version in force.** `operation.define` and
   `operation.propose` take `effective_from`, the time from which a version may be in force; with
   none it is the time the version is published, and it is kept outside every digest. A version is
   in force at a time when its `effective_from` is at or before it and it is approved, or when it
-  names no approvers and no earlier version of the type does. `open` takes the one in force at
-  `as_of` with the latest `effective_from`, and refuses `no_version_in_force` when there is none.
+  names no approvers and no earlier version of the type does. `open` takes the greatest version in
+  force at `as_of`, and refuses `no_version_in_force` when there is none: `effective_from` decides
+  only when a version starts, never which of two versions in force is taken.
   `as_of` defaults to the time of the call; `observed_at` never picks the version, so a back-dated
   open that wants the version of its day names `as_of`. Naming a version that is not approved is
   refused `version_unapproved` unless the call gives `unapproved: true`. The operation keeps the
   version it opened with and every later read uses it. The reply, `operation.get` and
   `operation.list` give `opened_unapproved` and the `as_of` the open resolved with, and records
   documents carry both.
-  `operation.contract` takes `as_of` and gives `effective_from` and `in_force`. A version defined
-  after an approved one is in force nowhere until it is approved, and counts an approval only for
-  a role the newest approved earlier version also allows for that part (ADR-222 A44.6, #7758).
+  `operation.contract` takes `as_of` and gives `effective_from`, `effective_from_set` (who
+  published the version, which set its `effective_from`, and when) and `in_force`. A version
+  defined after an approved one is in force nowhere until it is approved, and counts an approval
+  only for a role the newest approved earlier version also allows for that part. An approval held
+  for an earlier version counts for a part only when the version it follows, or the newest approved
+  version below it, read that approval for a part with the same digest (ADR-222 A44.6, #7758).
 - **Trace reads give the order of acts on one document.** Two acts are on one document when both
   name the same document record by `document`. `operation.trace` gives each element
   `on_document_before`, the positions of the elements whose acts are on its act's document and
@@ -183,11 +225,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `operation.export_records` lists them, each `document` record's `payload.digest` as it was
   written.
 - **`operation.open` with no `version` no longer takes the latest published version on a type
-  whose versions name approvers.** It takes the newest version in force, so a version published
+  whose versions name approvers.** It takes the greatest version in force, so a version published
   by `operation.define` and not yet approved is not opened by default, and a type with no version
   approved in the namespace the call writes is refused `no_version_in_force`. Approve the version,
   or name it with `unapproved: true`. A type none of whose versions names approvers opens as
   before. Types moved into a store by bundle arrive without their approvals (#7779).
+- **An approval no longer carries to bytes a later version changed.** A part of a version counts
+  an approval held for an earlier version only when the version it follows, or the newest approved
+  version below it, read that approval for a part with the same digest. A version that brings back an older version's bytes after a later
+  version changed them is not approved until those parts are approved again, and `open` with no
+  `version` keeps taking the later version until then. A version that differs from the one it
+  follows in its version alone keeps every approval, as before, and a part a version keeps
+  unchanged from the one it follows keeps the approvals that version read, approved or not
+  (ADR-222 A44.6).
 - **The first start adds three columns.** SQLite stores gain
   `operation_definitions.effective_from_us`, `operations.opened_unapproved` and
   `operations.opened_as_of_us` on start; Postgres stores run operation migration 6. Existing rows
@@ -197,6 +247,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Operation refusals are `invalid_input` with a `code`.** A caller that recognised an
   operation refusal by kind `runtime_error`, or by kind `storage` with code
   `writer_task_request_failed`, reads kind `invalid_input` and `code` instead.
+- **A binding of another kind than its slot is refused.** An operation that already holds such a
+  binding keeps it, and the binding exports and imports as written; `operation.export_records`
+  lists every binding with its identity's kind, so a caller can find them by reading the slot's
+  kind in the type. Opening, binding or recording one anew is refused `slot_kind_mismatch`. The
+  kinds are compared as terms, with no kind under another: an identity of kind `person` bound to a
+  slot of kind `party` is refused unless a term list names `person` as an alias of `party`. Bind
+  the kind the slot declares, declare the slot with the kind the identities carry, or add the
+  alias.
+- **A records document that says an unapproved version was approved does not import.** A document
+  exported from a store where the version was approved imports into one where it is not only after
+  the version is approved there, or with that operation's `opened_unapproved` set to `true`.
+  Operations already in a store are not read again.
+- **Publishing a held version again with another `effective_from` is refused.** A caller that
+  republished a version to move the time it takes effect from publishes a new version with that
+  time; the held version keeps its own.
 
 ### Security
 

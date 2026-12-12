@@ -1,10 +1,12 @@
 //! The version of an operation type in force at a time (ADR-222 A44.6). Each published version
 //! keeps the time it takes effect from. A version is in force at a time when it is approved and
 //! takes effect by then, or when it names no approvers, takes effect by then and no earlier version
-//! of its type names approvers. `open` with no version takes the version in force with the latest
-//! effective time.
+//! of its type names approvers. `open` with no version takes the greatest version in force: the
+//! effective time decides only when a version starts, never which of two versions in force is taken.
 
-use super::approving::{approvals, approvals_of_type, counted_approvals};
+use super::approving::{
+    approvals, approvals_of_type, carried_approvals, counted_approvals, Approval, Carry,
+};
 use super::{
     col_i64, col_opt_i64, col_opt_text, col_text, format_time, json, stmt, text, BTreeMap,
     NamespaceToken, OperationPack, Params, Refusal, RuntimeError, Value,
@@ -16,6 +18,9 @@ pub(super) struct VersionState {
     pub(super) effective_from_us: i64,
     /// The actor that published the version; null for one published before the store kept it.
     pub(super) author: Option<String>,
+    /// When the version was published. Its `effective_from` is set by that call and no other, so
+    /// this and `author` say who set the date and when (A44.6).
+    pub(super) published_at_us: i64,
     /// The proposal an approval published it from (A23.1).
     pub(super) proposal: Option<String>,
     /// Whether the version gives `approvers`. One that gives none is never approved (A21.1).
@@ -24,6 +29,8 @@ pub(super) struct VersionState {
     /// Its parts, each with the roles that may approve it, the approvals that count for it and
     /// those that do not.
     pub(super) parts: Vec<Value>,
+    /// The approval rows read for it: its own and those it takes from the versions below it.
+    pub(super) read: Vec<Approval>,
 }
 
 /// What `open` asks for: a version it names, opened all the same when `unapproved` is given, or
@@ -67,11 +74,12 @@ pub(super) fn in_force(states: &[VersionState], index: usize, at_us: i64) -> boo
     state.effective_from_us <= at_us && (state.approved || without_approval(states, index))
 }
 
-/// The version in force at `at_us` with the latest effective time, the greater version on a tie.
+/// The greatest version in force at `at_us`. A version's effective time decides only when it
+/// starts: it never puts an earlier version ahead of a later one that is in force (A44.6).
 pub(super) fn version_in_force(states: &[VersionState], at_us: i64) -> Option<usize> {
     (0..states.len())
         .filter(|index| in_force(states, *index, at_us))
-        .max_by_key(|index| (states[*index].effective_from_us, states[*index].version))
+        .max_by_key(|index| states[*index].version)
 }
 
 fn time_text(micros: i64) -> String {
@@ -86,7 +94,8 @@ impl OperationPack {
     /// version 1, counts an approval by the roles its own bytes give. A later version `define`
     /// published counts one only when its own approvers allow the role and, for a part the newest
     /// approved earlier version has, that version allows it too, so publishing a version is no way
-    /// around approval.
+    /// around approval. An approval held for an earlier version counts only as `Carry` passes it
+    /// on: through the version this one follows and the newest approved version below it.
     pub(super) async fn version_states(
         &self,
         params: &Params,
@@ -159,8 +168,11 @@ impl OperationPack {
                 }
             }
             let author = col_opt_text(row, "published_by")?;
-            let (parts, counted) =
-                counted_approvals(parts, &approval_rows, author.as_deref(), false);
+            // `states` holds every version below this one, the two an approval may carry
+            // from among them.
+            let carry = Carry::to(&states, version);
+            let carried = carried_approvals(&approval_rows, version, &carry);
+            let (parts, counted) = counted_approvals(parts, &carried, author.as_deref(), false);
             let names_approvers = published.definition.approvers.is_some();
             let approved = counted && names_approvers;
             if approved {
@@ -175,18 +187,19 @@ impl OperationPack {
             }
             // A version published before the store kept the time takes effect from its
             // publication.
-            let effective_from_us = match col_opt_i64(row, "effective_from_us")? {
-                Some(at) => at,
-                None => col_i64(row, "created_at_us")?,
-            };
+            let published_at_us = col_i64(row, "created_at_us")?;
+            let effective_from_us =
+                col_opt_i64(row, "effective_from_us")?.unwrap_or(published_at_us);
             states.push(VersionState {
                 version,
                 effective_from_us,
                 author,
+                published_at_us,
                 proposal,
                 names_approvers,
                 approved,
                 parts,
+                read: carried,
             });
         }
         Ok(states)
@@ -258,15 +271,20 @@ impl OperationPack {
     }
 }
 
-/// The members `contract` gives for the version at `index`: when it takes effect and whether it
-/// is in force at `as_of_us`.
+/// The members `contract` gives for the version at `index`: when it takes effect, who set that
+/// time and when (the call that published the version), and whether it is in force at `as_of_us`.
 pub(super) fn in_force_view(
     view: &mut Value,
     states: &[VersionState],
     index: usize,
     as_of_us: i64,
 ) {
-    view["effective_from"] = format_time(states[index].effective_from_us);
+    let state = &states[index];
+    view["effective_from"] = format_time(state.effective_from_us);
+    view["effective_from_set"] = json!({
+        "by": state.author,
+        "at": format_time(state.published_at_us),
+    });
     view["in_force"] = json!(in_force(states, index, as_of_us));
     view["as_of"] = format_time(as_of_us);
 }

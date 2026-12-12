@@ -141,8 +141,16 @@ Parameters were then added to read handlers:
   longer required: a call gives it or `operations`. It writes nothing.
 - `operation.contract` (`as_of`): for a published version, `pack_approval.rs::published_contract`
   reads the time at which `in_force` is given, the call's time when it is absent, and passes it to
-  `in_force_view`, which sets `effective_from` and `in_force` on the reply from the version states
-  already read. It writes nothing.
+  `in_force_view`, which sets `effective_from`, `effective_from_set` and `in_force` on the reply
+  from the version states already read. It writes nothing.
+- `operation.list` (`type`, `parent`): `pack_list.rs` binds both into
+  `sql/operations-to-list.sql`, which keeps the operations opened with that type or typed by a
+  typing record naming it, and those opened with that parent. The statement only reads. It writes
+  nothing.
+- `operation.traces` (`identity`): `pack_trace.rs::traces_read` binds the identity's kind and key
+  into `sql/operations-to-trace.sql`, which keeps the operations holding a binding record of that
+  identity that no record supersedes, before the cap on the operations read is counted. It writes
+  nothing.
 
 `blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
 from verified bytes after hydration. These parameters do not write an object.
