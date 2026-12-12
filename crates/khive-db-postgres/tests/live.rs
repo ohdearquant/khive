@@ -308,12 +308,14 @@ async fn the_shared_stores_read_an_entity_by_id_and_refuse_what_they_do_not_serv
         .expect("read")
         .is_none());
 
-    match stores.count_entities("ns", EntityFilter::default()).await {
-        Err(StorageError::Unsupported { operation, .. }) => {
-            assert_eq!(operation, "count_entities")
-        }
-        other => panic!("expected a named refusal, got {other:?}"),
-    }
+    assert_eq!(
+        stores
+            .count_entities("ns", EntityFilter::default())
+            .await
+            .expect("count"),
+        1,
+        "the count leaves the deleted entity out"
+    );
     drop(stores);
     drop_schema(&mut writer).await;
 }
@@ -2964,7 +2966,11 @@ async fn run_drop_schema_checked_concurrent_view_race(commit: bool) {
 
         if let Err(err) = observe_result {
             let _ = tx_a.rollback().await;
-            let _ = tokio::time::timeout(Duration::from_secs(5), &mut drop_handle).await;
+            // An early-failure path may already have awaited the handle to completion;
+            // polling a completed JoinHandle again panics and hides `err`.
+            if !drop_handle.is_finished() {
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut drop_handle).await;
+            }
             drop_handle.abort();
             return Err(err);
         }

@@ -27,6 +27,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version not approved there, a typing item beside other items, and a second typing record are
   refused. The header `operation.get` and `operation.list` give names the bound version as `type`,
   with `typed_by`, the sequence of the typing record (#7237).
+- **A form subject decided `not_this_type` no longer leaves its lines waiting.** After
+  `operation.decide` records `not_this_type` for a subject, the typed frontier counts that
+  subject's lines in a new `lines_not_asked.not_this_type` count instead of
+  `lines_waiting.subject_unresolved`. They give no item and no `document_missing`, and a `one_of`
+  group is owed through its other members only. A later decision naming the subject with a slot
+  makes its lines owed again. `lines_not_asked` now always carries the `not_this_type` key, on an
+  untyped frontier as 0 (#7758).
+- **`operation.facts` reads the facts an operation holds.** For each field and identity, or the
+  operation, it gives the last fact record in the order the frontier applies records, as of
+  `as_of` under `basis`, with the record's sequence, caller key, change key, observed time,
+  recording actor, and `superseded_by`, the record that supersedes it. Fields are reported as
+  recorded, so an alias is not folded into its field (#7758).
+- **A form rule premise can test a yes/no answer.** A leaf on a boolean field may give `value` as
+  JSON `true` or `false`, in `depends_on` and in `when` alike, with or without `subject`. It holds
+  only when an accepted answer for the field is that boolean: no answer, a true answer for a false
+  leaf, and the text `"false"` (listed under `unresolved_answers`) leave it false. A JSON boolean on
+  a field of another type, and a text value on a boolean field, are refused with nothing written.
+  A leaf whose wording waits keeps its boolean and binds when the wording is decided as a boolean
+  field; decided as another type, the load warns and the rule stays unchecked. An export holding
+  such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
+  (ADR-223 Amendment 14, #7758).
+
+### Storage
+
+- **Postgres serves the `kg` pack's reads (ADR-228).** A `kkernel` built with the `postgres`
+  feature serves a `[[backends]]` entry with `kind = "postgres"`; the feature is off by default,
+  and a default build pulls in no Postgres crate. The backend's `[postgres.<name>]` table names
+  `url_env`, the environment variable that holds the database URL, and `schema`, which qualifies
+  every table, index, sequence and trigger; `root_cert_path` optionally names the trusted roots
+  for `sslmode=verify-full`. The URL is never taken from the config file: a `url` key there is
+  refused without its value being printed, and the URL's password and query values print as
+  `***`. A pack routed there with `[packs.<pack>] backend = "<name>"` is served from that schema.
+  Only `kg` is served so far, and only `get`, `neighbors` and `context`: its other verbs refuse by
+  name, and routing any other pack to a Postgres backend fails at startup naming the pack (#7750,
+  #7777).
+- A read-write Postgres backend applies the migrations its schema lacks and takes the schema's
+  writer claim, labelled `hostname:pid` and renewed while the process runs. A second read-write
+  process waits up to one lease (60 seconds, plus a 5 second margin) and is then refused naming
+  the holder. `read_only = true` runs no DDL, takes no claim and runs every transaction read-only,
+  so it works under a database role with no write grant (#7750, #7777).
+- Pack migrations apply under a role that is not a superuser, such as the owner role a managed
+  Postgres service gives. The check that a pack migration wrote nothing outside its schema skips
+  the six catalogs only a superuser can read and reads, for each, the catalog that records the
+  same writes; any other catalog the role cannot read refuses the migration by name. Two writes
+  are not seen this way: data written into a large object that already exists, and `ALTER ROLE`
+  on a role the migrating role administers (#7777).
+- Connections are pooled per connection settings, keep no session state, and prepare each
+  statement unnamed inside its transaction, so the backend runs through a transaction-mode pooler
+  such as PgBouncer (#7777).
+- The charter, comm, gtd, knowledge, memory and operation packs carry Postgres migrations for
+  their tables. Their verbs are not served from Postgres yet (#7750).
+
+### Server, configuration and CLI
+
+- **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
+  flag set only the namespace the gate saw, and an operation that named no namespace still read
+  and wrote `local`. Now every operation that names no `namespace` is sent with `namespace=<ns>`
+  and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
+  default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
+  than storage, such as the brain binding verbs, receives it too.
+
+### Upgrade notes
+
+- **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
+  than `local` and relies on its operations writing to `local` now writes to `<ns>`, including
+  each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name
+  `namespace="local"` on the operation. Configuration still never chooses where an operation
+  writes: an `[actor]` in a config file leaves writes in `local` when the flag is absent.
+- **Upgrade every server that reads a store before loading a yes/no premise into it.** A stored
+  premise leaf rejects members it does not know, so a build from before this release fails to read
+  a rule that compares a true or false answer, and a `khive.forms/7` export does not replay there.
+- **Pack schema plans have a `postgres` migration list.** `SchemaPlan` in khive-runtime and
+  `PackSchemaPlan` in khive-db gained a `postgres` field. A pack that writes either one field by
+  field adds `postgres: &[]`, or ends the literal with `..Default::default()` (#7750).
+- **A `kind = "postgres"` backend needs a `postgres` build.** A `kkernel` built without the
+  `postgres` feature refuses such a backend by name at startup, and `full` does not include it.
+  Build with `cargo install --path crates/kkernel --locked --features full,postgres` to serve one.
 
 ### Security
 

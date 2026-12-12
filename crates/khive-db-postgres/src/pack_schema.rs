@@ -87,11 +87,12 @@ const WRITTEN_HERE: &str = "CASE WHEN pg_catalog.age(t.xmin) <= 0 \
      THEN pg_catalog.txid_status(pg_catalog.txid_current() - pg_catalog.age(t.xmin)) = 'in progress' \
      ELSE false END";
 
-/// The tables of `pg_catalog`, whether each is shared across databases, and whether each has an
-/// `oid` column naming the object its row describes.
+/// The tables of `pg_catalog`, whether each is shared across databases, whether each has an
+/// `oid` column naming the object its row describes, and whether the current role may read it.
 const CATALOG_TABLES_SQL: &str = "SELECT c.oid, c.relname::text, c.relisshared, \
      EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
-             WHERE a.attrelid = c.oid AND a.attname = 'oid' AND NOT a.attisdropped) \
+             WHERE a.attrelid = c.oid AND a.attname = 'oid' AND NOT a.attisdropped), \
+     pg_catalog.has_table_privilege(c.oid, 'SELECT') \
      FROM pg_catalog.pg_class c \
      WHERE c.relnamespace = 'pg_catalog'::pg_catalog.regnamespace AND c.relkind = 'r' \
      ORDER BY c.relname";
@@ -144,6 +145,29 @@ const KNOWN_OBJECT_CATALOGS: &[&str] = &[
     "pg_ts_template",
     "pg_type",
     "pg_user_mapping",
+];
+
+/// Catalogs only a superuser may read, each with the readable catalog whose rows show what a pack
+/// migration run by any other role can write into it. A role that cannot read one of these is not
+/// checked against it directly; any other catalog the role cannot read refuses the migration.
+///
+/// - `pg_largeobject` holds large-object data. Creating a large object writes
+///   `pg_largeobject_metadata`, which is read. Data written into a large object that already exists
+///   is not seen.
+/// - `pg_user_mapping`: creating a user mapping writes its dependency on the server in `pg_depend`.
+/// - `pg_subscription`: creating a subscription writes its owner dependency in `pg_shdepend`.
+/// - `pg_authid`: since Postgres 16 a role created by a role that is not a superuser is granted to
+///   its creator in `pg_auth_members`. A change to an existing role that writes only `pg_authid`
+///   (an `ALTER ROLE` by a role that administers it) is not seen.
+/// - `pg_statistic` and `pg_statistic_ext_data` hold statistics `ANALYZE` gathers, not objects;
+///   an extended statistics object itself is a row of `pg_statistic_ext`, which is read.
+const SUPERUSER_CATALOG_WITNESSES: &[(&str, &str)] = &[
+    ("pg_authid", "pg_auth_members"),
+    ("pg_largeobject", "pg_largeobject_metadata"),
+    ("pg_statistic", "pg_statistic_ext"),
+    ("pg_statistic_ext_data", "pg_statistic_ext"),
+    ("pg_subscription", "pg_shdepend"),
+    ("pg_user_mapping", "pg_depend"),
 ];
 
 /// Non-shared catalogs whose rows belong to or reference another object, with the expressions
@@ -382,19 +406,88 @@ END";
 /// ACLs) resolve to `NULL` and are listed, as are rows of shared catalogs (other than current-db
 /// owner dependencies in `pg_shdepend`) and catalogs unknown to this build. Toast storage Postgres
 /// creates for the store's own tables lives in `pg_toast` and is not listed.
+///
+/// A catalog the current role may not read is left out when [`SUPERUSER_CATALOG_WITNESSES`]
+/// names it, and otherwise refuses the check, naming every such catalog.
 async fn objects_outside_schema_sql(transaction: &Transaction<'_>) -> Result<String, StorageError> {
     let rows = transaction
         .query_typed(CATALOG_TABLES_SQL, &[])
         .await
         .map_err(driver(PACK_MIGRATE))?;
-    let mut object_branches = Vec::with_capacity(rows.len());
-    let mut raw_branches = Vec::new();
+    let mut tables = Vec::with_capacity(rows.len());
     for row in &rows {
-        let catalog_oid: u32 = row.try_get(0).map_err(driver(PACK_MIGRATE))?;
-        let catalog: String = row.try_get(1).map_err(driver(PACK_MIGRATE))?;
-        let shared: bool = row.try_get(2).map_err(driver(PACK_MIGRATE))?;
-        let has_oid: bool = row.try_get(3).map_err(driver(PACK_MIGRATE))?;
-        let table = format!("pg_catalog.{}", quote_ident(&catalog));
+        tables.push(CatalogTable {
+            oid: row.try_get(0).map_err(driver(PACK_MIGRATE))?,
+            name: row.try_get(1).map_err(driver(PACK_MIGRATE))?,
+            shared: row.try_get(2).map_err(driver(PACK_MIGRATE))?,
+            has_oid: row.try_get(3).map_err(driver(PACK_MIGRATE))?,
+            readable: row.try_get(4).map_err(driver(PACK_MIGRATE))?,
+        });
+    }
+    let (object_branches, raw_branches) = catalog_branches(&tables)?;
+    let written_objects = if object_branches.is_empty() {
+        "SELECT NULL::pg_catalog.oid AS class_id, NULL::pg_catalog.oid AS object_id WHERE false"
+            .to_owned()
+    } else {
+        object_branches.join(" UNION ")
+    };
+    let raw_violations = if raw_branches.is_empty() {
+        "SELECT NULL::text AS kind, NULL::text AS namespace, NULL::text AS name WHERE false"
+            .to_owned()
+    } else {
+        raw_branches.join(" UNION ALL ")
+    };
+    Ok(format!(
+        "WITH written_objects AS MATERIALIZED ({written_objects}), \
+         resolved_objects AS ( \
+             SELECT i.type AS kind, {OBJECT_RAW_NAMESPACE_SQL} AS namespace, i.identity AS name \
+             FROM written_objects w \
+             CROSS JOIN LATERAL pg_catalog.pg_identify_object(w.class_id, w.object_id, 0) AS i \
+         ), \
+         raw_violations AS ({raw_violations}) \
+         SELECT DISTINCT touched.kind, touched.namespace, touched.name \
+         FROM ( \
+             SELECT kind, namespace, name FROM resolved_objects \
+             UNION ALL \
+             SELECT kind, namespace, name FROM raw_violations \
+         ) AS touched \
+         WHERE touched.namespace IS DISTINCT FROM $1 \
+           AND touched.namespace IS DISTINCT FROM 'pg_toast' \
+         ORDER BY 1, 2, 3"
+    ))
+}
+
+/// One table of `pg_catalog`, as [`CATALOG_TABLES_SQL`] lists it.
+struct CatalogTable {
+    oid: u32,
+    name: String,
+    shared: bool,
+    has_oid: bool,
+    readable: bool,
+}
+
+/// The branches of the walk over `tables`: those listing written objects, and those listing raw
+/// catalog rows. Refuses when a table the role cannot read is not in
+/// [`SUPERUSER_CATALOG_WITNESSES`], or when no table is listed.
+fn catalog_branches(tables: &[CatalogTable]) -> Result<(Vec<String>, Vec<String>), StorageError> {
+    let mut object_branches = Vec::with_capacity(tables.len());
+    let mut raw_branches = Vec::new();
+    let mut unreadable = Vec::new();
+    for entry in tables {
+        let catalog_oid = entry.oid;
+        let catalog = &entry.name;
+        let shared = entry.shared;
+        let has_oid = entry.has_oid;
+        if !entry.readable {
+            if !SUPERUSER_CATALOG_WITNESSES
+                .iter()
+                .any(|(name, _)| name == catalog)
+            {
+                unreadable.push(format!("pg_catalog.{catalog}"));
+            }
+            continue;
+        }
+        let table = format!("pg_catalog.{}", quote_ident(catalog));
         if catalog == "pg_shdepend" {
             let current_db = "(SELECT d.oid FROM pg_catalog.pg_database d \
                               WHERE d.datname = pg_catalog.current_database())";
@@ -427,6 +520,16 @@ async fn objects_outside_schema_sql(transaction: &Transaction<'_>) -> Result<Str
             ));
         }
     }
+    if !unreadable.is_empty() {
+        return Err(StorageError::InvalidInput {
+            capability: StorageCapability::Sql,
+            operation: PACK_MIGRATE.into(),
+            message: format!(
+                "this role cannot read {}, so the schema boundary of a pack migration cannot be checked; apply pack migrations as a role that can read them",
+                unreadable.join(", ")
+            ),
+        });
+    }
     if object_branches.is_empty() && raw_branches.is_empty() {
         return Err(StorageError::InvalidInput {
             capability: StorageCapability::Sql,
@@ -434,36 +537,7 @@ async fn objects_outside_schema_sql(transaction: &Transaction<'_>) -> Result<Str
             message: "no pg_catalog tables were listed, so the schema boundary of a pack migration cannot be checked".to_owned(),
         });
     }
-    let written_objects = if object_branches.is_empty() {
-        "SELECT NULL::pg_catalog.oid AS class_id, NULL::pg_catalog.oid AS object_id WHERE false"
-            .to_owned()
-    } else {
-        object_branches.join(" UNION ")
-    };
-    let raw_violations = if raw_branches.is_empty() {
-        "SELECT NULL::text AS kind, NULL::text AS namespace, NULL::text AS name WHERE false"
-            .to_owned()
-    } else {
-        raw_branches.join(" UNION ALL ")
-    };
-    Ok(format!(
-        "WITH written_objects AS MATERIALIZED ({written_objects}), \
-         resolved_objects AS ( \
-             SELECT i.type AS kind, {OBJECT_RAW_NAMESPACE_SQL} AS namespace, i.identity AS name \
-             FROM written_objects w \
-             CROSS JOIN LATERAL pg_catalog.pg_identify_object(w.class_id, w.object_id, 0) AS i \
-         ), \
-         raw_violations AS ({raw_violations}) \
-         SELECT DISTINCT touched.kind, touched.namespace, touched.name \
-         FROM ( \
-             SELECT kind, namespace, name FROM resolved_objects \
-             UNION ALL \
-             SELECT kind, namespace, name FROM raw_violations \
-         ) AS touched \
-         WHERE touched.namespace IS DISTINCT FROM $1 \
-           AND touched.namespace IS DISTINCT FROM 'pg_toast' \
-         ORDER BY 1, 2, 3"
-    ))
+    Ok((object_branches, raw_branches))
 }
 
 /// Refuse a pack migration that created or changed an object outside the store's schema.
@@ -903,6 +977,89 @@ mod tests {
             assert_ne!(
                 name, "pg_shdepend",
                 "pg_shdepend is handled separately with a current-database filter"
+            );
+        }
+    }
+
+    fn catalog(name: &str, readable: bool) -> CatalogTable {
+        CatalogTable {
+            oid: 1,
+            name: name.to_owned(),
+            shared: false,
+            has_oid: true,
+            readable,
+        }
+    }
+
+    #[test]
+    fn the_six_superuser_catalogs_are_skipped_and_another_unreadable_one_refuses() {
+        let mut tables = vec![catalog("pg_class", true), catalog("pg_depend", true)];
+        for &(name, _) in SUPERUSER_CATALOG_WITNESSES {
+            tables.push(catalog(name, false));
+        }
+        assert_eq!(SUPERUSER_CATALOG_WITNESSES.len(), 6);
+        let (objects, raw) = catalog_branches(&tables).expect("the six are skipped");
+        let all = [objects, raw].concat().join("\n");
+        assert!(all.contains("pg_catalog.\"pg_class\""), "{all}");
+        assert!(all.contains("pg_catalog.\"pg_depend\""), "{all}");
+        for &(name, _) in SUPERUSER_CATALOG_WITNESSES {
+            assert!(!all.contains(&format!("\"{name}\"")), "{name} read: {all}");
+        }
+
+        tables.push(catalog("pg_seventh", false));
+        let message = match catalog_branches(&tables).unwrap_err() {
+            StorageError::InvalidInput {
+                capability: StorageCapability::Sql,
+                operation,
+                message,
+            } => {
+                assert_eq!(operation, PACK_MIGRATE);
+                message
+            }
+            other => panic!("expected an invalid-input refusal, got {other:?}"),
+        };
+        assert!(message.contains("pg_catalog.pg_seventh"), "{message}");
+        for &(name, _) in SUPERUSER_CATALOG_WITNESSES {
+            assert!(!message.contains(name), "{name} named: {message}");
+        }
+
+        // Readable, the six are walked as any catalog is.
+        let readable: Vec<_> = SUPERUSER_CATALOG_WITNESSES
+            .iter()
+            .map(|&(name, _)| catalog(name, true))
+            .collect();
+        let (objects, raw) = catalog_branches(&readable).expect("readable");
+        let all = [objects, raw].concat().join("\n");
+        for &(name, _) in SUPERUSER_CATALOG_WITNESSES {
+            assert!(
+                all.contains(&format!("pg_catalog.\"{name}\"")),
+                "{name} not read: {all}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_superuser_catalog_names_a_witness_the_walk_reads() {
+        let mut seen = std::collections::HashSet::new();
+        for &(catalog, witness) in SUPERUSER_CATALOG_WITNESSES {
+            assert!(seen.insert(catalog), "listed twice: {catalog}");
+            assert_ne!(catalog, witness, "{catalog} cannot witness itself");
+            let read = KNOWN_OBJECT_CATALOGS.contains(&witness)
+                || REFERENCING_CATALOGS
+                    .iter()
+                    .any(|&(name, _, _)| name == witness)
+                || witness == "pg_shdepend"
+                // A shared catalog the walk lists as a raw row.
+                || witness == "pg_auth_members";
+            assert!(
+                read,
+                "{catalog}'s witness {witness} is not read by the walk"
+            );
+            assert!(
+                !SUPERUSER_CATALOG_WITNESSES
+                    .iter()
+                    .any(|&(name, _)| name == witness),
+                "{catalog}'s witness {witness} is itself a superuser catalog"
             );
         }
     }

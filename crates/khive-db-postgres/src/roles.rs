@@ -310,7 +310,7 @@ pub async fn grant_schema_roles(
     }
 
     let key = advisory_key(&schema);
-    let tx = store.write_transaction(GRANT_ROLES_OP).await?;
+    let tx = store.begin_write_transaction(GRANT_ROLES_OP).await?;
     tx.query_typed("SELECT pg_advisory_xact_lock($1)", &[(&key, Type::INT8)])
         .await
         .map_err(driver(GRANT_ROLES_OP))?;
@@ -360,11 +360,12 @@ pub async fn report_role_grants(
     })?;
     validate_role_name(role, "role", REPORT_GRANTS_OP)?;
 
-    let tx = store.read_transaction().await?;
-    let schema_owner = lookup_schema_owner(&tx, &schema).await?;
+    let guarded = store.begin_read_transaction().await?;
+    let tx = guarded.as_transaction();
+    let schema_owner = lookup_schema_owner(tx, &schema).await?;
     let report =
-        read_role_grants_in_tx(&tx, &schema, &schema_owner, role, trusted_definer_routines).await?;
-    tx.commit().await.map_err(driver(REPORT_GRANTS_OP))?;
+        read_role_grants_in_tx(tx, &schema, &schema_owner, role, trusted_definer_routines).await?;
+    guarded.commit().await.map_err(driver(REPORT_GRANTS_OP))?;
     Ok(report)
 }
 
@@ -386,10 +387,11 @@ pub async fn report_schema_role_grants(
     validate_role_name(read_write_role, "read_write_role", REPORT_GRANTS_OP)?;
     validate_role_name(read_only_role, "read_only_role", REPORT_GRANTS_OP)?;
 
-    let tx = store.read_transaction().await?;
-    let schema_owner = lookup_schema_owner(&tx, &schema).await?;
+    let guarded = store.begin_read_transaction().await?;
+    let tx = guarded.as_transaction();
+    let schema_owner = lookup_schema_owner(tx, &schema).await?;
     let read_write = read_role_grants_in_tx(
-        &tx,
+        tx,
         &schema,
         &schema_owner,
         read_write_role,
@@ -397,14 +399,14 @@ pub async fn report_schema_role_grants(
     )
     .await?;
     let read_only = read_role_grants_in_tx(
-        &tx,
+        tx,
         &schema,
         &schema_owner,
         read_only_role,
         trusted_definer_routines,
     )
     .await?;
-    tx.commit().await.map_err(driver(REPORT_GRANTS_OP))?;
+    guarded.commit().await.map_err(driver(REPORT_GRANTS_OP))?;
     Ok(SchemaRolesReport {
         schema,
         schema_owner,

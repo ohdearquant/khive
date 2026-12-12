@@ -83,6 +83,9 @@ khive-channel-telegram = { version = "0.28.0", path = "../khive-channel-telegram
 
 [features]
 blob-s3 = ["khive-runtime/blob-s3"]
+# A `[[backends]]` entry with kind = "postgres" opens its project and serves the
+# packs it holds there (ADR-228). Without it such an entry is refused by name.
+postgres = ["khive-runtime/postgres"]
 # The default build links kg. Other packs can be selected individually or
 # together with the operations and full feature sets.
 default = []

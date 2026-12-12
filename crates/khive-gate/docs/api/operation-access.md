@@ -256,6 +256,9 @@ Revision `domain-effects-v60` classifies `code.coupling`, `code.cycles` and
 `code.health` as `Read`: they read one registered code map, named by `map`,
 through the read-only code map registry, and write nothing.
 
+Revision `domain-effects-v61` classifies `operation.facts` as `Read`: it reads
+one operation's records and the type it pins and writes nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -465,6 +468,7 @@ through the read-only code map registry, and write nothing.
 | `operation.decide`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.define`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.export_records`        | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.facts`                 | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.frontier`              | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.get`                   | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.import_records`        | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |

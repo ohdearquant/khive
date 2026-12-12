@@ -424,6 +424,7 @@ impl HandlerDef {
             "operation.export_records" => {
                 VerbPresentationPolicy::StructuralRootArrays(&["operations"])
             }
+            "operation.facts" => VerbPresentationPolicy::StructuralRootArrays(&["facts"]),
             "operation.frontier" => VerbPresentationPolicy::OperationFrontier,
             "operation.get" => VerbPresentationPolicy::StructuralRootArrays(&["goals"]),
             "operation.resolve" => {

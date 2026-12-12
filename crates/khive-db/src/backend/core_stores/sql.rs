@@ -15,6 +15,10 @@ impl SqlAccess for StorageBackend {
         self.sql().database_path()
     }
 
+    fn store_identity(&self) -> Option<String> {
+        self.sql().store_identity()
+    }
+
     fn dialect(&self) -> SqlDialect {
         self.sql().dialect()
     }

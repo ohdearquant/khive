@@ -667,7 +667,7 @@ pub(crate) fn evaluate_untyped(
         "complete": null, "outcome_step": null, "items": items,
         "groups": groups.into_iter().map(|(supplier, items)| json!({"supplier": supplier, "items": items})).collect::<Vec<_>>(),
         "not_asked": {"count": 0, "steps": []},
-        "lines_not_asked": {"rule": counts.rule, "optional_slot_unbound": 0},
+        "lines_not_asked": {"rule": counts.rule, "optional_slot_unbound": 0, "not_this_type": 0},
         "lines_not_owed": {"optional": counts.optional, "no_necessity": counts.no_necessity},
         "lines_waiting": {"slot_unbound": counts.slot_unbound, "subject_unresolved": counts.subject_unresolved, "line_without_field": counts.line_without_field, "row_unbound": counts.row_unbound, "issuer_unresolved": 0},
         "issuer_unresolved": [], "issuer_unmapped": issuer_unmapped,

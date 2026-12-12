@@ -23,7 +23,7 @@ use khive_types::RefusalReason;
 use super::ops_file_apply::{apply_ops_file_reader_with_dispatch_mode, OpsFileDispatchMode};
 use super::ops_file_validate::{
     parse_atomic_validated_snapshot, preflight_typed_validated_snapshot, validate_ops_file,
-    validated_tool_names,
+    validate_ops_file_filling_namespace, validated_tool_names,
 };
 use super::refusal::{
     acquire_local_construction_guard, emit_refusal, refusal_error, report_invocation_refusal,
@@ -135,6 +135,10 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
     // JSONL deterministically report `parse-error` regardless of whether strict
     // actor mode or `--expect-actor` would also reject a valid invocation.
     preflight_exec_mode(&mode)?;
+    let mode = match mode {
+        ExecMode::Inline(ops) => ExecMode::Inline(fill_inline_namespace(ops, &args.namespace)?),
+        mode => mode,
+    };
     if args.read_only {
         if let ExecMode::Inline(ops) = &mode {
             preflight_read_only_ops(ops)?;
@@ -216,11 +220,28 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
                     args.atomic,
                     args.atomic_max_ops,
                     args.strict,
+                    args.namespace,
                 )
             })
             .await
         }
     }
+}
+
+/// `--namespace` is the operator's namespace for the call (ADR-007 Rule 0): it
+/// becomes the `namespace` argument of every operation that names none. An
+/// operation's own `namespace` wins, and `local` fills nothing.
+fn fill_inline_namespace(ops: String, namespace: &str) -> Result<String> {
+    if namespace == Namespace::LOCAL {
+        return Ok(ops);
+    }
+    Namespace::parse(namespace).map_err(|error| anyhow::anyhow!("{error}"))?;
+    khive_mcp::request_text::fill_absent_namespace(&ops, namespace).map_err(|error| {
+        anyhow::anyhow!(
+            "--namespace {namespace:?} cannot be added to these operations: {error}; pass \
+             namespace on each operation instead"
+        )
+    })
 }
 
 fn preflight_read_only_ops(ops: &str) -> Result<()> {
@@ -2050,6 +2071,7 @@ pub(super) async fn run_exec_ops_file(
     atomic: bool,
     atomic_max_ops: Option<usize>,
     strict: bool,
+    namespace_flag: String,
 ) -> Result<()> {
     if serial && atomic {
         anyhow::bail!("--serial conflicts with --atomic");
@@ -2058,7 +2080,11 @@ pub(super) async fn run_exec_ops_file(
     // Validate the whole file and spool a stable bounded snapshot before any
     // runtime construction or writes. Non-atomic dispatch retains only one
     // request chunk plus ordered result envelopes in memory.
-    let mut validated = match validate_ops_file(&path) {
+    // The fill comes from the `--namespace` flag itself, never from the resolved
+    // configuration: configuration does not route storage (ADR-007 Rule 0).
+    let fill_namespace = (namespace_flag != Namespace::LOCAL).then_some(namespace_flag);
+    let mut validated = match validate_ops_file_filling_namespace(&path, fill_namespace.as_deref())
+    {
         Ok(validated) => validated,
         Err(error) => {
             if let Some(refusal) = error.downcast_ref::<ExecRefusal>() {
@@ -2467,6 +2493,10 @@ mod settle_exec_stages_tests {
 #[cfg(test)]
 #[path = "actor_pin_tests.rs"]
 mod actor_pin_tests;
+
+#[cfg(test)]
+#[path = "namespace_fill_tests.rs"]
+mod namespace_fill_tests;
 
 #[cfg(all(test, unix))]
 #[path = "auto_embed_tests.rs"]

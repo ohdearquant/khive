@@ -21,7 +21,7 @@ use crate::pool::{
     format_wait, PoolStatus, PooledStore, PostgresPool, DEFAULT_CHECKOUT_TIMEOUT, DEFAULT_POOL_CAP,
 };
 use crate::schema::quote_ident;
-use crate::store::{check_writable, OpenMode, PostgresStore};
+use crate::store::{check_writable, GuardedTransaction, OpenMode, PostgresStore};
 use crate::writer_claim::WriterClaimCell;
 
 /// The message of every refusal of an operation the Postgres backend does not serve yet.
@@ -30,13 +30,32 @@ pub(crate) const UNSERVED: &str = "the Postgres backend does not serve this oper
 /// The operation name reported when waiting for a handle's per-handle write gate times out.
 pub(crate) const WRITE_GATE_WAIT: &str = "postgres_write_gate";
 
-/// Checked-out connection paired with the handle's per-handle write gate for one per-call write.
+/// Checked-out connection paired with the handle's per-handle write gate and writer claim for one
+/// per-call write.
 ///
 /// Field declaration order guarantees `store` returns to the pool before `_write_gate` releases,
 /// so a queued writer wakes after the connection is already idle.
 pub(crate) struct PooledWriteStore {
     store: PooledStore,
     _write_gate: OwnedMutexGuard<()>,
+    writer_claim: WriterClaimCell,
+}
+
+impl PooledWriteStore {
+    pub(crate) fn into_parts(self) -> (PooledStore, OwnedMutexGuard<()>) {
+        (self.store, self._write_gate)
+    }
+
+    /// A `READ COMMITTED` write transaction on this connection that checks the writer claim of
+    /// the handle that checked it out. The connection itself carries no claim.
+    pub(crate) async fn begin_write_transaction(
+        &mut self,
+        operation: &'static str,
+    ) -> Result<GuardedTransaction<'_>, StorageError> {
+        self.store
+            .begin_write_transaction_claimed(Some(&self.writer_claim), operation)
+            .await
+    }
 }
 
 impl Deref for PooledWriteStore {
@@ -75,6 +94,7 @@ pub struct PostgresStores {
     mode: OpenMode,
     identity: Arc<str>,
     writer_claim: WriterClaimCell,
+    namespace: Option<Arc<str>>,
 }
 
 impl fmt::Debug for PostgresStores {
@@ -97,23 +117,32 @@ impl PostgresStores {
     /// Serve the storage traits over `store`, in the mode it was opened in, with a pool cap of
     /// `cap` connections opened lazily (minimum 1; values below 1 are raised to 1) and a
     /// 30-second checkout timeout.
-    pub fn with_pool_cap(mut store: PostgresStore, cap: usize) -> Self {
-        let writer_claim = WriterClaimCell::new();
-        store.attach_writer_claim(writer_claim.clone());
-        let schema: Arc<str> = quote_ident(store.schema()).into();
-        let schema_name: Arc<str> = store.schema().into();
+    pub fn with_pool_cap(store: PostgresStore, cap: usize) -> Self {
+        let schema_name = store.schema().to_owned();
         let mode = store.mode();
-        let identity: Arc<str> = store.identity().into();
-        let pool = PostgresPool::new(store, cap, writer_claim.clone());
+        let identity = store.identity().to_owned();
+        Self::from_pool(PostgresPool::new(store, cap), &schema_name, mode, &identity)
+    }
+
+    /// Serve the storage traits for the binding `schema_name`, `mode` and `identity` over `pool`,
+    /// which other bindings may share. The binding has a write gate and a writer claim of its
+    /// own, and a 30-second checkout timeout.
+    pub(crate) fn from_pool(
+        pool: PostgresPool,
+        schema_name: &str,
+        mode: OpenMode,
+        identity: &str,
+    ) -> Self {
         Self {
             pool,
             write_gate: Arc::new(AsyncMutex::new(())),
             checkout_timeout: DEFAULT_CHECKOUT_TIMEOUT,
-            schema,
-            schema_name,
+            schema: quote_ident(schema_name).into(),
+            schema_name: schema_name.into(),
             mode,
-            identity,
-            writer_claim,
+            identity: identity.into(),
+            writer_claim: WriterClaimCell::new(),
+            namespace: None,
         }
     }
 
@@ -150,7 +179,20 @@ impl PostgresStores {
             mode,
             identity,
             writer_claim,
+            namespace: None,
         }
+    }
+
+    /// A handle sharing the same pool, write gate, and writer claim, scoped to `namespace`.
+    pub fn scoped(&self, namespace: &str) -> Self {
+        let mut handle = self.clone();
+        handle.namespace = Some(namespace.into());
+        handle
+    }
+
+    /// The namespace scope on this handle, if set.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
     }
 
     pub fn mode(&self) -> OpenMode {
@@ -162,9 +204,17 @@ impl PostgresStores {
         &self.identity
     }
 
-    /// Check out a pooled connection, waiting at most this handle's checkout timeout.
+    /// Check out a pooled connection dressed in this handle's binding, waiting at most this
+    /// handle's checkout timeout.
     pub(crate) async fn store(&self) -> StorageResult<PooledStore> {
-        self.pool.checkout(self.checkout_timeout).await
+        self.pool
+            .checkout(
+                self.checkout_timeout,
+                &self.schema_name,
+                self.mode,
+                &self.identity,
+            )
+            .await
     }
 
     /// Acquire this handle's per-handle write gate, waiting at most `self.checkout_timeout`.
@@ -201,6 +251,7 @@ impl PostgresStores {
         Ok(PooledWriteStore {
             store,
             _write_gate: write_gate,
+            writer_claim: self.writer_claim.clone(),
         })
     }
 
@@ -245,6 +296,11 @@ impl PostgresStores {
     /// `name` qualified with the quoted `schema`.
     pub(crate) fn table_for(quoted_schema: &str, name: &str) -> String {
         format!("{quoted_schema}.{name}")
+    }
+
+    /// `name` qualified with this store's schema, quoted.
+    pub(crate) fn table(&self, name: &str) -> String {
+        Self::table_for(&self.schema, name)
     }
 }
 

@@ -198,10 +198,10 @@ impl KhiveRuntime {
     /// namespace the token carries. `Ok(None)` means the edge does not exist at all.
     pub async fn get_edge(
         &self,
-        _token: &NamespaceToken,
+        token: &NamespaceToken,
         edge_id: Uuid,
     ) -> RuntimeResult<Option<Edge>> {
-        self.get_edge_by_id_inner(edge_id, false).await
+        self.get_edge_by_id_inner(token, edge_id, false).await
     }
 
     /// Read live edges by ID in input order, without a visibility predicate.
@@ -214,10 +214,26 @@ impl KhiveRuntime {
     /// read observations, not a snapshot of the whole request.
     pub async fn get_edges_by_id(
         &self,
-        _token: &NamespaceToken,
+        token: &NamespaceToken,
         ids: &[Uuid],
     ) -> RuntimeResult<Vec<Option<Edge>>> {
         let mut edges = Vec::with_capacity(ids.len());
+        // A bound core store reads edges by id in any namespace (the `CoreStores` contract),
+        // so the token's store answers every id without a namespace lookup first.
+        if self.core_store_binding().is_some() {
+            let graph = self.graph(token)?;
+            for chunk in ids.chunks(900) {
+                let link_ids: Vec<LinkId> = chunk.iter().map(|id| LinkId::from(*id)).collect();
+                let found: HashMap<Uuid, Edge> = graph
+                    .get_edges(&link_ids)
+                    .await?
+                    .into_iter()
+                    .map(|edge| (Uuid::from(edge.id), edge))
+                    .collect();
+                edges.extend(chunk.iter().map(|id| found.get(id).cloned()));
+            }
+            return Ok(edges);
+        }
         for chunk in ids.chunks(900) {
             let window = self.prepare_edge_read_window(chunk).await?;
             edges.extend(
@@ -363,17 +379,30 @@ impl KhiveRuntime {
     /// soft-deleted edge can still be purged via its edge ID.
     pub async fn get_edge_including_deleted(
         &self,
-        _token: &NamespaceToken,
+        token: &NamespaceToken,
         edge_id: Uuid,
     ) -> RuntimeResult<Option<Edge>> {
-        self.get_edge_by_id_inner(edge_id, true).await
+        self.get_edge_by_id_inner(token, edge_id, true).await
     }
 
     async fn get_edge_by_id_inner(
         &self,
+        token: &NamespaceToken,
         edge_id: Uuid,
         include_deleted: bool,
     ) -> RuntimeResult<Option<Edge>> {
+        // A bound core store reads an edge by id in any namespace (the `CoreStores` contract),
+        // so the token's store answers without first looking up the edge's namespace.
+        if self.core_store_binding().is_some() {
+            let graph = self.graph(token)?;
+            return Ok(if include_deleted {
+                graph
+                    .get_edge_including_deleted(LinkId::from(edge_id))
+                    .await?
+            } else {
+                graph.get_edge(LinkId::from(edge_id)).await?
+            });
+        }
         let (sql, label) = if include_deleted {
             (
                 "SELECT namespace FROM graph_edges WHERE id = ?1 LIMIT 1",

@@ -8209,3 +8209,6 @@ async fn dispatch_with_identity_omits_request_id_key_when_absent() {
              not present as null or 0: got {resource:?}"
     );
 }
+
+#[path = "pack/core_store_dispatch_tests.rs"]
+mod core_store_dispatch;
