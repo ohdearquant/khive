@@ -3,7 +3,7 @@ name: Vamana ANN Regression Gate
 # Two distinct jobs with different purposes:
 #
 # (1) ann-ci-gate — BLOCKING per-PR structural ANN regression gate.
-#     Runs on ubuntu-latest. Generates hermetic deterministic synthetic
+#     Runs on ubuntu-26.04. Generates hermetic deterministic synthetic
 #     clustered-vector fixtures (no network, no committed binary data,
 #     no SIFT download) via scripts/perf/gen_synthetic_fvecs.py and
 #     drives the existing vec_bench harness. Asserts recall@10 >= floor,
@@ -76,7 +76,7 @@ jobs:
     # A draft pull request skips this job, and with it the job that needs it; marking the draft ready
     # runs both. Push and dispatch runs carry no pull request and pass through.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 2
     steps:
       - run: echo "Not a draft pull request."
@@ -90,7 +90,7 @@ jobs:
     # Pull requests from this repository's work/ branches skip this job.
     # Combined train/ pull requests run it on the proposed merged tree.
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'work/') && github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
 
     # BLOCKING: this gate must not be bypassed. Structural ANN regression
@@ -146,7 +146,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────────
   bench-1m-sift:
     name: Vamana SIFT-1M scale-proof (banked, manual)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
 
     # This job is workflow_dispatch-only (see 'on' triggers above, which do
