@@ -105,7 +105,7 @@ request(ops="[v1(...), v2(...), v3(...)]")             # parallel batch (max 100
 request(ops="[{\"tool\":\"v1\",\"args\":{...}}, ...]") # equivalent JSON form
 ```
 
-The documented catalog exposes 193 verbs across 14 packs when those packs are selected together.
+The documented catalog exposes 194 verbs across 14 packs when those packs are selected together.
 The active set depends on the build and selection; use `request(ops="verbs()")` to inspect it:
 
 | Pack          | Prefix       | Verbs | What it does                                                                                                                                                                                                                                                                      |
@@ -118,7 +118,7 @@ The active set depends on the build and selection; use `request(ops="verbs()")` 
 | **schedule**  | `schedule.`  | 4     | Reminders and scheduled verb execution                                                                                                                                                                                                                                            |
 | **knowledge** | `knowledge.` | 21    | Atom-based KB with embedding rerank search                                                                                                                                                                                                                                        |
 | **session**   | `session.`   | 7     | Session records, dependency-gated mirror search, store stats, and compaction (store/list/resume/export/search/stats/vacuum)                                                                                                                                                       |
-| **tool**      | `tool.`      | 18    | Capability registry, discovery by capability, and use policy: check/request/grant (ADR-180)                                                                                                                                                                                       |
+| **tool**      | `tool.`      | 19    | Capability registry, discovery by capability, and use policy: check/request/grant (ADR-180)                                                                                                                                                                                       |
 | **exec**      | `exec.`      | 9     | One declared command in a sandbox over a materialized tree, receipts for every run (ADR-181)                                                                                                                                                                                      |
 | **git**       | `git.`       | 34    | Ingest, branch/commit/update_ref/push (ADR-108), dev loop: checkout, fetch, diff, merge, gates, receipts, reconcile, status, log, ancestry, init, PR open/review/merge/state/edit/close/ready/update/list, issue read/list/open/comment/close, check log, branch delete (ADR-182) |
 | **code**      | `code.`      | 7     | Source ingest, registered-map reads, map coupling, health and cycles (ADR-085, ADR-139)                                                                                                                                                                                           |
@@ -196,7 +196,7 @@ records what's connected, in which direction, and why.
 │  khive-pack-blob:      content-addressed object storage       │
 │                        (9 verbs)                              │
 │  khive-pack-tool:      tool/skill/plugin registry, capability │
-│                        discovery, use policy (18 verbs)       │
+│                        discovery, use policy (19 verbs)       │
 │  khive-pack-exec:      sandboxed run over a materialized tree │
 │                        (9 verbs)                              │
 └──────────────────────────────────────────────────────────────┘
