@@ -12,6 +12,27 @@ pub(super) const VALUE_TYPES_FORMAT: &str = "khive.forms/3";
 pub(super) const ROLE_ISSUER_CLASSES_FORMAT: &str = "khive.forms/4";
 pub(super) const COMPUTED_FORMAT: &str = "khive.forms/5";
 pub(super) const CHANNEL_FORMAT: &str = "khive.forms/6";
+pub(super) const BOOLEAN_PREMISE_FORMAT: &str = "khive.forms/7";
+
+/// A rule whose premise groups hold a leaf comparing a yes/no answer, bound or waiting
+/// (ADR-223 A14.4). Presence decides, so a malformed leaf cannot pass an earlier format.
+fn v7_requirement(node: &Value) -> bool {
+    node.get("properties")
+        .and_then(|properties| properties.get("premise_groups"))
+        .and_then(Value::as_array)
+        .is_some_and(|groups| {
+            groups
+                .iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(|leaf| {
+                    leaf.get("answer").is_some()
+                        || leaf
+                            .get("pending")
+                            .is_some_and(|pending| pending.get("answer").is_some())
+                })
+        })
+}
 
 /// A channel term, or a rule whose premise groups hold a channel leaf (ADR-223 A13.8).
 /// Presence decides, so a malformed leaf cannot pass an earlier format.
@@ -105,7 +126,9 @@ fn v2_requirement(node: &Value) -> Option<&'static str> {
 }
 
 pub(super) fn export_format(nodes: &[Value]) -> &'static str {
-    if nodes.iter().any(v6_requirement) {
+    if nodes.iter().any(v7_requirement) {
+        BOOLEAN_PREMISE_FORMAT
+    } else if nodes.iter().any(v6_requirement) {
         CHANNEL_FORMAT
     } else if nodes.iter().any(v5_requirement) {
         COMPUTED_FORMAT
@@ -121,12 +144,21 @@ pub(super) fn export_format(nodes: &[Value]) -> &'static str {
 }
 
 pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError> {
-    if format != CHANNEL_FORMAT && v6_requirement(node) {
+    if format != BOOLEAN_PREMISE_FORMAT && v7_requirement(node) {
+        return Err(invalid(
+            "premises that compare a true or false answer require document format khive.forms/7",
+        ));
+    }
+    if format != CHANNEL_FORMAT && format != BOOLEAN_PREMISE_FORMAT && v6_requirement(node) {
         return Err(invalid(
             "channel terms and channel premises require document format khive.forms/6",
         ));
     }
-    if format != COMPUTED_FORMAT && format != CHANNEL_FORMAT && v5_requirement(node) {
+    if format != COMPUTED_FORMAT
+        && format != CHANNEL_FORMAT
+        && format != BOOLEAN_PREMISE_FORMAT
+        && v5_requirement(node)
+    {
         return Err(invalid(
             "computed lines require document format khive.forms/5",
         ));
@@ -134,6 +166,7 @@ pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError>
     if format != ROLE_ISSUER_CLASSES_FORMAT
         && format != COMPUTED_FORMAT
         && format != CHANNEL_FORMAT
+        && format != BOOLEAN_PREMISE_FORMAT
         && v4_requirement(node)
     {
         return Err(invalid(
@@ -144,6 +177,7 @@ pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError>
         && format != ROLE_ISSUER_CLASSES_FORMAT
         && format != COMPUTED_FORMAT
         && format != CHANNEL_FORMAT
+        && format != BOOLEAN_PREMISE_FORMAT
         && v3_requirement(node)
     {
         return Err(invalid(

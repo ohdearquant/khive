@@ -1,6 +1,8 @@
 //! The forms verbs.
 
 #[cfg(test)]
+mod boolean_premise_tests;
+#[cfg(test)]
 mod channel_tests;
 mod check;
 mod computed;
