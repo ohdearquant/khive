@@ -914,6 +914,11 @@ set: other plan statements retain affected-row guards and no external work may s
 the writer transaction. ADR-172's unconditional version trigger still advances the version
 for every matched `UPDATE`, including equal-value assignments.
 
+Atomic v1 refuses a nonblank same-status note during preparation because “a caller reading
+the envelope recorded the annotation as delivered” even though nothing was written (#2849).
+An omitted, null or blank note retains the guarded read assertion. The canonical annotation
+in ADR-019 does not extend the atomic plan.
+
 ## Amendment 7 (2026-09-25) — a rolled-back unit exits non-zero
 
 Status: Accepted (2026-09-25). Refs #3275.

@@ -403,6 +403,29 @@ async fn recancel_only_asserts_the_exact_recorded_judgment() {
         .await
         .expect_err("new judgment cannot be added on no-op");
     assert_eq!(snapshot(&runtime).await, before);
+    for (id, partner) in [(source, other), (bare, kept)] {
+        fixture
+            .dispatch(
+                "gtd.transition",
+                json!({
+                    "id":id, "status":"cancelled", "duplicate_of":partner, "note":"reviewed",
+                }),
+            )
+            .await
+            .expect_err("an annotation cannot revise a duplicate judgment");
+        assert_eq!(snapshot(&runtime).await, before);
+    }
+    let recorded = fixture
+        .dispatch(
+            "gtd.transition",
+            json!({
+                "id":source, "status":"cancelled", "duplicate_of":kept, "note":"reviewed",
+            }),
+        )
+        .await
+        .expect("annotate the exact judgment");
+    assert_eq!(recorded["transitioned"], false);
+    assert_eq!(recorded["note_recorded"], true);
 }
 
 #[tokio::test]

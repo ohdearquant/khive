@@ -195,6 +195,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wheels, and checked to report that commit in `kkernel --version`. The Linux binary needs glibc
   2.31 or newer (#6653).
 
+### Comm, schedule and tasks
+
+- **Changed: `gtd.transition` to the status a task is already in records a note.** Called with a
+  nonblank `note`, it now stores the note as the task's transition note, raises the task's
+  version and appends one audit row, and answers `transitioned: false` with `note_recorded: true`.
+  The task's status is not moved and no transition is counted. It used to refuse the call so the
+  note would not be lost. Without a note it is still a read assertion that writes nothing. Inside
+  an atomic batch a same-status note is still refused, since that step cannot write (#7558).
+
 ### Upgrade notes
 
 - **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other

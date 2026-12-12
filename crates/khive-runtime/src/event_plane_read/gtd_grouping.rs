@@ -37,7 +37,10 @@ impl GtdTransitionCounts {
                     self.missing += 1;
                     return;
                 }
-                GtdWrite::AssignmentReplay | GtdWrite::Revisit | GtdWrite::Repair { .. } => return,
+                GtdWrite::AssignmentReplay
+                | GtdWrite::Annotation
+                | GtdWrite::Revisit
+                | GtdWrite::Repair { .. } => return,
             };
             *self
                 .transitions

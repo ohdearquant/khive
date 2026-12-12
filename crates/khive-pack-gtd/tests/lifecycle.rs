@@ -653,116 +653,94 @@ async fn noop_transition_without_note_reports_note_recorded_false() {
 }
 
 #[tokio::test]
-async fn noop_transition_with_note_does_not_change_properties() {
-    use khive_storage::{SqlStatement, SqlValue};
-
-    let rt = rt();
-    let pack = pack(rt.clone());
-    let resp = assign(
-        &pack,
-        json!({"title": "noop note persistence test", "status": "next"}),
-    )
-    .await;
-    let id = resp["full_id"].as_str().unwrap().to_string();
-
-    // A same-status request has no lifecycle event to annotate, so a note with
-    // content is refused rather than dropped.
-    let err = pack
-        .dispatch(
-            "gtd.transition",
-            json!({"id": id, "status": "next", "note": "blocked on review"}),
-        )
-        .await
-        .expect_err("a note on a same-status request must be refused");
-    assert!(
-        err.to_string().contains("already in status"),
-        "the refusal must name the condition: {err}"
-    );
-
-    let sql = rt.sql();
-    let mut reader = sql.reader().await.expect("sql reader");
-    let rows = reader
-        .query_all(SqlStatement {
-            sql: "SELECT json_extract(properties, '$.transition_note') as tn \
-                  FROM notes WHERE id = ?1"
-                .into(),
-            params: vec![SqlValue::Text(id.clone())],
-            label: None,
-        })
-        .await
-        .expect("properties query");
-
-    assert_eq!(rows.len(), 1, "task row must exist");
-    assert_eq!(
-        rows[0].get("tn").and_then(|v| {
-            if let SqlValue::Text(s) = v {
-                Some(s.as_str())
-            } else {
-                None
-            }
-        }),
-        None,
-        "properties.transition_note must not be persisted on a noop transition"
-    );
+async fn same_status_note_changes_only_the_annotation_and_row_revision() {
+    let runtime = rt();
+    let fixture = pack(runtime.clone());
+    let task = assign(&fixture, json!({"title":"annotation", "status":"next"})).await;
+    let id: uuid::Uuid = task["full_id"].as_str().unwrap().parse().unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let store = runtime.notes(&token).unwrap();
+    for (status, extra) in [
+        ("waiting", json!({"revisit_at":"2026-01-02T08:30:00Z"})),
+        ("done", json!({})),
+    ] {
+        let mut args = extra;
+        args["id"] = json!(id);
+        args["status"] = json!(status);
+        fixture.dispatch("gtd.transition", args).await.unwrap();
+        let before = store.get_note(id).await.unwrap().unwrap();
+        let reply = fixture.dispatch("gtd.transition", json!({
+            "id": id, "status": status, "expected_version": before.version, "note":"  dated update  ",
+        })).await.expect("persist the annotation");
+        let after = store.get_note(id).await.unwrap().unwrap();
+        assert_eq!(reply["transitioned"], false);
+        assert_eq!(reply["note_recorded"], true);
+        assert_eq!(reply["reason"], "already in target status");
+        assert!(reply.get("note").is_none());
+        assert_eq!(reply["from"], status);
+        assert_eq!(reply["to"], status);
+        assert_eq!(reply["version"], after.version);
+        assert_eq!(after.version, before.version + 1);
+        assert!(after.updated_at > before.updated_at);
+        let mut expected = before.properties.unwrap();
+        expected["transition_note"] = json!("  dated update  ");
+        assert_eq!(after.properties, Some(expected));
+    }
 }
 
 #[tokio::test]
-async fn repeated_noop_notes_leave_properties_unchanged() {
-    use khive_storage::{SqlStatement, SqlValue};
-
-    let rt = rt();
-    let pack = pack(rt.clone());
-    let resp = assign(
-        &pack,
-        json!({"title": "noop note overwrite test", "status": "next"}),
-    )
-    .await;
-    let id = resp["full_id"].as_str().unwrap().to_string();
-
-    for note in ["first update", "second update"] {
-        let err = pack
-            .dispatch(
-                "gtd.transition",
-                json!({"id": id, "status": "next", "note": note}),
-            )
+async fn repeated_annotations_replace_only_the_last_note_and_refuse_stale_versions() {
+    let runtime = rt();
+    let fixture = pack(runtime.clone());
+    let assigned = assign(&fixture, json!({"title":"follow up", "status":"next"})).await;
+    let id: uuid::Uuid = assigned["full_id"].as_str().unwrap().parse().unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let store = runtime.notes(&token).unwrap();
+    for text in ["first update", "second update"] {
+        let before = store.get_note(id).await.unwrap().unwrap();
+        let args =
+            json!({"id": id, "status":"next", "note":text, "expected_version":before.version});
+        let result = fixture
+            .dispatch("gtd.transition", args.clone())
             .await
-            .expect_err("each note on a same-status request must be refused");
-        assert!(
-            err.to_string().contains("already in status"),
-            "the refusal must name the condition: {err}"
+            .unwrap();
+        assert_eq!(result["note_recorded"], true);
+        let after = store.get_note(id).await.unwrap().unwrap();
+        assert_eq!(after.properties.as_ref().unwrap()["transition_note"], text);
+        fixture
+            .dispatch("gtd.transition", args)
+            .await
+            .expect_err("stale note revision");
+        let unchanged = store.get_note(id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(unchanged).unwrap(),
+            serde_json::to_value(after).unwrap()
         );
     }
-
-    let sql = rt.sql();
-    let mut reader = sql.reader().await.expect("sql reader");
-    let rows = reader
-        .query_all(SqlStatement {
-            sql: "SELECT json_extract(properties, '$.transition_note') as tn \
-                  FROM notes WHERE id = ?1"
-                .into(),
-            params: vec![SqlValue::Text(id.clone())],
-            label: None,
-        })
+    let secret = format!("sk-proj-{}", "A".repeat(80));
+    let refusal = fixture
+        .dispatch(
+            "gtd.transition",
+            json!({"id":id, "status":"next", "note":secret}),
+        )
         .await
-        .expect("properties query");
+        .unwrap_err();
+    assert!(matches!(
+        refusal,
+        khive_runtime::RuntimeError::SecretDetected(_)
+    ));
     assert_eq!(
-        rows[0].get("tn").and_then(|v| {
-            if let SqlValue::Text(s) = v {
-                Some(s.as_str())
-            } else {
-                None
-            }
-        }),
-        None,
-        "noop notes must not create or overwrite transition_note"
+        store
+            .get_note(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .unwrap()["transition_note"],
+        "second update"
     );
 }
 
-/// The bare same-status call is what the no-op exists for, and the refusal above
-/// must not have touched it: it succeeds, reports the tier of the outcome in
-/// `reason`, and leaves the row byte-for-byte alone. Without this arm the
-/// refusal could have been written as "reject every same-status call" and every
-/// other arm here would still pass.
 #[tokio::test]
 async fn bare_same_status_call_is_still_idempotent_and_writes_nothing() {
     use khive_storage::{SqlStatement, SqlValue};
@@ -826,16 +804,18 @@ async fn empty_string_noop_note_is_ignored() {
     .await;
     let id = resp["full_id"].as_str().unwrap().to_string();
 
-    let r = pack
-        .dispatch(
-            "gtd.transition",
-            json!({"id": id, "status": "next", "note": ""}),
-        )
-        .await
-        .expect("noop transition with empty note should succeed");
-    assert_eq!(r["transitioned"], false);
-    assert_eq!(r["note_recorded"], false);
-    assert!(r.get("audit_persisted").is_none());
+    for note in [json!(""), json!(" \t "), json!(null)] {
+        let r = pack
+            .dispatch(
+                "gtd.transition",
+                json!({"id": id, "status": "next", "note": note}),
+            )
+            .await
+            .expect("noop transition with empty note should succeed");
+        assert_eq!(r["transitioned"], false);
+        assert_eq!(r["note_recorded"], false);
+        assert!(r.get("audit_persisted").is_none());
+    }
 
     let sql = rt.sql();
     let mut reader = sql.reader().await.expect("sql reader");

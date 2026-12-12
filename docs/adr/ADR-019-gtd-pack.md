@@ -116,11 +116,10 @@ semantics are required.
 
 Transition validation lives in the `transition` verb handler. Illegal jumps (e.g.,
 `done → inbox`) return `RuntimeError::InvalidInput` with the allowed-set message.
-Same-status transitions are idempotent no-ops; the response carries `transitioned:
-false` with an explanatory `note` field. Canonical dispatch may still persist a
-caller-supplied transition note as the explicitly documented note-event exception;
-ADR-099 atomic v1 carries a guarded no-effect assertion that revalidates the exact
-prepare snapshot at commit, but does not persist the caller note or an audit row.
+A same-status request returns `transitioned: false`, the explanation under `reason`, and a
+`note_recorded` flag. Omitted, null, empty or whitespace-only notes leave a guarded read
+assertion. Canonical dispatch records a nonblank note as described below. Atomic v1 refuses
+a nonblank note under ADR-099.
 
 `gtd.complete` uses this same table, with a target of `done` by default or
 `cancelled` when requested. It does not add a narrower "actionable only" gate:
@@ -501,14 +500,14 @@ the blocker-resolution read required to classify dependency state.
 }
 ```
 
-Same-status transitions return `{"transitioned": false, "note": "already in target
-status"}` so callers can audit the no-op. They do not carry `audit_persisted` when no
-audit append was attempted. On canonical dispatch, a same-status call that carries a
-note persists that note, appends a same-status audit row, and reports the append with
-`note_recorded` and `audit_persisted`. Atomic v1 represents the same-status case with a
-guarded, mutation-free snapshot assertion even when `note` was supplied, so stale
-multi-op assumptions roll back while neither side effect is persisted; it returns only
-the base no-op shape.
+For the current status, canonical dispatch stores a nonblank note in
+`properties.transition_note` under the same task snapshot, expected version and duplicate
+partner guards as a transition. Only the general note version and `updated_at` advance.
+Status, lifecycle timestamps, transition history, completion and revisit data stay
+unchanged. The receipt reports `transitioned: false`, `reason: "already in target status"`,
+`note_recorded: true` and the new version. A separate same-status lifecycle audit append is
+best effort. Only an attempted append adds `audit_persisted`. A bare assertion returns
+`note_recorded: false` and writes nothing.
 
 ### Config-driven loading
 
@@ -1223,6 +1222,12 @@ new assignment carries its initial status and omits `from_status`. An
 assignment replay and a same-status assertion produce no lifecycle evidence.
 A historical repair records its own kind, `repair`, and the status facts the
 writer can establish. A date-only edit does not produce a transition.
+
+The canonical same-status annotation commits exactly one `GtdWrite::Annotation` as
+`NoteUpdated` under `gtd.transition` with the ordinary task and actor evidence in the same
+transaction as the note. It carries neither a status pair nor the supplied text and
+contributes neither a transition nor a missing-evidence count. Failure to commit this event
+rolls back the annotation.
 
 **Commit boundary.** For a canonical write, capture the typed evidence and a
 stable event link in the same writer transaction as the task mutation. A

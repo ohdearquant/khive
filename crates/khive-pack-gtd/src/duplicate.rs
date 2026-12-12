@@ -63,8 +63,19 @@ pub async fn prepare_transition(
     duplicate_of: Option<&str>,
     expected_version: Option<i64>,
 ) -> Result<(TransitionDecision, Option<Uuid>), RuntimeError> {
-    let mut decision =
+    let decision =
         super::prepare_transition(runtime, token, raw_id, raw_status, edit, options).await?;
+    guard_transition(runtime, token, decision, duplicate_of, expected_version).await
+}
+
+/// Check the original decision before a canonical annotation can change properties.
+pub(super) async fn guard_transition(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    mut decision: TransitionDecision,
+    duplicate_of: Option<&str>,
+    expected_version: Option<i64>,
+) -> Result<(TransitionDecision, Option<Uuid>), RuntimeError> {
     let (note, target) = match &decision {
         TransitionDecision::NoOp { note, target, .. }
         | TransitionDecision::Write { note, target, .. } => (note, target),
