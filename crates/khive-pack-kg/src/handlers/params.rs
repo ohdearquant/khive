@@ -79,6 +79,8 @@ pub(crate) struct CreateParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GetParams {
+    #[serde(default, deserialize_with = "get_fields")]
+    pub(crate) fields: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) parse_content: bool,
     pub(crate) id: Option<String>,
@@ -88,6 +90,11 @@ pub(crate) struct GetParams {
     pub(crate) include_deleted: Option<bool>,
     #[serde(default)]
     pub(crate) hydrate: Vec<String>,
+}
+
+// Only omission selects the full record. An explicit null must not widen a read.
+fn get_fields<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(de).map(Some)
 }
 
 #[derive(Deserialize)]

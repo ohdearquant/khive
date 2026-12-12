@@ -263,6 +263,7 @@
   ],
   "forms.terms": [],
   "get": [
+    ["fields", "array of string", false],
     ["hydrate", "array of string", false],
     ["id", "uuid", false],
     ["include_deleted", "boolean", false],

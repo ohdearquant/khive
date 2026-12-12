@@ -147,6 +147,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
 
+### Knowledge graph
+
+- A refused compound proposal now names how many steps it supplied and the one-step limit, also
+  when the compound sits inside single-step wrappers. `propose`, the apply worker and the apply
+  fallback give the same message (#7119).
+- `get` accepts `fields`, a nonempty list of unique top-level field names, and returns only those
+  fields of an entity, note or edge, always with the full `id` and `kind`; an absent optional
+  value is null. Visibility checks run before the projection. Explicit null, unknown or nested
+  names, `parse_content=true`, nonempty `hydrate`, and a projection of an event, proposal or
+  pack-private record are refused. Omitting `fields` returns the full record as before (#7558).
+
 ### Storage
 
 - **Postgres serves the `kg` pack's reads (ADR-228).** A `kkernel` built with the `postgres`
@@ -191,12 +202,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Server, configuration and CLI
 
+- Project selectors and `projects.describe` report installation status only to that project's maintainers.
 - **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
   flag set only the namespace the gate saw, and an operation that named no namespace still read
   and wrote `local`. Now every operation that names no `namespace` is sent with `namespace=<ns>`
   and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
+- **Fixed: a message whose delivery-unknown hold could not be written leaves the outbox skip set
+  once the hold is written.** Each outbox pass first retries the hold for every message it is
+  skipping, before it reads the page of due messages. A message whose hold is now written, or was
+  already written, leaves the set and is excluded by the store as a held row, so it no longer
+  takes a place on the page. Nothing is sent again and the attempt count is unchanged (#7703).
 
 ### Packaging
 

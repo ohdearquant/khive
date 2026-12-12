@@ -486,9 +486,9 @@ async fn propose_supersede_entity_valid_multi_step_keeps_existing_containment() 
     let (old, new, bad) = f.populated().await;
     let before = f.snapshot().await;
     let valid = supersede(old, new);
-    for depth in 0..=1 {
+    for (depth, supplied) in [(0, 2), (1, 2), (2, 3)] {
         let compound = wrap(
-            json!({"kind": "compound", "steps": [valid.clone(), valid.clone()]}),
+            json!({"kind": "compound", "steps": vec![valid.clone(); supplied]}),
             depth,
         );
         let error = f
@@ -499,7 +499,13 @@ async fn propose_supersede_entity_valid_multi_step_keeps_existing_containment() 
         let RuntimeError::InvalidInput(message) = error else {
             panic!("expected existing containment error, got {error:?}");
         };
-        assert_eq!(message, "multi-step Compound proposals are not supported until atomic proposal apply is available");
+        assert_eq!(
+            message,
+            format!(
+                "multi-step Compound proposals are not supported until atomic proposal apply is available \
+                 (supplied {supplied} steps, supported maximum 1)"
+            )
+        );
         assert_eq!(f.snapshot().await, before);
     }
     let missing = bad.iter().find(|(label, _)| *label == "missing").unwrap().1;

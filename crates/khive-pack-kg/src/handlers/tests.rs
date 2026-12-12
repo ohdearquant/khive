@@ -3122,6 +3122,79 @@ async fn merge_note_reason_forwarded_through_registry_dispatch() {
 }
 
 #[tokio::test]
+async fn get_fields_projects_canonical_note_by_key_and_id_without_changing_the_full_read() {
+    let (_, _, _, registry) = configured_kg_pack().await;
+    let note = registry
+        .dispatch(
+            "create",
+            json!({
+                "kind": "observation", "key": "projection", "content": "body",
+                "tags": ["tag"], "properties": {"hidden": true},
+            }),
+        )
+        .await
+        .expect("keyed note");
+    let args = json!({"id": note["id"]});
+    let full = registry.dispatch("get", args.clone()).await.unwrap();
+    assert_eq!(full["properties"]["hidden"], true);
+    for mut selector in [
+        args.clone(),
+        json!({"key": "projection", "kind": "observation"}),
+    ] {
+        selector["fields"] = json!(["kind", "tags", "attachments", "display_name", "id"]);
+        let projected = registry
+            .dispatch("get", selector)
+            .await
+            .expect("selected note");
+        assert_eq!(
+            projected,
+            json!({
+                "id": note["id"], "kind": "observation", "tags": ["tag"],
+                "display_name": "body", "attachments": null,
+            })
+        );
+    }
+    let again = registry.dispatch("get", args).await.expect("ordinary read");
+    assert_eq!(
+        serde_json::to_vec(&again).unwrap(),
+        serde_json::to_vec(&full).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn get_fields_refuses_invalid_selections_and_incompatible_options() {
+    let (_, _, _, registry) = configured_kg_pack().await;
+    let note = registry
+        .dispatch("create", json!({"kind":"observation", "content":"42"}))
+        .await
+        .unwrap();
+    for fields in [
+        Value::Null,
+        json!("content"),
+        json!([]),
+        json!([1]),
+        json!(["id", "id"]),
+        json!(["Content"]),
+        json!(["entity_type"]),
+        json!(["properties.tags"]),
+        json!(["source_id"]),
+    ] {
+        registry
+            .dispatch("get", json!({"id": note["id"], "fields": fields}))
+            .await
+            .expect_err("invalid projection");
+    }
+    let error = registry
+        .dispatch(
+            "get",
+            json!({"id": note["id"], "fields":["content"], "parse_content":true}),
+        )
+        .await
+        .expect_err("conflicting content projection");
+    assert!(error.to_string().contains("parse_content"));
+}
+
+#[tokio::test]
 async fn get_and_resolve_follow_merged_entity_with_explicit_marker() {
     let (rt, token, _pack, _registry) = configured_kg_pack().await;
     let mut builder = khive_runtime::VerbRegistryBuilder::new();
@@ -3169,6 +3242,17 @@ async fn get_and_resolve_follow_merged_entity_with_explicit_marker() {
         got["redirected_from"],
         json!([from.id]),
         "get must expose redirected_from chain"
+    );
+    let projected = registry
+        .dispatch(
+            "get",
+            json!({"id": from.id, "fields":["name","redirected_from"]}),
+        )
+        .await
+        .expect("project kept entity");
+    assert_eq!(
+        projected,
+        json!({"id": into.id, "kind": "concept", "name": "Kept", "redirected_from": [from.id]})
     );
     assert!(got["deleted_at"].is_null());
 
@@ -4243,6 +4327,13 @@ async fn get_dispatch_include_deleted_returns_deleted_edge_full_uuid() {
     assert!(
         got.get("annotations").is_some(),
         "deleted-edge fallback must populate annotations like the live path, got {got:?}"
+    );
+    let projected = registry.dispatch("get", json!({
+        "id": edge.id.to_string(), "include_deleted": true, "fields": ["weight","deleted_at"]
+    })).await.expect("project deleted edge");
+    assert_eq!(
+        projected,
+        json!({"id": got["id"], "kind": "edge", "weight": got["weight"], "deleted_at": got["deleted_at"]})
     );
 }
 

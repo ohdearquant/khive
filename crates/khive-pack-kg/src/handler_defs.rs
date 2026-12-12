@@ -438,6 +438,13 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
+            ParamDef {
+                name: "fields",
+                param_type: "array of string",
+                required: false,
+                description: "Nonempty unique top-level fields of an entity, note or edge. Always includes id and kind. Missing optional values become null. Incompatible with parse_content=true or nonempty hydrate.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
             ParamDef { name: "hydrate", param_type: "array of string", required: false, description: "Entity/note attachment roles whose bytes should be included as base64 in the role-keyed attachments map. Default get includes metadata only; an unknown requested role is an error. Records without attachments omit the map.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef {
                 name: "parse_content",

@@ -198,21 +198,6 @@ fn admitted_install<'a>(
             "project must be a registered project name",
         ));
     };
-    let Some(install) = serving.and_then(|serving| serving.get(name)) else {
-        if let Some(stage) = serving.and_then(|serving| serving.unserved_stage(name)) {
-            return Err(DispatchFailure::before_dispatch(
-                tool,
-                json!(format!(
-                    "project {name:?} is registered, not served: its install failed at {stage}; \
-                     the server log carries the error"
-                )),
-            ));
-        }
-        return Err(DispatchFailure::invalid_params(
-            tool,
-            format!("unknown project {name:?}"),
-        ));
-    };
     // The gate's rule: a request's identity decides even when it names no
     // actor; with no identity, the server's own actor stands.
     let actor = match identity {
@@ -220,16 +205,8 @@ fn admitted_install<'a>(
         None => main_registry.actor_id(),
     }
     .unwrap_or("local");
-    if !install.project().is_maintainer(actor) {
-        return Err(DispatchFailure::before_dispatch(
-            tool,
-            json!(format!(
-                "permission denied for verb {tool:?}: project {name:?} is served to its \
-                 maintainers on this channel, and {actor:?} does not hold the maintainer role"
-            )),
-        ));
-    }
-    Ok(install)
+    ProjectServing::admit_maintainer(serving, name, actor, tool)
+        .map_err(|error| DispatchFailure::before_dispatch(tool, json!(error.to_string())))
 }
 
 /// `layer` and `inbox_state` are written by the projects pack alone, so a
