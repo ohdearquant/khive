@@ -28,6 +28,7 @@ const T1: &str = "2020-01-01T00:00:00.000000Z";
 const BETWEEN: &str = "2020-06-01T00:00:00.000000Z";
 const T2: &str = "2021-01-01T00:00:00.000000Z";
 const AFTER: &str = "2022-01-01T00:00:00.000000Z";
+const FUTURE: &str = "2999-01-01T00:00:00.000000Z";
 
 fn caller(actor: &str, namespace: &str, visible: &[&str]) -> RequestIdentity {
     RequestIdentity {
@@ -376,6 +377,34 @@ async fn contract_gives_effective_from_and_in_force_at_as_of() {
     assert_eq!(second["in_force"], false, "{second}");
     let later = store.contract(2, Some(AFTER)).await;
     assert_eq!(later["in_force"], true, "{later}");
+}
+
+/// A named version opens whatever its effective_from: version 2, approved and effective only in
+/// the future, is not taken with no version and is opened when named.
+#[tokio::test]
+async fn a_named_approved_version_opens_before_it_takes_effect() {
+    let store = Store::new();
+    store.list().await;
+    store
+        .define(permit(1, Some(auditors()), false), Some(T1))
+        .await;
+    store.approve_all(1, "auditor").await;
+    // Version 2 differs from version 1 in its version alone: it keeps every approval.
+    store
+        .define(permit(2, Some(auditors()), false), Some(FUTURE))
+        .await;
+    let second = store.contract(2, None).await;
+    assert_eq!(second["approved"], true, "{second}");
+    assert_eq!(second["in_force"], false, "{second}");
+
+    let default = store.open(json!({})).await;
+    assert_eq!(version_of(&default), 1, "{default}");
+    let named = store.open(json!({"version": 2})).await;
+    assert_eq!(version_of(&named), 2, "{named}");
+    assert_eq!(named["opened_unapproved"], false, "{named}");
+    let held = store.get(&named).await;
+    assert_eq!(version_of(&held), 2, "{held}");
+    assert_eq!(held["as_of"], Value::Null, "{held}");
 }
 
 #[tokio::test]
