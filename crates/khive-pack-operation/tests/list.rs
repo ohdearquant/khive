@@ -246,8 +246,15 @@ async fn get_gives_one_header_and_answers_an_operation_it_does_not_read_as_unkno
         )
         .await;
     let header = store.get(&operation).await;
+    // The mark of the last record is read on its own: its time is the time of the write.
+    let mut held = header.clone();
+    let mark = held.as_object_mut().expect("header is an object");
+    let last_recorded_at = mark.remove("last_recorded_at").expect("last_recorded_at");
+    assert!(last_recorded_at.is_string(), "{header}");
+    let records = mark.remove("records").expect("records");
+    assert!(records.as_u64().is_some_and(|n| n >= 3), "{header}");
     assert_eq!(
-        header,
+        held,
         json!({
             "operation_id": operation,
             "namespace": OFFICE,
@@ -318,6 +325,94 @@ async fn get_gives_one_header_and_answers_an_operation_it_does_not_read_as_unkno
     assert_eq!(hidden, unknown.replace("no-such", &private));
     // list does not reach it either.
     assert!(!ids(&store.list(json!({})).await).contains(&private));
+}
+
+#[tokio::test]
+async fn the_header_counts_the_records_and_names_the_time_of_the_last() {
+    let store = Store::new().await;
+    store
+        .define(json!({"goal_list": {"version": 1, "goals": [{"term": "renewal"}]}}))
+        .await;
+    store
+        .define(json!({"word_list": {"version": 1, "words": [
+            {"word": "granted", "means": "reached"}, {"word": "rejected", "means": "abandoned"}]}}))
+        .await;
+    let operation = store.open(json!({})).await;
+    let count = |header: &Value| {
+        header["records"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("records in {header}"))
+    };
+    let opened = store.get(&operation).await;
+    let before = count(&opened);
+    // An operation that holds no record has no time of a last one.
+    assert_eq!(
+        before == 0,
+        opened["last_recorded_at"].is_null(),
+        "{opened}"
+    );
+
+    // An observation is a record like any other, and so is a goal.
+    store
+        .record(
+            &operation,
+            json!([{"kind": "observation", "key": "o1", "word": "granted",
+                "producer": "registry", "observed_at": D2}]),
+        )
+        .await;
+    let first = store.get(&operation).await;
+    assert_eq!(count(&first), before + 1, "{first}");
+    let first_at = first["last_recorded_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("last_recorded_at in {first}"))
+        .to_owned();
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "goal", "key": "g1", "goal": "renewal", "observed_at": D2},
+                {"kind": "observation", "key": "o2", "word": "rejected",
+                    "producer": "registry", "observed_at": D1},
+            ]),
+        )
+        .await;
+    let second = store.get(&operation).await;
+    assert_eq!(count(&second), before + 3, "{second}");
+    // The second observation is observed earlier, so latest stays as it was; the mark moves.
+    assert_eq!(second["latest"], first["latest"], "{second}");
+    let second_at = second["last_recorded_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("last_recorded_at in {second}"));
+    assert!(
+        second_at >= first_at.as_str(),
+        "{first_at} then {second_at}"
+    );
+
+    // A replay of a record already held writes nothing, and the mark stays.
+    store
+        .record(
+            &operation,
+            json!([{"kind": "observation", "key": "o1", "word": "granted",
+                "producer": "registry", "observed_at": D2}]),
+        )
+        .await;
+    let replayed = store.get(&operation).await;
+    assert_eq!(replayed["records"], second["records"], "{replayed}");
+    assert_eq!(
+        replayed["last_recorded_at"], second["last_recorded_at"],
+        "{replayed}"
+    );
+    // list gives the same mark.
+    let listed = store.list(json!({})).await;
+    let listed = listed["headers"]
+        .as_array()
+        .and_then(|headers| {
+            headers
+                .iter()
+                .find(|header| header["operation_id"] == operation.as_str())
+        })
+        .unwrap_or_else(|| panic!("{operation} in {listed}"));
+    assert_eq!(listed, &replayed);
 }
 
 #[tokio::test]
@@ -469,6 +564,125 @@ async fn each_filter_selects_what_it_names_and_a_superseded_binding_selects_noth
     // The superseded operation is still listed without the identity filter.
     let all: BTreeSet<String> = ids(&store.list(json!({})).await).into_iter().collect();
     assert!(all.contains(SUPERSEDED), "{all:?}");
+}
+
+/// type selects the operations opened with that type id and parent the operations opened under
+/// that operation; neither selects an operation of another type or another parent.
+#[tokio::test]
+async fn type_and_parent_select_what_they_name() {
+    let store = Store::new().await;
+    store.load(site_plan()).await;
+    store.load(permit()).await;
+    let parent = permit_operation(&store, json!({"observed_at": D1})).await;
+    let typed = store
+        .open(
+            json!({"type": "joint-filing", "bindings": {"preparer": person("p")},
+            "observed_at": D2}),
+        )
+        .await;
+    let child = store
+        .open(json!({"parent": parent, "observed_at": D3}))
+        .await;
+    for (params, expected) in [
+        (json!({"type": "joint-filing"}), vec![&typed]),
+        (json!({"type": "renewal"}), vec![]),
+        (json!({"parent": parent}), vec![&child]),
+        (json!({"parent": typed}), vec![]),
+        (json!({"type": "joint-filing", "parent": parent}), vec![]),
+        (json!({}), vec![&parent, &typed, &child]),
+    ] {
+        let reply = store.list(params.clone()).await;
+        let expected: Vec<String> = expected.into_iter().cloned().collect();
+        assert_eq!(ids(&reply), expected, "{params}: {reply}");
+    }
+}
+
+/// identity narrows the operations operation.traces reads: an operation whose only binding of the
+/// identity is superseded is not read, and the cap of 10,000 operations counts what is left after
+/// the filter.
+#[tokio::test]
+async fn traces_read_only_the_operations_where_the_identity_stays_bound() {
+    const SUPERSEDED: &str = "0190f000-0000-7000-8000-000000000011";
+    let store = Store::new().await;
+    store.load(site_plan()).await;
+    store.load(permit()).await;
+    let kept = permit_operation(&store, json!({"observed_at": D1})).await;
+
+    // kept's records imported under a new id with one more record, which supersedes the binding.
+    let exported = store
+        .clerk("operation.export_records", json!({"ids": [kept]}))
+        .await
+        .expect("export");
+    let records = exported["operations"][0]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("records in {exported}"))
+        .clone();
+    let mut again = records
+        .iter()
+        .find(|record| record["kind"] == "document")
+        .expect("the document")
+        .clone();
+    again["sequence"] = json!(records.len() + 1);
+    again["caller_key"] = json!("d1-again");
+    again["supersedes_sequence"] = records
+        .iter()
+        .find(|record| record["kind"] == "binding")
+        .expect("the binding")["sequence"]
+        .clone();
+    let mut document = exported.clone();
+    document["operations"][0]["operation_id"] = json!(SUPERSEDED);
+    document["operations"][0]["records"]
+        .as_array_mut()
+        .expect("records")
+        .push(again);
+    store
+        .clerk("operation.import_records", json!({"document": document}))
+        .await
+        .unwrap_or_else(|e| panic!("import: {e}"));
+
+    let matched = |reply: &Value| {
+        reply["matched"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("matched in {reply}"))
+    };
+    let traces = |params: Value| store.clerk("operation.traces", params);
+    let all = traces(json!({})).await.expect("traces");
+    assert_eq!(matched(&all), 2, "{all}");
+    let bound = traces(json!({"identity": person("a1")}))
+        .await
+        .expect("traces of a1");
+    assert_eq!(matched(&bound), 1, "{bound}");
+
+    // With 10,002 operations held, a read of all of them is refused, and the identity, applied
+    // before the cap, still reads the one operation where it stays bound.
+    let bare = store.open(json!({"observed_at": D3})).await;
+    let exported = store
+        .clerk("operation.export_records", json!({"ids": [bare]}))
+        .await
+        .expect("export");
+    let template = exported["operations"][0].clone();
+    let mut document = exported.clone();
+    document["operations"] = Value::Array(
+        (0..9_999u32)
+            .map(|index| {
+                let mut operation = template.clone();
+                operation["operation_id"] = json!(format!("0190f000-0000-7000-9000-{index:012x}"));
+                operation
+            })
+            .collect(),
+    );
+    store
+        .clerk("operation.import_records", json!({"document": document}))
+        .await
+        .unwrap_or_else(|e| panic!("import: {e}"));
+    let refused = traces(json!({}))
+        .await
+        .expect_err("more than 10,000 operations");
+    assert!(refused.contains("traces_too_large"), "{refused}");
+    let bound = traces(json!({"identity": person("a1")}))
+        .await
+        .expect("the identity narrows the read before the cap");
+    assert_eq!(matched(&bound), 1, "{bound}");
 }
 
 #[tokio::test]

@@ -363,11 +363,11 @@
       "given": {
         "bindings": {
           "applicant": {
-            "kind": "person",
+            "kind": "party",
             "key": "applicant-1"
           },
           "property-owner": {
-            "kind": "person",
+            "kind": "party",
             "key": "applicant-1"
           },
           "parcel": {
@@ -379,7 +379,7 @@
             "key": "structure-1"
           },
           "licensed-designer": {
-            "kind": "person",
+            "kind": "party",
             "key": "designer-1"
           },
           "municipality": {
@@ -394,7 +394,7 @@
             "field": "applicant is the property owner",
             "value": "yes",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "applicant-1"
             }
           },
@@ -404,7 +404,7 @@
             "field": "parcel number",
             "value": "P-1",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "applicant-1"
             }
           },
@@ -729,11 +729,11 @@
       "given": {
         "bindings": {
           "applicant": {
-            "kind": "person",
+            "kind": "party",
             "key": "applicant-1"
           },
           "property-owner": {
-            "kind": "person",
+            "kind": "party",
             "key": "applicant-1"
           },
           "parcel": {
@@ -745,7 +745,7 @@
             "key": "structure-1"
           },
           "licensed-designer": {
-            "kind": "person",
+            "kind": "party",
             "key": "designer-1"
           },
           "municipality": {
@@ -760,7 +760,7 @@
             "field": "applicant is the property owner",
             "value": "yes",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "applicant-1"
             }
           },
@@ -770,7 +770,7 @@
             "field": "parcel number",
             "value": "P-1",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "applicant-1"
             }
           },

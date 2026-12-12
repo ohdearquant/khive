@@ -210,7 +210,7 @@ fn transfer_type() -> Value {
 
 fn all_bound() -> Value {
     json!({
-        "owner": who("person", "owner-1"),
+        "owner": who("party", "owner-1"),
         "delivering-institution": who("institution", "bank-a"),
         "delivering-account": who("account", "a-1"),
         "receiving-institution": who("institution", "bank-b"),
@@ -231,7 +231,7 @@ async fn only_the_owner_bound_gives_the_owners_line_and_waits_on_the_accounts() 
     let view = store
         .frontier(
             TRANSFER,
-            json!({"owner": who("person", "owner-1")}),
+            json!({"owner": who("party", "owner-1")}),
             vec![],
             None,
         )
@@ -242,10 +242,10 @@ async fn only_the_owner_bound_gives_the_owners_line_and_waits_on_the_accounts() 
     assert_eq!(item["field"], NAME, "{item}");
     assert_eq!(item["subject"], "owner", "{item}");
     assert_eq!(item["slot"], "owner", "{item}");
-    assert_eq!(item["identity"], who("person", "owner-1"), "{item}");
+    assert_eq!(item["identity"], who("party", "owner-1"), "{item}");
     assert_eq!(
         item["supplier"],
-        json!({"slot": "owner", "identity": who("person", "owner-1")}),
+        json!({"slot": "owner", "identity": who("party", "owner-1")}),
         "{item}"
     );
     assert_eq!(
@@ -321,7 +321,7 @@ async fn every_value_recorded_leaves_only_the_acts() {
             "name",
             NAME,
             json!("Example Owner"),
-            Some(who("person", "owner-1")),
+            Some(who("party", "owner-1")),
         ),
         fact("from", NUMBER, json!("A-1"), Some(who("account", "a-1"))),
         fact("to", NUMBER, json!("B-1"), Some(who("account", "b-1"))),
@@ -360,7 +360,7 @@ async fn every_value_recorded_leaves_only_the_acts() {
 #[tokio::test]
 async fn two_live_facts_that_differ_give_no_value_missing() {
     let store = transfer_store(transfer_form(), transfer_type()).await;
-    let owner = Some(who("person", "owner-1"));
+    let owner = Some(who("party", "owner-1"));
     let records = vec![
         fact(
             "name-from-statement",
@@ -391,7 +391,7 @@ async fn an_optional_slot_unbound_is_not_asked_until_bound() {
             "name",
             NAME,
             json!("Example Owner"),
-            Some(who("person", "owner-1")),
+            Some(who("party", "owner-1")),
         ),
         fact("from", NUMBER, json!("A-1"), Some(who("account", "a-1"))),
     ];
@@ -442,7 +442,7 @@ async fn a_line_known_to_the_receiving_institution_is_grouped_under_it() {
             "name",
             NAME,
             json!("Example Owner"),
-            Some(who("person", "owner-1")),
+            Some(who("party", "owner-1")),
         ),
         fact("from", NUMBER, json!("A-1"), Some(who("account", "a-1"))),
     ];
@@ -503,7 +503,7 @@ async fn a_line_known_to_a_subject_with_no_slot_names_that_subject() {
             "name",
             NAME,
             json!("Example Owner"),
-            Some(who("person", "owner-1")),
+            Some(who("party", "owner-1")),
         ),
         fact("from", NUMBER, json!("A-1"), Some(who("account", "a-1"))),
     ];
@@ -567,7 +567,7 @@ async fn a_required_line_bound_to_no_field_waits() {
             "name",
             NAME,
             json!("Example Owner"),
-            Some(who("person", "owner-1")),
+            Some(who("party", "owner-1")),
         ),
         fact("from", NUMBER, json!("A-1"), Some(who("account", "a-1"))),
         fact("to", NUMBER, json!("B-1"), Some(who("account", "b-1"))),
@@ -608,8 +608,8 @@ async fn joint_store(rows: u64, necessity: &str) -> Store {
 
 fn two_holders() -> Vec<Value> {
     vec![
-        binding("first", "holder", who("person", "holder-1")),
-        binding("second", "holder", who("person", "holder-2")),
+        binding("first", "holder", who("party", "holder-1")),
+        binding("second", "holder", who("party", "holder-2")),
     ]
 }
 
@@ -621,13 +621,13 @@ async fn a_repeating_slot_misses_the_row_of_the_identity_with_no_fact() {
         "one",
         NAME,
         json!("Ada"),
-        Some(who("person", "holder-1")),
+        Some(who("party", "holder-1")),
     ));
     let view = store.frontier("joint", json!({}), records, None).await;
     let missing = of_kind(&view, "value_missing");
     assert_eq!(missing.len(), 1, "{view}");
     assert_eq!(missing[0]["line"]["row"], 2, "{view}");
-    assert_eq!(missing[0]["identity"], who("person", "holder-2"), "{view}");
+    assert_eq!(missing[0]["identity"], who("party", "holder-2"), "{view}");
 }
 
 #[tokio::test]
@@ -638,13 +638,13 @@ async fn rows_past_the_bound_identities_are_counted_once() {
         "one",
         NAME,
         json!("Ada"),
-        Some(who("person", "holder-1")),
+        Some(who("party", "holder-1")),
     ));
     records.push(fact(
         "two",
         NAME,
         json!("Grace"),
-        Some(who("person", "holder-2")),
+        Some(who("party", "holder-2")),
     ));
     let view = store.frontier("joint", json!({}), records, None).await;
     assert!(of_kind(&view, "value_missing").is_empty(), "{view}");
@@ -659,7 +659,7 @@ async fn one_row_answers_a_line_that_needs_at_least_one() {
         "one",
         NAME,
         json!("Ada"),
-        Some(who("person", "holder-1")),
+        Some(who("party", "holder-1")),
     ));
     let view = store.frontier("joint", json!({}), records, None).await;
     assert!(of_kind(&view, "value_missing").is_empty(), "{view}");
@@ -724,13 +724,13 @@ async fn conditional_names_frontier(
     let mut records = if repeats {
         two_holders()
     } else {
-        vec![binding("first", "holder", who("person", "holder-1"))]
+        vec![binding("first", "holder", who("party", "holder-1"))]
     };
     records.push(fact(
         "gate",
         "gate",
         json!("yes"),
-        Some(who("person", "holder-1")),
+        Some(who("party", "holder-1")),
     ));
     store
         .frontier("conditional-names", json!({}), records, None)
@@ -744,10 +744,10 @@ async fn a_rule_making_a_scalar_line_required_keeps_its_identity() {
     assert_eq!(missing.len(), 1, "{view}");
     assert_eq!(missing[0]["field"], NAME, "{view}");
     assert_eq!(missing[0]["line"]["necessity"], "required", "{view}");
-    assert_eq!(missing[0]["identity"], who("person", "holder-1"), "{view}");
+    assert_eq!(missing[0]["identity"], who("party", "holder-1"), "{view}");
     assert_eq!(
         missing[0]["supplier"]["identity"],
-        who("person", "holder-1"),
+        who("party", "holder-1"),
         "{view}"
     );
 }
@@ -757,10 +757,7 @@ async fn a_rule_making_each_row_required_counts_unbound_rows() {
     let view = conditional_names_frontier(3, true, "optional", "required").await;
     let missing = of_kind(&view, "value_missing");
     assert_eq!(missing.len(), 2, "{view}");
-    for (row, identity) in [
-        (1, who("person", "holder-1")),
-        (2, who("person", "holder-2")),
-    ] {
+    for (row, identity) in [(1, who("party", "holder-1")), (2, who("party", "holder-2"))] {
         let item = missing
             .iter()
             .find(|item| item["line"]["row"] == row)
@@ -818,7 +815,7 @@ async fn permit_frontier(owns: Option<&str>) -> Value {
             "owns",
             OWNS,
             json!(owns),
-            Some(who("person", "applicant-1")),
+            Some(who("party", "applicant-1")),
         ));
     }
     store
@@ -1037,7 +1034,7 @@ async fn twin_letter_frontier(undecided: bool) -> Value {
         "owns",
         OWNS,
         json!("no"),
-        Some(who("person", "applicant-1")),
+        Some(who("party", "applicant-1")),
     ));
     store
         .frontier("building-permit", given["bindings"].clone(), records, None)
@@ -1139,7 +1136,7 @@ async fn not_owner_frontier(store: &Store, given: &Value) -> Value {
         "owns",
         OWNS,
         json!("no"),
-        Some(who("person", "applicant-1")),
+        Some(who("party", "applicant-1")),
     ));
     store
         .frontier("building-permit", given["bindings"].clone(), records, None)

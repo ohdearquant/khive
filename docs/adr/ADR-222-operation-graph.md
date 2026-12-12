@@ -6676,12 +6676,18 @@ version.
 A `define` of a later version is no longer a way around approval. It still publishes the version, so
 a bundle defined into a store (A10) and exported again gives the same bytes. Such a version counts
 an approval for a part only when the approval's role is allowed by its own `approvers` (A21.3) and,
-for a part the newest approved earlier version has, by that version, as a proposal for it would
-need (A21.1). An approval carries to a later version only from the version it follows: a part of
-version N counts an approval held for an earlier version, with no `approve` call on N, only when
-the newest approved version below N has a part with the same digest. A digest last held by an older
-version and changed since is asked again, so a version that brings back an older version's bytes
-after a later version changed a part is not approved until that part is approved again. A21.2's
+for a part the newest approved earlier version has, by that version, as a proposal for it would need
+(A21.1). An approval held for an earlier version counts for a part of version N, with no `approve`
+call on N, along two paths only. The first is the version N follows: for a part with the same
+digest, N counts the approvals that version counted, whether or not that version is approved. The
+second is the newest approved version below N, read the same way. So a part N keeps unchanged from
+the version it follows keeps that version's approvals even when that version is not approved, as
+A21.4 and A37.9 need, and an unapproved version between N and the newest approved version below it
+does not cut the second path. A digest last held by an older version and changed since is asked
+again: neither path reaches it, so a version that brings back an older version's bytes after an
+approved version changed that part is not approved until that part is approved again. A version that
+brings back the bytes of the newest approved version below it after an unapproved version changed
+them asks nothing new, since the unapproved version never became the approved state. A21.2's
 version-only republish still keeps every approval, since the version it follows has the same
 digests. Until it is approved it is in force nowhere, `open` takes it only by name with
 `unapproved: true`, and it gives no roles to the next proposal: A21.1's roles for a later proposal
@@ -6784,3 +6790,418 @@ Point 5:
   `contract` gives `approved: false`, `open` with no `version` is refused `no_version_in_force`, and
   `open` naming the version with `unapproved: true` opens it. A type with no approvers, moved the
   same way, opens with no flag.
+
+## Amendment 45 (2026-12-12): settling a departure, a field recorded with two values, and the inputs an operation still lacks
+
+**Status**: Accepted 2026-12-12 (#7796). It does not change the status of the base ADR.
+
+Serves #7758 points 2, 3 and 7. Point 2:
+
+> **A departure cannot be settled** (tried). [...] Section 12 calls them historical departures and
+> A38.6 lists the kinds; neither gives them an end. Ask: a record item that names one departure (its
+> kind and the act's key) with a result, a reason and who decided. `conform` keeps listing it,
+> marked settled, and counts it apart from the open ones.
+
+A45.1 to A45.3. Point 3:
+
+> **Two recorded values for one field of one identity differ, and nothing reports it** (tried).
+> [...] Ask: a `check` finding that lists the identity, the field and each differing value with its
+> change key and the document of that change; and a sentence on whether recording order or the
+> newest `source_order` decides the value in force.
+
+A45.4. Point 7:
+
+> **No read lists every outside input an operation still lacks** (tried; read A2.4). [...] Ask: an
+> option on `frontier`, or a verb, that lists for the whole pinned version every required field no
+> step produces and no record holds, with its slot, supplier and places, and the step that will need
+> it.
+
+A45.5.
+
+### A45.1 The settlement record
+
+`record` gains a `settlement` item:
+
+```
+{kind: "settlement", key, observed_at?, change?,
+ departure: {kind, step?, act?, identity?, rule?},
+ result: "accepted" | "not_accepted",
+ reason,
+ decided_by: {slot, identity?}}
+```
+
+- `departure` names one departure as `conform` gives it (section 12, A38.6). `kind` is one of the
+  five departure kinds. `act` is the caller key of the act record the departure is about, and is
+  required for every kind but `required_step_missing`, which has no act and takes none. `step` is
+  required for every kind but `unplaced_act`, which has no step and takes none. `identity` names the
+  identity of a step on a repeating slot. `rule` is taken only with `done_while_held` and is the
+  `rule` member that departure gives, compared as canonical JSON, since one act can depart under
+  two hold rules.
+- `result` is `accepted` (the departure is allowed to stand) or `not_accepted` (it was reviewed and
+  is not allowed). Either one settles the departure; neither changes what it records.
+- `reason` is a non-empty string.
+- `decided_by` names the slot whose holder decided, and the identity on a repeating slot. The
+  record's `recorded_by` (A11.1) is kept beside it, as on every record.
+
+A settlement is written only on an operation of a type, and is refused on an operation opened with
+no type (`settlement_untyped`), since nothing there names a step or a slot. It is checked against
+the version the operation pins, and refused, writing nothing, for a step the version does not give
+(`unknown_step`), a slot it does not give (`unknown_slot`), an `act` key no act record of the
+operation carries (`unknown_record`), or a member the departure's kind does not take, which is
+invalid.
+
+The write does not check that the departure exists: whether it does depends on the version a
+`conform` call reads and on records written later, so it is decided at the read (A45.2). Two
+settlements naming one departure are both kept, and the last in the order records apply (section 9)
+is in force.
+
+A settlement is not a fact and not an act. The frontier, `check`, `replay` and `trace` do not read
+it, so a settled departure changes nothing the frontier asks or blocks; a hold stays a hold.
+
+### A45.2 What `conform` gives
+
+`conform` of one operation reads the settlements applied as of the call. A departure matches a
+settlement when every member the settlement names is equal to the departure's, the act being
+compared by its key. A matched departure gains
+`settled: {sequence, key, result, reason, decided_by, observed_at, recorded_by}` from the settlement
+in force for it; an unmatched one gains `settled: null`. The departure is listed either way, as the
+ask says: it stays a departure of the history.
+
+A settlement that matches no departure of the version read is listed under
+`unmatched_settlements`, with its sequence, key and the departure it names. That happens when the
+call names another version than the one the operation pins, or when a later record moved the
+departure (an act now placed, a requirement met).
+
+`counts` gives, for each kind and step, `count` as today and four more members: `accepted` and
+`not_accepted`, the departures whose settlement in force gives that result; `settled`, their sum;
+and `open`, the departures with no settlement. `settled` and `open` sum to `count`. A departure
+reviewed and not accepted is counted apart, since it is the one a reader looks for. `conform` over a
+list of operations (A38.5) does the same in its counts and gives no operation id, identity or value,
+as A38.7 requires. A settlement is a record, so it moves the population digest.
+
+`operation.export_records` and `operation.import_records` carry a settlement as they carry every
+record kind.
+
+### A45.3 The record table
+
+The record kind list in `operation_records` gains `settlement`, and one sequence carries it through
+export and import. On SQLite that is the pack's declared table rebuild at boot (ADR-028 Amendment
+A7), as A15.3 made it for `goal`, running only while the stored table lacks the new kind. On
+Postgres a new migration replaces the kind constraint of the records table. On each store a test
+boots the previous release's statements on a scratch store, records through them, then boots this
+version on the same store and records a settlement.
+
+### A45.4 The finding `values_differ`
+
+`check` of an operation gives one `values_differ` finding for each field and subject (an identity,
+or the operation when a fact names none) for which the fact records applied as of the call hold two
+or more distinct values, compared as canonical JSON. A field is compared as recorded, two names of
+one field apart, as A43.1 reads it. The finding is:
+
+```
+{kind: "values_differ", field, identity,
+ values: [{value, in_force, sequence, key, change, observed_at, recorded_by,
+           superseded_by, documents: [{act, step, document, document_type}]}]}
+```
+
+- `values` holds one entry per fact record of that field and subject, in the order records apply.
+  Exactly one entry has `in_force: true`: the fact `operation.facts` gives (A43.1).
+- `superseded_by` is as A43.2 gives it.
+- `documents` lists the act records that carry the same change key as the fact, each with the act's
+  key, its step on an operation of a type, the document record the act names (A15.3 on an operation
+  opened with no type, A46.5 on an operation of a type) or null when it names none, and the document
+  type, the act's own or its step's. A fact with no change key, or whose change has no act, gives an
+  empty list.
+- A fact with the `placeholder` flag (A18.1) is not compared and is not listed.
+
+On an operation of a type the finding gives the document record an act names when it names one
+(A46.5), and the act's step and document type alone when it names none. This closes most of the
+limit against point 3 of #7758, which asks for the document each value came from: what remains is
+two values recorded from two documents of one document type by acts that name no document record,
+which are told apart only by their change and their act (#7780).
+
+The value in force is the last fact in the order records apply (section 9), and only that order
+decides it. `source_order` (A2.6) orders the places a missing input may be found in and decides no
+recorded value; a caller that wants a document's value to prevail records it again, or settles
+which is right by a later fact. The finding reports the disagreement and changes nothing the
+frontier reads (A7.4).
+
+The finding is given on an operation opened with no type as well. A35.3's sentence that the
+findings of an untyped `check` are `field_not_loaded` alone changes to: `field_not_loaded` and
+`values_differ`.
+
+### A45.5 `operation.inputs`
+
+`operation.inputs(operation, as_of?, basis?)` reads one operation of a type and writes nothing. On
+an operation opened with no type it is refused (`inputs_untyped`), since no step says what it
+needs.
+
+It gives one item for each input of section A2.4 that some step still to be done needs and that is
+not to be had inside the operation. A step is still to be done when it is asked and not done: a
+step outside the selected variant is not asked (A5.2) and needs nothing; while the variant is
+undecided the steps of every variant are read, and each item names the variants whose steps need
+it. An input is not to be had inside the operation when no fact holds it, read through the fold
+`operation.facts` reads (A43.1), and no step that is still to be done produces it. A producer that
+is done and left no fact does not count, as A2.4 says.
+
+```
+{field, json_type, slot, identity, bound, by, supplier, places, stated_in_part, produced_by,
+ needed_by: [{step, identity, reached, variants}]}
+```
+
+- `field`, `json_type`, `by`, `supplier`, `places`, `stated_in_part` and `produced_by` are as
+  `input_missing` gives them (A2.4, A1.4).
+- `slot` and `identity` name the subject. On a repeating slot the item is expanded per bound
+  identity, as A2.4 expands it. A slot with nothing bound gives one item with `identity: null` and
+  `bound: false`, since the identities it will need are not known yet.
+- `needed_by` lists each step still to be done that reads the input. `reached` is true when the
+  frontier gives that step's `input_missing` for it now, so an item every one of whose steps is
+  `reached` is the frontier's own `input_missing`, and the others are the inputs it would name
+  later.
+
+Items are ordered by field, then the operation before identities, then by identity kind and key.
+The reply also gives `operation_id`, `namespace`, `type`, `as_of`, `basis` and `records_applied`, as
+`operation.facts` does.
+
+The reply also gives `lines`, the form lines still to be filled. For each document type a step still
+to be done names, the verb calls `forms.check` once for each form of that document type, at the
+revision the version pins (A44.3), or the current revision where it pins none, with the answers
+A12.2 gives from the facts held as of the read. Each `missing` finding gives one entry:
+
+```
+{form, revision, line, document_type, about, steps: [{step, identity, reached}]}
+```
+
+`about` is the line's subject (A12.1). `steps` lists the steps still to be done that name the
+document type, and `reached` is true when the frontier gives that line's `value_missing` now. A line
+is listed only when a form's rules ask it under the facts held now: a line a rule asks only after a
+later answer is not listed until that answer is recorded, and a line A12.4 leaves out of the
+frontier is left out here. Entries are ordered by document type, form, revision and line.
+
+`operation.inputs` is not a declared verb under ADR-007; declaring it is a change of its own. The
+gate classifies it `Read`.
+
+### A45.6 Acceptance
+
+- A `done_while_held` departure, after a settlement naming its kind, step, act and rule with
+  `accepted`, is listed by `conform` with `settled` from that settlement, and `counts` gives it
+  under `accepted` and `settled`, not `open`.
+- A second settlement of that departure with `not_accepted` is the one in force, and `counts`
+  moves it to `not_accepted`.
+- A settlement naming an act of no departure is listed under `unmatched_settlements`.
+- `conform` over a list of operations counts settled and open departures and gives no operation id.
+- A settlement on an untyped operation is refused with `settlement_untyped`; one naming a step,
+  slot, act or rule the version does not give is refused with its code, and nothing is written.
+- The frontier of an operation is the same before and after a settlement.
+- A settlement written on each store survives export and import, and on SQLite and Postgres a store
+  opened at the earlier version takes a settlement after upgrade.
+- `permit_fee` recorded as 120 in one change with an act and as 150 in a later change with an act
+  gives one `values_differ` listing both values, each with its change key and its act's document
+  type, the later one `in_force`; publishing a `source_order` does not change which is in force.
+- One value recorded twice gives no finding; a placeholder fact is not compared; an untyped
+  operation gives the finding too.
+- `operation.inputs` on an operation with three steps, each reading a supplied field no step
+  produces and no fact holds, lists the three before the first step is done, with only the first
+  `reached`; after a fact for the second is recorded, it lists two.
+- An input a step still to be done produces is not listed; one whose producer is done and left no
+  fact is.
+- A repeating slot with two bound identities gives two items; with none bound, one item with
+  `bound: false`.
+- A step outside the selected variant needs nothing; while the variant is undecided, a variant
+  step's input names that variant.
+- A required line of a form on the document type of the third step is listed under `lines` before
+  the first step is done, with that step not `reached`, at the version's pinned revision; after a
+  fact answers it, it is not listed.
+- A line a rule asks only when a yes/no answer is no is not listed while that answer is not
+  recorded, and is listed once it is recorded as no.
+- On an operation of a type, a `values_differ` entry gives the document record an act names when it
+  names one (A46.5), and the act's step and document type alone when it names none.
+
+## Amendment 46 (2026-12-12): a type named by a name it is known as, a step asked per a second slot, the members no part covers, a replaced occupant, the document an act is on, and comparing a fact
+
+**Status**: Accepted 2026-12-12 (#7796). It does not change the status of the base ADR.
+
+Serves #7784 items 2, 3, 4, 10, 12, 15, 16 and 17, and states the lines that items 5, 6, 8, 9, 11
+and 13 change. Item 17 is answered here and builds nothing.
+
+### A46.1 A type named by a name it is known as
+
+`operation.open` and `operation.resolve` take `known_as: {vocabulary, name}` in place of `type`.
+A call that gives both, or a `known_as` with a member missing or empty, is refused `type_shape`,
+writing nothing. The lookup is an exact match of the pair against the `known_as` entries of every
+type published in the namespaces the call reads, with no fold of case or space and no term list.
+Each type is read at its version in force at the time of the call (A44.6), or at its newest
+published version when no version of it is in force, so a new type can still be found to approve
+it. A later version defined and not approved is in force nowhere, so its `known_as` names nothing
+until it is approved: defining a version is no way around approval by name. The lookup over those
+versions gives:
+
+- One type matches: the call goes on as if it had named that type's id.
+- No type matches: `type_not_found`, naming the vocabulary and the name.
+- Two or more types match: `known_as_ambiguous`, naming each matching type's namespace and id,
+  writing nothing.
+
+A name never becomes an id. The operation's header, its records and every reply name the type by
+its namespace and id, and nothing stores the pair. For a type, section 7's "resolving a name is a
+key lookup" is this lookup.
+
+### A46.2 A step asked once per identity of a second slot
+
+A3.5 and A5.1 hold: a unit is read from a step's `by` slot, and no unit is asked per two slots.
+Section 3's sentence "A step declared on a repeating slot is expanded per bound identity of that
+slot, and per pair when it names two repeating slots" is read as: a step is expanded per bound
+identity of its `by` slot when that slot repeats, or of its `per` slot when it names one, and never
+per pair.
+
+A step takes `per: <slot>`, naming one repeating slot other than its `by`. The step is then asked
+once for each identity bound to the `per` slot, each unit owed by the one identity its `by` slot
+holds, and a frontier item carries the `per` identity it was expanded for as it carries a repeating
+`by` identity. `define` refuses, writing nothing:
+
+- a `per` that names no slot (`unknown_slot`);
+- a `per` slot that does not repeat (`per_not_repeating`);
+- a `per` that names the step's own `by` slot, and a `per` on a step whose `by` slot repeats
+  (`step_per_shape`, naming the step).
+
+An act for such a step names the identity it is for in `for`. `record` refuses, writing nothing, an
+act on a step with `per` that gives no `for` (`act_for_missing`), one whose `for` is not bound to
+the `per` slot as of the act's observed time (`act_for_unbound`), and an act on a step without `per`
+that gives `for` (`act_for_unexpected`). `per` is part of the step in the slot part's content
+(A21.2) and is left out of a step's definition bytes when not given, so the digest of a type that
+uses none does not change.
+
+The clerk updates each permit: slots `clerk` (holds one) and `permit` (repeats), step
+`clerk-updates-permit` with `by: clerk` and `per: permit`. With permits `p1` and `p2` bound, the
+frontier asks two units of the step, each owed by the clerk, one for `p1` and one for `p2`. An act
+by the clerk with `for: p1` makes the first done and leaves the second owed.
+
+### A46.3 The members no part covers
+
+A21.1's parts gain one, `members`. Its content is every member of the type's definition that no
+other part covers: among them `reopens`, a declared fact that no rule, variant or requirement reads,
+and a status word nothing reads. Its digest is taken as A21.2 takes every part's, from the name
+`members` and that content. A member that a later amendment adds to the type and no other part
+covers is in `members` by this rule.
+
+`approved: true` needs `members` approved, as it needs every other part (A21.3). There is no
+grandfathering: a version published before this amendment has a `members` part, no approval held
+covers it, and so the version reads `approved: false` and, when it names approvers, is in force
+nowhere (A44.6) until `members` is approved. `contract` lists each part of a version that no
+approval covers as `{part, digest, roles}`, `roles` naming who may approve it (A21.1), so the call
+that clears it, `approve(type, version, part, part_digest)`, can be written from that entry alone.
+This is the first line of the upgrade notes of the release that carries it.
+
+### A46.4 Replacing the occupant of a slot that holds one
+
+A binding item takes `supersedes: <sequence>`, naming the binding record it replaces, on a slot
+that holds one identity. The new record binds its identity, and the record it names stops applying
+from the new record's observed time in section 9's order. `record` writes the new record's
+`supersedes_sequence` from `supersedes`, so an export carries it as `import_records` already takes
+it (A24.2), and the frontier, `get` and `list` read the slot as held by the new identity. Units the
+old occupant owed and did not do are owed by the new one from then; acts the old occupant recorded
+stay. `record` refuses, writing nothing:
+
+- `supersedes` on a repeating slot (`supersedes_on_repeating_slot`);
+- a sequence that is not a binding record of the same slot of this operation, or one that a record
+  already supersedes (`supersedes_not_current`).
+
+A binding of another identity to a slot that holds one, with no `supersedes`, is refused
+`slot_holds_one` as before.
+
+### A46.5 The document record an act is on
+
+A20.3's default stays: an act on a typed operation names no `document_type`, and its step gives it.
+An act on a typed operation may name `document: <sequence>`, a `document` record of the same
+operation whose `document_type` is the step type's document type. `record` refuses one naming no
+document record of the operation (`act_document_unknown`) or a record of another document type
+(`act_document_type_mismatch`), writing nothing.
+
+A `document` item takes `supersedes: <sequence>`, naming an earlier document record of the same
+document type on the operation; `record` refuses any other sequence (`supersedes_not_current`). An
+act that named the superseded record no longer makes its unit done from the superseding record's
+observed time, so the step is owed again. An act that named no document is not affected, and A44.5
+reads two acts naming one record by `document` as on one document.
+
+### A46.6 Why a `hold` or `require` rule does not fire
+
+A read only: what the frontier asks, holds and owes does not change. For an asked unit whose step
+has an active `hold` or `require` rule that does not fire for it, the frontier item gives
+
+`not_firing: [{rule, kind, alternatives: [{index, absent: [{field, slot?}]}]}]`
+
+with `rule`, `index` and `absent` read as A14.2 reads them for an `activate` rule and `kind` the
+rule's kind. A rule is listed only when at least one of its alternatives has a non-empty `absent`,
+so the list names the rules a fact not yet recorded could make fire. A caller that treats an
+unknown fact as a stop reads it; the unit stays owed.
+
+### A46.7 Comparing a fact
+
+A fact term takes, in place of `equals` or `one_of`, one of `at_least`, `at_most`, `greater_than`
+and `less_than`. Its value is a literal or `{field, slot?}` naming another fact. The term is taken
+only on a field whose declared value type (A4.1) is number or date, and the other field, when one
+is named, must have the same value type. `define` refuses, writing nothing, such a term on a field
+of another value type, text and choice among them (`comparison_value_type`), and a literal that is
+not a number for a number field or a date (ADR-223 Amendment 15) for a date field
+(`comparison_literal`). Numbers compare as numbers and dates as calendar days. A term whose fact,
+or the named field's fact, is absent does not hold, and `absent` lists it as A14.2 and A46.6 do.
+Section 4's "two facts compared under the field's comparison" is this term with a `{field}` value.
+
+### A46.8 Elapsed time
+
+Elapsed time stays outside the type. A type states order (`after` and the edges A2.3 derives) and
+the age a requirement may have (`max_age`). A least or greatest time between two steps is the
+caller's to compute from the times every record carries; no term or step member is added.
+
+### A46.9 Lines the operation fixes change
+
+- A1.2: a slot that declares a kind takes an identity of that kind alone. Both kinds are read in
+  the term lists of the namespace that publishes the type, so an alias of the slot's kind is taken
+  and a kind no list holds is refused (`slot_kind_mismatch`, naming the slot, its kind and the kind
+  offered). A slot that declares no kind takes any identity. `import_records` keeps a binding as
+  written, so a binding held before this amendment stays.
+- A8.2: `digest` is `<algorithm>:<hex>`, the algorithm one of `sha256`, `sha384`, `sha512` and
+  `blake3`, the hex lowercase and of that algorithm's length. Any other text is refused
+  `digest_shape`, naming the accepted algorithms.
+- A15.6: a version 1 proposed from traces declares in `status_words` every word an operation of the
+  group observed.
+- A24.1: the header, with the members A44 gives it, gains `records`, the number of records the
+  operation holds, of every kind, and `last_recorded_at`, the latest recorded time among them, null
+  when it holds none.
+- A24.2: `list` takes `type`, the operations opened with that type id or typed by a typing record
+  naming it, and `parent`, the operations opened under that operation; `traces` takes `identity`,
+  as `list` does. Each filter is applied in the store's query, so `traces` counts its limit after
+  it.
+- A refusal an operation verb gives arrives with kind `invalid_input` and its code in `code`,
+  whether it is found before the write or inside the transaction that writes the records.
+
+### A46.10 Acceptance
+
+- `known_as`: a type T published with `known_as: [{vocabulary: "agency", name: "permit"}]` opens by
+  that pair, and the header names T's id. The pair in another vocabulary is `type_not_found`. A
+  second type in another namespace the call reads, with the same pair, makes the call
+  `known_as_ambiguous`, naming both namespaces, with nothing written. `type` and `known_as`
+  together are `type_shape`. T version 1, approved, has `known_as` (agency, permit); version 2,
+  defined and not approved, has (agency, licence) in its place: (agency, permit) opens T at
+  version 1, and (agency, licence) is `type_not_found`.
+- `per`: the clerk case above. A `per` naming `by`, a `per` on a step whose `by` repeats, and a
+  `per` slot that does not repeat are each refused at `define`. An act with no `for`, with a `for`
+  not bound to `permit`, and with `for` on a step without `per` are each refused, writing nothing.
+- `members`: type T version 3 approved in full; three later versions published by an actor on no
+  approver list, one removing a declared fact nothing reads, one removing `reopens`, one pointing
+  `reopens` at another step. Each reads `approved: false`, the five other part digests equal
+  version 3's, and `contract` lists `members` with its digest and roles. A version published
+  before this amendment reads `approved: false` until `members` is approved.
+- Hand-off: slot `clerk` holds one, `c1` bound at sequence 3; a binding of `c2` with
+  `supersedes: 3` makes the frontier owe the clerk's open units to `c2`, an act by `c1` recorded
+  earlier stays done, and the export carries `supersedes_sequence: 3`. The same item on a
+  repeating slot is refused `supersedes_on_repeating_slot`, writing nothing.
+- Document: a sign act naming document record 5 is done; a document record superseding 5 makes
+  the sign step owed again; an act naming no document is unaffected; an act naming a record of
+  another document type is refused.
+- `not_firing`: a `hold` rule whose `when` reads an unrecorded yes/no fact lists the rule with the
+  field under `absent`; recording the fact as false removes the entry; the unit is owed in each
+  case.
+- Comparison: `amount at_least 1000` holds at 1000 and not at 999; `due_on less_than
+  {field: "filed_on"}` compares as days; the term on a text field or a choice field is refused
+  `comparison_value_type`; with `amount` absent the term does not hold and is listed under
+  `absent`.

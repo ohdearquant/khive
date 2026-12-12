@@ -1437,3 +1437,52 @@ On a revision declaring subject `applicant`, a boolean field `Has a co-applicant
   the warning and stays unchecked when it is decided as a text field.
 - The fixture exports as `khive.forms/7` and replays into an empty namespace with the same
   `forms.check` replies; the same document marked `khive.forms/6` is refused before any write.
+
+## Amendment 15 (2026-12-12): a date answer, a source digest, a form named by its id, and an unknown member
+
+**Status**: Accepted 2026-12-12 (#7796). It does not change the status of the base ADR or of any accepted
+amendment.
+
+Serves #7784 items 13, 14, 18 and 19 (a).
+
+### A15.1 A date
+
+A date is an ISO 8601 calendar date written `YYYY-MM-DD` in the proleptic Gregorian calendar: a
+four-digit year, a month from `01` to `12`, and a day that the month has in that year. Nothing
+else is a date: no time, no zone, no space before or after. `forms.check` lists an answer to a
+`date` field that is not a date under `unresolved_answers`, with "a date field takes a date written
+YYYY-MM-DD", as Amendment 8 lists a boolean answer that is not `true` or `false`, and the line
+reads as not answered. A list answer is a date answer when it holds at least one entry and every
+entry is a date.
+
+### A15.2 A source digest
+
+A revision's `source.sha256` is the SHA-256 digest of its source as 64 hexadecimal digits, in upper
+or lower case alike. `forms.load` refuses any other text, an algorithm prefix such as `sha256:`
+among them, quoting the value and writing nothing. A revision loaded before this amendment keeps
+what it holds. The field keeps its name and its one algorithm: the `<algorithm>:<hex>` shape of
+ADR-222 Amendment 46 is the digest of an operation's document record, not this one.
+
+### A15.3 A form named by its id
+
+`forms.neighbourhood` given a form's id, in `node` or in an entry of `nodes`, answers for that form
+when the namespace holds one revision of it. When it holds more than one, the call is refused
+naming every revision held, as `forms.fields` refuses it, and the id is never read as a field or a
+term spelled the same; the caller names one revision as `<id>@<revision>`.
+
+### A15.4 An unknown member
+
+`forms.load` refuses a document with a top-level member outside the format, naming the member and
+writing nothing. The format's members are `form_id`, `revision`, `title`, `printed_number`,
+`printed_edition`, `source`, `document_type`, `issuer`, `terms`, `purposes`, `subjects`, `fields`,
+`sections`, `items`, `rules`, `relations` and `constraints`.
+
+### A15.5 Acceptance
+
+- `2026-02-30` is listed under `unresolved_answers`; `2024-02-29` is taken; `2026-12-12T00:00:00Z`
+  is listed; `2026-12-12` with a space before it, and with a space after it, is listed.
+- A `source.sha256` of `abc`, of 63 digits and of `sha256:` before 64 digits are each refused,
+  quoting the value and writing nothing; 64 digits load in lower case and in upper case.
+- With one revision of F loaded, `neighbourhood(node="F")` answers; with three, it is refused
+  naming revisions 1, 2 and 3 and is not read as a field named F, and `F@2` answers.
+- A document with a top-level member `notes` is refused, naming `notes`, with nothing written.

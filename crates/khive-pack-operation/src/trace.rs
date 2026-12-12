@@ -599,18 +599,27 @@ pub(crate) fn direct(rows: &[Vec<u64>]) -> Vec<Vec<usize>> {
 /// when both name the same document record by `document`; acts observed at the same time are
 /// unordered. This order is beside the trace's and never enters its key.
 pub(crate) fn on_document_before(elements: &[TraceElement]) -> Vec<Vec<usize>> {
+    // Each element is compared only with the elements on its own document, in position order,
+    // so acts on distinct documents cost one pass and not a comparison per pair of elements.
+    let mut on_document: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, element) in elements.iter().enumerate() {
+        if let Some(document) = &element.document {
+            on_document
+                .entry(document.as_str())
+                .or_default()
+                .push(index);
+        }
+    }
     elements
         .iter()
         .map(|later| match &later.document {
             None => Vec::new(),
-            Some(document) => elements
-                .iter()
-                .enumerate()
-                .filter(|(_, earlier)| {
-                    earlier.document.as_ref() == Some(document)
-                        && earlier.observed_us < later.observed_us
-                })
-                .map(|(index, _)| index)
+            Some(document) => on_document
+                .get(document.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&index| elements[index].observed_us < later.observed_us)
                 .collect(),
         })
         .collect()

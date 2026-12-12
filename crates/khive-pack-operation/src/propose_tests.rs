@@ -8,6 +8,59 @@ use super::*;
 use crate::definition::{compile_document, Available};
 use crate::trace::{self, Read, Voided};
 
+fn numbered(at: usize) -> Element {
+    (Some(format!("e{at}")), None, None)
+}
+
+/// The intermediate check answers as a scan of every pair does: for every ordered pair of 80
+/// elements over a relation that is not transitive, and at the element limit on a strict order
+/// of 1,024 elements, where a pair has an element between it exactly when it is not adjacent.
+#[test]
+fn intermediates_answer_as_a_scan_of_every_pair() {
+    let mut pairs = BTreeSet::new();
+    for earlier in 0..80 {
+        for later in 0..80 {
+            if earlier != later && (earlier * 7 + later * 3) % 11 == 0 {
+                pairs.insert((numbered(earlier), numbered(later)));
+            }
+        }
+    }
+    let intermediates = Intermediates::new(&pairs);
+    let mut found = 0;
+    for earlier in 0..80 {
+        for later in 0..80 {
+            let (earlier, later) = (numbered(earlier), numbered(later));
+            let scanned = pairs
+                .iter()
+                .any(|(from, to)| from == &earlier && pairs.contains(&(to.clone(), later.clone())));
+            assert_eq!(
+                intermediates.between(&earlier, &later),
+                scanned,
+                "{earlier:?} {later:?}"
+            );
+            found += usize::from(scanned);
+        }
+    }
+    assert!(found > 0 && found < 80 * 80, "both answers occur: {found}");
+
+    let mut chain = BTreeSet::new();
+    for earlier in 0..1024 {
+        for later in earlier + 1..1024 {
+            chain.insert((numbered(earlier), numbered(later)));
+        }
+    }
+    let intermediates = Intermediates::new(&chain);
+    for earlier in 0..1024 {
+        for later in earlier + 1..1024 {
+            assert_eq!(
+                intermediates.between(&numbered(earlier), &numbered(later)),
+                later - earlier >= 2,
+                "{earlier} {later}"
+            );
+        }
+    }
+}
+
 fn record(sequence: i64, observed_us: i64, change: Option<&str>, payload: Value) -> TraceRecord {
     TraceRecord {
         sequence,

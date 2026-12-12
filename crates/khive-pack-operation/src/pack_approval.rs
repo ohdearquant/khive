@@ -9,7 +9,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::conformance::measured_type;
-use super::in_force::{in_force_view, state_index};
+use super::in_force::{in_force_view, state_index, VersionState};
 use super::proposing::{as_caller, digest_of, proposal_statuses};
 use super::record_items::{prepare, Prepared};
 use super::{
@@ -67,6 +67,7 @@ fn check_candidate_digest(params: &Params, proposal: &Proposal) -> Result<(), Ru
 }
 
 /// One stored approval row.
+#[derive(Clone, PartialEq)]
 pub(super) struct Approval {
     version: i64,
     part: String,
@@ -98,6 +99,48 @@ pub(super) fn approvals_of_type(namespace: &str, type_id: &str) -> khive_storage
         include_str!("../sql/approvals-of-type.sql"),
         vec![text(namespace), text(type_id)],
     )
+}
+
+/// The rows a version takes from the versions below it (A44.6).
+#[derive(Clone, Default)]
+pub(super) struct Carry(Vec<Approval>);
+
+impl Carry {
+    /// An approval held for an earlier version reaches `version` only through the version it
+    /// follows and through the newest approved version below it, an unapproved version between
+    /// them aside: each passes on the rows it read for a part it has, by digest. So a version that
+    /// keeps its base's bytes keeps the approvals its base read, approved or not, and a digest last
+    /// held by an older version and changed since is asked again.
+    pub(super) fn to(states: &[VersionState], version: i64) -> Self {
+        let below = || states.iter().filter(move |state| state.version < version);
+        let follows = below().max_by_key(|state| state.version);
+        let approved = below()
+            .filter(|state| state.approved)
+            .max_by_key(|state| state.version);
+        let mut rows: Vec<Approval> = Vec::new();
+        for state in follows.into_iter().chain(approved) {
+            let held: BTreeSet<&str> = state
+                .parts
+                .iter()
+                .filter_map(|part| part["digest"].as_str())
+                .collect();
+            for row in &state.read {
+                if held.contains(row.part_digest.as_str()) && !rows.contains(row) {
+                    rows.push(row.clone());
+                }
+            }
+        }
+        Self(rows)
+    }
+}
+
+/// The rows read for a part of `version`: those held for `version` or a later one, and those
+/// `carry` passes on from the versions below it.
+pub(super) fn carried_approvals(rows: &[Approval], version: i64, carry: &Carry) -> Vec<Approval> {
+    rows.iter()
+        .filter(|row| row.version >= version || carry.0.contains(row))
+        .cloned()
+        .collect()
 }
 
 /// The roles a part allows, as its `approvers` gives them.
@@ -399,7 +442,7 @@ impl OperationPack {
         let document = compile_document(&proposal.candidate, &held)
             .map_err(|refusal| params.refused(refusal))?;
         let parts = document_parts(&params, &document, &held)?;
-        let (parts, removed) = self
+        let (parts, removed, carry) = self
             .proposal_parts(&params, token, &proposal, parts)
             .await?;
         let mut reader = self.runtime.sql().reader().await?;
@@ -407,7 +450,7 @@ impl OperationPack {
             .query_all(approvals_of_type(&proposal.namespace, &proposal.type_id))
             .await?;
         drop(reader);
-        let rows = approvals(&rows)?;
+        let rows = carried_approvals(&approvals(&rows)?, proposal.version, &carry);
         let (parts, approved) = with_approvals(parts, &rows, Some(&proposal.proposer));
         let (removed, removals_approved) =
             with_removal_approvals(removed, &rows, Some(&proposal.proposer));
@@ -439,16 +482,18 @@ impl OperationPack {
     /// With no such version a part the base version has is approved by the roles the base version
     /// allows for it. A removed part is one the base version has and the proposed version does
     /// not, with its base digest and the roles that version allows for it, or the base version
-    /// where that version does not have it. A version 1 proposal removes nothing.
+    /// where that version does not have it. A version 1 proposal removes nothing. The third member
+    /// is what the proposed version takes from the versions below it (A44.6); nothing for a
+    /// version 1.
     async fn proposal_parts(
         &self,
         params: &Params,
         token: &NamespaceToken,
         proposal: &Proposal,
         mut parts: Vec<Value>,
-    ) -> Result<(Vec<Value>, Vec<Value>), RuntimeError> {
+    ) -> Result<(Vec<Value>, Vec<Value>, Carry), RuntimeError> {
         let Some(base_version) = proposal.base_version else {
-            return Ok((parts, Vec::new()));
+            return Ok((parts, Vec::new(), Carry::default()));
         };
         let base = self
             .published_type(
@@ -475,6 +520,7 @@ impl OperationPack {
                 &proposal.namespace,
             )
             .await?;
+        let carry = Carry::to(&states, proposal.version);
         let source = states
             .iter()
             .rev()
@@ -521,7 +567,7 @@ impl OperationPack {
                 })
             })
             .collect();
-        Ok((parts, removed))
+        Ok((parts, removed, carry))
     }
 
     /// A published version's contract with the approvals of `approvals_namespace`: the namespace
@@ -712,6 +758,7 @@ impl OperationPack {
         let state = &states[state_index(&states, &call.type_id, call.version)?];
         let author = state.author.clone();
         let parts = state.parts.clone();
+        let carry = Carry::to(&states, call.version);
         let allowed = find_part(params, &parts, &call.part, &call.part_digest)?;
         let verb = params.verb.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
@@ -730,7 +777,8 @@ impl OperationPack {
                 let rows = writer
                     .query_all(approvals_of_type(&call.namespace, &call.type_id))
                     .await?;
-                let (_, approved) = with_approvals(parts, &approvals(&rows)?, author.as_deref());
+                let rows = carried_approvals(&approvals(&rows)?, call.version, &carry);
+                let (_, approved) = with_approvals(parts, &rows, author.as_deref());
                 let mut reply = call.view(written);
                 reply["type_namespace"] = json!(publishing);
                 reply["approved"] = json!(approved);
@@ -775,7 +823,7 @@ impl OperationPack {
             .compile_for_read(params, proposal.candidate.clone(), registry, token)
             .await?;
         let parts = document_parts(params, &document, &held)?;
-        let (parts, removed) = self.proposal_parts(params, token, &proposal, parts).await?;
+        let (parts, removed, carry) = self.proposal_parts(params, token, &proposal, parts).await?;
         // A removed part is approved by its name and its base digest, in a row that names it
         // removed:<part> (A37.2).
         let is_removed = removed
@@ -912,7 +960,7 @@ impl OperationPack {
                 let rows = writer
                     .query_all(approvals_of_type(&call.namespace, &call.type_id))
                     .await?;
-                let rows = approvals(&rows)?;
+                let rows = carried_approvals(&approvals(&rows)?, call.version, &carry);
                 let (_, approved) = with_approvals(parts, &rows, Some(&proposer));
                 let (_, removals_approved) =
                     with_removal_approvals(removed, &rows, Some(&proposer));

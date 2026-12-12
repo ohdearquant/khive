@@ -423,6 +423,24 @@ async fn a_group_gives_a_version_1_that_requires_what_its_forms_ask_and_measures
     let groups = store.groups().await;
     assert_eq!(groups.len(), 2, "{groups:?}");
     let key = key_of(&groups, 2);
+    // identity narrows the read to the operations that bind it: the bare filing alone, in the
+    // group it has in the whole read; an identity nobody binds reads no operation.
+    for (who, expected) in [("a3", vec![key_of(&groups, 1)]), ("a9", vec![])] {
+        let traces = store
+            .clerk(
+                "operation.traces",
+                json!({"goal": GOAL, "identity": person(who)}),
+            )
+            .await
+            .expect("traces");
+        let keys: Vec<String> = traces["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .map(|group| group["key"].as_str().expect("key").to_owned())
+            .collect();
+        assert_eq!(keys, expected, "{who}: {traces}");
+    }
 
     let proposed = store.propose(&key).await.expect("proposed");
     let candidate = &proposed["candidate"]["operation_types"][0];
@@ -445,6 +463,8 @@ async fn a_group_gives_a_version_1_that_requires_what_its_forms_ask_and_measures
         "{proposed}"
     );
     assert_eq!(candidate["approvers"], approvers());
+    // The word the group's operations ended on is declared, so the type takes it.
+    assert_eq!(candidate["status_words"], json!(["granted"]), "{proposed}");
     assert_eq!(proposed["partial"], json!([]), "{proposed}");
     assert_eq!(proposed["order_not_observed"], json!([]), "{proposed}");
 

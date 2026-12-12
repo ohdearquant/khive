@@ -301,6 +301,54 @@ fn dense_order_closure_matches_independent_matrix() {
     assert_eq!(before(&elements, &needs).expect("order").0, expected);
 }
 
+/// At a trace's limit of 1,024 elements, the acts on each document read the earlier acts on that
+/// document as a comparison of every pair of elements reads them, both when documents repeat and
+/// when every act names its own.
+#[test]
+fn on_document_order_at_the_element_limit_matches_every_pair_compared() {
+    const N: usize = 1024;
+    let every_pair = |elements: &[TraceElement]| -> Vec<Vec<usize>> {
+        elements
+            .iter()
+            .map(|later| match &later.document {
+                None => Vec::new(),
+                Some(document) => (0..elements.len())
+                    .filter(|&index| {
+                        elements[index].document.as_ref() == Some(document)
+                            && elements[index].observed_us < later.observed_us
+                    })
+                    .collect(),
+            })
+            .collect()
+    };
+    let elements = |document: &dyn Fn(usize) -> Option<String>| -> Vec<TraceElement> {
+        (0..N)
+            .map(|index| TraceElement {
+                element: (None, Some(format!("type-{index}")), None),
+                sequence: index as i64,
+                // Three acts share each observed time, so some acts on one document are unordered.
+                observed_us: (index / 3) as i64,
+                document: document(index),
+                fields_before: BTreeSet::new(),
+                fields_after: BTreeSet::new(),
+            })
+            .collect()
+    };
+
+    let repeated = elements(&|index| (index % 5 != 0).then(|| format!("doc-{}", index % 37)));
+    let read = on_document_before(&repeated);
+    assert_eq!(read, every_pair(&repeated));
+    assert!(read.iter().any(|earlier| earlier.len() > 1));
+    let pairs: usize = read.iter().map(Vec::len).sum();
+    assert_eq!(on_document_pairs(&repeated).len(), pairs);
+
+    let distinct = elements(&|index| Some(format!("doc-{index}")));
+    let read = on_document_before(&distinct);
+    assert_eq!(read, every_pair(&distinct));
+    assert!(read.iter().all(Vec::is_empty));
+    assert!(on_document_pairs(&distinct).is_empty());
+}
+
 #[test]
 fn dense_order_closure_contains_every_earlier_element() {
     const N: usize = 300;

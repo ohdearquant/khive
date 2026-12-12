@@ -5,9 +5,10 @@ use serde_json::json;
 
 use super::forms_reads::{document_type_node, field_lines, stated_by};
 use super::{
-    col_bytes, col_i64, col_text, format_time, forms_named, forms_read, outline_items, reads_form,
-    stmt, text, Applied, BTreeMap, BTreeSet, HashMap, NamespaceToken, OperationPack, Params,
-    Payload, Refusal, RuntimeError, SqlRow, SqlValue, Target, Value, VerbRegistry,
+    col_bytes, col_i64, col_text, format_time, forms_named, forms_read, outline_items,
+    parse_read_identity, reads_form, stmt, text, Applied, BTreeMap, BTreeSet, HashMap, Identity,
+    NamespaceToken, OperationPack, Params, Payload, Refusal, RuntimeError, SqlRow, SqlValue,
+    Target, Value, VerbRegistry,
 };
 use crate::trace::{self, Element, Filter, Read, TraceRecord, TypedSteps, Voided};
 
@@ -288,12 +289,15 @@ impl Lines {
     }
 }
 
-/// What a `traces` read selects: the mode, and the goal, filter and typed that narrow it.
+/// What a `traces` read selects: the mode, and the goal, filter, typed and identity that narrow
+/// it.
 pub(super) struct Selection {
     pub(super) voided: Voided,
     pub(super) goal: Option<String>,
     pub(super) filter: Filter,
     pub(super) typed: Option<bool>,
+    /// The operations where a binding record no record supersedes binds this identity.
+    pub(super) identity: Option<Identity>,
 }
 
 /// An operation of the group a `traces` read keeps: how it is read, its records and its trace.
@@ -573,6 +577,10 @@ impl OperationPack {
                 Some(Value::Bool(typed)) => Some(*typed),
                 Some(_) => return Err(params.invalid("typed must be a boolean")),
             },
+            identity: params
+                .opt_value("identity")
+                .map(|identity| parse_read_identity(&params, "identity", identity))
+                .transpose()?,
         };
         let mut lines = Lines::default();
         Ok(self
@@ -597,9 +605,10 @@ impl OperationPack {
             goal,
             filter,
             typed,
+            identity,
         } = selection;
         let voided = *voided;
-        // typed and goal narrow the operations in the query, so the cap counts what is left;
+        // typed, goal and identity narrow the operations in the query, so the cap counts what is left;
         // document_type and act_type are read from the records, through the pinned step types
         // on a typed operation, after the operations are read (A20.6).
         let mut operations: Vec<(i64, String)> = Vec::new();
@@ -618,6 +627,12 @@ impl OperationPack {
                         text(namespace),
                         typed.map_or(SqlValue::Null, |typed| SqlValue::Integer(i64::from(typed))),
                         goal.as_deref().map_or(SqlValue::Null, text),
+                        identity
+                            .as_ref()
+                            .map_or(SqlValue::Null, |identity| text(&identity.kind)),
+                        identity
+                            .as_ref()
+                            .map_or(SqlValue::Null, |identity| text(&identity.key)),
                         SqlValue::Integer((MAX_TRACED_OPERATIONS + 1) as i64),
                     ],
                 ))
@@ -632,7 +647,7 @@ impl OperationPack {
                 return Err(params.refused(Refusal::new(
                     "traces_too_large",
                     format!(
-                        "the namespaces this call reads hold more than {MAX_TRACED_OPERATIONS} operations of the typed and goal given; read fewer namespaces, or name typed or goal"
+                        "the namespaces this call reads hold more than {MAX_TRACED_OPERATIONS} operations of the typed, goal and identity given; read fewer namespaces, or name typed, goal or identity"
                     ),
                 )));
             }

@@ -327,7 +327,7 @@
       "given": {
         "bindings": {
           "owner": {
-            "kind": "person",
+            "kind": "party",
             "key": "owner-1"
           }
         },
@@ -355,7 +355,7 @@
             "supplier": {
               "slot": "owner",
               "identity": {
-                "kind": "person",
+                "kind": "party",
                 "key": "owner-1"
               }
             }
@@ -506,7 +506,7 @@
       "given": {
         "bindings": {
           "owner": {
-            "kind": "person",
+            "kind": "party",
             "key": "owner-1"
           },
           "delivering-institution": {
@@ -533,7 +533,7 @@
             "field": "legal-name",
             "value": "Example Owner",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "owner-1"
             }
           },
@@ -700,7 +700,7 @@
       "given": {
         "bindings": {
           "owner": {
-            "kind": "person",
+            "kind": "party",
             "key": "owner-1"
           },
           "delivering-institution": {
@@ -727,7 +727,7 @@
             "field": "legal-name",
             "value": "Example Owner",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "owner-1"
             }
           },
@@ -756,7 +756,7 @@
             "key": "fill-1",
             "step": "fill-transfer-form",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "owner-1"
             },
             "observed_at": "2030-01-01T09:00:00Z"
@@ -766,7 +766,7 @@
             "key": "sign-1",
             "step": "sign-transfer-form",
             "identity": {
-              "kind": "person",
+              "kind": "party",
               "key": "owner-1"
             },
             "observed_at": "2030-01-02T09:00:00Z"
@@ -811,7 +811,7 @@
             "void": [
               {
                 "identity": {
-                  "kind": "person",
+                  "kind": "party",
                   "key": "owner-1"
                 }
               }
@@ -969,7 +969,7 @@
                 "key": "binding-owner-1",
                 "slot": "owner",
                 "identity": {
-                  "kind": "person",
+                  "kind": "party",
                   "key": "owner-1"
                 },
                 "observed_at": "2030-01-01T08:00:00Z"
@@ -1020,7 +1020,7 @@
                 "field": "legal-name",
                 "value": "Example Owner",
                 "identity": {
-                  "kind": "person",
+                  "kind": "party",
                   "key": "owner-1"
                 },
                 "observed_at": "2030-01-01T09:00:00Z"

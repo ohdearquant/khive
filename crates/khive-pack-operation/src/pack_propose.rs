@@ -466,6 +466,7 @@ impl OperationPack {
             goal: Some(goal.clone()),
             filter: Filter::default(),
             typed: None,
+            identity: None,
         };
         let mut lines = Lines::default();
         let read = self
@@ -599,7 +600,18 @@ impl OperationPack {
                 view
             })
             .collect();
-        let candidate = json!({
+        // The status words the group's operations recorded, so the type takes the words its
+        // operations already use.
+        let status_words: BTreeSet<&str> = read
+            .kept
+            .iter()
+            .flat_map(|kept| kept.records.iter())
+            .filter_map(|record| match &record.payload {
+                Payload::Observation { word, .. } => Some(word.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut candidate = json!({
             "operation_types": [{
                 "id": type_id,
                 "version": 1,
@@ -608,6 +620,9 @@ impl OperationPack {
                 "approvers": approvers,
             }]
         });
+        if !status_words.is_empty() {
+            candidate["operation_types"][0]["status_words"] = json!(status_words);
+        }
         let (document, held) = self
             .compile_for_read(&params, candidate.clone(), registry, token)
             .await?;

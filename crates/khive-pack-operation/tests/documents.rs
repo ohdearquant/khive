@@ -244,7 +244,7 @@ fn city() -> Value {
 }
 
 fn bound() -> Value {
-    json!({"applicant": {"kind": "person", "key": "a1"}, "municipality": city()})
+    json!({"applicant": {"kind": "party", "key": "a1"}, "municipality": city()})
 }
 
 fn act(key: &str, step: &str) -> Value {
@@ -533,7 +533,7 @@ async fn an_unbound_issuer_slot_is_named_and_a_class_no_slot_holds_is_named_alon
     let unbound = store
         .open(
             "permit",
-            json!({"applicant": {"kind": "person", "key": "a1"}}),
+            json!({"applicant": {"kind": "party", "key": "a1"}}),
         )
         .await;
     store.record(&unbound, json!([act("fill-1", FILL)])).await;
@@ -1081,7 +1081,7 @@ async fn the_frontier_refuses_a_document_type_the_forms_pack_no_longer_returns()
 }
 
 fn applicant() -> Value {
-    json!({"kind": "person", "key": "a1"})
+    json!({"kind": "party", "key": "a1"})
 }
 
 /// The `unattested` entry of a record at `sequence` naming `issuer`, recorded by the office.
@@ -1535,11 +1535,11 @@ fn lease_type() -> Value {
 }
 
 fn owner() -> Value {
-    json!({"kind": "person", "key": "o1"})
+    json!({"kind": "party", "key": "o1"})
 }
 
 fn landlord() -> Value {
-    json!({"kind": "person", "key": "l1"})
+    json!({"kind": "party", "key": "l1"})
 }
 
 fn deed_supplier() -> Value {
