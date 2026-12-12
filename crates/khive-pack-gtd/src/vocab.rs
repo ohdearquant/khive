@@ -101,10 +101,9 @@ pub(crate) static GTD_NOTE_KIND_SPECS: [NoteKindSpec; 1] = [NoteKindSpec {
 
 /// Pack-auxiliary schema for GTD lifecycle audit.
 ///
-/// `gtd_lifecycle_audit` receives best-effort rows for successful real
-/// `transition`/`complete` changes and mandatory entries for applied repairs.
-/// Same-status assertions are not lifecycle events and do not create audit
-/// rows. The table is idempotent (`CREATE TABLE IF NOT EXISTS`) and is NOT part of the
+/// `gtd_lifecycle_audit` receives best-effort rows for transitions, completions
+/// and canonical same-status annotations, and mandatory entries for applied repairs.
+/// Bare assertions write nothing. The table is idempotent (`CREATE TABLE IF NOT EXISTS`) and is NOT part of the
 /// core versioned migration chain.
 ///
 /// Every statement must be idempotent so the generic boot applier can call them
@@ -560,7 +559,7 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 9] = [
                 name: "note",
                 param_type: "string",
                 required: false,
-                description: "Optional note to attach to the transition.",
+                description: "Optional note to attach to the transition. At the current status, a nonblank note updates transition_note and the note version, with transitioned=false and note_recorded=true. Atomic v1 refuses that annotation.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {

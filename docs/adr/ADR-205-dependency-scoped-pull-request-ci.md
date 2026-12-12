@@ -430,3 +430,17 @@ acceptance only once the label exists and the range check is built.
    let the Scope step take the integration branch's path for `refs/heads/main`; the first test fails and the second
    stays green. (`test_job_other_events_run_the_full_suite` gives no comparison base to any of its runs, so a push to
    `refs/heads/main` added there would pass without reaching either decision.)
+
+## Amendment 4 · Isolated Python client changes (2026-12-12)
+
+**Accepted 2026-12-12**
+
+A pull request whose changed paths are confined to the Python package’s source, tests, metadata and documentation
+may also contain Markdown admitted by the documentation classifier. The Python job still exercises the full client
+suite and its skip guard. Dependency review, the general guards and the gate remain required. The job classifier must
+succeed and explicitly select this path before the gate accepts a skipped unrelated job. A mixed code change, a Rust
+include of a changed file, an unsafe link, a classifier change or an inconclusive check runs the full suite. Push,
+scheduled and manual runs keep their existing rules.
+
+The inert-data tests in `scripts/tests/test_ci_workflows.py` write `CHANGELOG.md` inside temporary repositories.
+The documentation classifier ignores that single fixture reference. Any other reader still counts.

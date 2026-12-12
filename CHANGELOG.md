@@ -157,12 +157,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `sslmode=verify-full`. The URL is never taken from the config file: a `url` key there is
   refused without its value being printed, and the URL's password and query values print as
   `***`. A pack routed there with `[packs.<pack>] backend = "<name>"` is served from that schema.
-  Only `kg` is served so far, and only `get`, `neighbors`, `context` and `search`: its other verbs
-  refuse by name, and routing any other pack to a Postgres backend fails at startup naming the pack
-  (#7750, #7777).
+  Only `kg` is served so far, and only `get`, `neighbors`, `context`, `search` and `link`: its
+  other verbs refuse by name, and routing any other pack to a Postgres backend fails at startup
+  naming the pack (#7750, #7777).
 - `search` on a Postgres backend reads the text index and vectors in the backend's schema. An
   entity search reads only entity documents and a note search only note documents, and the
   project's local SQLite files are not opened (#7697).
+- `link` on a Postgres backend writes the edge to the backend's schema and records its event in the
+  backend's event log, without opening the project's local SQLite files. It checks both endpoints
+  and any deleted edge with the same endpoints and relation inside the transaction that writes the
+  edge, so an endpoint deleted at the same moment cannot leave the new edge pointing at nothing
+  (#7697).
 - A read-write Postgres backend applies the migrations its schema lacks and takes the schema's
   writer claim, labelled `hostname:pid` and renewed while the process runs. A second read-write
   process waits up to one lease (60 seconds, plus a 5 second margin) and is then refused naming
@@ -179,6 +184,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as PgBouncer (#7777).
 - The charter, comm, gtd, knowledge, memory and operation packs carry Postgres migrations for
   their tables. Their verbs are not served from Postgres yet (#7750).
+- `PostgresStore::create` creates a schema and opens it read-write, refusing with a conflict when
+  the schema already exists, an empty one included. The refusal comes from inside the first
+  migration's locked transaction, so nothing is created or migrated, and two concurrent creates
+  give one store and one refusal.
 
 ### Server, configuration and CLI
 
@@ -197,6 +206,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Each binary is built from the tagged commit with the same features as the binary in the Python
   wheels, and checked to report that commit in `kkernel --version`. The Linux binary needs glibc
   2.31 or newer (#6653).
+
+### Comm, schedule and tasks
+
+- **Changed: `gtd.transition` to the status a task is already in records a note.** Called with a
+  nonblank `note`, it now stores the note as the task's transition note, raises the task's
+  version and appends one audit row, and answers `transitioned: false` with `note_recorded: true`.
+  The task's status is not moved and no transition is counted. It used to refuse the call so the
+  note would not be lost. Without a note it is still a read assertion that writes nothing. Inside
+  an atomic batch a same-status note is still refused, since that step cannot write (#7558).
 
 ### Upgrade notes
 
