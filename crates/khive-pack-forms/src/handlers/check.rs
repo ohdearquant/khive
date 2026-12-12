@@ -409,6 +409,21 @@ struct Given {
 }
 
 impl Given {
+    /// Whether an answer in play for `field` is the JSON boolean `answer`, within one form's
+    /// subject when the leaf names one (ADR-223 A14.2). An answer listed as unresolved is not
+    /// in play, so it holds no such leaf.
+    fn answered(&self, field: Uuid, scope: Option<(Uuid, &String)>, answer: bool) -> bool {
+        self.texts
+            .iter()
+            .any(|(((owner, about, slot_field, _), _), (_, _, typed))| {
+                *slot_field == field
+                    && scope.is_none_or(|(form, subject)| {
+                        *owner == Some(form) && about.as_ref() == Some(subject)
+                    })
+                    && *typed == Some(Value::Bool(answer))
+            })
+    }
+
     /// Whether any row of a line is answered: for an option, by its value.
     fn line_filled(&self, graph: &Graph, line: &Line<'_>) -> bool {
         (1..=line.rows).any(|row| {
@@ -696,12 +711,19 @@ fn premises_hold(graph: &Graph, rule: &Entity, given: &Given) -> bool {
                         return false;
                     };
                     match &leaf.subject {
-                        None => given.fields.contains(&target) || given.values.contains(&target),
+                        None => match leaf.answer {
+                            Some(answer) => given.answered(target, None, answer),
+                            None => {
+                                given.fields.contains(&target) || given.values.contains(&target)
+                            }
+                        },
                         Some(subject) => {
                             let Some(form) = form else {
                                 return false;
                             };
-                            if graph.is(target, FIELD_VALUE) {
+                            if let Some(answer) = leaf.answer {
+                                given.answered(target, Some((form, subject)), answer)
+                            } else if graph.is(target, FIELD_VALUE) {
                                 given
                                     .choices
                                     .iter()

@@ -152,6 +152,7 @@ pub(super) async fn split_from(
         "forms.split",
         narrow,
         &HashMap::new(),
+        Some(value_type.as_str()),
         &mut warnings,
     )?;
 

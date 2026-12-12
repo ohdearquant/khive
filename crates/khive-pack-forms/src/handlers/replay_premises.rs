@@ -84,6 +84,18 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
                     "a grouped premise target must be a field or field value",
                 ));
             }
+            // A compared yes/no answer belongs to a boolean field alone (ADR-223 A14.4).
+            if leaf.answer.is_some()
+                && (kind != FIELD
+                    || params::object(target_node, "properties")?
+                        .and_then(|properties| properties.get("value_type"))
+                        .and_then(Value::as_str)
+                        != Some("boolean"))
+            {
+                return Err(invalid(
+                    "a grouped premise that compares a true or false answer must target a boolean field",
+                ));
+            }
             if kind == FIELD_VALUE {
                 let has_field = match index {
                     Some(index) => index.contained_values.contains(target),

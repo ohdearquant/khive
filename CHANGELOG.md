@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `as_of` under `basis`, with the record's sequence, caller key, change key, observed time,
   recording actor, and `superseded_by`, the record that supersedes it. Fields are reported as
   recorded, so an alias is not folded into its field (#7758).
+- **A form rule premise can test a yes/no answer.** A leaf on a boolean field may give `value` as
+  JSON `true` or `false`, in `depends_on` and in `when` alike, with or without `subject`. It holds
+  only when an accepted answer for the field is that boolean: no answer, a true answer for a false
+  leaf, and the text `"false"` (listed under `unresolved_answers`) leave it false. A JSON boolean on
+  a field of another type, and a text value on a boolean field, are refused with nothing written.
+  A leaf whose wording waits keeps its boolean and binds when the wording is decided as a boolean
+  field; decided as another type, the load warns and the rule stays unchecked. An export holding
+  such a leaf selects `khive.forms/7`, and `forms.replay` refuses one in an earlier format
+  (ADR-223 Amendment 14, #7758).
 
 ### Server, configuration and CLI
 
@@ -56,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name
   `namespace="local"` on the operation. Configuration still never chooses where an operation
   writes: an `[actor]` in a config file leaves writes in `local` when the flag is absent.
+- **Upgrade every server that reads a store before loading a yes/no premise into it.** A stored
+  premise leaf rejects members it does not know, so a build from before this release fails to read
+  a rule that compares a true or false answer, and a `khive.forms/7` export does not replay there.
 
 ### Security
 
