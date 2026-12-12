@@ -1931,6 +1931,160 @@ jobs:
             kill "$(cat "$RUNNER_TEMP/minio.pid")" || true
           fi
 
+  # Postgres comes from the PGDG apt repository rather than a container image, because
+  # Docker Hub refuses anonymous pulls (see the MinIO job's comment). PgBouncer runs in
+  # transaction mode with max_prepared_statements = 0, so a client that relied on a
+  # named prepared statement or any session state would fail here, as it would behind
+  # a hosted transaction-mode pooler.
+  #
+  # The test role owns its database (so it may create schemas) and is not a superuser.
+  postgres-store:
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Postgres store (ADR-228)
+    needs: [resolve-revision, changed-paths]
+    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crates
+    env:
+      PG_USER: khive_test
+      PG_PASSWORD: khive_test
+      PG_DATABASE: khive_test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
+      - name: Determine whether the Postgres store changed
+        id: changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA" ;;
+            push) base="$PUSH_BEFORE_SHA" ;;
+            *) base="" ;;
+          esac
+          if [[ "$base" =~ ^[0-9a-fA-F]{40}$ ]] \
+             && [ "$base" != "0000000000000000000000000000000000000000" ] \
+             && ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags --depth=1 origin "$base"; then
+              echo "base fetch failed -- checking whether it is available locally"
+            fi
+          fi
+          if ! [[ "$base" =~ ^[0-9a-fA-F]{40}$ ]] \
+             || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "no comparable base SHA -- running the Postgres leg to be safe"
+            exit 0
+          fi
+          if git diff --quiet --no-renames "$base" HEAD -- \
+            ':(top)crates/khive-db-postgres/' \
+            ':(top)crates/khive-storage/' \
+            ':(top,glob)docs/adr/ADR-228*' \
+            ':(top).github/workflows/ci.yml' \
+            ':(top)scripts/ci-install-postgres.sh' \
+            ':(top)crates/Cargo.toml' \
+            ':(top)crates/Cargo.lock'; then
+            run=false
+          else
+            run=true
+          fi
+          echo "postgres path comparison ${base}..HEAD: run=${run}"
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@1.95.0
+        if: steps.changed.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changed.outputs.run == 'true'
+        with:
+          workspaces: crates
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Postgres 17 and PgBouncer
+        if: steps.changed.outputs.run == 'true'
+        working-directory: .
+        run: scripts/ci-install-postgres.sh
+      - name: Start Postgres 17 on 5432 and PgBouncer in transaction mode on 6432
+        if: steps.changed.outputs.run == 'true'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          pg_lsclusters --no-header | while read -r version cluster _; do
+            sudo pg_dropcluster --stop "$version" "$cluster"
+          done
+          sudo pg_createcluster 17 ci --port 5432 --start -- --auth-local=peer --auth-host=scram-sha-256
+          # CREATEROLE: the live tests make a second login role to check what a role that does
+          # not own the tables may write. The role is still not a superuser.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE ${PG_USER} LOGIN PASSWORD '${PG_PASSWORD}' NOSUPERUSER NOCREATEDB CREATEROLE" \
+            -c "CREATE DATABASE ${PG_DATABASE} OWNER ${PG_USER}"
+          mkdir -p "$RUNNER_TEMP/pgbouncer"
+          printf '"%s" "%s"\n' "$PG_USER" "$PG_PASSWORD" > "$RUNNER_TEMP/pgbouncer/users.txt"
+          cat > "$RUNNER_TEMP/pgbouncer/pgbouncer.ini" <<EOF
+          [databases]
+          ${PG_DATABASE} = host=127.0.0.1 port=5432 dbname=${PG_DATABASE}
+          [pgbouncer]
+          listen_addr = 127.0.0.1
+          listen_port = 6432
+          unix_socket_dir =
+          auth_type = scram-sha-256
+          auth_file = $RUNNER_TEMP/pgbouncer/users.txt
+          pool_mode = transaction
+          max_prepared_statements = 0
+          default_pool_size = 20
+          logfile = $RUNNER_TEMP/pgbouncer/pgbouncer.log
+          pidfile = $RUNNER_TEMP/pgbouncer/pgbouncer.pid
+          EOF
+          pgbouncer -d "$RUNNER_TEMP/pgbouncer/pgbouncer.ini"
+          for port in 5432 6432; do
+            for _ in $(seq 1 30); do
+              pg_isready -h 127.0.0.1 -p "$port" -d "$PG_DATABASE" && break
+              sleep 1
+            done
+            pg_isready -h 127.0.0.1 -p "$port" -d "$PG_DATABASE"
+          done
+          PGPASSWORD="$PG_PASSWORD" psql -h 127.0.0.1 -p 6432 -U "$PG_USER" -d "$PG_DATABASE" \
+            -v ON_ERROR_STOP=1 -tAc 'SELECT version()'
+      - name: Store unit tests
+        if: steps.changed.outputs.run == 'true'
+        run: cargo test --locked -p khive-db-postgres --features postgres --lib
+      - name: Store integration tests on the server's port
+        if: steps.changed.outputs.run == 'true'
+        env:
+          KHIVE_TEST_POSTGRES_REQUIRED: "1"
+        run: |
+          export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}?sslmode=disable"
+          cargo test --locked -p khive-db-postgres --features postgres --test live
+      - name: Store integration tests through the transaction pooler
+        if: steps.changed.outputs.run == 'true'
+        env:
+          KHIVE_TEST_POSTGRES_REQUIRED: "1"
+        run: |
+          export KHIVE_TEST_POSTGRES_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:6432/${PG_DATABASE}?sslmode=disable"
+          cargo test --locked -p khive-db-postgres --features postgres --test live
+      - name: A default build pulls in no Postgres crate
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          pattern='^(tokio-postgres|postgres-protocol|postgres-types|tokio-postgres-rustls|khive-db-postgres) '
+          control=$(cargo tree --locked -p khive-db-postgres --features postgres -e normal --prefix none)
+          grep -qE "$pattern" <<<"$control" || { echo "control: the postgres feature tree lists no Postgres crate"; exit 1; }
+          for package in khive-db khive-runtime; do
+            tree=$(cargo tree --locked -p "$package" -e normal,build --prefix none)
+            test -n "$tree"
+            if grep -E "$pattern" <<<"$tree"; then
+              echo "$package pulls in a Postgres crate in its default build"
+              exit 1
+            fi
+          done
+      - name: PgBouncer log
+        if: always() && steps.changed.outputs.run == 'true'
+        working-directory: .
+        run: cat "$RUNNER_TEMP/pgbouncer/pgbouncer.log" || true
+
   # Required by ci-gate after the successful main observation week.
   # Sequential feature checks reuse one Linux runner without hiding later failures.
   core-only:
@@ -2522,6 +2676,7 @@ jobs:
       - wasm-parity
       - vamana-portability
       - minio-blob-compat
+      - postgres-store
       - core-only
       - release-checks
       - channel-tests
@@ -2559,7 +2714,7 @@ jobs:
                   and .["changed-paths"].outputs.docs_only == "true"
                then ["ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
                      "dependency-review", "coverage-measurement", "coverage-ratchet",
-                     "wasm-parity", "vamana-portability", "minio-blob-compat",
+                     "wasm-parity", "vamana-portability", "minio-blob-compat", "postgres-store",
                      "core-only", "release-checks", "channel-tests",
                      "s3-blob-tests", "clippy-checks"]
                else [] end) as $docs_lane_skips

@@ -7,12 +7,16 @@ use super::declaration::{
     TransactionOwner, WriteClass, PINNED_MISSING_ACCEPTANCE, ROUTE_INVENTORY,
     RUNTIME_TABLE_WRITE_INVENTORY,
 };
-use model::{DetectedClass, RouteClass, Site, NOTE_PROPERTY_SQL_CONSTANTS, STORE_WRITES};
+use model::{
+    DetectedClass, RouteClass, Site, NOTE_PROPERTY_SQL_CONSTANTS, RESTORE_IMPORT_CALLERS,
+    STORE_WRITES,
+};
 use quote::ToTokens;
 use source_inventory::{
-    check_inventory, check_population, check_sql_asset_reach, check_store_trait_methods,
-    is_finalized_candidate_site, live_workspace_sources, live_workspace_sql,
-    scan_migration_sources, scan_source_population, scan_source_population_with_sql, scan_sources,
+    check_inventory, check_population, check_restore_import_reach, check_sql_asset_reach,
+    check_storage_write_reach, check_store_trait_methods, is_finalized_candidate_site,
+    live_workspace_sources, live_workspace_sql, scan_migration_sources, scan_source_population,
+    scan_source_population_with_sql, scan_sources,
 };
 use sql_routes::{sql_fixed_key_paths, sql_single_key_path, sql_target, sql_unclassified_write};
 use static_sql_source::StaticSqlSources;

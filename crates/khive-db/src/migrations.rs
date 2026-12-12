@@ -337,6 +337,19 @@ const V34_UP: &str = include_str!("../sql/034-notes-namespace-created.sql");
 const V35_UP: &str = include_str!("../sql/035-notes-unread-probe-recipient-type-direction.sql");
 const V36_UP: &str = include_str!("../sql/036-events-operation-attribution.sql");
 const V37_UP: &str = include_str!("../sql/037-entity-versions.sql");
+
+/// Trusted `CREATE TRIGGER` statement for `entities_version_insert_guard`,
+/// sliced directly from migration V37 (`sql/037-entity-versions.sql`).
+pub(crate) fn entities_version_insert_guard_ddl() -> &'static str {
+    let start = V37_UP
+        .find("CREATE TRIGGER IF NOT EXISTS entities_version_insert_guard")
+        .expect("V37_UP must define entities_version_insert_guard");
+    let tail = &V37_UP[start..];
+    let end = tail
+        .find("END;")
+        .expect("entities_version_insert_guard in V37_UP must terminate with END;");
+    &tail[..end + "END;".len()]
+}
 const V38_UP: &str = include_str!("../sql/038-entities-legacy-type-index.sql");
 const V39_UP: &str = include_str!("../sql/039-knowledge-cursor-indexes.sql");
 const SESSION_IDENTITY_UP: &str = include_str!("../sql/040-session-source-scope.sql");

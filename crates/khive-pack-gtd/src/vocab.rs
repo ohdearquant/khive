@@ -1,6 +1,6 @@
 //! GTD pack vocabulary: handler definitions, edge rules, note kind specs, and schema plan.
 
-use khive_runtime::{NoteKindSpec, NoteLifecycleSpec};
+use khive_runtime::{NoteKindSpec, NoteLifecycleSpec, PackPostgresMigration};
 use khive_types::{
     EdgeEndpointRule, EdgeRelation, EndpointKind, HandlerDef, IdResolutionMode, ParamDef,
     VerbCategory, Visibility,
@@ -117,6 +117,13 @@ pub(crate) static GTD_SCHEMA_PLAN_STMTS: [&str; 2] = [
     khive_runtime::sql!("task-lifecycle-audit-ddl"),
     khive_runtime::sql!("task-lifecycle-audit-note-index"),
 ];
+
+/// Forward-only Postgres migrations creating the GTD pack's current end state.
+pub(crate) static GTD_POSTGRES_MIGRATIONS: [PackPostgresMigration; 1] = [PackPostgresMigration {
+    version: 1,
+    name: "lifecycle_audit",
+    text: include_str!("../sql/postgres/001-lifecycle-audit.pgsql"),
+}];
 
 /// Illocutionary classification (Searle 1976):
 ///   Directive  — attempts to get hearer to do something

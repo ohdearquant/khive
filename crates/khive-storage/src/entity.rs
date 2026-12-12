@@ -259,7 +259,7 @@ pub type EntityTypeCounts = Vec<(Option<String>, u64)>;
 
 /// Entity CRUD operations over the entities substrate table.
 #[async_trait]
-pub trait EntityStore: Send + Sync + 'static {
+pub trait EntityStore: Send + Sync {
     /// Insert at version one or update the current row and advance its version once.
     /// Incoming version values do not override the stored counter. Raw SQL replacement
     /// of an existing entity is forbidden: use a conflict UPDATE or the typed store.

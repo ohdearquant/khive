@@ -1,7 +1,7 @@
 use super::*;
 
-/// The tables the core and knowledge graph migration creates.
-const TABLES: [&str; 10] = [
+/// The tables the core migrations create.
+const TABLES: [&str; 11] = [
     "entities",
     "entities_seq",
     "entity_keys",
@@ -12,6 +12,7 @@ const TABLES: [&str; 10] = [
     "notes_seq",
     "events",
     "event_observations",
+    "khive_writer_claim",
 ];
 
 fn without_comments(sql: &str) -> String {
@@ -97,11 +98,52 @@ fn the_migration_never_changes_the_search_path_or_keeps_session_state() {
 }
 
 #[test]
-fn versions_start_at_one_and_rise_by_one() {
-    for (index, migration) in MIGRATIONS.iter().enumerate() {
-        assert_eq!(migration.version, index as i64 + 1);
+fn versions_start_at_one_and_strictly_increase() {
+    assert!(!MIGRATIONS.is_empty());
+    assert_eq!(MIGRATIONS[0].version, 1);
+    for pair in MIGRATIONS.windows(2) {
+        assert!(
+            pair[1].version > pair[0].version,
+            "migration versions must strictly increase: {} followed by {}",
+            pair[0].version,
+            pair[1].version
+        );
     }
-    assert_eq!(SCHEMA_VERSION, MIGRATIONS.len() as i64);
+    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(
+        SCHEMA_VERSION,
+        MIGRATIONS.last().expect("at least one migration").version
+    );
+}
+
+#[test]
+fn migration_005_names_the_note_external_id_index_constant() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 5)
+        .expect("migration 5 registered");
+    assert!(migration.sql.contains(NOTE_EXTERNAL_ID_INDEX));
+}
+
+#[test]
+fn migration_006_names_the_writer_claim_table_constant() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 6)
+        .expect("migration 6 registered");
+    assert!(migration.sql.contains(WRITER_CLAIM_TABLE));
+}
+
+#[test]
+fn migration_005_gates_import_versions_on_table_owner_membership() {
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == 5)
+        .expect("migration 5 registered");
+    assert!(migration.sql.contains("khive.import_versions"));
+    assert!(migration.sql.contains("pg_has_role("));
+    assert!(migration.sql.contains("relowner"));
+    assert!(migration.sql.contains("TG_RELID"));
 }
 
 #[test]
@@ -132,4 +174,11 @@ fn an_identifier_is_quoted_with_its_quotes_doubled() {
     assert_eq!(ledger_name("kg_one"), "\"kg_one\".khive_schema_migrations");
     assert!(ledger_ddl("kg_one")
         .starts_with("CREATE TABLE IF NOT EXISTS \"kg_one\".khive_schema_migrations ("));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "render_schema_sql requires a validated Postgres schema name")]
+fn render_schema_sql_debug_asserts_validated_schema_name() {
+    let _ = render_schema_sql("CREATE TABLE {schema}.t (id BIGINT);", "bad;schema");
 }

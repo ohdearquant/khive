@@ -41,6 +41,7 @@ impl Pack for GitPack {
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: "git",
         statements: &GIT_SCHEMA_PLAN_STMTS,
+        postgres: &[],
     });
 }
 

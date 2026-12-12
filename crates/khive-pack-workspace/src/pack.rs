@@ -35,6 +35,7 @@ impl Pack for WorkspacePack {
             last_hash TEXT,
             last_synced_at INTEGER
         )"],
+        postgres: &[],
     });
 }
 

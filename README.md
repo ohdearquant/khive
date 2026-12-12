@@ -103,7 +103,7 @@ request(ops="[v1(...), v2(...), v3(...)]")             # parallel batch (max 100
 request(ops="[{\"tool\":\"v1\",\"args\":{...}}, ...]") # equivalent JSON form
 ```
 
-The documented catalog exposes 190 verbs across 14 packs when those packs are selected together.
+The documented catalog exposes 193 verbs across 14 packs when those packs are selected together.
 The active set depends on the build and selection; use `request(ops="verbs()")` to inspect it:
 
 | Pack          | Prefix       | Verbs | What it does                                                                                                                                                                                                                                                                      |
@@ -119,7 +119,7 @@ The active set depends on the build and selection; use `request(ops="verbs()")` 
 | **tool**      | `tool.`      | 18    | Capability registry, discovery by capability, and use policy: check/request/grant (ADR-180)                                                                                                                                                                                       |
 | **exec**      | `exec.`      | 9     | One declared command in a sandbox over a materialized tree, receipts for every run (ADR-181)                                                                                                                                                                                      |
 | **git**       | `git.`       | 34    | Ingest, branch/commit/update_ref/push (ADR-108), dev loop: checkout, fetch, diff, merge, gates, receipts, reconcile, status, log, ancestry, init, PR open/review/merge/state/edit/close/ready/update/list, issue read/list/open/comment/close, check log, branch delete (ADR-182) |
-| **code**      | `code.`      | 4     | Source ingest and registered-map list, search, dependency reads (ADR-085, ADR-139)                                                                                                                                                                                                |
+| **code**      | `code.`      | 7     | Source ingest, registered-map reads, map coupling, health and cycles (ADR-085, ADR-139)                                                                                                                                                                                           |
 | **workspace** | _(none)_     | 0     | Adds the `workspace` entity kind + `contains` endpoint rules to git/gtd/session notes (#873)                                                                                                                                                                                      |
 | **blob**      | `blob.`      | 9     | Content-addressed `put`/`get`/`stat`, staged `begin`/`put_part`/`commit`/`abort`, and opt-in `blob.import`/`blob.export` file transfers over `BlobStore` (ADR-111, ADR-173)                                                                                                       |
 
@@ -188,7 +188,7 @@ records what's connected, in which direction, and why.
 │  khive-pack-session:   session records, search, stats, vacuum (7 verbs)    │
 │  khive-pack-git:       provenance ingest + writes (34 verbs)  │
 │  khive-pack-code:      source ingest (L1 manifest + L1.5      │
-│                        import-scan) + map reads (4 verbs)                   │
+│                        import-scan) + map reads (7 verbs)                   │
 │  khive-pack-workspace: workspace entity + contains endpoint   │
 │                        rules (0 verbs)                        │
 │  khive-pack-blob:      content-addressed object storage       │

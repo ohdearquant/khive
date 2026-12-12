@@ -355,7 +355,7 @@ async fn conforms(store: &Store, operation: &str, version: Value) -> bool {
         .is_empty()
 }
 
-// A37.2, A37.3, A37.5: the proposal stores its base, the diff by part and the measure, whose four
+// A37.2, A37.3, A37.5: the proposal stores its base, the diff by part and the measure, whose five
 // comparison counts add up to the population and agree with conform read operation by operation.
 #[tokio::test]
 async fn a_later_version_stores_its_base_its_diff_and_its_measure() {
@@ -438,8 +438,9 @@ async fn a_later_version_stores_its_base_its_diff_and_its_measure() {
             comparison["proposed_only"].as_u64(),
             comparison["base_only"].as_u64(),
             comparison["neither"]["count"].as_u64(),
+            comparison["not_measured"].as_u64(),
         ],
-        expected.map(|count| Some(count as u64)),
+        [expected[0], expected[1], expected[2], expected[3], 0].map(|count| Some(count as u64)),
         "{measure}"
     );
     // The operation with the reviewer's act conforms to the base only.

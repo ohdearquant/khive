@@ -28,7 +28,7 @@ An always-machine-readable copy of this page is at
 | `knowledge` | 21    | `KHIVE_PACKS=kg,knowledge`                 | Yes                 |
 | `session`   | 7     | `KHIVE_PACKS=kg,session`                   | Yes                 |
 | `git`       | 34    | `KHIVE_PACKS=kg,git`                       | Yes                 |
-| `code`      | 4     | `KHIVE_PACKS=kg,code`                      | Yes                 |
+| `code`      | 7     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
 | `tool`      | 18    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
@@ -3808,7 +3808,7 @@ observed `from`, requested `to`, whether the move was a fast-forward, and `recei
 | `reason`               | string  | no       | Operator note stored with the receipt.                |
 | `session_id`           | string  | no       | Session label copied to the receipt.                  |
 
-## `code` pack — 4 verbs
+## `code` pack — 7 verbs
 
 Deterministic source-code map ingest (ADR-085 Amendment 2, PR #1039). Loaded by default;
 set `KHIVE_PACKS=kg,code` to select only the base and code packs. Also registers the
@@ -3846,6 +3846,20 @@ code.list(map="workspace", kind="project", limit=500)
 code.search(map="workspace", query="parser", limit=20)
 code.deps(map="workspace", id="<project-id>", direction="incoming", max_depth=1)
 ```
+
+### `code.coupling`, `code.health`, `code.cycles` — Assertive
+
+Analyze one registered code map (ADR-085 Amendment 4, ADR-139). `map` is required: a
+registered map name, resolved as `code.deps` resolves it; filesystem paths and a `db`
+argument are refused, and no verb creates a file or runs migrations.
+
+| Verb            | Required | Optional                                                              | Result                                                                                                             |
+| --------------- | -------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `code.coupling` | `map`    | `level` (`module` default, or `project`), `top_n` (1–500, default 50) | Ranked live module edge degrees, or distinct project dependency neighbors                                          |
+| `code.health`   | `map`    | `top_n` (1–100, default 10)                                           | One coherent snapshot: kind and relation counts, coupling outliers, zero-incoming candidates and cyclic components |
+| `code.cycles`   | `map`    | `limit` (1–100, default 20), `max_members` (1–1000, default 100)      | Cyclic module components, self-loops included, with full `member_count` and bounded members                        |
+
+See `crates/khive-pack-code/docs/api/analysis.md` for the result fields.
 
 ### `code.ingest` — Commissive
 

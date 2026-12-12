@@ -14,6 +14,10 @@ description = "GTD verb pack — task lifecycle (assign/next/complete/transition
 [lib]
 bench = false
 
+[features]
+default = []
+postgres = []
+
 [dependencies]
 khive-types = { version = "0.28.0", path = "../khive-types", features = ["serde"] }
 khive-runtime = { version = "0.28.0", path = "../khive-runtime" }
@@ -29,6 +33,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 khive-db = { version = "0.28.0", path = "../khive-db", features = ["test-support"] }
+khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres", features = ["postgres"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 khive-runtime = { version = "0.28.0", path = "../khive-runtime", features = ["test-internals"] }

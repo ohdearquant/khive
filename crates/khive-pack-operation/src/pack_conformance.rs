@@ -4,14 +4,35 @@ use serde_json::json;
 
 use super::{
     check_document_types, check_places, check_terms, check_value_types, col_bytes, col_i64,
-    col_opt_text, col_text, compile_document, digest, named_fields, read_fields, step_type_refs,
-    stmt, text, write_canonical_field_names, Applied, Available, BTreeMap, Document, HashMap,
-    NamespaceToken, OperationPack, OperationType, Params, RuntimeError, SqlValue, StepType, Value,
-    VerbRegistry,
+    col_opt_i64, col_opt_text, col_text, compile_document, digest, named_fields, read_fields,
+    step_type_refs, stmt, text, write_canonical_field_names, Applied, Available, BTreeMap,
+    Document, HashMap, NamespaceToken, OperationPack, OperationType, Params, RuntimeError, SqlRow,
+    SqlValue, StepType, Value, VerbRegistry,
 };
 
 /// The most applying records one conform read of an operation takes.
 pub(super) const CONFORM_RECORD_LIMIT: usize = 4096;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's pause in `records_and_highest` after the statement that reads the records: the
+    /// first is told when the statement has run, and the read waits for the second, so a test can
+    /// append a record between that statement and the rest of the call.
+    pub(super) static AFTER_RECORDS_READ: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+}
+
+#[cfg(test)]
+async fn paused_after_records_read() {
+    if let Ok((reached, release)) =
+        AFTER_RECORDS_READ.try_with(|(reached, release)| (reached.clone(), release.clone()))
+    {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
 
 /// The one operation type of a compiled candidate, with the step type of each of its steps read
 /// against its pin.
@@ -150,23 +171,45 @@ impl OperationPack {
             return Ok(None);
         }
         rows.iter()
-            .map(|row| {
-                let payload =
-                    serde_json::from_slice(&col_bytes(row, "payload_bytes")?).map_err(|error| {
-                        RuntimeError::Internal(format!(
-                            "operation {operation_id}: record payload: {error}"
-                        ))
-                    })?;
-                Ok(Applied {
-                    sequence: col_i64(row, "sequence")?,
-                    observed_us: col_i64(row, "observed_at_us")?,
-                    key: col_text(row, "caller_key")?,
-                    recorded_by: col_opt_text(row, "recorded_by")?,
-                    payload,
-                })
-            })
+            .map(|row| applied_row(operation_id, row))
             .collect::<Result<Vec<Applied>, RuntimeError>>()
             .map(Some)
+    }
+
+    /// The records `bounded_measure_records` reads with no observed cut, beside the operation's
+    /// highest record sequence, typing records counted, taken in the same statement (A41.3): a
+    /// record appended while a call runs is in both or in neither. Past [`CONFORM_RECORD_LIMIT`]
+    /// the records are none and the sequence is still given.
+    pub(super) async fn records_and_highest(
+        &self,
+        operation_id: &str,
+    ) -> Result<(Option<Vec<Applied>>, i64), RuntimeError> {
+        let mut reader = self.runtime.sql().reader().await?;
+        let rows = reader
+            .query_all(stmt(
+                include_str!("../sql/conformance-records-highest.sql"),
+                vec![
+                    text(operation_id),
+                    SqlValue::Integer((CONFORM_RECORD_LIMIT + 1) as i64),
+                ],
+            ))
+            .await?;
+        drop(reader);
+        #[cfg(test)]
+        paused_after_records_read().await;
+        let mut highest = 0;
+        let mut applied = Vec::with_capacity(rows.len());
+        for row in &rows {
+            highest = col_i64(row, "highest")?;
+            // An operation holding no record the read takes gives one row with the sequence alone.
+            if col_opt_i64(row, "sequence")?.is_some() {
+                applied.push(applied_row(operation_id, row)?);
+            }
+        }
+        if applied.len() > CONFORM_RECORD_LIMIT {
+            return Ok((None, highest));
+        }
+        Ok((Some(applied), highest))
     }
 
     /// The exact pre-publication checks shared with `define`. All external operations here are
@@ -199,4 +242,18 @@ impl OperationPack {
             .map_err(|refusal| params.refused(refusal))?;
         Ok((document, held))
     }
+}
+
+/// One record row as a conform read takes it.
+fn applied_row(operation_id: &str, row: &SqlRow) -> Result<Applied, RuntimeError> {
+    let payload = serde_json::from_slice(&col_bytes(row, "payload_bytes")?).map_err(|error| {
+        RuntimeError::Internal(format!("operation {operation_id}: record payload: {error}"))
+    })?;
+    Ok(Applied {
+        sequence: col_i64(row, "sequence")?,
+        observed_us: col_i64(row, "observed_at_us")?,
+        key: col_text(row, "caller_key")?,
+        recorded_by: col_opt_text(row, "recorded_by")?,
+        payload,
+    })
 }

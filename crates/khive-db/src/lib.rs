@@ -92,6 +92,8 @@ mod statement_observer;
 pub mod stores;
 /// Append-only NDJSON writer-timeout event sink (crate-internal).
 mod timeout_sink;
+/// Preservation-mode NDJSON export, import, and parity reporting (ADR-228 R11).
+pub mod transfer;
 /// Metadata-only copy-size estimate for guarded VACUUM admission.
 mod vacuum_capacity;
 /// Cross-process WAL-pin attribution sidecar (ADR-091 Amendment 2 Plank B).
@@ -163,6 +165,10 @@ pub use read_cancellation::{
 pub use sql_bridge::SqlBridge;
 #[cfg(any(test, feature = "test-support"))]
 pub use statement_observer::{StartedStatement, StatementStartObservation};
+pub use transfer::{
+    export_ndjson, import_ndjson, parity_report, ParityReport, TableParity, TransferSummary,
+    TransferTable,
+};
 pub use writer_task::WriterTaskHandle;
 
 #[cfg(test)]

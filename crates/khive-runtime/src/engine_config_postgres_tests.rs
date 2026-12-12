@@ -161,4 +161,26 @@ mod postgres_section {
         let err = load_err(&format!("{BACKEND}\n{SETTINGS}search_path = \"public\"\n"));
         assert!(err.to_string().contains("unknown field `search_path`"), "{err}");
     }
+
+    #[test]
+    fn root_cert_path_is_optional_and_refuses_empty() {
+        let default_cfg: KhiveConfig = toml::from_str(&format!("{BACKEND}\n{SETTINGS}")).unwrap();
+        assert!(default_cfg.postgres["main"].root_cert_path.is_none());
+
+        let with_ca = format!("{BACKEND}\n{SETTINGS}root_cert_path = \"/etc/khive/ca.pem\"\n");
+        let parsed: KhiveConfig = toml::from_str(&with_ca).unwrap();
+        assert_eq!(
+            parsed.postgres["main"].root_cert_path.as_deref(),
+            Some(std::path::Path::new("/etc/khive/ca.pem"))
+        );
+        let err = load_err(&with_ca);
+        assert!(
+            matches!(config_error_root(&err), ConfigError::PostgresBackendNotServed { name } if name == "main"),
+            "{err:?}"
+        );
+
+        let empty_ca = format!("{BACKEND}\n{SETTINGS}root_cert_path = \"\"\n");
+        let err = load_err(&empty_ca);
+        assert!(invalid_reason(&err, "main").contains("root_cert_path"));
+    }
 }

@@ -23,5 +23,10 @@ blake3 = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 
+[features]
+default = []
+postgres = ["khive-db-postgres/postgres"]
+
 [dev-dependencies]
+khive-db-postgres = { version = "0.28.0", path = "../khive-db-postgres" }
 tokio = { workspace = true, features = ["full"] }
