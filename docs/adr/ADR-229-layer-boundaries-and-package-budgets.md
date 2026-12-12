@@ -133,6 +133,27 @@ without a corresponding actual member and row in the other file fails the check.
    change for a new base package makes the corresponding cap below exact or lowers it. Names
    in the table refer to packages. Each member has its own allowlist. The implementation
    records those names and their allowed kinds explicitly. Adding a crate to an allowlist is a separate reviewable decision.
+5. Freeze each package's tracked `.sql` file count and physical line count in `budgets.toml`
+   at `945bb119`. Count a final unterminated line as in rule 2. Across `crates/` the totals
+   are 567 files and 7,043 lines. Both `khive-storage` and `khive-db-postgres` start at zero
+   for both counts. Neither aggregate may rise. Count two classes separately in each package.
+   - Migration files stay with their owner. Preserve deployed bytes, ledger identities and
+     checksums. A new migration requires a reviewed raise naming its ADR or issue on that
+     package's budget line, within both aggregate limits.
+   - Count all other files as executable statements, including fixtures. Ratchet down both
+     counts. A pack reaches zero executable statements when it connects under ADR-230.
+     Only the PR that connects a statement in `khive-storage` may transfer its exact file
+     and line balance from the source package to storage. Debit and credit together.
+     Remove any savings from the ceilings.
+   - Moving text inline cannot evade the checks. Above storage, enforce the SQL construction
+     and unregistered-statement checks in D2 and ADR-230 D3. Inside `khive-storage` each
+     line of SQL in Rust counts toward the Rust ceiling.
+   - Apply the same two classes, ceilings and transfer rules separately to tracked `.pgsql`
+     files: 87 files and 3,138 lines at `945bb119`, including 6 files and 585 lines in
+     `khive-db-postgres`. Renaming a file or changing its extension does not clear its charge.
+
+The table gives caps **on entry to the layer**. Until connection the recorded flat limits and
+exact edge exceptions apply. A smaller measured value on connection wins.
 
 | Package             |  Lines | Workspace | External | Permitted normal external names                                                                                                                                                                                           |
 | ------------------- | -----: | --------: | -------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -153,12 +174,20 @@ without a corresponding actual member and row in the other file fails the check.
 | khive-storage       | 15,978 |         2 |       10 | async-trait, blake3, chrono, serde, serde_json, thiserror, tokio, tracing, unicode-general-category, uuid                                                                                                                 |
 | khive-db-postgres   | 18,232 |         2 |       13 | async-trait, chrono, futures, postgres-types, rustls, serde, serde_json, sha2, tokio, tokio-postgres, tokio-postgres-rustls, uuid, webpki-roots                                                                           |
 
-The transferred caps apply when a package enters its layer. Until then its recorded flat
-baseline and exact edge exceptions apply. A smaller measured value on connection wins.
-The three changes to direct workspace counts reserve only these named edges on connection.
-
-- `khive-capability` drops its four flat edges and may depend only on `khive-abi`. Bind the
-  store and proof implementations in composition.
+- To reach 18,232 / 2 / 13, `khive-db-postgres` sheds at least 4,484 counted lines and its
+  direct edges to `khive-score`, `blake3` and `icu_normalizer` by consolidating shared scoring
+  and text handling in `khive-retrieval` through composition and digest work in
+  `khive-storage`, keeping native I/O in the Postgres store. Measure and obtain approval
+  before transferring the `icu_normalizer` declaration. Keep D2's dependency direction and
+  the recipients' caps.
+- Keep `khive-storage` at 15,978 lines. Move the 607-line inline test module at
+  `src/transfer.rs:815–1421` into `src/transfer/tests.rs`, retaining every test and a
+  two-line conditional module declaration. This releases 605 counted lines for the first
+  ADR-230 D3 registry and earns zero reduction in the tree. Further growth requires
+  consolidation or a reviewed raise naming its ADR or issue.
+- `khive-capability` replaces its four flat dependencies on `khive-db`, `khive-storage`,
+  `khive-lion-core` and `khive-types` with one edge to `khive-abi` for the contracts,
+  leaving the store and proof implementations with their providers bound by composition.
 - `khive-gate` replaces its flat `khive-types` edge with `khive-abi` and `khive-capability`
   for request types and grant checks.
 - `khive-types` starts with zero workspace edges. Its one permitted edge is `khive-abi` for
@@ -240,6 +269,10 @@ One tenant's schema and role grants remain isolated from every other tenant.
   one-unit increase, even if another metric falls.
   Nested test directories, inline test blocks and a production include from a test path have
   distinct positive and negative fixtures.
+- A one-file or one-line SQL increase fails independently per class and package, except for
+  the recorded migration raise or the exact paired transfer in D3.5. Test both totals, a
+  credit without a connection, an unmatched debit, inline evasion and a connected pack
+  retaining one statement. A balanced connection and an unchanged migration pass.
 - A second owner, an unrelated budget edit and a missing design reference fail. A transfer
   with exactly one final owner and no duplicate implementation passes.
 - A reproducible report spans a daylight-saving change. The complete member totals agree with
