@@ -6594,6 +6594,12 @@ than the current one, because the call named it, reads as superseded from its pu
 version with no pins gives `form_revisions` as null and `unpinned_forms`, the forms its steps'
 document types have at the read.
 
+Three members share the name `form_revisions` and name one list of pins: as a call gives it, as a
+version stores it, and as `contract` reads it. The call member of `define` and `propose` is a list
+of `{form, revision}` (A44.1); the published member in a version's bytes is a list of
+`{form, revision, document_type}` (A44.1); the `contract` reply member is a list of
+`{form, revision, current, superseded}`, as above.
+
 `check(type, mode="sources")` (A39.5) gains `form_revision_superseded`: each pin whose revision is
 not current, with the current revision, and each `declared` source (A39.3) whose `form` the
 version pins and whose `revision` is not that pin, with the line it is a source of. It gains
@@ -6636,14 +6642,18 @@ from its publication time.
 
 Whoever may `define` or `propose` the version sets `effective_from`, and nobody else. Because the
 date is outside every digest, the approvers do not approve it: an approval covers what a version
-asks, not the date from which it applies. `contract` takes `as_of`, defaulting to the call's time,
-and gives `effective_from` and `in_force`, whether the version is in force at that `as_of`, with the
-`as_of` it read.
+asks, not the date from which it applies. What that leaves to whoever may define or propose is
+moving the start of an approved version earlier or later; it never makes an earlier version taken
+ahead of a later one in force, since `open` selects by version (below). `contract` takes `as_of`,
+defaulting to the call's time, and gives `effective_from`, `effective_from_set` (`{by, at}`, the
+actor that last set the date and when, so an approver sees a moved date) and `in_force`, whether
+the version is in force at that `as_of`, with the `as_of` it read.
 
 A version is in force at a time T when it is approved (A21.3, read at the call) and its
 `effective_from` is at or before T, or when it names no approvers and is in force without approval
-as said below. `open(type, as_of?)` with no `version` opens the version in
-force at `as_of` with the latest `effective_from`, the greater version on a tie. `as_of` defaults to
+as said below. `open(type, as_of?)` with no `version` opens the greatest version in force at
+`as_of`. `effective_from` decides only when a version starts: it never puts an earlier version ahead
+of a later one that is in force. `as_of` defaults to
 the time of the call. `observed_at` stays the operation's own time (A15.1) and never picks the
 version: an `open` that states a past `observed_at` and no `as_of` takes the version in force now.
 `open` records the `as_of` it read beside the version it took, and every later read and replay of
@@ -6664,7 +6674,13 @@ A `define` of a later version is no longer a way around approval. It still publi
 a bundle defined into a store (A10) and exported again gives the same bytes. Such a version counts
 an approval for a part only when the approval's role is allowed by its own `approvers` (A21.3) and,
 for a part the newest approved earlier version has, by that version, as a proposal for it would
-need (A21.1). Until it is approved it is in force nowhere, `open` takes it only by name with
+need (A21.1). An approval carries to a later version only from the version it follows: a part of
+version N counts an approval held for an earlier version, with no `approve` call on N, only when
+the newest approved version below N has a part with the same digest. A digest last held by an older
+version and changed since is asked again, so a version that brings back an older version's bytes
+after a later version changed a part is not approved until that part is approved again. A21.2's
+version-only republish still keeps every approval, since the version it follows has the same
+digests. Until it is approved it is in force nowhere, `open` takes it only by name with
 `unapproved: true`, and it gives no roles to the next proposal: A21.1's roles for a later proposal
 are read from the newest version that is approved or was published by an approval. This replaces
 A21.3's last sentence.
@@ -6679,7 +6695,7 @@ nowhere, so a `define` that leaves out `approvers` is not a way around approval 
 that names approvers and is not approved is never taken by `open` with no `version`.
 
 This changes `open` for existing callers on a type whose versions name approvers: with no `version`
-it took the latest published version, and now takes the newest version in force. The CHANGELOG
+it took the latest published version, and now takes the greatest version in force. The CHANGELOG
 carries this as an upgrade note, and the help of `open`, `define`, `propose` and `contract` says it.
 
 Approvals are rows of their own (A21.3), and no bundle path holds one (A10.1), so neither `export`
@@ -6746,7 +6762,13 @@ Point 5:
   `unapproved: true` it opens, and `get` gives `opened_unapproved: true`.
 - A `define` of version 3 naming roles of its own is not in force and gives no roles to the next
   proposal until approved under version 2's roles for the parts version 2 has.
-- A version-only republish naming a new `effective_from` keeps every approval.
+- A version-only republish naming a new `effective_from` keeps every approval, and `contract` gives
+  `effective_from_set` with the actor and time of that republish.
+- Versions 1 and 2 approved, T1 before T2; version 1 republished with an `effective_from` after T2:
+  `open` with no `version` after that time still takes version 2.
+- Version 3 defined with version 1's bytes after version 2 changed a part: version 3 is not approved
+  until that part is approved again, and `open` with no `version` takes version 2.
+- Version 3 identical to version 2 (version-only): approved with no `approve` call.
 - `contract` gives `effective_from` and `in_force` with the `as_of` it read: false before T1 and
   true from T1 for version 1.
 - A type none of whose versions names approvers: `open` with no `version` and no `unapproved` opens
