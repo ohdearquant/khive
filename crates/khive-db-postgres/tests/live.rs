@@ -9,7 +9,9 @@
 mod common;
 
 use common::{count, drop_schema, fresh_schema, live_url, take_test_claim};
-use khive_db_postgres::{OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS};
+use khive_db_postgres::{
+    OpenMode, PostgresStore, PostgresStores, LEDGER_TABLE, MIGRATIONS, WRITER_CLAIM_TABLE,
+};
 use khive_storage::{EntityAliasOrigin, EntityFilter, EntityStore, StorageError};
 use uuid::Uuid;
 
@@ -36,11 +38,11 @@ async fn a_migration_applies_once_and_the_ledger_records_it() {
             "SELECT count(*) FROM information_schema.tables WHERE table_schema = '{schema}' \
              AND table_name IN ('entities', 'entities_seq', 'entity_keys', 'entity_aliases', \
              'graph_edges', 'graph_edges_seq', 'notes', 'notes_seq', 'events', \
-             'event_observations', '{LEDGER_TABLE}')"
+             'event_observations', '{WRITER_CLAIM_TABLE}', 'attachments', '{LEDGER_TABLE}')"
         ),
     )
     .await;
-    assert_eq!(tables, 11);
+    assert_eq!(tables, 13);
     drop_schema(&mut store).await;
 }
 
@@ -1562,6 +1564,7 @@ async fn ndjson_export_and_import_round_trip_byte_identically_and_refuse_non_emp
             notes: 2,
             events: 2,
             event_observations: 4,
+            attachments: 0,
         }
     );
 
@@ -2187,6 +2190,39 @@ async fn schema_at_migration_001_upgrades_to_005_on_reopen() {
     drop(stores);
     drop_schema(&mut upgraded).await;
     drop_schema(&mut witness).await;
+}
+
+fn url_for_role(
+    base: &khive_storage::PostgresUrl,
+    role: &str,
+    password: &str,
+) -> khive_storage::PostgresUrl {
+    let login_user = match base.user().and_then(|user| user.split_once('.')) {
+        Some((_, tenant)) => format!("{role}.{tenant}"),
+        None => role.to_owned(),
+    };
+    let host = if base.host().contains(':') {
+        format!("[{}]", base.host())
+    } else {
+        base.host().to_owned()
+    };
+    let mut text = format!("postgres://{login_user}:{password}@{host}:{}", base.port());
+    if let Some(db) = base.database() {
+        text.push('/');
+        text.push_str(db);
+    }
+    if !base.params().is_empty() {
+        text.push('?');
+        for (index, (name, value)) in base.params().iter().enumerate() {
+            if index > 0 {
+                text.push('&');
+            }
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+        }
+    }
+    khive_storage::PostgresUrl::parse(&text).expect("valid role Postgres URL")
 }
 
 #[tokio::test]
@@ -4229,6 +4265,8 @@ async fn dump_sqlite_core_tables(backend: &khive_db::StorageBackend) -> Vec<Vec<
          FROM events ORDER BY created_at ASC, id ASC",
         "SELECT event_id, entity_id, referent_kind, role, position \
          FROM event_observations ORDER BY event_id ASC, role ASC, position ASC",
+        "SELECT record_uuid, substrate, role, content_ref, media_type, size_bytes, created_at \
+         FROM attachments ORDER BY record_uuid ASC, role ASC",
     ];
     let mut tables = Vec::with_capacity(queries.len());
     for query in queries {
@@ -4248,7 +4286,7 @@ async fn dump_sqlite_core_tables(backend: &khive_db::StorageBackend) -> Vec<Vec<
 async fn dump_postgres_core_tables(store: &mut PostgresStore) -> Vec<Vec<String>> {
     let s = format!("\"{}\"", store.schema());
     let tx = store.read_transaction().await.expect("read tx");
-    let mut out = Vec::with_capacity(7);
+    let mut out = Vec::with_capacity(8);
 
     // 1. Entities
     let rows = tx
@@ -4492,6 +4530,36 @@ async fn dump_postgres_core_tables(store: &mut PostgresStore) -> Vec<Vec<String>
                     r.get::<_, String>(2),
                     r.get::<_, String>(3),
                     r.get::<_, i64>(4),
+                ])
+                .to_string()
+            })
+            .collect(),
+    );
+
+    // 8. Attachments
+    let rows = tx
+        .query_typed(
+            &format!(
+                "SELECT record_uuid, substrate, role, content_ref, media_type, size_bytes, \
+                        created_at \
+                 FROM {s}.attachments \
+                 ORDER BY record_uuid ASC, role ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("dump attachments");
+    out.push(
+        rows.into_iter()
+            .map(|r| {
+                serde_json::json!([
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, Option<String>>(4),
+                    r.get::<_, Option<i64>>(5),
+                    r.get::<_, i64>(6),
                 ])
                 .to_string()
             })
@@ -4804,8 +4872,9 @@ async fn postgres_to_sqlite_to_postgres_round_trip_preserves_rows_and_parity() {
     use chrono::{TimeZone, Utc};
     use khive_db::StorageBackend;
     use khive_storage::{
-        parity_report, DeleteMode, Edge, EdgeRelation, Entity, Event, EventOutcome, EventStore,
-        GraphStore, LinkId, Note, NoteStore, SubstrateKind, TransferStore, TransferTable,
+        parity_report, Attachment, AttachmentSubstrate, ContentRef, DeleteMode, Edge, EdgeRelation,
+        Entity, Event, EventOutcome, EventStore, GraphStore, LinkId, Note, NoteStore,
+        SubstrateKind, TransferStore, TransferTable,
     };
     use khive_types::{EventKind, RefResolution};
 
@@ -4886,6 +4955,17 @@ async fn postgres_to_sqlite_to_postgres_round_trip_preserves_rows_and_parity() {
         .expect("soft delete merged"));
 
     // Advance e_v4 to version 4 with canonical content_ref and seed keys & aliases.
+    pg_a.insert_attachment(Attachment {
+        record_uuid: e_v4_id,
+        substrate: AttachmentSubstrate::Entity,
+        role: "content".to_owned(),
+        content_ref: ContentRef::from_hex(content_ref_hex.clone()).expect("valid content_ref"),
+        media_type: None,
+        size_bytes: None,
+        created_at: 100,
+    })
+    .await
+    .expect("seed pg content attachment");
     {
         let tx = raw_a
             .write_transaction("seed_pg_fixture")
@@ -5234,6 +5314,1035 @@ async fn write_unit_commit_and_pooled_tx_dropped_after_one_poll_heal_and_recover
 
     drop(stores);
     drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn schema_at_migration_006_upgrades_to_007_and_read_only_refuses_while_pending() {
+    use tokio_postgres::types::Type;
+
+    let Some(url) = live_url() else { return };
+    let target_schema = fresh_schema("upg_006_007");
+    let witness_schema = fresh_schema("upg_007_wit");
+    let mut witness = PostgresStore::open(&url, &witness_schema, OpenMode::ReadWrite)
+        .await
+        .expect("open witness");
+
+    let s = format!("\"{target_schema}\"");
+    let mut applied_versions = Vec::new();
+    {
+        let tx = witness
+            .write_transaction("bootstrap_006")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "CREATE SCHEMA {s}; \
+             CREATE TABLE {s}.{LEDGER_TABLE} ( \
+                 version BIGINT PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 checksum TEXT NOT NULL, \
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT now() \
+             );"
+        ))
+        .await
+        .expect("create schema and ledger");
+        for migration in MIGRATIONS.iter().filter(|m| m.version < 7) {
+            let checksum = migration.checksum();
+            tx.batch_execute(&migration.render(&target_schema))
+                .await
+                .expect("apply pre-007 migration");
+            tx.query_typed(
+                &format!(
+                    "INSERT INTO {s}.{LEDGER_TABLE} (version, name, checksum) VALUES ($1, $2, $3)"
+                ),
+                &[
+                    (&migration.version, Type::INT8),
+                    (&migration.name, Type::TEXT),
+                    (&checksum, Type::TEXT),
+                ],
+            )
+            .await
+            .expect("record pre-007 migration");
+            applied_versions.push(migration.version);
+        }
+        tx.commit().await.expect("commit bootstrap");
+    }
+    assert_eq!(applied_versions, vec![1, 5, 6]);
+
+    // Read-only open refuses a schema at versions 1, 5, 6 while migration 7 is pending.
+    match PostgresStore::open(&url, &target_schema, OpenMode::ReadOnly).await {
+        Err(StorageError::Conflict {
+            operation, message, ..
+        }) => {
+            assert_eq!(operation, "postgres_schema_version");
+            assert!(message.contains("migration 7 (attachments)"), "{message}");
+            assert!(message.contains("is not applied"), "{message}");
+        }
+        other => panic!("expected missing-migration Conflict on read-only open, got {other:?}"),
+    }
+
+    // Read-write open applies migration 7 cleanly, and a second open is idempotent.
+    let mut upgraded = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("upgrade to 007");
+    let again = PostgresStore::open(&url, &target_schema, OpenMode::ReadWrite)
+        .await
+        .expect("idempotent reopen");
+    drop(again);
+
+    let held = upgraded.applied_migrations().await.expect("applied");
+    let expected: Vec<(i64, String)> = MIGRATIONS
+        .iter()
+        .map(|m| (m.version, m.checksum()))
+        .collect();
+    assert_eq!(held, expected);
+
+    // Verify attachments table, content_ref index, and untouched entities.content_ref column.
+    {
+        let tx = upgraded.read_transaction().await.expect("read");
+        let att_regclass = format!("{s}.attachments");
+        let idx_regclass = format!("{s}.idx_attachments_content_ref");
+        assert!(tx
+            .query_typed(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&att_regclass, Type::TEXT)]
+            )
+            .await
+            .expect("check table")[0]
+            .get::<_, bool>(0));
+        assert!(tx
+            .query_typed(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[(&idx_regclass, Type::TEXT)]
+            )
+            .await
+            .expect("check index")[0]
+            .get::<_, bool>(0));
+        let has_entity_content_ref = tx
+            .query_typed(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = 'entities' \
+                       AND column_name = 'content_ref' \
+                 )",
+                &[(&target_schema, Type::TEXT)],
+            )
+            .await
+            .expect("check entities.content_ref")[0]
+            .get::<_, bool>(0);
+        assert!(
+            has_entity_content_ref,
+            "entities.content_ref must remain intact"
+        );
+        tx.commit().await.expect("commit read");
+    }
+
+    // Read-only open now succeeds.
+    let ro = PostgresStore::open(&url, &target_schema, OpenMode::ReadOnly)
+        .await
+        .expect("ro after 007");
+    drop(ro);
+
+    drop_schema(&mut upgraded).await;
+    drop_schema(&mut witness).await;
+}
+
+#[tokio::test]
+async fn attachments_table_constraints_enforce_sqlite_rules_on_postgres() {
+    use tokio_postgres::types::Type;
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("att_chk");
+    let mut store = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open");
+    let s = format!("\"{schema}\"");
+    let valid_hex = "0123456789abcdef".repeat(4);
+
+    // Valid edge cases: printable ASCII boundaries (' ', '~'), U+00A0, non-ASCII, size_bytes = 0, NULLs.
+    {
+        let tx = store.write_transaction("valid_rows").await.expect("tx");
+        let sql = format!(
+            "INSERT INTO {s}.attachments \
+               (record_uuid, substrate, role, content_ref, media_type, size_bytes, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)"
+        );
+        for (idx, (substrate, role, media_type, size_bytes)) in [
+            ("entity", " ", Some("text/plain"), Some(0_i64)),
+            ("entity", "~", None, None),
+            (
+                "note",
+                "\u{00a0}",
+                Some("application/octet-stream"),
+                Some(42_i64),
+            ),
+            ("note", "日本語-role", None, Some(1_i64)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let uuid = format!("00000000-0000-4000-8000-00000000000{idx}");
+            let created_at = 100 + idx as i64;
+            tx.query_typed(
+                &sql,
+                &[
+                    (&uuid, Type::TEXT),
+                    (&substrate, Type::TEXT),
+                    (&role, Type::TEXT),
+                    (&valid_hex, Type::TEXT),
+                    (&media_type, Type::TEXT),
+                    (&size_bytes, Type::INT8),
+                    (&created_at, Type::INT8),
+                ],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("valid row {idx} failed: {e}"));
+        }
+        tx.commit().await.expect("commit valid");
+    }
+
+    // Invalid rows must each violate their exact named constraint.
+    struct InvalidRow<'a> {
+        record_uuid: &'a str,
+        substrate: &'a str,
+        role: &'a str,
+        content_ref: &'a str,
+        size_bytes: Option<i64>,
+        constraint: &'a str,
+    }
+    let bad_upper = "A".repeat(64);
+    let bad_non_hex = format!("{}g", "a".repeat(63));
+    let bad_newline = format!("{valid_hex}\n");
+    let invalid_cases = [
+        InvalidRow {
+            record_uuid: "r1",
+            substrate: "edge",
+            role: "content",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_substrate_check",
+        },
+        InvalidRow {
+            record_uuid: "r2",
+            substrate: "entity",
+            role: "",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r3",
+            substrate: "entity",
+            role: "\u{0001}",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r4",
+            substrate: "entity",
+            role: "a\tb",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r5",
+            substrate: "entity",
+            role: "a\nb",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r6",
+            substrate: "entity",
+            role: "\u{001f}",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r7",
+            substrate: "entity",
+            role: "\u{007f}",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r8",
+            substrate: "entity",
+            role: "\u{0080}",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r9",
+            substrate: "entity",
+            role: "\u{009f}",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_role_check",
+        },
+        InvalidRow {
+            record_uuid: "r10",
+            substrate: "entity",
+            role: "content",
+            content_ref: "abc",
+            size_bytes: None,
+            constraint: "attachments_content_ref_check",
+        },
+        InvalidRow {
+            record_uuid: "r11",
+            substrate: "entity",
+            role: "content",
+            content_ref: &bad_upper,
+            size_bytes: None,
+            constraint: "attachments_content_ref_check",
+        },
+        InvalidRow {
+            record_uuid: "r12",
+            substrate: "entity",
+            role: "content",
+            content_ref: &bad_non_hex,
+            size_bytes: None,
+            constraint: "attachments_content_ref_check",
+        },
+        InvalidRow {
+            record_uuid: "r13",
+            substrate: "entity",
+            role: "content",
+            content_ref: &bad_newline,
+            size_bytes: None,
+            constraint: "attachments_content_ref_check",
+        },
+        InvalidRow {
+            record_uuid: "r14",
+            substrate: "note",
+            role: "raw",
+            content_ref: &valid_hex,
+            size_bytes: Some(-1),
+            constraint: "attachments_size_bytes_check",
+        },
+        InvalidRow {
+            record_uuid: "00000000-0000-4000-8000-000000000000",
+            substrate: "entity",
+            role: " ",
+            content_ref: &valid_hex,
+            size_bytes: None,
+            constraint: "attachments_pkey",
+        },
+    ];
+
+    for case in invalid_cases {
+        let tx = store.write_transaction("invalid_row").await.expect("tx");
+        let sql = format!(
+            "INSERT INTO {s}.attachments \
+               (record_uuid, substrate, role, content_ref, media_type, size_bytes, created_at) \
+             VALUES ($1, $2, $3, $4, NULL, $5, 1)"
+        );
+        let err = tx
+            .query_typed(
+                &sql,
+                &[
+                    (&case.record_uuid, Type::TEXT),
+                    (&case.substrate, Type::TEXT),
+                    (&case.role, Type::TEXT),
+                    (&case.content_ref, Type::TEXT),
+                    (&case.size_bytes, Type::INT8),
+                ],
+            )
+            .await
+            .expect_err("constraint must reject row");
+        let db = err.as_db_error().expect("pg db error");
+        assert_eq!(
+            db.constraint(),
+            Some(case.constraint),
+            "rec={} role={:?} got db error {db:?}",
+            case.record_uuid,
+            case.role
+        );
+        drop(tx);
+    }
+
+    drop_schema(&mut store).await;
+}
+
+#[tokio::test]
+async fn attachment_store_inserts_and_lists_in_stable_order() {
+    use khive_storage::{Attachment, AttachmentSubstrate, ContentRef};
+
+    let Some(url) = live_url() else { return };
+    let schema = fresh_schema("att_store");
+    let writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("open rw");
+    let stores = PostgresStores::new(writer);
+
+    let id_a = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+    let id_b = Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
+
+    let a_thumb = Attachment {
+        record_uuid: id_a,
+        substrate: AttachmentSubstrate::Entity,
+        role: "thumbnail".to_owned(),
+        content_ref: ContentRef::from_hex("11".repeat(32)).unwrap(),
+        media_type: Some("image/png".to_owned()),
+        size_bytes: Some(256),
+        created_at: 200,
+    };
+    let a_content = Attachment {
+        record_uuid: id_a,
+        substrate: AttachmentSubstrate::Entity,
+        role: "content".to_owned(),
+        content_ref: ContentRef::from_hex("22".repeat(32)).unwrap(),
+        media_type: Some("text/markdown".to_owned()),
+        size_bytes: Some(1024),
+        created_at: 100,
+    };
+    let b_raw = Attachment {
+        record_uuid: id_b,
+        substrate: AttachmentSubstrate::Note,
+        role: "raw".to_owned(),
+        content_ref: ContentRef::from_hex("33".repeat(32)).unwrap(),
+        media_type: None,
+        size_bytes: None,
+        created_at: 300,
+    };
+
+    // Reads work without a writer claim, while attachment inserts require an active claim.
+    assert!(stores
+        .list_all_attachments()
+        .await
+        .expect("list without claim")
+        .is_empty());
+    match stores.insert_attachment(b_raw.clone()).await {
+        Err(StorageError::Conflict {
+            operation, message, ..
+        }) => {
+            assert_eq!(operation, "insert_attachment");
+            assert!(message.contains("has not taken"), "{message}");
+        }
+        other => panic!("expected Conflict without writer claim, got {other:?}"),
+    }
+
+    take_test_claim(&stores, "att-store", "holder").await;
+
+    // Insert deliberately out of (record_uuid, role) order.
+    stores
+        .insert_attachment(b_raw.clone())
+        .await
+        .expect("insert b_raw");
+    stores
+        .insert_attachment(a_thumb.clone())
+        .await
+        .expect("insert a_thumb");
+    stores
+        .insert_attachment(a_content.clone())
+        .await
+        .expect("insert a_content");
+
+    // Duplicate (record_uuid, role) is refused by name.
+    match stores.insert_attachment(a_content.clone()).await {
+        Err(StorageError::InvalidInput {
+            operation, message, ..
+        }) => {
+            assert_eq!(operation, "insert_attachment");
+            assert!(message.contains(&id_a.to_string()), "{message}");
+            assert!(message.contains("content"), "{message}");
+            assert!(message.contains("attachments_pkey"), "{message}");
+        }
+        other => panic!("expected InvalidInput on duplicate attachment, got {other:?}"),
+    }
+
+    // List from both read-write and read-only handles returns stable (record_uuid, role) ASC order.
+    let expected = vec![a_content.clone(), a_thumb.clone(), b_raw.clone()];
+    assert_eq!(
+        stores.list_all_attachments().await.expect("list rw"),
+        expected
+    );
+
+    let ro = PostgresStores::new(
+        PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open ro"),
+    );
+    assert_eq!(ro.list_all_attachments().await.expect("list ro"), expected);
+
+    // Read-only store refuses insert_attachment by name.
+    match ro.insert_attachment(b_raw).await {
+        Err(StorageError::Unsupported { operation, .. }) => {
+            assert_eq!(operation, "insert_attachment");
+        }
+        other => panic!("expected Unsupported on read-only insert_attachment, got {other:?}"),
+    }
+
+    drop(ro);
+    drop(stores);
+    let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+        .await
+        .expect("admin");
+    drop_schema(&mut admin).await;
+}
+
+#[tokio::test]
+async fn sqlite_to_postgres_to_sqlite_and_postgres_to_postgres_round_trip_all_attachments() {
+    use khive_db::StorageBackend;
+    use khive_storage::{
+        parity_report, Attachment, AttachmentSubstrate, ContentRef, Entity, Note, TransferStore,
+        TransferTable,
+    };
+
+    let Some(url) = live_url() else { return };
+    let pg_schema_a = fresh_schema("att_rt_a");
+    let pg_schema_b = fresh_schema("att_rt_b");
+
+    let sqlite_a = StorageBackend::memory().expect("sqlite_a");
+    sqlite_a.prepare_core_schema().expect("migrate sqlite_a");
+    let sqlite_b = StorageBackend::memory().expect("sqlite_b");
+    sqlite_b.prepare_core_schema().expect("migrate sqlite_b");
+
+    let entity_id = Uuid::new_v4();
+    let note_id = Uuid::new_v4();
+    let ref_content = ContentRef::from_hex("aa".repeat(32)).unwrap();
+    let ref_second = ContentRef::from_hex("bb".repeat(32)).unwrap();
+    let ref_note = ContentRef::from_hex("cc".repeat(32)).unwrap();
+    let ref_nulls = ContentRef::from_hex("dd".repeat(32)).unwrap();
+
+    let att_content = Attachment {
+        record_uuid: entity_id,
+        substrate: AttachmentSubstrate::Entity,
+        role: "content".to_owned(),
+        content_ref: ref_content.clone(),
+        media_type: Some("text/markdown; charset=utf-8".to_owned()),
+        size_bytes: Some(4096),
+        created_at: 777, // Distinct from entity.created_at (100)
+    };
+    let att_second_role = Attachment {
+        record_uuid: entity_id,
+        substrate: AttachmentSubstrate::Entity,
+        role: "preview".to_owned(),
+        content_ref: ref_second.clone(),
+        media_type: Some("image/webp".to_owned()),
+        size_bytes: Some(2048),
+        created_at: 888,
+    };
+    let att_note = Attachment {
+        record_uuid: note_id,
+        substrate: AttachmentSubstrate::Note,
+        role: "raw".to_owned(),
+        content_ref: ref_note.clone(),
+        media_type: Some("application/json".to_owned()),
+        size_bytes: Some(512),
+        created_at: 999,
+    };
+    let att_nulls = Attachment {
+        record_uuid: note_id,
+        substrate: AttachmentSubstrate::Note,
+        role: "checksum".to_owned(),
+        content_ref: ref_nulls.clone(),
+        media_type: None,
+        size_bytes: None,
+        created_at: 1111,
+    };
+
+    let entities = sqlite_a.entities_for_namespace("ns").expect("entities");
+    let notes = sqlite_a.notes_for_namespace("ns").expect("notes");
+    entities
+        .upsert_entity_with_attachments(
+            Entity::minimal(entity_id, "ns", "concept", "WithAttachments", 100, 150),
+            vec![att_content.clone(), att_second_role.clone()],
+        )
+        .await
+        .expect("seed entity and attachments");
+    let mut note = Note::new("ns", "observation", "note body");
+    note.id = note_id;
+    note.created_at = 200;
+    note.updated_at = 200;
+    notes.upsert_note(note).await.expect("seed note");
+    sqlite_a
+        .attachments()
+        .expect("attachments")
+        .upsert_attachment(att_note.clone())
+        .await
+        .expect("seed note attachment");
+    sqlite_a
+        .attachments()
+        .expect("attachments")
+        .upsert_attachment(att_nulls.clone())
+        .await
+        .expect("seed null-metadata attachment");
+
+    // 1. SQLite A -> Postgres A -> SQLite B.
+    let ndjson_sq_a = TransferStore::export_ndjson(&sqlite_a)
+        .await
+        .expect("export sqlite_a");
+    let report_sq_a = parity_report(&sqlite_a).await.expect("parity sqlite_a");
+    assert_eq!(report_sq_a.attachments.total, 4);
+    assert_eq!(report_sq_a.attachments.entity, 2);
+    assert_eq!(report_sq_a.attachments.note, 2);
+
+    let pg_a = PostgresStores::new(
+        PostgresStore::open(&url, &pg_schema_a, OpenMode::ReadWrite)
+            .await
+            .expect("open pg_a"),
+    );
+    take_test_claim(&pg_a, "att-rt-a", "holder").await;
+    let summary_pg_a = TransferStore::import_ndjson(&pg_a, &ndjson_sq_a)
+        .await
+        .expect("import pg_a");
+    assert_eq!(summary_pg_a.attachments, 4);
+
+    let ndjson_pg_a = TransferStore::export_ndjson(&pg_a)
+        .await
+        .expect("export pg_a");
+    assert_eq!(
+        ndjson_sq_a, ndjson_pg_a,
+        "SQLite and Postgres NDJSON exports must be byte-identical"
+    );
+    let report_pg_a = parity_report(&pg_a).await.expect("parity pg_a");
+    assert_eq!(report_sq_a, report_pg_a);
+
+    // entities.content_ref on Postgres stays populated alongside the attachments table.
+    let pg_entity = pg_a
+        .get_entity(entity_id)
+        .await
+        .expect("get pg entity")
+        .expect("entity present");
+    assert_eq!(
+        pg_entity.content_ref.as_deref(),
+        Some(ref_content.to_string().as_str())
+    );
+
+    let summary_sq_b = TransferStore::import_ndjson(&sqlite_b, &ndjson_pg_a)
+        .await
+        .expect("import sqlite_b");
+    assert_eq!(summary_sq_b.attachments, 4);
+
+    let report_sq_b = parity_report(&sqlite_b).await.expect("parity sqlite_b");
+    assert_eq!(report_sq_a, report_sq_b);
+    assert!(report_sq_a.differences(&report_sq_b).is_empty());
+    assert_eq!(
+        dump_sqlite_core_tables(&sqlite_a).await,
+        dump_sqlite_core_tables(&sqlite_b).await,
+        "all seven attachment columns and all core tables must be byte-equal after SQLite->PG->SQLite"
+    );
+
+    // 2. Postgres A -> Postgres B round trip of the exact same rows.
+    let pg_b = PostgresStores::new(
+        PostgresStore::open(&url, &pg_schema_b, OpenMode::ReadWrite)
+            .await
+            .expect("open pg_b"),
+    );
+    take_test_claim(&pg_b, "att-rt-b", "holder").await;
+    let summary_pg_b = TransferStore::import_ndjson(&pg_b, &ndjson_pg_a)
+        .await
+        .expect("import pg_b");
+    assert_eq!(summary_pg_b.attachments, 4);
+
+    let ndjson_pg_b = TransferStore::export_ndjson(&pg_b)
+        .await
+        .expect("export pg_b");
+    assert_eq!(ndjson_pg_a, ndjson_pg_b);
+    let report_pg_b = parity_report(&pg_b).await.expect("parity pg_b");
+    assert_eq!(report_pg_a, report_pg_b);
+    assert_eq!(
+        pg_a.list_all_attachments().await.expect("list pg_a"),
+        pg_b.list_all_attachments().await.expect("list pg_b")
+    );
+
+    let mut raw_a = PostgresStore::open(&url, &pg_schema_a, OpenMode::ReadWrite)
+        .await
+        .expect("raw_a");
+    let mut raw_b = PostgresStore::open(&url, &pg_schema_b, OpenMode::ReadWrite)
+        .await
+        .expect("raw_b");
+    assert_eq!(
+        dump_postgres_core_tables(&mut raw_a).await,
+        dump_postgres_core_tables(&mut raw_b).await
+    );
+
+    // 3. Deliberately altering media_type on Postgres makes the parity report differ.
+    {
+        let tx = raw_b
+            .write_transaction("alter_media_type")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "UPDATE \"{pg_schema_b}\".attachments SET media_type = 'text/plain' \
+             WHERE record_uuid = '{entity_id}' AND role = 'content'"
+        ))
+        .await
+        .expect("update media_type");
+        tx.commit().await.expect("commit media_type");
+    }
+    let report_pg_b_altered = parity_report(&pg_b).await.expect("parity altered");
+    assert_ne!(report_pg_a, report_pg_b_altered);
+    assert_eq!(
+        report_pg_a.differences(&report_pg_b_altered),
+        vec![(String::new(), TransferTable::Attachments)]
+    );
+
+    drop(pg_b);
+    drop(pg_a);
+    drop_schema(&mut raw_b).await;
+    drop_schema(&mut raw_a).await;
+}
+
+#[tokio::test]
+async fn import_ndjson_refuses_invalid_attachments_count_mismatch_and_accepts_old_format() {
+    use khive_db::StorageBackend;
+    use khive_db_postgres::import_ndjson;
+    use khive_storage::transfer::{
+        ATTACHMENTS_CONTENT_REF_CONSTRAINT, ATTACHMENTS_PKEY_CONSTRAINT,
+        ATTACHMENTS_ROLE_CONSTRAINT, ATTACHMENTS_SIZE_BYTES_CONSTRAINT,
+        ATTACHMENTS_SUBSTRATE_CONSTRAINT,
+    };
+    use khive_storage::{AttachmentSubstrate, TransferStore};
+
+    let Some(url) = live_url() else { return };
+
+    // 1. Constraint violations refuse by name (record_uuid, role, constraint) and leave target unchanged.
+    let schema_bad = fresh_schema("att_bad_imp");
+    let mut store_bad = PostgresStore::open(&url, &schema_bad, OpenMode::ReadWrite)
+        .await
+        .expect("open bad");
+    let entity_id = Uuid::new_v4();
+    let valid_hex = "ab".repeat(32);
+    let entity_line = serde_json::json!({
+        "kind": "entity",
+        "id": entity_id.to_string(),
+        "namespace": "ns",
+        "entity_kind": "concept",
+        "entity_type": null,
+        "name": "MustRollback",
+        "description": null,
+        "properties": null,
+        "tags": [],
+        "created_at": 10,
+        "updated_at": 10,
+        "version": 1,
+        "deleted_at": null,
+        "merged_into": null,
+        "merge_event_id": null,
+        "content_ref": null
+    });
+
+    let bad_streams: [(&str, String, &str); 5] = [
+        (
+            ATTACHMENTS_SUBSTRATE_CONSTRAINT,
+            format!(
+                "{entity_line}\n{}\n",
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": entity_id.to_string(),
+                    "substrate": "invalid_sub",
+                    "role": "content",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": 1,
+                    "created_at": 10
+                })
+            ),
+            "content",
+        ),
+        (
+            ATTACHMENTS_ROLE_CONSTRAINT,
+            format!(
+                "{entity_line}\n{}\n",
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": entity_id.to_string(),
+                    "substrate": "entity",
+                    "role": "bad\u{0007}role",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": 1,
+                    "created_at": 10
+                })
+            ),
+            "bad",
+        ),
+        (
+            ATTACHMENTS_CONTENT_REF_CONSTRAINT,
+            format!(
+                "{entity_line}\n{}\n",
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": entity_id.to_string(),
+                    "substrate": "entity",
+                    "role": "content",
+                    "content_ref": "not-64-hex",
+                    "media_type": null,
+                    "size_bytes": 1,
+                    "created_at": 10
+                })
+            ),
+            "content",
+        ),
+        (
+            ATTACHMENTS_SIZE_BYTES_CONSTRAINT,
+            format!(
+                "{entity_line}\n{}\n",
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": entity_id.to_string(),
+                    "substrate": "entity",
+                    "role": "content",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": -5,
+                    "created_at": 10
+                })
+            ),
+            "content",
+        ),
+        (
+            ATTACHMENTS_PKEY_CONSTRAINT,
+            format!(
+                "{entity_line}\n{}\n{}\n",
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": entity_id.to_string(),
+                    "substrate": "entity",
+                    "role": "dup_role",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": 1,
+                    "created_at": 10
+                }),
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": entity_id.to_string(),
+                    "substrate": "entity",
+                    "role": "dup_role",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": 2,
+                    "created_at": 11
+                })
+            ),
+            "dup_role",
+        ),
+    ];
+
+    for (expected_constraint, stream, expected_role) in bad_streams {
+        match import_ndjson(&mut store_bad, &stream).await {
+            Err(StorageError::InvalidInput {
+                operation, message, ..
+            }) => {
+                assert_eq!(operation, "import_ndjson");
+                assert!(message.contains(&entity_id.to_string()), "{message}");
+                assert!(message.contains(expected_role), "{message}");
+                assert!(message.contains(expected_constraint), "{message}");
+            }
+            other => panic!("expected InvalidInput for {expected_constraint}, got {other:?}"),
+        }
+        assert_eq!(
+            count(
+                &mut store_bad,
+                &format!("SELECT count(*) FROM \"{schema_bad}\".entities")
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count(
+                &mut store_bad,
+                &format!("SELECT count(*) FROM \"{schema_bad}\".attachments")
+            )
+            .await,
+            0
+        );
+    }
+
+    // 2. Attachment count mismatch inside the import transaction fails and rolls back everything.
+    {
+        let s = format!("\"{schema_bad}\"");
+        let tx = store_bad
+            .write_transaction("install_drop_trigger")
+            .await
+            .expect("tx");
+        tx.batch_execute(&format!(
+            "CREATE FUNCTION {s}.test_drop_preview_attachment() RETURNS trigger \
+             LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 IF NEW.role = 'preview' THEN \
+                     RETURN NULL; \
+                 END IF; \
+                 RETURN NEW; \
+             END; \
+             $$; \
+             CREATE TRIGGER test_drop_preview_attachment \
+             BEFORE INSERT ON {s}.attachments \
+             FOR EACH ROW EXECUTE FUNCTION {s}.test_drop_preview_attachment();"
+        ))
+        .await
+        .expect("install drop trigger");
+        tx.commit().await.expect("commit trigger");
+    }
+    let mismatch_stream = format!(
+        "{entity_line}\n{}\n{}\n",
+        serde_json::json!({
+            "kind": "attachment",
+            "record_uuid": entity_id.to_string(),
+            "substrate": "entity",
+            "role": "content",
+            "content_ref": valid_hex,
+            "media_type": "text/plain",
+            "size_bytes": 10,
+            "created_at": 10
+        }),
+        serde_json::json!({
+            "kind": "attachment",
+            "record_uuid": entity_id.to_string(),
+            "substrate": "entity",
+            "role": "preview",
+            "content_ref": "cd".repeat(32),
+            "media_type": "image/png",
+            "size_bytes": 20,
+            "created_at": 11
+        })
+    );
+    match import_ndjson(&mut store_bad, &mismatch_stream).await {
+        Err(StorageError::Conflict {
+            operation, message, ..
+        }) => {
+            assert_eq!(operation, "import_ndjson");
+            assert!(message.contains("attachment count mismatch"), "{message}");
+        }
+        other => panic!("expected Conflict on attachment count mismatch, got {other:?}"),
+    }
+    assert_eq!(
+        count(
+            &mut store_bad,
+            &format!("SELECT count(*) FROM \"{schema_bad}\".entities")
+        )
+        .await,
+        0,
+        "count mismatch must roll back entity inserts"
+    );
+    assert_eq!(
+        count(
+            &mut store_bad,
+            &format!("SELECT count(*) FROM \"{schema_bad}\".attachments")
+        )
+        .await,
+        0,
+        "count mismatch must roll back attachment inserts"
+    );
+    drop_schema(&mut store_bad).await;
+
+    // 3. Old-format stream without attachment lines still imports on both Postgres and SQLite.
+    let schema_old = fresh_schema("att_old_fmt");
+    let mut store_old = PostgresStore::open(&url, &schema_old, OpenMode::ReadWrite)
+        .await
+        .expect("open old");
+    let legacy_id = Uuid::new_v4();
+    let legacy_hex = "ee".repeat(32);
+    let old_stream = format!(
+        "{}\n",
+        serde_json::json!({
+            "kind": "entity",
+            "id": legacy_id.to_string(),
+            "namespace": "ns",
+            "entity_kind": "concept",
+            "entity_type": null,
+            "name": "LegacyEntity",
+            "description": null,
+            "properties": null,
+            "tags": [],
+            "created_at": 321,
+            "updated_at": 321,
+            "version": 1,
+            "deleted_at": null,
+            "merged_into": null,
+            "merge_event_id": null,
+            "content_ref": legacy_hex
+        })
+    );
+    let pg_summary = import_ndjson(&mut store_old, &old_stream)
+        .await
+        .expect("import old stream on pg");
+    assert_eq!(pg_summary.entities, 1);
+    assert_eq!(pg_summary.attachments, 0);
+    let pg_stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema_old, OpenMode::ReadOnly)
+            .await
+            .expect("open ro old"),
+    );
+    assert_eq!(
+        pg_stores
+            .get_entity(legacy_id)
+            .await
+            .expect("get legacy entity")
+            .expect("present")
+            .content_ref
+            .as_deref(),
+        Some(legacy_hex.as_str())
+    );
+    assert!(pg_stores
+        .list_all_attachments()
+        .await
+        .expect("list old pg attachments")
+        .is_empty());
+
+    let sqlite_old = StorageBackend::memory().expect("sqlite_old");
+    sqlite_old
+        .prepare_core_schema()
+        .expect("migrate sqlite_old");
+    let sq_summary = TransferStore::import_ndjson(&sqlite_old, &old_stream)
+        .await
+        .expect("import old stream on sqlite");
+    assert_eq!(sq_summary.entities, 1);
+    assert_eq!(sq_summary.attachments, 0);
+    let sq_atts = sqlite_old
+        .attachments()
+        .expect("attachments")
+        .list_attachments(legacy_id)
+        .await
+        .expect("list legacy sqlite attachments");
+    assert_eq!(sq_atts.len(), 1);
+    assert_eq!(sq_atts[0].substrate, AttachmentSubstrate::Entity);
+    assert_eq!(sq_atts[0].role, "content");
+    assert_eq!(sq_atts[0].content_ref.to_string(), legacy_hex);
+    assert_eq!(sq_atts[0].media_type, None);
+    assert_eq!(sq_atts[0].size_bytes, None);
+    assert_eq!(sq_atts[0].created_at, 321);
+
+    drop(pg_stores);
+    drop_schema(&mut store_old).await;
+
+    // 4. A Postgres schema containing only an attachment row is non-empty and refuses import.
+    let schema_solo = fresh_schema("att_solo_ne");
+    let mut raw_solo = PostgresStore::open(&url, &schema_solo, OpenMode::ReadWrite)
+        .await
+        .expect("open solo");
+    let solo_stores = PostgresStores::new(
+        PostgresStore::open(&url, &schema_solo, OpenMode::ReadWrite)
+            .await
+            .expect("open solo stores"),
+    );
+    take_test_claim(&solo_stores, "att-solo", "holder").await;
+    solo_stores
+        .insert_attachment(khive_storage::Attachment {
+            record_uuid: Uuid::new_v4(),
+            substrate: AttachmentSubstrate::Note,
+            role: "solo".to_owned(),
+            content_ref: khive_storage::ContentRef::from_hex("ff".repeat(32)).unwrap(),
+            media_type: None,
+            size_bytes: None,
+            created_at: 1,
+        })
+        .await
+        .expect("seed solo attachment");
+    match import_ndjson(&mut raw_solo, &old_stream).await {
+        Err(StorageError::Conflict { operation, .. }) => assert_eq!(operation, "import_ndjson"),
+        other => panic!("expected Conflict on attachment-only Postgres schema, got {other:?}"),
+    }
+    drop(solo_stores);
+    drop_schema(&mut raw_solo).await;
 }
 
 /// The import is a restore path into an empty schema only: one row in entities,

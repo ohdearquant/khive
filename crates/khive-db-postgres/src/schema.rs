@@ -30,10 +30,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "writer-claim",
         sql: include_str!("../sql/006-writer-claim.pgsql"),
     },
+    Migration {
+        version: 7,
+        name: "attachments",
+        sql: include_str!("../sql/007-attachments.pgsql"),
+    },
 ];
 
 /// The version a schema holds once every migration of this build has applied.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// The partial unique index enforcing channel-scoped `external_id` deduplication on live notes.
 pub const NOTE_EXTERNAL_ID_INDEX: &str = "idx_comm_message_external_id";

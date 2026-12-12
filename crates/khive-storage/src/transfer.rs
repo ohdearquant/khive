@@ -1,10 +1,11 @@
 //! Backend-neutral preservation-mode NDJSON transfer format and parity reporting
-//! for the six core tables (ADR-228 R11).
+//! for the core tables and attachments (ADR-228 R11).
 //!
-//! Every row of the six core tables (`entities`, `entity_keys`, `entity_aliases`,
-//! `graph_edges`, `notes`, `events` with their `event_observations`) is represented
-//! as one JSON object per line terminated by `\n`, tagged by `"kind"`:
-//! `"entity"`, `"key"`, `"alias"`, `"edge"`, `"note"`, or `"event"`.
+//! Every row of the six namespace-partitioned core tables (`entities`, `entity_keys`,
+//! `entity_aliases`, `graph_edges`, `notes`, `events` with their `event_observations`)
+//! plus the schema-wide `attachments` table is represented as one JSON object per line
+//! terminated by `\n`, tagged by `"kind"`: `"entity"`, `"key"`, `"alias"`, `"edge"`,
+//! `"note"`, `"event"`, or `"attachment"`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +24,17 @@ pub const IMPORT_NDJSON_OP: &str = "import_ndjson";
 /// Operation name reported on parity report failures.
 pub const PARITY_REPORT_OP: &str = "parity_report";
 
+/// Constraint name reported when an attachment's `substrate` is not `'entity'` or `'note'`.
+pub const ATTACHMENTS_SUBSTRATE_CONSTRAINT: &str = "attachments_substrate_check";
+/// Constraint name reported when an attachment's `role` is empty or holds a control character.
+pub const ATTACHMENTS_ROLE_CONSTRAINT: &str = "attachments_role_check";
+/// Constraint name reported when an attachment's `content_ref` is not 64 lowercase hex characters.
+pub const ATTACHMENTS_CONTENT_REF_CONSTRAINT: &str = "attachments_content_ref_check";
+/// Constraint name reported when an attachment's `size_bytes` is negative.
+pub const ATTACHMENTS_SIZE_BYTES_CONSTRAINT: &str = "attachments_size_bytes_check";
+/// Constraint name reported when two attachments share `(record_uuid, role)`.
+pub const ATTACHMENTS_PKEY_CONSTRAINT: &str = "attachments_pkey";
+
 /// Counts of records loaded by an NDJSON import.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferSummary {
@@ -33,6 +45,8 @@ pub struct TransferSummary {
     pub notes: u64,
     pub events: u64,
     pub event_observations: u64,
+    #[serde(default)]
+    pub attachments: u64,
 }
 
 /// One line of the preservation-mode NDJSON transfer stream.
@@ -45,6 +59,7 @@ pub enum TransferRecord {
     Edge(EdgeRecord),
     Note(NoteRecord),
     Event(EventRecord),
+    Attachment(AttachmentRecord),
 }
 
 /// Serialized row from `entities`.
@@ -167,6 +182,59 @@ pub struct EventRecord {
     pub observations: Vec<EventObservationRecord>,
 }
 
+/// Serialized row from `attachments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentRecord {
+    pub record_uuid: String,
+    pub substrate: String,
+    pub role: String,
+    pub content_ref: String,
+    pub media_type: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Validate an [`AttachmentRecord`] against the attachment table's check constraints.
+/// Returns `Err((constraint_name, detail))` on the first violated constraint.
+pub fn validate_attachment_record(record: &AttachmentRecord) -> Result<(), (&'static str, String)> {
+    if record.substrate != "entity" && record.substrate != "note" {
+        return Err((
+            ATTACHMENTS_SUBSTRATE_CONSTRAINT,
+            format!(
+                "substrate must be 'entity' or 'note', got {:?}",
+                record.substrate
+            ),
+        ));
+    }
+    if record.role.is_empty() || record.role.chars().any(char::is_control) {
+        return Err((
+            ATTACHMENTS_ROLE_CONSTRAINT,
+            "role must be non-empty and must not contain control characters".to_owned(),
+        ));
+    }
+    if record.content_ref.len() != 64
+        || !record
+            .content_ref
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err((
+            ATTACHMENTS_CONTENT_REF_CONSTRAINT,
+            "content_ref must be 64 lowercase hexadecimal characters".to_owned(),
+        ));
+    }
+    if let Some(size_bytes) = record.size_bytes {
+        if size_bytes < 0 {
+            return Err((
+                ATTACHMENTS_SIZE_BYTES_CONSTRAINT,
+                format!("size_bytes must be non-negative, got {size_bytes}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validated, partitioned records parsed from an NDJSON transfer stream.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedTransfer {
@@ -176,9 +244,10 @@ pub struct ParsedTransfer {
     pub edges: Vec<EdgeRecord>,
     pub notes: Vec<(NoteRecord, Option<Vec<u8>>)>,
     pub events: Vec<EventRecord>,
+    pub attachments: Vec<AttachmentRecord>,
 }
 
-/// One of the six core tables covered by the preservation-mode NDJSON format.
+/// One of the core tables covered by the preservation-mode NDJSON format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferTable {
@@ -188,17 +257,29 @@ pub enum TransferTable {
     GraphEdges,
     Notes,
     Events,
+    Attachments,
 }
 
 impl TransferTable {
-    /// All six core tables in canonical transfer order.
-    pub const ALL: [Self; 6] = [
+    /// The six namespace-partitioned core tables in canonical transfer order.
+    pub const NAMESPACED: [Self; 6] = [
         Self::Entities,
         Self::EntityKeys,
         Self::EntityAliases,
         Self::GraphEdges,
         Self::Notes,
         Self::Events,
+    ];
+
+    /// All seven tables covered by the preservation-mode NDJSON format in canonical order.
+    pub const ALL: [Self; 7] = [
+        Self::Entities,
+        Self::EntityKeys,
+        Self::EntityAliases,
+        Self::GraphEdges,
+        Self::Notes,
+        Self::Events,
+        Self::Attachments,
     ];
 
     /// Canonical SQL table name.
@@ -210,6 +291,92 @@ impl TransferTable {
             Self::GraphEdges => "graph_edges",
             Self::Notes => "notes",
             Self::Events => "events",
+            Self::Attachments => "attachments",
+        }
+    }
+}
+
+/// Attachment row counts (total and per substrate) for parity reporting and import verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentCounts {
+    pub total: u64,
+    pub entity: u64,
+    pub note: u64,
+}
+
+impl AttachmentCounts {
+    /// Count total and per-substrate attachments in `records`.
+    pub fn from_records(records: &[AttachmentRecord]) -> Self {
+        let mut counts = Self::default();
+        for record in records {
+            counts.total += 1;
+            match record.substrate.as_str() {
+                "entity" => counts.entity += 1,
+                "note" => counts.note += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+}
+
+/// Verify that the attachment counts stored in the import target match the expected counts.
+pub fn verify_attachment_counts(
+    expected: AttachmentCounts,
+    actual: AttachmentCounts,
+) -> StorageResult<()> {
+    if expected != actual {
+        return Err(StorageError::Conflict {
+            capability: StorageCapability::Sql,
+            operation: IMPORT_NDJSON_OP.into(),
+            message: format!(
+                "imported attachment count mismatch: expected total={} (entity={}, note={}), \
+                 found total={} (entity={}, note={})",
+                expected.total,
+                expected.entity,
+                expected.note,
+                actual.total,
+                actual.entity,
+                actual.note,
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn empty_content_hash() -> String {
+    blake3::Hasher::new().finalize().to_hex().to_string()
+}
+
+/// Row counts (total and per substrate) and canonical content hash for `attachments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentParity {
+    pub total: u64,
+    pub entity: u64,
+    pub note: u64,
+    /// Lowercase hex BLAKE3 digest over the canonical NDJSON line of each
+    /// attachment row ordered by `(record_uuid, role) ASC`, each terminated by `\n`.
+    pub content_hash: String,
+}
+
+impl Default for AttachmentParity {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            entity: 0,
+            note: 0,
+            content_hash: empty_content_hash(),
+        }
+    }
+}
+
+impl AttachmentParity {
+    /// The total and per-substrate attachment counts carried by this parity entry.
+    pub const fn counts(&self) -> AttachmentCounts {
+        AttachmentCounts {
+            total: self.total,
+            entity: self.entity,
+            note: self.note,
         }
     }
 }
@@ -224,10 +391,13 @@ pub struct TableParity {
 }
 
 /// Per-namespace, per-table row counts and canonical content hashes across
-/// the six core tables, independent of storage backend.
+/// the six namespace-partitioned core tables, plus schema-wide attachment counts
+/// and digest, independent of storage backend.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParityReport {
     pub namespaces: BTreeMap<String, BTreeMap<TransferTable, TableParity>>,
+    #[serde(default)]
+    pub attachments: AttachmentParity,
 }
 
 impl ParityReport {
@@ -237,7 +407,8 @@ impl ParityReport {
     }
 
     /// Return every `(namespace, table)` pair where `self` and `other` differ,
-    /// ordered by namespace and then table.
+    /// ordered by namespace and then table, followed by `("", TransferTable::Attachments)`
+    /// when attachment counts or content hashes differ.
     pub fn differences(&self, other: &Self) -> Vec<(String, TransferTable)> {
         let namespaces: BTreeSet<&str> = self
             .namespaces
@@ -247,11 +418,14 @@ impl ParityReport {
             .collect();
         let mut diffs = Vec::new();
         for ns in namespaces {
-            for table in TransferTable::ALL {
+            for table in TransferTable::NAMESPACED {
                 if self.table(ns, table) != other.table(ns, table) {
                     diffs.push((ns.to_owned(), table));
                 }
             }
+        }
+        if self.attachments != other.attachments {
+            diffs.push((String::new(), TransferTable::Attachments));
         }
         diffs
     }
@@ -350,6 +524,7 @@ pub fn parse_ndjson(ndjson: &str) -> StorageResult<ParsedTransfer> {
 
 fn parse_ndjson_for(ndjson: &str, operation: &'static str) -> StorageResult<ParsedTransfer> {
     let mut parsed = ParsedTransfer::default();
+    let mut seen_attachment_keys: BTreeSet<(String, String)> = BTreeSet::new();
     for (idx, line) in ndjson.lines().enumerate() {
         let line_no = idx + 1;
         let record: TransferRecord = serde_json::from_str(line)
@@ -385,6 +560,29 @@ fn parse_ndjson_for(ndjson: &str, operation: &'static str) -> StorageResult<Pars
                 parsed.notes.push((note, due_bytes));
             }
             TransferRecord::Event(event) => parsed.events.push(event),
+            TransferRecord::Attachment(attachment) => {
+                if let Err((constraint, detail)) = validate_attachment_record(&attachment) {
+                    return Err(invalid_input(
+                        operation,
+                        format!(
+                            "line {line_no}: attachment record_uuid={:?} role={:?} violates constraint {constraint}: {detail}",
+                            attachment.record_uuid, attachment.role
+                        ),
+                    ));
+                }
+                if !seen_attachment_keys
+                    .insert((attachment.record_uuid.clone(), attachment.role.clone()))
+                {
+                    return Err(invalid_input(
+                        operation,
+                        format!(
+                            "line {line_no}: attachment record_uuid={:?} role={:?} violates constraint {ATTACHMENTS_PKEY_CONSTRAINT}: duplicate (record_uuid, role)",
+                            attachment.record_uuid, attachment.role
+                        ),
+                    ));
+                }
+                parsed.attachments.push(attachment);
+            }
         }
     }
     Ok(parsed)
@@ -458,7 +656,7 @@ pub fn parity_report_from_parsed(parsed: &ParsedTransfer) -> StorageResult<Parit
             .push(event);
     }
 
-    let empty_hash = blake3::Hasher::new().finalize().to_hex().to_string();
+    let empty_hash = empty_content_hash();
     let mut namespaces = BTreeMap::new();
 
     for ns in all_namespaces {
@@ -572,7 +770,31 @@ pub fn parity_report_from_parsed(parsed: &ParsedTransfer) -> StorageResult<Parit
         namespaces.insert(ns.to_owned(), tables);
     }
 
-    Ok(ParityReport { namespaces })
+    // 7. Attachments (schema-wide): ORDER BY record_uuid ASC, role ASC
+    let attachments = {
+        let mut rows: Vec<&AttachmentRecord> = parsed.attachments.iter().collect();
+        rows.sort_by(|a, b| {
+            a.record_uuid
+                .cmp(&b.record_uuid)
+                .then_with(|| a.role.cmp(&b.role))
+        });
+        let counts = AttachmentCounts::from_records(&parsed.attachments);
+        let hashed = hash_records(
+            rows.into_iter()
+                .map(|row| TransferRecord::Attachment(row.clone())),
+        )?;
+        AttachmentParity {
+            total: counts.total,
+            entity: counts.entity,
+            note: counts.note,
+            content_hash: hashed.content_hash,
+        }
+    };
+
+    Ok(ParityReport {
+        namespaces,
+        attachments,
+    })
 }
 
 fn hash_records(records: impl Iterator<Item = TransferRecord>) -> StorageResult<TableParity> {
@@ -839,6 +1061,267 @@ mod tests {
             report_a.differences(&report_mutated),
             vec![("ns".to_owned(), TransferTable::Notes)]
         );
+    }
+
+    #[test]
+    fn attachment_records_serialize_validate_and_participate_in_parity_report() {
+        let hex_a = "ab".repeat(32);
+        let hex_b = "cd".repeat(32);
+        let entity_att = AttachmentRecord {
+            record_uuid: "e1".into(),
+            substrate: "entity".into(),
+            role: "content".into(),
+            content_ref: hex_a.clone(),
+            media_type: Some("text/markdown".into()),
+            size_bytes: Some(128),
+            created_at: 777,
+        };
+        let note_att = AttachmentRecord {
+            record_uuid: "n1".into(),
+            substrate: "note".into(),
+            role: "raw".into(),
+            content_ref: hex_b.clone(),
+            media_type: None,
+            size_bytes: None,
+            created_at: 888,
+        };
+
+        let mut forward = String::new();
+        push_record_line(
+            &mut forward,
+            &TransferRecord::Attachment(entity_att.clone()),
+        )
+        .unwrap();
+        push_record_line(&mut forward, &TransferRecord::Attachment(note_att.clone())).unwrap();
+
+        let first_line: Value = serde_json::from_str(forward.lines().next().unwrap()).unwrap();
+        assert_eq!(first_line["kind"], "attachment");
+        assert_eq!(first_line["record_uuid"], "e1");
+        assert_eq!(first_line["substrate"], "entity");
+        assert_eq!(first_line["role"], "content");
+        assert_eq!(first_line["content_ref"], hex_a);
+        assert_eq!(first_line["media_type"], "text/markdown");
+        assert_eq!(first_line["size_bytes"], 128);
+        assert_eq!(first_line["created_at"], 777);
+
+        let mut reversed = String::new();
+        push_record_line(&mut reversed, &TransferRecord::Attachment(note_att.clone())).unwrap();
+        push_record_line(
+            &mut reversed,
+            &TransferRecord::Attachment(entity_att.clone()),
+        )
+        .unwrap();
+
+        let parsed = parse_ndjson(&forward).expect("parse attachments");
+        assert_eq!(
+            parsed.attachments,
+            vec![entity_att.clone(), note_att.clone()]
+        );
+
+        let report_a = parity_report_from_ndjson(&forward).expect("parity forward");
+        let report_b = parity_report_from_ndjson(&reversed).expect("parity reversed");
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_a.attachments.total, 2);
+        assert_eq!(report_a.attachments.entity, 1);
+        assert_eq!(report_a.attachments.note, 1);
+        assert!(report_a.differences(&report_b).is_empty());
+
+        // Altering only media_type keeps counts identical but changes digest and differences().
+        let mut altered = entity_att.clone();
+        altered.media_type = Some("text/plain".into());
+        let mut altered_stream = String::new();
+        push_record_line(&mut altered_stream, &TransferRecord::Attachment(altered)).unwrap();
+        push_record_line(&mut altered_stream, &TransferRecord::Attachment(note_att)).unwrap();
+        let report_altered = parity_report_from_ndjson(&altered_stream).expect("parity altered");
+        assert_eq!(
+            report_altered.attachments.counts(),
+            report_a.attachments.counts()
+        );
+        assert_ne!(
+            report_altered.attachments.content_hash,
+            report_a.attachments.content_hash
+        );
+        assert_ne!(report_a, report_altered);
+        assert_eq!(
+            report_a.differences(&report_altered),
+            vec![(String::new(), TransferTable::Attachments)]
+        );
+
+        // verify_attachment_counts accepts equal counts and refuses mismatches.
+        verify_attachment_counts(report_a.attachments.counts(), report_b.attachments.counts())
+            .expect("matching counts");
+        let mismatch = verify_attachment_counts(
+            AttachmentCounts {
+                total: 2,
+                entity: 1,
+                note: 1,
+            },
+            AttachmentCounts {
+                total: 2,
+                entity: 2,
+                note: 0,
+            },
+        )
+        .expect_err("per-substrate mismatch must fail");
+        assert!(matches!(
+            mismatch,
+            StorageError::Conflict { operation, .. } if operation == IMPORT_NDJSON_OP
+        ));
+    }
+
+    #[test]
+    fn parse_ndjson_refuses_attachment_constraint_violations_by_name() {
+        let valid_hex = "01".repeat(32);
+        let cases: [(&str, serde_json::Value, &str, &str); 7] = [
+            (
+                ATTACHMENTS_SUBSTRATE_CONSTRAINT,
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": "rec-sub",
+                    "substrate": "edge",
+                    "role": "content",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": null,
+                    "created_at": 1
+                }),
+                "rec-sub",
+                "content",
+            ),
+            (
+                ATTACHMENTS_ROLE_CONSTRAINT,
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": "rec-empty-role",
+                    "substrate": "entity",
+                    "role": "",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": null,
+                    "created_at": 1
+                }),
+                "rec-empty-role",
+                "",
+            ),
+            (
+                ATTACHMENTS_ROLE_CONSTRAINT,
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": "rec-c0-role",
+                    "substrate": "entity",
+                    "role": "bad\nrole",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": null,
+                    "created_at": 1
+                }),
+                "rec-c0-role",
+                "bad\\nrole",
+            ),
+            (
+                ATTACHMENTS_ROLE_CONSTRAINT,
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": "rec-c1-role",
+                    "substrate": "note",
+                    "role": "bad\u{0085}role",
+                    "content_ref": valid_hex,
+                    "media_type": null,
+                    "size_bytes": null,
+                    "created_at": 1
+                }),
+                "rec-c1-role",
+                "bad",
+            ),
+            (
+                ATTACHMENTS_CONTENT_REF_CONSTRAINT,
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": "rec-bad-ref",
+                    "substrate": "entity",
+                    "role": "content",
+                    "content_ref": "AB".repeat(32),
+                    "media_type": null,
+                    "size_bytes": null,
+                    "created_at": 1
+                }),
+                "rec-bad-ref",
+                "content",
+            ),
+            (
+                ATTACHMENTS_CONTENT_REF_CONSTRAINT,
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": "rec-short-ref",
+                    "substrate": "entity",
+                    "role": "content",
+                    "content_ref": "deadbeef",
+                    "media_type": null,
+                    "size_bytes": null,
+                    "created_at": 1
+                }),
+                "rec-short-ref",
+                "content",
+            ),
+            (
+                ATTACHMENTS_SIZE_BYTES_CONSTRAINT,
+                serde_json::json!({
+                    "kind": "attachment",
+                    "record_uuid": "rec-neg-size",
+                    "substrate": "note",
+                    "role": "raw",
+                    "content_ref": valid_hex,
+                    "media_type": "text/plain",
+                    "size_bytes": -1,
+                    "created_at": 1
+                }),
+                "rec-neg-size",
+                "raw",
+            ),
+        ];
+
+        for (expected_constraint, line, expected_record, expected_role) in cases {
+            match parse_ndjson(&format!("{line}\n")) {
+                Err(StorageError::InvalidInput {
+                    operation, message, ..
+                }) => {
+                    assert_eq!(operation, IMPORT_NDJSON_OP);
+                    assert!(
+                        message.contains(expected_constraint),
+                        "expected {expected_constraint} in {message}"
+                    );
+                    assert!(
+                        message.contains(expected_record),
+                        "expected {expected_record} in {message}"
+                    );
+                    assert!(
+                        message.contains(expected_role),
+                        "expected {expected_role} in {message}"
+                    );
+                }
+                other => panic!("expected InvalidInput for {expected_constraint}, got {other:?}"),
+            }
+        }
+
+        // Duplicate (record_uuid, role) violates attachments_pkey by name.
+        let dup = serde_json::json!({
+            "kind": "attachment",
+            "record_uuid": "rec-dup",
+            "substrate": "entity",
+            "role": "preview",
+            "content_ref": valid_hex,
+            "media_type": null,
+            "size_bytes": 0,
+            "created_at": 1
+        });
+        match parse_ndjson(&format!("{dup}\n{dup}\n")) {
+            Err(StorageError::InvalidInput { message, .. }) => {
+                assert!(message.contains(ATTACHMENTS_PKEY_CONSTRAINT), "{message}");
+                assert!(message.contains("rec-dup"), "{message}");
+                assert!(message.contains("preview"), "{message}");
+            }
+            other => panic!("expected InvalidInput for duplicate attachment, got {other:?}"),
+        }
     }
 
     fn sample_records() -> Vec<TransferRecord> {
