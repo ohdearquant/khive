@@ -1,9 +1,10 @@
-# ADR-007 Rev 8: Namespace as Attribution-Only Open String — Dumb Storage, Single Gate, Operator-Configured Read Visibility
+# ADR-007 Rev 9: Namespace as Attribution-Only Open String — Dumb Storage, Single Gate, Operator-Configured Read Visibility
 
 **Status**: Accepted/Ratified (2026-06-19)
 **Date**: 2026-06-19
 **Authors**: khive maintainers
-**Amends**: ADR-007-namespace.md (Rev 8 adds Rule 9 and corrects three statements in Rule 4; Rev 7 added
+**Amends**: ADR-007-namespace.md (Rev 9 replaces Rule 2 and amends Rule 9 points 2 and 6 through the
+[qualification on by-ID resolution](#qualification-an-id-resolves-within-the-callers-read-set); Rev 8 adds Rule 9 and corrects three statements in Rule 4; Rev 7 added
 Rule 8 on top of Rev 6; all prior rules Rev 0–7 retained, Rules 8 and 9 are additive)
 **Amended by**: proposed [ADR-068](ADR-068-process-isolation-topology.md), which
 replaces Rule 4's TenantGate clause if accepted.
@@ -32,11 +33,18 @@ for that call. A call made through any other entry keeps every rule as written (
 **Qualified**: 2026-12-13, [a short id prefix resolves within the caller's read set](#qualification-a-short-id-prefix-resolves-within-the-callers-read-set)
 resolves every short prefix within the caller's read set through one resolver; a full UUID keeps Rules 2 and 9
 as written (proposed 2026-12-13; accepted 2026-12-13, #7920).
+**Qualified**: 2026-12-13, [an id resolves within the caller's read set](#qualification-an-id-resolves-within-the-callers-read-set)
+resolves every by-ID parameter, full UUID or prefix, within the caller's read set, for reads and writes, and
+replaces Rule 2 (proposed 2026-12-13).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
 | ADR-002 (edge cascade, no dangling refs) | ADR-057 (comm actor-addressed delivery) |
 ADR-063 (comm pack principal model and remote backend isolation)
+
+**Rev 9 summary (2026-12-13)**: Replaces Rule 2. A record named by id, full UUID or short prefix, resolves
+within the caller's read set, and outside it the answer is not found. Writes by id resolve the same way and keep
+their own namespace checks. Rule 9 points 2 and 6 are amended; the store stays the tenant boundary.
 
 **Rev 8 summary (2026-09-17)**: Adds Rule 9, which states where tenant isolation lives for a
 deployment that serves more than one tenant, and corrects three statements in Rule 4: one described
@@ -874,6 +882,71 @@ through the read-set resolver.
 
 **Refs.** Rules 2, 3b and 9, the qualification on a read set chosen per request by a verified host.
 
+### Qualification: an id resolves within the caller's read set
+
+**Status**: proposed 2026-12-13. It changes how an id resolves on every parameter that declares a by-ID
+resolution contract, for reads and for writes, full UUID and short prefix alike. It replaces Rule 2.
+
+**Decision.**
+
+1. **An id resolves within the read set.** Every parameter whose schema declares a by-ID resolution
+   contract resolves its id, full UUID or short prefix, within the caller's read set. A record outside
+   that set resolves as not found: the same error, and the same absence of reads, writes and recorded
+   events, as an id that names nothing. That answer is indistinguishable from an absent id in its fields
+   and in what is recorded. A prefix that matches only records outside the set gets the same answer: it
+   does not refuse as ambiguous and names no count. The read set is the one the request uses for
+   multi-record reads (the primary namespace with the Rule 3b visible set, the single namespace an
+   explicit `namespace` argument names, or the set a verified host names for the call), together with
+   the namespace the request writes. This holds on every storage backend.
+2. **The population is the contract, not a verb list.** It is every parameter that declares
+   `UnscopedById` or `UnscopedFullUuidOnly`, and the full-UUID arm of `PrefixScopedToPrimary`. Today that
+   covers `get`, `update`, `delete`, `restore`, `merge` (`into_id`, `from_id`), `link` (`source_id`,
+   `target_id`), the annotation and edge-target ids of `create` and `count`, the `neighbors` and
+   `traverse` anchors, `list(target_id)`, the gtd lifecycle and context ids, the brain `feedback` and
+   `auto_feedback` targets, and the by-ID parameters of the memory, comm, git, knowledge and web packs.
+   A parameter added later joins the population by declaring one of these contracts. A parameter that
+   already resolves a full UUID within the primary namespace only keeps that narrower scope. The
+   declared mode names are unchanged; what they resolve is decided in one runtime resolver.
+3. **A write resolves the same way.** A write by id resolves within the read set, then keeps its own
+   namespace checks: `restore`'s ownership comparison, `merge`'s same-namespace guard (Rule 5), the
+   placement rule for edges between memory rows and the `supersedes` rule of ADR-021 Delta 4. Resolving
+   a record does not widen where a write may land.
+4. **What is unchanged.** The visible set works as configured: a caller whose visible set holds a
+   namespace reads that namespace's records by id. `annotates` still crosses substrates, so a note may
+   annotate an entity, an edge or an event, with both ends inside the read set. The message
+   qualification still applies and stays narrower. Attribution, query filtering and the gate's inputs
+   are unchanged.
+5. **Rule 9.** Point 1 stands: the gate's input stays request-side, and this rule is a predicate in id
+   resolution, not a field on the gate request. Point 2 is replaced: two callers whose read sets do not
+   overlap cannot reach each other's records by id over one store. Point 3 stands, and this
+   qualification declares no shared-store tenant shape: the store stays the tenant boundary (point 4),
+   and the namespace holds inside one store. Point 6 is replaced: the check is one predicate in id
+   resolution, applied wherever a by-ID contract is declared, and a test that enumerates every
+   registered parameter keeps a verb added later from skipping it.
+6. **Tests**, on SQLite and on Postgres, for every parameter in the population, read from the verb
+   registry:
+   - (a) an id from a namespace outside the read set answers not found, and nothing is read, written
+     or recorded; a prefix that matches only records outside the set answers the same;
+   - (b) the same id from a caller whose visible set holds that namespace resolves;
+   - (c) a write that resolves keeps its ownership refusal;
+   - (d) a `link` or `merge` with one end inside the read set and one outside is refused as not found
+     for the outside end, and nothing is written for the inside end.
+
+   Removing the predicate turns (a) red for every parameter.
+
+**Effect on other text.** Rule 2 is replaced by point 1. In Rule 9, the opening paragraph, the
+population paragraph and the paragraph on how an id resolves read with points 1 and 2 in place of
+their statements that an id resolves without a namespace check, and points 2 and 6 are replaced as
+point 5 says. Rule 3b's bullet on by-ID ops reads with point 1. Point 1 of the qualification on
+`neighbors` and `traverse` is replaced: an anchor outside the read set is refused as not found, and
+its in-scope edges are not returned. Point 5 of the qualification on namespace bindings and point 9 of
+the qualification on a read set chosen by a verified host read with point 1: an id outside the read
+set is not found for reads and writes. In the qualification on short id prefixes, point 1 and the
+rejected alternative of scoping full UUIDs are replaced by point 1 here.
+
+**Refs.** Rules 2, 3b, 5 and 9, the qualifications on `neighbors` and `traverse`, namespace bindings, a
+read set chosen per request by a verified host, and short id prefixes; ADR-021 Deltas 3 and 4.
+
 ---
 
 ## Decision
@@ -937,6 +1010,9 @@ The following constraints apply:
 specified in ADR-063.
 
 ### Rule 9 — Tenant isolation is a storage-layer property, not a property of this surface (Rev 8, additive)
+
+_Points 2 and 6, and the statements below that an id resolves without a namespace check, are amended in Rev 9 by
+the [qualification on by-ID resolution](#qualification-an-id-resolves-within-the-callers-read-set)._
 
 Rules 1 and 2 make by-ID resolution namespace-agnostic: a globally unique id resolves without a
 namespace check at the store, the runtime or the handler. Rule 9 states the deployment consequence,
@@ -1270,6 +1346,9 @@ No inline namespace == checks in handlers or stores are permitted. No per-namesp
 partitioning. These make the Gate redundant — the exact regression this seam exists to prevent.
 
 ### Rule 2 — By-ID ops are namespace-agnostic (SHIPPED, PR-A1)
+
+_Replaced in Rev 9 by the [qualification on by-ID resolution](#qualification-an-id-resolves-within-the-callers-read-set):
+an id resolves within the caller's read set._
 
 get, update, delete by UUID resolve a globally-unique UUID with no namespace check at any
 layer: not in the store SQL, not in the runtime post-fetch check, not in the pack handler.
