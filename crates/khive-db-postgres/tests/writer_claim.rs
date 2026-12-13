@@ -1131,6 +1131,20 @@ async fn spawned_renewal_renews_expired_own_claim_after_stall() {
     drop_schema(&mut admin).await;
 }
 
+/// This race assumes the winning lease stays live until both calls return. In
+/// `src/writer_claim.rs` the write checks the database clock under a row lock,
+/// a miss renews by holder even after expiry, and takeover rechecks under
+/// `FOR UPDATE`. The three SQL excerpts, in that order, are
+///
+/// ```text
+/// WHERE project = $1 AND holder = $2 AND expires_at > clock_timestamp() FOR KEY SHARE
+///
+/// SET heartbeat_at = clock_timestamp(), expires_at = clock_timestamp() + ($3 * interval '1 second')
+/// WHERE project = $1 AND holder = $2 RETURNING holder
+///
+/// WHERE {table}.expires_at <= clock_timestamp() OR {table}.holder = EXCLUDED.holder RETURNING holder
+/// ```
+/// A second expiry would allow B to take over legally after A's successful write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner() {
     let Some(url) = live_url() else { return };
