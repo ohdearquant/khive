@@ -38,6 +38,8 @@ R13. Maintenance. The file-specific operations (`copy_database`, WAL pinning, ch
 
 R14. Tests. The storage trait test suites run against both backends in CI, with Postgres from a container.
 
+> **Implementation of R14.** The issue specifies a container. The [test contract](#tests-r14) below also permits an isolated installation on the CI runner.
+
 Out of scope per the issue: a distributed or multi-region store, any change to the MCP surface or the verb catalog, and any performance target beyond a two-hop `context` call on a graph of 500,000 entities answering in well under a second from a cold instance.
 
 ### What the code holds today
@@ -101,7 +103,7 @@ One canonical NDJSON format moves a graph in both directions, with a preservatio
 
 ### Tests (R14)
 
-The storage trait suites run over SQLite (memory and file) and over Postgres from a container behind a transaction-mode pooler. A Postgres run that is skipped fails the job. Managed database accounts and production credentials are outside the repository.
+The storage trait suites run over SQLite (memory and file) and a live PostgreSQL 17 server. Run the PostgreSQL suite twice, once directly and once through a transaction-mode pooler. A skipped PostgreSQL run on either path fails the job. A container or an isolated installation on the CI runner can supply the server. CI installs PostgreSQL from the PostgreSQL package repository on the runner because Docker Hub refused anonymous image pulls. Managed database accounts and production credentials are outside the repository.
 
 ### Cold start
 
