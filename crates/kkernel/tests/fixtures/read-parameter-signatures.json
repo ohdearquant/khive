@@ -326,6 +326,18 @@
     ["repo", "string", false],
     ["session_id", "string", false]
   ],
+  "git.run_jobs": [
+    ["repo", "string", true],
+    ["run_id", "integer", true]
+  ],
+  "git.runs": [
+    ["branch", "string", false],
+    ["event", "string", false],
+    ["limit", "integer", false],
+    ["repo", "string", true],
+    ["status", "string", false],
+    ["workflow", "integer", false]
+  ],
   "git.status": [
     ["limit", "integer", false],
     ["repo", "string", true],

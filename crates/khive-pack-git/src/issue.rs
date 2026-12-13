@@ -3,9 +3,10 @@
 use khive_runtime::{NamespaceToken, RuntimeError, VerbRegistry};
 use serde_json::{json, Value};
 
+use super::pr_state::refuse;
 use super::{endpoint, number, observed_string};
 use crate::local_handlers::{required, validate_keys, Failure};
-use crate::{credentials, GitPack};
+use crate::GitPack;
 
 /// Comment pages read per call: ten pages of one hundred, starting at the page that holds
 /// `comments_from`. A longer discussion continues from `comments_next` in the next call.
@@ -17,10 +18,6 @@ const COMMENT_PAGES: u64 = 10;
 /// named by `comments_next`; a first comment larger than the budget is returned alone.
 #[cfg(unix)]
 const COMMENT_BYTES: usize = 1_048_576;
-
-fn refuse(failure: Failure) -> RuntimeError {
-    super::pr_state::refuse(failure)
-}
 
 /// Text that may span lines (a body), cleaned as `git.check_log` cleans a log: line breaks and
 /// tabs kept, terminal escapes and the hidden characters `git.pr_state` removes taken out.
@@ -78,16 +75,6 @@ pub(super) fn labels(value: &Value, altered: &mut bool) -> Result<Vec<String>, F
 }
 
 impl GitPack {
-    #[cfg(not(unix))]
-    pub(crate) async fn handle_issue(
-        &self,
-        _token: &NamespaceToken,
-        _registry: &VerbRegistry,
-        _params: Value,
-    ) -> Result<Value, RuntimeError> {
-        Err(refuse(Failure::refused("actor_unmapped")))
-    }
-
     /// Validate arguments and policy before resolving credentials or reading the platform.
     #[cfg(unix)]
     pub(crate) async fn handle_issue(
@@ -105,32 +92,13 @@ impl GitPack {
             None => 0,
             Some(from) => from.as_u64().ok_or_else(invalid)?,
         };
-        let (canonical, index) = self.read_gate(token, registry, "git.issue", repo).await?;
-        let target = self.remote_repository(&canonical).map_err(refuse)?;
-        if target.slug.is_empty() {
-            return Err(refuse(Failure::refused("remote_scheme")));
-        }
-        if target.remote.trim_end_matches(".git") != format!("https://github.com/{}", target.slug) {
-            return Err(refuse(Failure::refused("repository_identity")));
-        }
-        let config = &self.runtime().config().git_write;
-        let (_, secret) = credentials::resolve_remote(config, &token.actor().label())
-            .await
-            .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
-        let issue = self
-            .read_issue(secret.value(), &target.slug, &target.visibility, n, from)
+        let target = self.read_target(token, registry, "git.issue", repo).await?;
+        let mut issue = self
+            .read_issue(target.secret.value(), &target.slug, n, from)
             .await
             .map_err(refuse)?;
-        let mut result = json!({
-            "repo": canonical.display().to_string(),
-            "gate": {"decision":"allow", "source":"git_write.allowed", "id": index},
-            "slug": target.slug,
-            "number": n,
-        });
-        if let (Some(result), Value::Object(issue)) = (result.as_object_mut(), issue) {
-            result.extend(issue);
-        }
-        Ok(result)
+        issue["number"] = json!(n);
+        Ok(target.reply(issue))
     }
 
     #[cfg(unix)]
@@ -138,19 +106,9 @@ impl GitPack {
         &self,
         secret: &str,
         slug: &str,
-        visibility: &str,
         n: u64,
         from: u64,
     ) -> Result<Value, Failure> {
-        let remote = self
-            .api(secret, "GET", format!("repos/{slug}"), None)
-            .await?;
-        if observed_string(&remote, "/full_name")? != slug
-            || observed_string(&remote, "/visibility")? != visibility
-        {
-            return Err(Failure::refused("repository_identity_mismatch"));
-        }
-
         let issue = self
             .api(secret, "GET", endpoint(slug, &format!("issues/{n}")), None)
             .await?;

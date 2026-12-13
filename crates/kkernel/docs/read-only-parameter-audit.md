@@ -2,11 +2,11 @@
 
 The `gate_operation_census` test pins the declared parameter names, type hints and
 required flags of every registered operation classified as `Read`. The baseline
-in `tests/fixtures/read-parameter-signatures.json` contains 114 handlers and 490
-parameters, derived from the literal `HandlerDef` and `ParamDef` declarations at
-`a4d5ca7b3715cdf7f0bcb4f7dae0e4acc92e00c1` and brought up to date at
-`08293b5f52f81a37da94310938a5abac4c3d5467` (see the section below on later
-declarations). Shared constants and constant parameter
+in `tests/fixtures/read-parameter-signatures.json` contains 128 handlers and 552
+parameters at domain-effects-v62. The first review used the literal `HandlerDef`
+and `ParamDef` declarations at `a4d5ca7b3715cdf7f0bcb4f7dae0e4acc92e00c1` and
+`08293b5f52f81a37da94310938a5abac4c3d5467`. Later additions are recorded
+below. Shared constants and constant parameter
 constructors are expanded from their definitions. No handler was dispatched to
 produce this baseline.
 
@@ -158,6 +158,14 @@ Parameters were then added to read handlers:
 
 `blob.get` accepts `as`, `line_range`, and `char_range` to select UTF-8 text
 from verified bytes after hydration. These parameters do not write an object.
+
+- `git.runs` (`repo`, `workflow`, `branch`, `event`, `status`, `limit`):
+  `actions.rs::handle_runs` resolves the repository, selects a workflow or all
+  runs, applies literal filters and bounds the result. It only reads GitHub.
+- `git.run_jobs` (`repo`, `run_id`): `actions.rs::handle_run_jobs` resolves
+  the repository and reads the run and its current attempt's jobs. Neither
+  listing stores a log. `git.job_log` publishes a blob and is classified as
+  `Write` alongside `git.check_log`.
 
 ## Validation
 

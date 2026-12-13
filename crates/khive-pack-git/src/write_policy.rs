@@ -58,7 +58,8 @@ pub fn repo_access(verb: &str) -> GitRepoAccess {
     match verb {
         "git.checkout" | "git.diff" | "git.reconcile" | "git.status" | "git.log"
         | "git.is_ancestor" | "git.gates" | "git.pr_state" | "git.pr_list" | "git.issue"
-        | "git.issue_list" | "git.check_log" | "git.check_runs" => GitRepoAccess::Read,
+        | "git.issue_list" | "git.check_log" | "git.check_runs" | "git.runs" | "git.run_jobs"
+        | "git.job_log" => GitRepoAccess::Read,
         _ => GitRepoAccess::Write,
     }
 }

@@ -44,6 +44,9 @@
 //! | `git.branch_delete` | `repo`, `name`, `expected` | Delete one local branch at an expected tip when no worktree has it checked out and no open pull request has it as its head |
 //! | `git.check_log` | `repo`, `check_run`, `tail_lines?` | Read one completed runner job's log into the blob store, bounded by its end, with its last lines inline |
 //! | `git.check_runs` | `repo`, `commit?`, `branch?`, `conclusions?` | Read the check runs at one commit, or at a branch's head read once, in the checks shape of `git.pr_state` |
+//! | `git.runs` | `repo`, `workflow?`, `branch?`, `event?`, `status?`, `limit?` | List the first page of Actions runs in platform order |
+//! | `git.run_jobs` | `repo`, `run_id` | List jobs and steps for the run attempt observed at the start of the call |
+//! | `git.job_log` | `repo`, `job_id`, `tail_lines?`, `grep?` | Store a completed Actions job's cleaned log and count matching lines in its retained portion |
 //! | `git.log` | `repo`, `ref?`, `path?`, `limit?`, `body?` | Read commit history with ordered parent ids and opt-in complete bodies |
 //! | `git.is_ancestor` | `repo`, `base`, `head` | Compare captured commit ids for ancestry, without changing the repository |
 //!

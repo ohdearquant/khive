@@ -206,6 +206,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Server, configuration and CLI
 
+- Inspect GitHub Actions runs with `git.runs`, see the jobs and timings for one attempt
+  with `git.run_jobs`, and save a completed job's cleaned log with `git.job_log` (#6985).
 - Project selectors and `projects.describe` report installation status only to that project's maintainers.
 - **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
   flag set only the namespace the gate saw, and an operation that named no namespace still read

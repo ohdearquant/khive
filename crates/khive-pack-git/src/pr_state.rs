@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::{endpoint, number, observed_sha, observed_string};
 use crate::local_handlers::{required, validate_keys, Failure};
-use crate::{credentials, GitPack};
+use crate::GitPack;
 
 /// Check runs read per call: five pages of one hundred.
 const CHECK_PAGES: u64 = 5;
@@ -91,14 +91,14 @@ pub(super) fn refuse(failure: Failure) -> RuntimeError {
     }
 }
 
-fn count(value: &Value, pointer: &str) -> Result<u64, Failure> {
+pub(super) fn count(value: &Value, pointer: &str) -> Result<u64, Failure> {
     value
         .pointer(pointer)
         .and_then(Value::as_u64)
         .ok_or_else(|| Failure::refused("remote_response"))
 }
 
-fn rows<'a>(value: &'a Value, pointer: &str) -> Result<&'a Vec<Value>, Failure> {
+pub(super) fn rows<'a>(value: &'a Value, pointer: &str) -> Result<&'a Vec<Value>, Failure> {
     value
         .pointer(pointer)
         .and_then(Value::as_array)
@@ -128,16 +128,6 @@ pub(super) fn conclusions_filter(params: &Value) -> Result<Option<Vec<&str>>, Ru
 }
 
 impl GitPack {
-    #[cfg(not(unix))]
-    pub(crate) async fn handle_pr_state(
-        &self,
-        _token: &NamespaceToken,
-        _registry: &VerbRegistry,
-        _params: Value,
-    ) -> Result<Value, RuntimeError> {
-        Err(refuse(Failure::refused("actor_unmapped")))
-    }
-
     /// Order: arguments, allowlist match, policy decision, repository mapping, credential,
     /// platform reads. A local mapping refuses `remote_scheme` before any credential is
     /// resolved, as the pull request writes do.
@@ -154,41 +144,20 @@ impl GitPack {
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let n = number(&params).map_err(|_| invalid())?;
         let conclusions = conclusions_filter(&params)?;
-        let (canonical, index) = self
-            .read_gate(token, registry, "git.pr_state", repo)
+        let target = self
+            .read_target(token, registry, "git.pr_state", repo)
             .await?;
-        let target = self.remote_repository(&canonical).map_err(refuse)?;
-        if target.slug.is_empty() {
-            return Err(refuse(Failure::refused("remote_scheme")));
-        }
-        // gh's GitHub endpoint must name the same repository as configured Git.
-        if target.remote.trim_end_matches(".git") != format!("https://github.com/{}", target.slug) {
-            return Err(refuse(Failure::refused("repository_identity")));
-        }
-        let config = &self.runtime().config().git_write;
-        let (_, secret) = credentials::resolve_remote(config, &token.actor().label())
-            .await
-            .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
-        let state = self
+        let mut state = self
             .read_pr_state(
-                secret.value(),
+                target.secret.value(),
                 &target.slug,
-                &target.visibility,
                 n,
                 conclusions.as_deref(),
             )
             .await
             .map_err(refuse)?;
-        let mut result = json!({
-            "repo": canonical.display().to_string(),
-            "gate": {"decision":"allow", "source":"git_write.allowed", "id": index},
-            "slug": target.slug,
-            "number": n,
-        });
-        if let (Some(result), Value::Object(state)) = (result.as_object_mut(), state) {
-            result.extend(state);
-        }
-        Ok(result)
+        state["number"] = json!(n);
+        Ok(target.reply(state))
     }
 
     #[cfg(unix)]
@@ -196,11 +165,9 @@ impl GitPack {
         &self,
         secret: &str,
         slug: &str,
-        visibility: &str,
         n: u64,
         conclusions: Option<&[&str]>,
     ) -> Result<Value, Failure> {
-        self.same_repository(secret, slug, visibility).await?;
         let pr = self
             .api(secret, "GET", endpoint(slug, &format!("pulls/{n}")), None)
             .await?;

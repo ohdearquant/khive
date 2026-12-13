@@ -13,18 +13,18 @@ use super::pr_state::{clean, hidden, refuse};
 use super::{endpoint, observed_string};
 use crate::local_handlers::{required, validate_keys, Failure};
 use crate::remote_transport::{redact_bytes, Download};
-use crate::{credentials, GitPack};
+use crate::GitPack;
 
 /// The bytes kept from a log's end when `KHIVE_GIT_CHECK_LOG_MAX_BYTES` is unset.
 const DEFAULT_LOG_BYTES: u64 = 8 * 1024 * 1024;
 /// The log's last lines returned inline, bounded by both counts.
-const TAIL_LINES: usize = 200;
-const TAIL_BYTES: usize = 16 * 1024;
+pub(super) const TAIL_LINES: usize = 200;
+pub(super) const TAIL_BYTES: usize = 16 * 1024;
 /// The app whose check runs are jobs of the platform's own runner, the only ones with a log.
-const RUNNER_APP: &str = "github-actions";
+pub(super) const RUNNER_APP: &str = "github-actions";
 
 /// The configured bound on the bytes kept, held within the blob store's whole-object bound.
-fn log_limit() -> u64 {
+pub(super) fn log_limit() -> u64 {
     khive_runtime::env_parse_or("KHIVE_GIT_CHECK_LOG_MAX_BYTES", DEFAULT_LOG_BYTES)
         .clamp(1, khive_storage::MAX_BLOB_WHOLE_BYTES)
 }
@@ -159,17 +159,18 @@ struct CheckLog {
     download: Download,
 }
 
-impl GitPack {
-    #[cfg(not(unix))]
-    pub(crate) async fn handle_check_log(
-        &self,
-        _token: &NamespaceToken,
-        _registry: &VerbRegistry,
-        _params: Value,
-    ) -> Result<Value, RuntimeError> {
-        Err(refuse(Failure::refused("actor_unmapped")))
+pub(super) fn tail_lines(params: &Value) -> Result<usize, RuntimeError> {
+    match params.get("tail_lines") {
+        None => Ok(TAIL_LINES),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n <= TAIL_LINES as u64)
+            .map(|n| n as usize)
+            .ok_or_else(|| RuntimeError::InvalidInput("invalid_params".into())),
     }
+}
 
+impl GitPack {
     /// Order: arguments, allowlist match, policy decision, repository mapping, the blob store,
     /// credential, platform reads, then the one write: the log into the blob store. A local
     /// mapping refuses `remote_scheme` before any credential is resolved, as `git.pr_state` does.
@@ -189,32 +190,12 @@ impl GitPack {
             .and_then(Value::as_u64)
             .filter(|n| *n > 0)
             .ok_or_else(invalid)?;
-        let tail_lines = match params.get("tail_lines") {
-            None => TAIL_LINES,
-            Some(value) => value
-                .as_u64()
-                .filter(|n| *n <= TAIL_LINES as u64)
-                .ok_or_else(invalid)? as usize,
-        };
-        let (canonical, index) = self
-            .read_gate(token, registry, "git.check_log", repo)
+        let tail_lines = tail_lines(&params)?;
+        let target = self
+            .read_target(token, registry, "git.check_log", repo)
             .await?;
-        let target = self.remote_repository(&canonical).map_err(refuse)?;
-        if target.slug.is_empty() {
-            return Err(refuse(Failure::refused("remote_scheme")));
-        }
-        // gh's GitHub endpoint must name the same repository as configured Git.
-        if target.remote.trim_end_matches(".git") != format!("https://github.com/{}", target.slug) {
-            return Err(refuse(Failure::refused("repository_identity")));
-        }
-        // Four platform requests are not spent on a log there is nowhere to keep.
-        let store = self.runtime().require_blob_store()?;
-        let config = &self.runtime().config().git_write;
-        let (_, secret) = credentials::resolve_remote(config, &token.actor().label())
-            .await
-            .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
         let read = self
-            .read_check_log(secret.value(), &target.slug, &target.visibility, id)
+            .read_check_log(target.secret.value(), &target.slug, id)
             .await
             .map_err(refuse)?;
 
@@ -224,12 +205,14 @@ impl GitPack {
         let kept = read.download.kept.len() as u64;
         let (text, mut altered) = stored_log(
             read.download.kept,
-            secret.value(),
+            target.secret.value(),
             read.download.total > kept,
         );
         let bytes = text.len() as u64;
         let last = tail(&text, tail_lines).to_string();
-        let log = store
+        let log = self
+            .runtime()
+            .require_blob_store()?
             .put(text.into_bytes())
             .await
             .map_err(|error| RuntimeError::Internal(format!("check log not stored: {error}")))?;
@@ -246,9 +229,6 @@ impl GitPack {
             "summary": clean_lines(run.pointer("/output/summary"), TAIL_BYTES, &mut altered),
         });
         let mut result = json!({
-            "repo": canonical.display().to_string(),
-            "gate": {"decision":"allow", "source":"git_write.allowed", "id": index},
-            "slug": target.slug,
             "check_run": check_run,
             "log": log.as_str(),
             "bytes": bytes,
@@ -263,27 +243,11 @@ impl GitPack {
         if tail_lines > 0 {
             result["tail"] = json!(last);
         }
-        Ok(result)
+        Ok(target.reply(result))
     }
 
     #[cfg(unix)]
-    async fn read_check_log(
-        &self,
-        secret: &str,
-        slug: &str,
-        visibility: &str,
-        id: u64,
-    ) -> Result<CheckLog, Failure> {
-        // A renamed or transferred repository answers under its new name with success, so the
-        // name and the visibility are compared before anything is read from it.
-        let remote = self
-            .api(secret, "GET", format!("repos/{slug}"), None)
-            .await?;
-        if observed_string(&remote, "/full_name")? != slug
-            || observed_string(&remote, "/visibility")? != visibility
-        {
-            return Err(Failure::refused("repository_identity_mismatch"));
-        }
+    async fn read_check_log(&self, secret: &str, slug: &str, id: u64) -> Result<CheckLog, Failure> {
         let run = self
             .api(
                 secret,
