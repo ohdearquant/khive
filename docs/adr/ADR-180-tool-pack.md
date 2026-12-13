@@ -1064,9 +1064,9 @@ control and asserts that no child process was spawned.
     fixture. Check both counts, file positions, refs, modes, stage and state in the receipt for an empty
     suffix, multiple arguments, an early refusal before vector construction and a refusal after construction.
     Distinguish null counts from zero.
-    Inspect stored rows, audit payloads, refusal details, `exec.receipt` and `exec.runs` for both successful
+    Inspect stored execution records, grant rows, audit payloads, refusal details, `exec.receipt` and `exec.runs` for both successful
     and refused calls. Require absence of the markers, copied program or reference to its bytes, caller hashes
-    and individual argument hashes. Controls mark `matched` at the policy decision, persist a marker or
+    and individual argument hashes. The registry record keeps the program definition by design and is outside this check. Controls mark `matched` at the policy decision, persist a marker or
     its digest, or record a zero count before building the vector. Each must fail its own assertion.
 11. Malformed state. A malformed, null or unknown-version `program`, a non-`exec` source, a bad content ref or digest,
     an unsafe path and an argument list one over each size limit are refused at registration and again at run time when
