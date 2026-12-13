@@ -7,12 +7,12 @@
 //! `quarantine_readdressed_from`, and records in `comm_maintenance` that the store is done, so the
 //! step runs once per store.
 //!
-//! Each channel poll task that stores quarantined messages, email and Telegram, calls it at its
-//! start: the actor it moves rows to is that process's configured actor, the same one ingest
-//! addresses new quarantines to. A process with no configured actor moves nothing, records nothing
-//! and logs how many quarantined messages still name another actor. When two poll tasks of one
-//! process run it at once, the update checks each row again, so a message moves once; the second
-//! task's record insert fails on the record the first wrote, and is logged.
+//! The daemon that ingests from an email or Telegram channel calls it once at its start, whether
+//! or not its inbound polling is admitted: the actor it moves rows to is that process's configured
+//! actor, the same one ingest addresses new quarantines to. A process with no configured actor
+//! moves nothing, records nothing and logs how many quarantined messages still name another actor.
+//! When two runs with one actor meet on a store, the update checks each row again, so a message
+//! moves once; the second run's record insert fails on the record the first wrote, and is logged.
 //!
 //! What it leaves as it is:
 //!
