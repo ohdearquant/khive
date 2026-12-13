@@ -43,7 +43,8 @@ A transfer removes the old assignment and adds the new one in the same change.
 | Configuration                            | `khive-runtime` until its reader transfers to composition | Read configuration once and give consumers typed inputs                                      |
 
 The flat `khive-storage` member keeps its record-store traits within its flat limits. Where they
-connect in the base is decided with the substrate design that covers the Postgres engine.
+connect in the base is decided with the substrate design that covers the Postgres engine. The one
+SQLite file outside `khive-db` is the kernel's authority store, under the exception in D2.
 
 For the bound Postgres write in #7830, the edge and its required link event share one
 transaction in `khive-db-postgres` under [ADR-228](ADR-228-postgres-storage-backend.md).
@@ -97,8 +98,13 @@ permitted operation and consumer. An allowed dependency grants no runtime access
 **Storage boundary.** Reject engine-specific dependencies, imports, qualified names, dialect
 selection, statement text and query fragments in packs, apps and other consumers above the storage
 packages: `khive-storage`, `khive-db` and `khive-db-postgres` in the flat tree, and `khive-store`
-and `khive-db` in the base. A pack supplies a logical table declaration and typed operations. It
-cannot choose a backend or submit arbitrary SQL. Executable statement definitions and dialect
+and `khive-db` in the base. One closed exception sits below them: `khive-capability` holds the
+kernel's authority store, a SQLite file that only it opens, on a direct `rusqlite` dependency.
+The kernel cannot import the substrate, so that store cannot go through `khive-db`. The exception
+names that package, that file and that dependency. The file holds grants and their records and
+no project record, the package opens no other store, its statement sites are recorded with the
+exception, and no other kernel package takes an engine dependency. A pack supplies a logical
+table declaration and typed operations. It cannot choose a backend or submit arbitrary SQL. Executable statement definitions and dialect
 selection get exactly one owner, a statement registry. None exists at `945bb119`; the design
 that introduces it names its package. Until then the per-site freeze in the next paragraph is
 the control, and no new statement site is admitted outside the storage packages. One factory in
@@ -223,8 +229,9 @@ record-store traits connect is decided with that design, as is the registry's on
   in the flat member and earns zero reduction in the tree. Further growth requires
   consolidation or a reviewed raise naming its ADR or issue.
 - `khive-capability` replaces its four flat dependencies on `khive-db`, `khive-storage`,
-  `khive-lion-core` and `khive-types` with one edge to `khive-abi` for the contracts,
-  leaving the store and proof implementations with their providers bound by composition.
+  `khive-lion-core` and `khive-types` with one edge to `khive-abi` for the contracts. It keeps
+  its authority store and its proof checks inside the package, the store on `rusqlite` under the
+  exception in D2.
 - `khive-gate` replaces its flat `khive-types` edge with `khive-abi` and `khive-capability`
   for request types and grant checks.
 - `khive-types` has one workspace edge, `khive-abi`, for shared identifiers.
