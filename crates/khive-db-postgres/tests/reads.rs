@@ -3662,6 +3662,207 @@ mod event_reads {
         drop_schema(&mut writer).await;
     }
 
+    /// Events seeded per namespace for the namespace-scoping reads: two in `local`, three in
+    /// `ns-a`, and one in `ns-b` that no read below may return.
+    /// A namespace, the verb its events carry, and each event's id and creation time.
+    type NamespaceSeed = (&'static str, &'static str, Vec<(Uuid, i64)>);
+
+    fn namespace_seed() -> [NamespaceSeed; 3] {
+        [
+            (
+                "local",
+                "local_verb",
+                vec![(Uuid::from_u128(11), 10), (Uuid::from_u128(12), 11)],
+            ),
+            (
+                "ns-a",
+                "a_verb",
+                vec![
+                    (Uuid::from_u128(21), 12),
+                    (Uuid::from_u128(22), 13),
+                    (Uuid::from_u128(23), 14),
+                ],
+            ),
+            ("ns-b", "b_verb", vec![(Uuid::from_u128(31), 15)]),
+        ]
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NamespaceReads {
+        listed: Vec<Uuid>,
+        counted: u64,
+        grouped: BTreeMap<String, u64>,
+        paged: Vec<Uuid>,
+    }
+
+    async fn namespace_reads(store: &dyn EventStore) -> NamespaceReads {
+        let mut listed: Vec<Uuid> = store
+            .query_events(
+                EventFilter::default(),
+                PageRequest {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await
+            .expect("query_events")
+            .items
+            .iter()
+            .map(|event| event.id)
+            .collect();
+        listed.sort();
+        let counted = store
+            .count_events(EventFilter::default())
+            .await
+            .expect("count_events");
+        let grouped = store
+            .count_events_grouped(EventFilter::default(), EventGroupBy::Verb)
+            .await
+            .expect("count_events_grouped");
+        let mut paged: Vec<Uuid> = store
+            .query_event_page(EventPageQuery {
+                since_us: 0,
+                until_us: 1_000,
+                kinds: vec![],
+                actors: vec![],
+                exclude_namespaces: vec![],
+                after: None,
+                max_rows: 10,
+            })
+            .await
+            .expect("query_event_page")
+            .rows
+            .iter()
+            .map(|row| row.event.id)
+            .collect();
+        paged.sort();
+        NamespaceReads {
+            listed,
+            counted,
+            grouped,
+            paged,
+        }
+    }
+
+    fn expected_reads(namespace: &str) -> NamespaceReads {
+        let (_, verb, rows) = namespace_seed()
+            .into_iter()
+            .find(|(seeded, _, _)| *seeded == namespace)
+            .expect("seeded namespace");
+        let ids: Vec<Uuid> = rows.iter().map(|(id, _)| *id).collect();
+        NamespaceReads {
+            listed: ids.clone(),
+            counted: ids.len() as u64,
+            grouped: BTreeMap::from([(verb.to_owned(), ids.len() as u64)]),
+            paged: ids,
+        }
+    }
+
+    /// The SQLite control: the same seed read through an unscoped store and a store scoped to
+    /// `ns-a`.
+    async fn sqlite_namespace_reads() -> (NamespaceReads, NamespaceReads) {
+        let backend = khive_db::StorageBackend::memory().expect("open sqlite");
+        backend.prepare_core_schema().expect("migrate sqlite");
+        for (namespace, verb, rows) in namespace_seed() {
+            let store = backend
+                .events_for_namespace(namespace)
+                .expect("sqlite events");
+            for (id, created_at) in rows {
+                let mut event = Event::new(
+                    namespace,
+                    verb,
+                    EventKind::Audit,
+                    SubstrateKind::Event,
+                    "actor:test",
+                );
+                event.id = id;
+                event.created_at = created_at;
+                event.op_index = None;
+                event.ref_resolution = None;
+                store
+                    .append_event(event)
+                    .await
+                    .expect("append sqlite event");
+            }
+        }
+        let local = namespace_reads(backend.events().expect("local events").as_ref()).await;
+        let scoped = namespace_reads(
+            backend
+                .events_for_namespace("ns-a")
+                .expect("ns-a events")
+                .as_ref(),
+        )
+        .await;
+        (local, scoped)
+    }
+
+    #[tokio::test]
+    async fn sqlite_event_reads_follow_the_store_namespace() {
+        let (local, scoped) = sqlite_namespace_reads().await;
+        assert_eq!(local, expected_reads("local"));
+        assert_eq!(scoped, expected_reads("ns-a"));
+    }
+
+    #[tokio::test]
+    async fn scoped_handles_list_count_group_and_page_events_in_their_namespace() {
+        let Some(url) = live_url() else { return };
+        let schema = fresh_schema("evt_scope");
+        let mut writer = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+            .await
+            .expect("open read-write");
+        for (namespace, verb, rows) in namespace_seed() {
+            for (id, created_at) in rows {
+                insert_event_row(
+                    &mut writer,
+                    &schema,
+                    &id.to_string(),
+                    namespace,
+                    verb,
+                    "event",
+                    "actor:test",
+                    "audit",
+                    "success",
+                    "{}",
+                    1,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    created_at,
+                    None,
+                    None,
+                )
+                .await;
+            }
+        }
+
+        let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
+            .await
+            .expect("open read-only");
+        let stores = PostgresStores::new(reader);
+        let local = namespace_reads(&stores).await;
+        let scoped = namespace_reads(&stores.scoped("ns-a")).await;
+
+        assert_eq!(
+            local,
+            expected_reads("local"),
+            "an unscoped handle reads local"
+        );
+        assert_eq!(
+            scoped,
+            expected_reads("ns-a"),
+            "a scoped handle reads its namespace"
+        );
+        let (sqlite_local, sqlite_scoped) = sqlite_namespace_reads().await;
+        assert_eq!(local, sqlite_local, "unscoped reads match SQLite");
+        assert_eq!(scoped, sqlite_scoped, "scoped reads match SQLite");
+
+        drop(stores);
+        drop_schema(&mut writer).await;
+    }
+
     #[tokio::test]
     async fn query_events_and_counts_apply_filters_observations_and_payload_equalities() {
         let Some(url) = live_url() else { return };
