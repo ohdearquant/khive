@@ -2665,3 +2665,60 @@ limit.
 The bridge requires confirmation of a complete reply before publication. The
 daemon protocol advances to version 9, with version mismatch handled by the
 existing refusal and recovery rules. Upgrade and restart both sides together.
+
+## Amendment 19 (2026-12-13): a client for an existing daemon
+
+**Status**: Accepted 2026-12-13 (#7903). Addresses #6486.
+
+A client on another host may have only a forwarded Unix socket. A local copy
+of the database may be absent or stale. Strict forwarding still permits daemon
+startup, and a local fallback would introduce a second destination for writes.
+
+Set `KHIVE_DAEMON_ONLY=1` for Unix `kkernel mcp` over stdio or inline
+`kkernel exec`. Unset or `0` keeps the existing strict and non-strict paths,
+including Amendment 18. Any other value, an enabled `KHIVE_NO_DAEMON`, or an
+unsupported platform with the mode enabled is a startup error. An explicit
+`KHIVE_DAEMON_STRICT=0` cannot enable fallback in this mode.
+
+**The client process never opens a store file in this mode.** It does not
+build a local runtime, claim a volume, run migrations or pack DDL, start
+background writers or open a sidecar. It resolves the caller, configuration
+identity, namespace and pack selection before serving. The existing daemon
+checks the ordinary frame, including caller visibility and wire admission.
+Matching configuration remains required. The client never adopts an identity
+from a socket response. Use `verbs()` on the daemon for the live catalog.
+The standalone stdio control `bridge.diagnostics` reports `daemon_only: true`
+even while disconnected.
+
+Each admitted store request makes one exchange on the configured socket.
+There is no supervisor discovery, spawn, replacement, retry or local dispatch.
+A missing or refused socket yields `daemon_unreachable` for that request.
+A subsequent request can succeed once the socket returns. An explicit identity
+or namespace refusal stays a refusal. A refused request known not to have run
+reports `not_committed`. A lost, invalid, late or incompatible reply after a
+complete write keeps the outcome unknown. The client never replays the request.
+Inline exec exits nonzero on `daemon_unreachable` or an unknown outcome for
+any operation, with or without `--strict`, even if another operation succeeded.
+For other mixed JSON batches, any success suffices unless `--strict` makes
+each failure or abort fatal.
+
+Refuse incompatible options before local work or dispatch.
+
+- Both commands refuse `--db :memory:`, `--read-only` and configured local
+  computer or share routes. MCP also refuses `[mcp].read_only`, local host
+  registrations, `--daemon` and its options, `--bind`, a non-stdio
+  `--transport` and `--resumed-generation`.
+- An MCP request refuses `save_to`, `plan=true` or `bridge.share`. It never
+  reserves an output path. The local diagnostics control remains standalone.
+- Exec refuses `--save-file`, `--plan`, `--pending-events`, `--ops-file`,
+  `--dry-run`, `--serial`, `--atomic`, `--atomic-max-ops` and `bridge.share`.
+  Both ordinary and serial file execution use local store-backed dispatch,
+  with atomic files applied by a local writer.
+
+Exercise both entry points through the socket with the store absent, then
+with a present store and sidecars. Check a real storage read, continued path
+absence, and a descriptor census with a positive control. With the socket
+absent require one typed refusal, no daemon launch, no file creation and
+nonzero strict exec status. Keep the existing strict and non-strict suites
+unchanged and compare their replies with Amendment 18. No wire version or
+dependency changes.
