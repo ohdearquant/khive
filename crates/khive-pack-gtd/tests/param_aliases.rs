@@ -1,5 +1,5 @@
 //! Parameter-name aliases on the task verbs: `gtd.transition(to=)` for `status`,
-//! `gtd.assign(content=)` for `description` and `gtd.complete(note=)` for `result`.
+//! `gtd.assign(content=, to=)` for `description` and `assignee`, and `gtd.complete(note=)` for `result`.
 
 mod common;
 
@@ -124,6 +124,52 @@ async fn assign_content_alias_stores_what_description_stores() {
     assert_eq!(props_a["description"], props_c["description"]);
     assert_eq!(props_a["status"], props_c["status"]);
     assert_eq!(props_a["priority"], props_c["priority"]);
+}
+
+#[tokio::test]
+async fn assign_to_stores_the_assignee_and_replays_with_either_spelling() {
+    let runtime = rt();
+    let fixture = pack(runtime.clone());
+    let args =
+        json!({"title": "review", "content": "notes", "to": "reader", "idempotency_key": "alias"});
+    let first = assign(&fixture, args).await;
+    let (content, properties) = stored(&runtime, &first["full_id"]).await;
+    assert_eq!(content, "notes");
+    assert_eq!(properties["assignee"], "reader");
+    assert!(properties.get("to").is_none());
+    let args = json!({"title": "review", "description": "notes", "assignee": "reader", "idempotency_key": "alias"});
+    let replay = assign(&fixture, args).await;
+    assert_eq!(replay["full_id"], first["full_id"]);
+    assert_eq!(replay["replayed"], true);
+    assert_help_names_alias("gtd.assign", "assignee", "to").await;
+}
+
+#[tokio::test]
+async fn assign_refuses_both_assignee_spellings_before_writing() {
+    let fixture = pack(rt());
+    for to in [json!("reader"), json!("other"), Value::Null] {
+        let args = json!({"title": "review", "assignee": "reader", "to": to});
+        let err = fixture
+            .dispatch("gtd.assign", args)
+            .await
+            .expect_err("both spellings");
+        assert!(
+            err.to_string().contains("`to` is an alias for `assignee`"),
+            "{err}"
+        );
+    }
+    let tasks = fixture
+        .dispatch("gtd.tasks", json!({"status":"inbox"}))
+        .await
+        .expect("tasks");
+    assert_eq!(tasks, json!([]));
+    assert_typo_refused(
+        &fixture,
+        "gtd.assign",
+        json!({"title":"review", "to":"reader"}),
+        "assignee",
+    )
+    .await;
 }
 
 #[tokio::test]

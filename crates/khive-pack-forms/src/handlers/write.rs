@@ -13,7 +13,7 @@ use super::lines::{
     check_subjects, constraint_specs, constraints_prop, declared_in, declared_on, line_props,
     refuse_role, roles_text, subject_props, subject_specs, term_specs, KnownTerms,
 };
-use super::params::{self, Args};
+use super::params::{self, Args, LoadDocument, Members};
 use super::views::{field_reply, nearest};
 use super::{computed, rule_origin, Ctx};
 
@@ -816,7 +816,7 @@ struct TypeSpec {
     issuer_class: Option<String>,
 }
 
-fn type_spec(doc: &Args) -> Result<Option<TypeSpec>, RuntimeError> {
+fn type_spec(doc: &LoadDocument<'_>) -> Result<Option<TypeSpec>, RuntimeError> {
     let Some(obj) = params::object(doc, "document_type")? else {
         return Ok(None);
     };
@@ -1078,7 +1078,7 @@ fn loaded_revision(form: &Entity, key: &str, source_sha256: &str) -> Result<Valu
 
 /// forms.load: one form revision from one document, all or nothing.
 pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    let reads = document_reads(&params);
+    let reads = document_reads(&params)?;
     attempts_reading(ctx, Some(&reads), |graph| {
         load_from(ctx, params.clone(), graph)
     })
@@ -1088,15 +1088,17 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
 /// What forms.load reads for `params`: every text of its document, and the document types
 /// the document names, its own and each one a line requires. A document the load goes on to
 /// refuse is read the same way.
-fn document_reads(params: &Value) -> DocumentReads {
-    let Some(document) = params.get("document") else {
-        return DocumentReads::new(&Value::Null, Vec::new());
+fn document_reads(params: &Value) -> Result<DocumentReads, RuntimeError> {
+    let document = params.get("document").unwrap_or(&Value::Null);
+    let Some(members) = document.as_object() else {
+        return Ok(DocumentReads::new(document, Vec::new()));
     };
+    let doc = LoadDocument::new(members);
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
-    let own = text(document.get("document_type").and_then(|t| t.get("id")))
-        .or_else(|| text(document.get("form_id")));
-    let required = document
-        .get("items")
+    let own = text(doc.member("document_type")?.and_then(|t| t.get("id")))
+        .or(text(doc.member("form_id")?));
+    let required = doc
+        .member("items")?
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -1104,48 +1106,19 @@ fn document_reads(params: &Value) -> DocumentReads {
     let mut document_types: Vec<String> = own.into_iter().chain(required).collect();
     document_types.sort();
     document_types.dedup();
-    DocumentReads::new(document, document_types)
+    Ok(DocumentReads::new(document, document_types))
 }
-
-/// The top-level members of a form document, as forms.load's help lists them.
-const DOCUMENT_MEMBERS: &[&str] = &[
-    "form_id",
-    "revision",
-    "title",
-    "printed_number",
-    "printed_edition",
-    "source",
-    "document_type",
-    "issuer",
-    "terms",
-    "purposes",
-    "subjects",
-    "fields",
-    "sections",
-    "items",
-    "rules",
-    "relations",
-    "constraints",
-];
 
 /// forms.load against `graph`, what the load reads of the namespace before the write. A
 /// concurrent load may commit after that read; the revision claim then
 /// decides which load wrote.
 async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
-    let reads = document_reads(&params);
+    let reads = document_reads(&params)?;
     let args = params::args(params)?;
-    let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
-    // A member the document format does not name is refused by name, before anything is read
-    // from the document, so a misspelt member is never dropped unread.
-    if let Some(member) = doc
-        .keys()
-        .find(|member| !DOCUMENT_MEMBERS.contains(&member.as_str()))
-    {
-        return Err(invalid(format!(
-            "document has unknown member {member}; a form document takes {}",
-            DOCUMENT_MEMBERS.join(", ")
-        )));
-    }
+    let doc = &LoadDocument::new(
+        params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?,
+    );
+    doc.validate()?;
     let form_id = params::text(doc, "form_id")?;
     let revision = params::text(doc, "revision")?;
     let title = params::text(doc, "title")?;
@@ -1242,7 +1215,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         form_properties.insert("role_issuer_classes".to_owned(), json!(role_issuer_classes));
     }
     for key in ["printed_number", "printed_edition"] {
-        if let Some(value) = doc.get(key).filter(|value| value.is_string()) {
+        if let Some(value) = doc.member(key)?.filter(|value| value.is_string()) {
             form_properties.insert(key.to_owned(), value.clone());
         }
     }
@@ -1277,7 +1250,8 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                 ))
             }
             Err(error) => Err(format!(
-                "the {name} relation to {target} was not recorded: {error}"
+                "the {name} relation to {target} was not recorded: {}",
+                RuntimeError::from(error)
             )),
         };
         relations.push((relation_kind, planned));

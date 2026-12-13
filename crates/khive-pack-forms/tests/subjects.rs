@@ -1858,6 +1858,27 @@ async fn neighbourhood_by_a_form_id_loaded_at_several_revisions_names_them() {
     assert!(listed["replies"][1]["reply"].is_object(), "{listed}");
 }
 
+#[tokio::test]
+async fn only_a_form_miss_falls_through_to_a_field_of_the_same_name() {
+    let store = Store::new();
+    store.load(form_a()).await;
+    let node = json!({"node": ID});
+    let found = store.call("forms.neighbourhood", node.clone()).await;
+    assert_eq!(found["node"]["type"], "field", "{found}");
+    for (revision, digest) in [("one", 2), ("two", 3)] {
+        let mut form = form_a();
+        form["form_id"] = json!(ID);
+        form["revision"] = json!(revision);
+        form["source"] = source(digest);
+        store.load(form).await;
+    }
+    let message = store.refused("forms.neighbourhood", node).await;
+    assert!(
+        message.contains("several revisions") && message.contains("one") && message.contains("two"),
+        "{message}"
+    );
+}
+
 /// forms.load refuses a document member the format does not name, by name, and writes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn load_refuses_an_unknown_document_member_by_name() {

@@ -155,6 +155,9 @@ task-specific knowledge in retrieval.
 | `gtd.census`     | Read-only raw timestamp evidence counts; optional bounded candidate rows. See Amendments 4 and 6.                                                               |
 | `gtd.repair`     | Preview explicit historical corrections (Amendment 7); `apply=true` commits each accepted row with mandatory repair audit. Args: `items`, `apply?`.             |
 
+`gtd.assign` accepts `to` as an alias for `assignee` and refuses a request that supplies both
+spellings, even when they agree or one is null.
+
 No collision with kg pack's shared CRUD. ADR-017's `VerbRegistry` registers the
 GTD verbs as `gtd`-owned. The kg pack's `create(kind="note", note_kind="task", ...)`
 path also produces tasks — see "Two equivalent paths" below.
