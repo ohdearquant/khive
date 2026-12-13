@@ -594,9 +594,9 @@ impl VerbRegistry {
     ///   or diff blob), so their accounting row is not droppable.
     /// - `tool.check` persists a policy decision receipt. `git.receipts`,
     ///   `git.gates`, `git.status`, `git.log`, `git.is_ancestor`, `git.pr_state`, `git.pr_list`, `git.issue`,
-    ///   `git.issue_list`, `git.check_log` and `git.check_runs`
-    ///   dispatch that same check, so their read results also carry a required decision write;
-    ///   `git.check_log` also stores the log it read as a blob.
+    ///   `git.issue_list`, `git.check_log`, `git.check_runs`, `git.runs`, `git.run_jobs` and
+    ///   `git.job_log` dispatch that check and require the decision write. Both log downloads
+    ///   (`git.check_log` and `git.job_log`) also publish a blob.
     /// - `exec.tree_diff` writes the full change list as a blob whenever its
     ///   reply cuts the list (ADR-181 Amendment 18), so a read result can
     ///   carry a required write.
@@ -761,6 +761,7 @@ impl VerbRegistry {
         // hybrid search as the kg search and context verbs above)
         ("tool", "tool.suggest"),
         ("tool", "tool.describe"),
+        ("tool", "tool.read"),
         ("tool", "tool.list"),
         ("tool", "tool.requests"),
         ("tool", "tool.policies"),

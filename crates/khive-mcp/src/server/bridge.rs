@@ -269,7 +269,7 @@ impl KhiveMcpServer {
         } else {
             #[cfg(unix)]
             {
-                bridge_diagnostics_value().ok_or_else(|| {
+                let mut result = bridge_diagnostics_value().ok_or_else(|| {
                     McpError::internal_error(
                         "bridge fallback total overflow",
                         Some(error_with_disposition(
@@ -277,33 +277,25 @@ impl KhiveMcpServer {
                             DomainDisposition::NotCommitted,
                         )),
                     )
-                })?
+                })?;
+                if self.daemon_only {
+                    result["daemon_only"] = json!(true);
+                }
+                if let Some(computer) = &self.computer {
+                    result["computer"] = json!({
+                        "label": computer.label(),
+                        "routed_requests": computer.routed_requests(),
+                    });
+                }
+                if let Some(share) = &self.share.bridge {
+                    result["share"] = share.diagnostics();
+                }
+                result
             }
             #[cfg(not(unix))]
             {
                 bridge_diagnostics_value()
             }
-        };
-        #[cfg(unix)]
-        let result = match (&self.computer, is_help) {
-            (Some(computer), false) => {
-                let mut result = result;
-                result["computer"] = json!({
-                    "label": computer.label(),
-                    "routed_requests": computer.routed_requests(),
-                });
-                result
-            }
-            _ => result,
-        };
-        #[cfg(unix)]
-        let result = match (&self.share.bridge, is_help) {
-            (Some(share), false) => {
-                let mut result = result;
-                result["share"] = share.diagnostics();
-                result
-            }
-            _ => result,
         };
         self.bridge_result_envelope(p, "bridge.diagnostics", result)
     }
@@ -520,6 +512,29 @@ impl KhiveMcpServer {
         p: RequestParams,
     ) -> Result<String, McpError> {
         let parsed = parse_request(&p.ops);
+        #[cfg(unix)]
+        if self.daemon_only {
+            let parsed = parsed.map_err(dsl_err_to_mcp)?;
+            if p.save_to.is_some()
+                || p.plan == Some(true)
+                || super::bridge_share::parsed_contains_bridge_share(&parsed)
+            {
+                return Err(invalid_request_error(
+                    "KHIVE_DAEMON_ONLY refuses save_to, plan=true and bridge.share".into(),
+                ));
+            }
+            if parsed_contains_bridge_diagnostics(&parsed) {
+                return self.bridge_diagnostics_response(&p, &parsed);
+            }
+            validate_request_overrides(&p, parsed.ops.len())?;
+            let mut p = p;
+            ensure_bridge_request_id(&mut p);
+            return self
+                .request_on_store(p, &parsed, |frame, _, _, _, _| {
+                    Box::pin(async move { Some(crate::daemon::forward_only(&frame).await) })
+                })
+                .await;
+        }
         if self.bridge_read_only {
             if let Some(plan) = self.plan_response(&p)? {
                 return Ok(plan);
@@ -670,18 +685,8 @@ impl KhiveMcpServer {
         // `respawn_failed` error without local dispatch, per ADR-049
         // Amendment 2.
         //
-        // MCP-AUD-002: the daemon wire frame has no `save_to` field, so
-        // daemon-forwarded requests silently drop the sink and return the
-        // inline result instead. Bypass daemon forwarding whenever `save_to`
-        // is set so the local path's manifest/file behavior always applies,
-        // matching the existing `kkernel exec --save-file` precedent.
-        // A request cancelled before daemon admission must not start new
-        // work — this must hold regardless of whether the request would go
-        // through daemon forwarding or straight to local dispatch via the
-        // `save_to` bypass below, so the check runs before either branch is
-        // chosen. After admission, however, cancellation cannot safely drop
-        // the forward: the daemon may already have committed one or more
-        // operations, so the bridge must preserve its real response.
+        // Check cancellation before either forwarding or local dispatch. After
+        // forwarding is admitted, retain the outcome even if cancellation arrives.
         #[cfg(unix)]
         if khive_storage::request_read_is_cancelled() {
             return Err(McpError::internal_error(
@@ -700,7 +705,18 @@ impl KhiveMcpServer {
             .as_ref()
             .is_some_and(|runtime| !runtime.backend().is_file_backed());
         #[cfg(unix)]
-        if p.save_to.is_none() && !in_memory {
+        if !in_memory {
+            // Reserve the destination before any operation runs.
+            let save_sink = p
+                .save_to
+                .as_deref()
+                .map(|path| {
+                    crate::save_sink::JsonlSaveSink::new(std::path::Path::new(path), true)
+                        .map_err(|error| invalid_request_error(format!("save_to: {error}")))
+                })
+                .transpose()?;
+            let save_sink = std::sync::Arc::new(std::sync::Mutex::new(save_sink));
+            let forward_sink = save_sink.clone();
             let frame = self.wire_daemon_frame(&p);
             let request_id = frame.request_id;
             // Forward this server's own resolved pack list so a daemon this
@@ -730,14 +746,18 @@ impl KhiveMcpServer {
             let spawn_db = self.spawn_db.clone();
             let mut forward_task =
                 tokio::spawn(khive_storage::inherit_request_read_context(async move {
-                    let outcome = forward_fn(
-                        frame,
-                        spawn_config,
-                        spawn_db,
-                        Some(resolved_packs),
-                        replay_read_only,
-                    )
-                    .await;
+                    let outcome = crate::daemon::SAVE_SINK
+                        .scope(
+                            forward_sink,
+                            forward_fn(
+                                frame,
+                                spawn_config,
+                                spawn_db,
+                                Some(resolved_packs),
+                                replay_read_only,
+                            ),
+                        )
+                        .await;
                     tracing::debug!(
                         target: "khive_mcp::server",
                         request_id,
@@ -799,6 +819,7 @@ impl KhiveMcpServer {
                                  post-cancellation wait bound; reporting an unknown \
                                  outcome and leaving the forward to finish on its own"
                             );
+                            drop(save_sink.lock().expect("save sink lock poisoned").take());
                             return Err(cancelled_forward_error(request_id));
                         }
                     }
@@ -820,9 +841,42 @@ impl KhiveMcpServer {
                     })),
                 )
             })?;
+            let save_sink = save_sink.lock().expect("save sink lock poisoned").take();
             if let Some(res) = forwarded {
                 return match res {
-                    Ok(s) => Ok(s),
+                    Ok(s) => {
+                        if let Some(sink) = save_sink {
+                            let result: Value = serde_json::from_str(&s).map_err(|_| {
+                                super::request_internal_error(
+                                    "save_to: daemon returned an invalid response; outcome is unknown".into(),
+                                )
+                            })?;
+                            if result.get("__khive_save_stream") == Some(&Value::Bool(true)) {
+                                let mut manifest = sink.finish_stream(result).map_err(|error| {
+                                    super::request_internal_error(format!(
+                                        "save_to: {error}; outcome is unknown"
+                                    ))
+                                })?;
+                                manifest["served_by"] = json!("daemon");
+                                return serde_json::to_string(&manifest).map_err(|error| {
+                                    super::request_internal_error(format!(
+                                        "serialize manifest: {error}"
+                                    ))
+                                });
+                            }
+                            // ADR-049 Amendment 18: the daemon sends every saved
+                            // reply in parts ending with a completion frame. A
+                            // reply in one frame did not come from that path, so
+                            // nothing is published and the outcome is unknown.
+                            drop(sink);
+                            Err(super::save_to_write_error(
+                                "save_to: daemon did not send the saved reply in parts ending with a completion frame; outcome is unknown".into(),
+                                &result,
+                            ))
+                        } else {
+                            Ok(s)
+                        }
+                    }
                     // #947/#898: a strict-mode pre-dispatch rejection is
                     // tagged with
                     // `daemon::STRICT_FALLBACK_MARKER` so it can be reshaped
@@ -861,6 +915,12 @@ impl KhiveMcpServer {
                     })),
                 ));
             }
+        }
+        #[cfg(unix)]
+        if self.daemon_only {
+            return Err(super::request_internal_error(
+                "daemon-only client has no local route".into(),
+            ));
         }
         self.dispatch_request_wire(p).await
     }

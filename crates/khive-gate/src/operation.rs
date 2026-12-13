@@ -5,7 +5,7 @@
 
 /// Revision of the reviewed classification contract, included in policy identity.
 /// Bump whenever a classification or the allowed-read contract changes.
-pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v61";
+pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v65";
 
 /// Strongest caller-requested effect of a reviewed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +134,9 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("get", OperationAccess::Read),
     ("git.branch", OperationAccess::Write),
     ("git.branch_delete", OperationAccess::Write),
+    ("git.check_cancel", OperationAccess::Write),
     ("git.check_log", OperationAccess::Write),
+    ("git.check_rerun", OperationAccess::Write),
     ("git.check_runs", OperationAccess::Read),
     ("git.checkout", OperationAccess::Write),
     ("git.commit", OperationAccess::Write),
@@ -150,9 +152,11 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.issue_comment", OperationAccess::Write),
     ("git.issue_list", OperationAccess::Read),
     ("git.issue_open", OperationAccess::Write),
+    ("git.job_log", OperationAccess::Write),
     ("git.log", OperationAccess::Read),
     ("git.merge", OperationAccess::Write),
     ("git.pr_close", OperationAccess::Write),
+    ("git.pr_comment", OperationAccess::Write),
     ("git.pr_edit", OperationAccess::Write),
     ("git.pr_list", OperationAccess::Read),
     ("git.pr_merge", OperationAccess::Write),
@@ -164,6 +168,8 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.push", OperationAccess::Write),
     ("git.receipts", OperationAccess::Read),
     ("git.reconcile", OperationAccess::Write),
+    ("git.run_jobs", OperationAccess::Read),
+    ("git.runs", OperationAccess::Read),
     ("git.status", OperationAccess::Read),
     ("git.update_ref", OperationAccess::Write),
     ("gtd.assign", OperationAccess::Write),
@@ -283,6 +289,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("tool.policies", OperationAccess::Read),
     ("tool.policy", OperationAccess::Write),
     ("tool.policy_delete", OperationAccess::Write),
+    ("tool.read", OperationAccess::Read),
     ("tool.register", OperationAccess::Write),
     ("tool.request", OperationAccess::Write),
     ("tool.requests", OperationAccess::Read),

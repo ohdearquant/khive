@@ -186,11 +186,40 @@ arguments!(CheckRuns {
     branch,
     conclusions
 });
+arguments!(Runs {
+    repo,
+    workflow,
+    branch,
+    event,
+    status,
+    limit
+});
+arguments!(RunJobs { repo, run_id });
+arguments!(JobLog {
+    repo,
+    job_id,
+    tail_lines,
+    grep
+});
 arguments!(PrEdit {
     repo,
     number,
     title,
     body,
+    expected_head,
+    session_id
+});
+arguments!(PrComment {
+    repo,
+    number,
+    body,
+    expected_head,
+    session_id
+});
+arguments!(CheckRequest {
+    repo,
+    number,
+    check_run,
     expected_head,
     session_id
 });
@@ -295,9 +324,14 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.issue_comment" => decode::<IssueComment>(verb, params),
         "git.issue_close" => decode::<IssueClose>(verb, params),
         "git.issue_list" => decode::<IssueList>(verb, params),
+        "git.check_rerun" | "git.check_cancel" => decode::<CheckRequest>(verb, params),
         "git.check_log" => decode::<CheckLog>(verb, params),
         "git.check_runs" => decode::<CheckRuns>(verb, params),
+        "git.runs" => decode::<Runs>(verb, params),
+        "git.run_jobs" => decode::<RunJobs>(verb, params),
+        "git.job_log" => decode::<JobLog>(verb, params),
         "git.pr_edit" => decode::<PrEdit>(verb, params),
+        "git.pr_comment" => decode::<PrComment>(verb, params),
         "git.pr_close" => decode::<PrClose>(verb, params),
         "git.pr_ready" => decode::<PrReady>(verb, params),
         "git.pr_update_branch" => decode::<PrUpdateBranch>(verb, params),

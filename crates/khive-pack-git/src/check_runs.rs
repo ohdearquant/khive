@@ -12,7 +12,7 @@ use super::pr_state::{conclusions_filter, refuse};
 use super::{endpoint, observed_sha, segment};
 use crate::local_handlers::{required, validate_keys, Failure};
 use crate::write_argv::validate_ref_name;
-use crate::{credentials, GitPack};
+use crate::GitPack;
 
 /// What the call reads the runs at: a commit as given, or a branch whose head is read once.
 enum Selector {
@@ -62,16 +62,6 @@ fn branch_head(reply: &Value, branch: &str) -> Result<String, Failure> {
 }
 
 impl GitPack {
-    #[cfg(not(unix))]
-    pub(crate) async fn handle_check_runs(
-        &self,
-        _token: &NamespaceToken,
-        _registry: &VerbRegistry,
-        _params: Value,
-    ) -> Result<Value, RuntimeError> {
-        Err(refuse(Failure::refused("actor_unmapped")))
-    }
-
     /// Order: arguments, allowlist match, policy decision, repository mapping, credential,
     /// platform reads, as `git.pr_state` does. A local mapping refuses `remote_scheme` before
     /// any credential is resolved.
@@ -89,27 +79,14 @@ impl GitPack {
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let selector = requested_selector(&params)?;
         let conclusions = conclusions_filter(&params)?;
-        let (canonical, index) = self
-            .read_gate(token, registry, "git.check_runs", repo)
+        let target = self
+            .read_target(token, registry, "git.check_runs", repo)
             .await?;
-        let target = self.remote_repository(&canonical).map_err(refuse)?;
-        if target.slug.is_empty() {
-            return Err(refuse(Failure::refused("remote_scheme")));
-        }
-        // gh's GitHub endpoint must name the same repository as configured Git.
-        if target.remote.trim_end_matches(".git") != format!("https://github.com/{}", target.slug) {
-            return Err(refuse(Failure::refused("repository_identity")));
-        }
-        let config = &self.runtime().config().git_write;
-        let (_, secret) = credentials::resolve_remote(config, &token.actor().label())
-            .await
-            .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
         let mut altered = false;
         let (commit, checks) = self
             .read_check_runs(
-                secret.value(),
+                target.secret.value(),
                 &target.slug,
-                &target.visibility,
                 &selector,
                 conclusions.as_deref(),
                 &mut altered,
@@ -120,15 +97,12 @@ impl GitPack {
             Selector::Branch(branch) => Some(branch),
             Selector::Commit(_) => None,
         };
-        Ok(json!({
-            "repo": canonical.display().to_string(),
-            "gate": {"decision":"allow", "source":"git_write.allowed", "id": index},
-            "slug": target.slug,
+        Ok(target.reply(json!({
             "commit": commit,
             "branch": branch,
             "checks": checks,
             "text_altered": altered,
-        }))
+        })))
     }
 
     #[cfg(unix)]
@@ -136,12 +110,10 @@ impl GitPack {
         &self,
         secret: &str,
         slug: &str,
-        visibility: &str,
         selector: &Selector,
         conclusions: Option<&[&str]>,
         altered: &mut bool,
     ) -> Result<(String, Value), Failure> {
-        self.same_repository(secret, slug, visibility).await?;
         let commit = match selector {
             Selector::Commit(commit) => commit.clone(),
             // The singular reference endpoint answers an exact name and never a prefix. The head

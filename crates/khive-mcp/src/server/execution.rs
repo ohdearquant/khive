@@ -179,12 +179,17 @@ impl KhiveMcpServer {
         use rmcp::transport::{async_rw::AsyncRwTransport, stdio};
 
         self.ensure_projects_ready()?;
-        crate::daemon::ensure_stdio_pack_compatibility(&self.config_id, &self.default_namespace)
+        if !self.daemon_only {
+            crate::daemon::ensure_stdio_pack_compatibility(
+                &self.config_id,
+                &self.default_namespace,
+            )
             .await?;
+            self.bridge_executable = crate::daemon::executable::BridgeExecutable::current()
+                .map(|executable| Arc::new(std::sync::Mutex::new(executable)));
+        }
         let _ = bridge_instance_id();
         self.stdio_bridge = true;
-        self.bridge_executable = crate::daemon::executable::BridgeExecutable::current()
-            .map(|executable| Arc::new(std::sync::Mutex::new(executable)));
         let root = tokio_util::sync::CancellationToken::new();
         let idle_timeout = stdio_bridge_idle_timeout_from_env();
         let response_deadline = stdio_bridge_response_deadline_from_env()?;

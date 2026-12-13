@@ -3,7 +3,8 @@
 //! (Amendment 28) marks a draft ready for review under the same gates, and `git.pr_update_branch`
 //! (Amendment 42) asks the platform to merge the base into the head under them.
 //!
-//! The four verbs reach this module from `perform_remote` after the shared checks: allowlist, caller
+//! `git.pr_comment` (Amendment 44) also uses the opener check for closed and merged requests.
+//! The verbs reach this module from `perform_remote` after the shared checks: allowlist, caller
 //! policy, credential, platform account, repository identity, the pull request read and the
 //! `expected_head` comparison. What is decided here is who may change a pull request: the
 //! account or actor that opened it, or a caller the `<verb>.others` policy allows.
@@ -13,7 +14,7 @@ use khive_runtime::{NamespaceToken, VerbRegistry};
 use serde_json::{json, Map, Value};
 
 use super::{endpoint, number, observed_sha, observed_string};
-use crate::local_handlers::{checked_policy, optional, required, Failure};
+use crate::local_handlers::{checked_policy, optional, Failure};
 use crate::receipts::{self, Receipt};
 use crate::GitPack;
 
@@ -22,6 +23,7 @@ pub(super) struct Opened<'a> {
     pub(super) secret: &'a str,
     pub(super) target: &'a GitWriteRepositoryConfig,
     pub(super) pr: &'a Value,
+    pub(super) head: &'a str,
     pub(super) login: &'a str,
     pub(super) credential_ref: &'a str,
 }
@@ -71,7 +73,7 @@ impl GitPack {
     /// Who may change this pull request: its opener by platform login, its opener by a
     /// `git.pr_open` receipt of this actor or credential, or a caller the `<verb>.others`
     /// policy allows. The answer is named on the result.
-    async fn pr_change_authority(
+    pub(super) async fn pr_change_authority(
         &self,
         token: &NamespaceToken,
         registry: &VerbRegistry,
@@ -87,7 +89,7 @@ impl GitPack {
             return Ok(json!({"source":"platform_login"}));
         }
         if self
-            .opened_by_actor_or_reference(receipt, n, opened.credential_ref)
+            .opened_by_actor_or_reference(receipt, n, opened.credential_ref, &opened.target.slug)
             .await?
         {
             return Ok(json!({"source":"pr_open_receipt"}));
@@ -115,7 +117,7 @@ impl GitPack {
         opened: Opened<'_>,
     ) -> Result<Value, Failure> {
         let n = number(params)?;
-        let expected = required(params, "expected_head")?.to_ascii_lowercase();
+        let expected = opened.head;
         receipt.result = json!({"number":n, "head_sha":expected});
         // An open draft only, refused before any write: there is no successful no-op.
         if verb == "git.pr_ready" && opened.pr.get("draft").and_then(Value::as_bool) != Some(true) {
@@ -127,14 +129,26 @@ impl GitPack {
         let authority = self
             .pr_change_authority(token, registry, verb, receipt, &opened)
             .await?;
+        if verb == "git.pr_comment" {
+            receipt.result["authority"] = authority;
+            receipt.result["slug"] = json!(opened.target.slug);
+            self.screen_public_text(&opened.target.visibility, params, receipt)?;
+            receipt.result["intent"] = json!("comment_pr");
+            let caller = super::issue_write::Caller {
+                secret: opened.secret,
+                target: opened.target,
+                login: opened.login,
+            };
+            return self.publish_comment(n, params, receipt, &caller).await;
+        }
         if verb == "git.pr_update_branch" {
             return self
-                .update_branch(n, &expected, authority, receipt, &opened)
+                .update_branch(n, expected, authority, receipt, &opened)
                 .await;
         }
         if verb == "git.pr_ready" {
             return self
-                .mark_ready(n, &expected, authority, receipt, &opened)
+                .mark_ready(n, expected, authority, receipt, &opened)
                 .await;
         }
         let fields = if verb == "git.pr_edit" {

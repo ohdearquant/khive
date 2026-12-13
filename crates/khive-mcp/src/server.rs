@@ -266,6 +266,8 @@ impl KhiveMcpServer {
             #[cfg(unix)]
             share: Default::default(),
             stdio_bridge: false,
+            #[cfg(unix)]
+            daemon_only: false,
             runtime: None,
             #[cfg(unix)]
             per_pack_local_callbacks: false,
@@ -275,6 +277,24 @@ impl KhiveMcpServer {
             channel_loop_admission: ChannelLoopAdmission::default(),
             recipient_ingress: None,
         }
+    }
+
+    /// A registry with identity only. The daemon supplies the catalog and all store handlers.
+    #[cfg(unix)]
+    pub(crate) fn daemon_client(
+        config: khive_runtime::RuntimeConfig,
+        fingerprint: &str,
+    ) -> anyhow::Result<Self> {
+        let ns = config.default_namespace.as_str();
+        let mut builder = khive_runtime::VerbRegistryBuilder::new();
+        builder
+            .with_default_namespace(ns)
+            .with_actor_id(config.actor_id)
+            .with_visible_namespaces(config.visible_namespaces)
+            .with_owned_namespaces(config.owned_namespaces);
+        let mut server = Self::from_registry_with_meta(builder.build()?, ns, fingerprint);
+        server.daemon_only = true;
+        Ok(server)
     }
 
     /// Attach the recipient-ingress authority this boot claimed, before it
@@ -379,9 +399,8 @@ impl KhiveMcpServer {
         self
     }
 
-    /// Attach the registered projects (ADR-226). A server without them
-    /// refuses every request that names `project` on a graph verb as an
-    /// unknown project.
+    /// Attach the registered projects (ADR-226). A graph request naming a
+    /// project requires a maintainer role on that registration.
     pub fn with_projects(mut self, projects: Arc<ProjectServing>) -> Self {
         self.projects = Some(projects);
         self
@@ -698,6 +717,9 @@ impl KhiveMcpServer {
     }
 }
 
+#[cfg(unix)]
+const DAEMON_CLIENT_HELP: &str = "Send ops to the existing daemon. Use verbs() for its live catalog and bridge.diagnostics() for client mode. No local dispatch, save_to or plan=true.";
+
 #[tool_router]
 impl KhiveMcpServer {
     #[tool(description = r#"Run one or more khive verbs in a single MCP call.
@@ -877,6 +899,15 @@ impl ServerHandler for KhiveMcpServer {
     }
 
     fn get_info(&self) -> ServerConfig {
+        let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION"),
+            ));
+        #[cfg(unix)]
+        if self.daemon_only {
+            return info.with_instructions(DAEMON_CLIENT_HELP);
+        }
         let loaded_names = self.registry.pack_names();
         let loaded = loaded_names.join(", ");
         // Linked minus loaded: the packs `--pack`/`KHIVE_PACKS` could still
@@ -887,13 +918,8 @@ impl ServerHandler for KhiveMcpServer {
             .filter(|name| !loaded_names.contains(name))
             .collect::<Vec<_>>()
             .join(", ");
-        let instructions = build_instructions(&loaded, &unloaded);
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                env!("CARGO_PKG_NAME"),
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions(instructions)
+        let instructions = build_instructions(&loaded, &unloaded, self.catalog_verbosity);
+        info.with_instructions(instructions)
     }
 
     /// Override the macro-generated `list_tools` so the `request` tool's
@@ -906,6 +932,13 @@ impl ServerHandler for KhiveMcpServer {
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, McpError> {
         let mut tools = Self::tool_router().list_all();
+        #[cfg(unix)]
+        if self.daemon_only {
+            for tool in &mut tools {
+                tool.description = Some(DAEMON_CLIENT_HELP.into());
+            }
+            return Ok(rmcp::model::ListToolsResult::with_all_items(tools));
+        }
         let catalog = if self.bridge_read_only {
             self.render_verb_catalog(
                 self.registry

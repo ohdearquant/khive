@@ -629,6 +629,37 @@
     ],
     "additionalProperties": false
   },
+  "git.pr_comment": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "body": {
+        "type": "string",
+        "minLength": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "body"
+    ],
+    "additionalProperties": false
+  },
   "git.pr_ready": {
     "type": "object",
     "properties": {
@@ -679,6 +710,70 @@
     "required": [
       "repo",
       "number",
+      "expected_head"
+    ],
+    "additionalProperties": false
+  },
+  "git.check_rerun": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "check_run": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "check_run",
+      "expected_head"
+    ],
+    "additionalProperties": false
+  },
+  "git.check_cancel": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "check_run": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "check_run",
       "expected_head"
     ],
     "additionalProperties": false
@@ -743,6 +838,105 @@
     },
     "required": [
       "repo"
+    ],
+    "additionalProperties": false
+  },
+  "git.runs": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "workflow": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "branch": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "event": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "completed",
+          "action_required",
+          "cancelled",
+          "failure",
+          "neutral",
+          "skipped",
+          "stale",
+          "success",
+          "timed_out",
+          "in_progress",
+          "queued",
+          "requested",
+          "waiting",
+          "pending"
+        ]
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "default": 20
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "additionalProperties": false
+  },
+  "git.run_jobs": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "run_id": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "required": [
+      "repo",
+      "run_id"
+    ],
+    "additionalProperties": false
+  },
+  "git.job_log": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "job_id": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "tail_lines": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 200,
+        "default": 200
+      },
+      "grep": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "required": [
+      "repo",
+      "job_id"
     ],
     "additionalProperties": false
   },

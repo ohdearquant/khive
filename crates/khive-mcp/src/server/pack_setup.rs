@@ -147,6 +147,8 @@ impl KhiveMcpServer {
             #[cfg(unix)]
             share: Default::default(),
             stdio_bridge: false,
+            #[cfg(unix)]
+            daemon_only: false,
             #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
             channel_outbox_runtime: Some(runtime.clone()),
             #[cfg(unix)]

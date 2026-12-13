@@ -122,6 +122,7 @@ impl UnitBudget {
 pub(crate) enum DispatchOrigin {
     Local,
     Daemon,
+    DaemonSave,
 }
 
 #[derive(Clone, Copy)]

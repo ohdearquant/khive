@@ -433,6 +433,131 @@ class MinioStorageChangeWorkflowTests(unittest.TestCase):
         self._assert_base_fetched(checkout, base, env)
 
 
+class MinioCacheWorkflowTests(unittest.TestCase):
+    def test_only_main_pushes_save_the_pinned_go_cache(self):
+        job = indented_block(workflow_text("ci.yml"), "minio-blob-compat", 2)
+        setup = job.split("uses: actions/setup-go@", 1)[1].split("\n      - ", 1)[0]
+        paths = step_block(job, "Locate MinIO Go caches")
+        restore = step_block(job, "Restore MinIO Go caches")
+        save = step_block(job, "Save MinIO Go caches")
+        changed = "steps.changed.outputs.run == 'true'"
+        for step in (setup, paths, restore):
+            self.assertEqual(re.findall(r"(?m)^        if: (.+)$", step), [changed])
+        self.assertIn('go-version: "1.24.8"', setup)
+        self.assertIn("cache: false", mapping_entries(setup))
+        self.assertIn("hashFiles('.minio-src/go.sum')", paths)
+        script = textwrap.dedent(paths.split("        run: |\n", 1)[1])
+        fake_go = """go() {
+          case "$*" in
+            "env GOVERSION") echo go1.24.8 ;;
+            "env GOMODCACHE GOCACHE") printf '/go/pkg/mod\\n/build cache\\n' ;;
+            *) exit 1 ;;
+          esac
+        }
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            output = pathlib.Path(temp) / "output"
+            result = subprocess.run(
+                ["bash", "-e", "-c", fake_go + script], cwd=temp, capture_output=True, text=True, timeout=5,
+                env={"GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "GO_SUM": "checksum"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text().splitlines(), [
+                "key=minio-Linux-X64-go1.24.8-checksum", "paths<<EOF", "/go/pkg/mod", "/build cache", "EOF",
+            ])
+        self.assertIn("key: ${{ steps.minio-go.outputs.key }}", restore)
+        self.assertIn("key: ${{ steps.minio-cache.outputs.cache-primary-key }}", save)
+        for step, action in ((restore, "restore"), (save, "save")):
+            self.assertIn(f"uses: actions/cache/{action}@v4", step)
+            self.assertIn("path: ${{ steps.minio-go.outputs.paths }}", step)
+        self.assertEqual(job.count("uses: actions/cache"), 2)
+        self.assertLess(job.index("Restore MinIO Go caches"), job.index("go mod verify"))
+        self.assertLess(job.index("Stop MinIO"), job.index("Save MinIO Go caches"))
+        self.assertEqual(re.findall(r"(?m)^        if: (.+)$", save), [
+            f"{changed} && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+            " && steps.minio-cache.outputs.cache-hit != 'true' && steps.minio-cache.outputs.cache-primary-key != ''"
+        ])
+
+
+class MinioReadinessTests(unittest.TestCase):
+    def test_waits_for_writes_on_the_started_server(self):
+        job = indented_block(workflow_text("ci.yml"), "minio-blob-compat", 2)
+        step = step_block(job, "Build and start MinIO")
+        loop = step[step.index("          for _ in "):].split("\n      #", 1)[0]
+        commands = r"""
+attempt=1
+sleep() { [[ "$1" == 1 ]] || exit 92; attempt=$((attempt + 1)); }
+curl() {
+    echo "$*" >> "$RUNNER_TEMP/probes"
+    case "$mode:$attempt" in
+        offline:1) echo 200; return 7 ;;
+        starting:1|unavailable:*) echo 503 ;;
+        redirect:*) echo 302 ;;
+        *) echo 200 ;;
+    esac
+}
+kill() { [[ "$*" == "-0 123" && "$mode" != dead ]]; }
+ss() {
+    if [[ "$mode" == other ]]; then echo pid=1234,; else echo pid=123,; fi
+}
+"""
+        for mode, count, code in (
+            ("ready", 1, 0), ("offline", 2, 0), ("starting", 2, 0),
+            ("unavailable", 30, 1), ("redirect", 30, 1), ("dead", 1, 1), ("other", 1, 1),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "minio.pid").write_text("123\n")
+                (root / "minio.log").touch()
+                result = subprocess.run(
+                    ["bash", "-ec", commands + textwrap.dedent(loop)], cwd=tmp,
+                    env={"RUNNER_TEMP": tmp, "mode": mode, "PATH": os.environ["PATH"]},
+                    text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                probes = (root / "probes").read_text().splitlines()
+                self.assertEqual(len(probes), count)
+                for probe in probes:
+                    self.assertIn("http://127.0.0.1:9000/minio/health/cluster", probe.split())
+                    self.assertIn("%{http_code}", probe.split())
+                    self.assertIn("--connect-timeout 5 --max-time 10", probe)
+                if mode == "unavailable":
+                    self.assertEqual(result.stderr.splitlines()[-1], "MinIO did not become healthy in time")
+
+
+class PostgresStoreWorkflowTests(unittest.TestCase):
+    def test_store_suites_on_the_server_and_transaction_pooler(self):
+        job = indented_block(workflow_text("ci.yml"), "postgres-store", 2)
+        store = "test --locked -p khive-db-postgres --features postgres"
+        reads = "test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads"
+        packs = ("test --locked -p khive-pack-charter -p khive-pack-comm -p khive-pack-gtd "
+                 "-p khive-pack-knowledge -p khive-pack-memory --features postgres --test postgres_statements")
+        pooled = (store + " --test live --test pack_schema --test pool --test pools --test reads"
+                  " --test sql_access --test trait_suite --test write_unit --test writer_claim")
+        # Record only the destinations and arguments. No external command is on PATH.
+        record = """cargo() {
+            printf '%s %s %s\\n' "${KHIVE_TEST_POSTGRES_URL#*@}" "${KHIVE_TEST_POSTGRES_NO_VECTOR_URL#*@}" "$*"
+        }
+        """
+        for label, port, commands in (
+            ("on the server's port", 5432, [store + " --tests", reads, packs]),
+            ("through the transaction pooler", 6432, [pooled, reads]),
+        ):
+            with self.subTest(port=port):
+                step = step_block(job, "Store integration tests " + label)
+                self.assertIn('KHIVE_TEST_POSTGRES_REQUIRED: "1"', step)
+                self.assertEqual(re.findall(r"(?m)^        if: (.+)$", step), ["steps.changed.outputs.run == 'true'"])
+                script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+                result = subprocess.run(
+                    [shutil.which("bash"), "-eu", "-c", record + script], timeout=5, capture_output=True, text=True,
+                    env={"PATH": os.devnull, "PG_USER": "u", "PG_PASSWORD": "p", "PG_DATABASE": "d"},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                target = f"127.0.0.1:{port}/d?sslmode=disable"
+                no_vector = "127.0.0.1:5432/d_novector?sslmode=disable"
+                self.assertEqual(result.stdout.splitlines(), [f"{target} {no_vector} {cmd}" for cmd in commands])
+
+
 class CoverageRatchetWorkflowTests(unittest.TestCase):
     def test_measurement_job_reports_compute_unavailability(self):
         workflow = workflow_text("ci.yml")
@@ -577,6 +702,16 @@ class AggregateGateWorkflowTests(unittest.TestCase):
     # Every job that skips on the documentation lane is a gate dependency, so none is ungated.
     UNGATED_DOCS_LANE_JOBS = set()
     PYTHON_SKIPS = DOCS_LANE_JOBS - SCOPED_SKIP_JOBS - {"khive-py", "dependency-review"}
+    CORE_CONDITION = (f"(({DOCS_LANE_PREDICATE} && {PYTHON_PREDICATE}) || "
+                      "(github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/')))"
+                      f" && {DRAFT_PREDICATE}")
+    EXACT_CONDITIONS = {
+        "core-only": CORE_CONDITION,
+        "dependency-review": (
+            f"always() && {DOCS_LANE_PREDICATE} && {DRAFT_PREDICATE}"
+            " && (github.event_name != 'pull_request' || needs.resolve-revision.result != 'cancelled')"
+        ),
+    }
 
     def setUp(self):
         self.workflow = workflow_text("ci.yml")
@@ -589,7 +724,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
 
     def run_gate(self, results, docs_only="false", classifier=None, test_scope="full", coverage_skips=None,
-                 python_only=None, event="pull_request"):
+                 python_only=None, event="pull_request", train=False):
         """test_scope=None leaves the output unset, as when the scope step did not run."""
         needs = {job: {"result": result} for job, result in results.items()}
         if "changed-paths" in needs:
@@ -603,7 +738,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         return subprocess.run(
             ["bash", "-e", "-c", self.script],
             env={**{k: v for k, v in os.environ.items() if k != "COVERAGE_SKIPS"}, "NEEDS": json.dumps(needs),
-                 "GITHUB_EVENT_NAME": event,
+                 "GITHUB_EVENT_NAME": event, "CORE_TRAIN": str(train).lower(),
                  **({} if coverage_skips is None else {"COVERAGE_SKIPS": coverage_skips})},
             capture_output=True, text=True, timeout=5, check=False,
         )
@@ -612,6 +747,8 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         return re.findall(r"(?m)^    if: (.+)$", indented_block(self.workflow, job, 2))
 
     def lane_conditions(self, job):
+        if job in self.EXACT_CONDITIONS:
+            return [[self.EXACT_CONDITIONS[job]]]
         predicate = self.DOCS_LANE_PREDICATE
         if job in self.PYTHON_SKIPS:
             predicate += " && " + self.PYTHON_PREDICATE
@@ -653,6 +790,67 @@ class AggregateGateWorkflowTests(unittest.TestCase):
             with self.subTest(kept=job):
                 self.assertNotIn(self.DOCS_LANE_PREDICATE, indented_block(self.workflow, job, 2))
         self.assertIn("- changed-paths", indented_block(self.gate, "needs", 4))
+
+    def test_core_eligibility_mode_and_required_train_result(self):
+        job = indented_block(self.workflow, "core-only", 2)
+        mode = re.search(r"(?m)^      CORE_FULL: \$\{\{ (.+) \}\}$", job)[1]
+        gate = re.search(r"(?m)^          CORE_TRAIN: \$\{\{ (.+) \}\}$", self.gate)[1]
+        # Run the same restricted expressions as the matrix test, including GitHub's case folding.
+        def evaluate(expression):
+            for key, value in context.items():
+                expression = expression.replace(key, repr(value))
+            expression = expression.replace("&&", " and ").replace("||", " or ")
+            scope = {"true": True, "startsWith": lambda value, prefix: value.lower().startswith(prefix)}
+            return eval(expression, {"__builtins__": {}}, scope)
+
+        for event, head, train, full in (
+            ("pull_request", "work/member", False, False),
+            ("pull_request", "split/stacked", False, False),
+            ("pull_request", "train-branch", False, False),
+            ("pull_request", "other/train/member", False, False),
+            ("pull_request", "train/1213", True, True),
+            ("push", "", False, False),
+            ("push", "train/push", False, False),
+            ("schedule", "", False, True),
+            ("workflow_dispatch", "", False, True),
+        ):
+            for draft, docs, python in ((False, False, False), (True, False, False),
+                                        (False, True, False), (False, False, True)):
+                if event != "pull_request" and (draft or python or (docs and event != "push")):
+                    continue
+                context = {
+                    "github.event_name": event, "github.head_ref": head,
+                    "github.event.pull_request.draft": draft,
+                    "needs.changed-paths.outputs.docs_only": str(docs).lower(),
+                    "needs.changed-paths.outputs.python_only": str(python).lower(),
+                }
+                with self.subTest(context=context):
+                    self.assertEqual(evaluate(self.job_conditions("core-only")[0]),
+                                     not draft and (train or not (docs or python)))
+                    self.assertEqual(evaluate(mode), full)
+                    self.assertEqual(evaluate(gate), train)
+        for lane, args in ((self.DOCS_LANE_JOBS, {"docs_only": "true"}),
+                           (self.PYTHON_SKIPS, {"python_only": "true"})):
+            results = {job: "skipped" if job in lane else "success" for job in self.needs}
+            for outcome in ("success", "skipped", "failure", "cancelled"):
+                results["core-only"] = outcome
+                result = self.run_gate(results, train=True, **args)
+                self.assertEqual(result.returncode, 0 if outcome == "success" else 1, result.stdout)
+
+    def test_docs_only_push_skips_core_only_after_successful_classification(self):
+        results = {job: "skipped" if job in self.DOCS_LANE_JOBS else "success" for job in self.needs}
+        self.assertEqual(results["core-only"], "skipped")
+        for coverage_skips in ("false", "true"):  # main and integration pushes
+            for docs, classifier, core in (
+                ("true", "success", "skipped"), ("false", "success", "skipped"),
+                ("true", "failure", "skipped"), ("true", "skipped", "skipped"),
+                ("true", "success", "failure"), ("true", "success", "cancelled"),
+            ):
+                with self.subTest(coverage_skips=coverage_skips, docs=docs, classifier=classifier, core=core):
+                    result = self.run_gate({**results, "core-only": core}, event="push", test_scope=None,
+                                           docs_only=docs, classifier=classifier, coverage_skips=coverage_skips)
+                    allowed = docs == "true" and classifier == "success" and core == "skipped"
+                    self.assertEqual(result.returncode, 0 if allowed else 1, result.stdout + result.stderr)
 
     def test_python_skips_need_positive_classification_and_all_retained_checks(self):
         results = {job: "skipped" if job in self.PYTHON_SKIPS else "success" for job in self.needs}
@@ -773,6 +971,20 @@ class AggregateGateWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if outcome == "success" else 1,
                                  result.stdout + result.stderr)
 
+    def test_skipping_review_on_a_cancelled_pr_never_forgives_revision_validation(self):
+        for revision in ("success", "failure", "skipped", "cancelled"):
+            with self.subTest(revision=revision):
+                results = dict.fromkeys(self.needs, "success")
+                results["resolve-revision"] = revision
+                if revision == "cancelled":
+                    results["dependency-review"] = "skipped"
+                result = self.run_gate(results)
+                self.assertEqual(result.returncode, 0 if revision == "success" else 1, result.stdout)
+                if revision != "success":
+                    failed = result.stdout.split("Gate failure — jobs not green: ", 1)[1].splitlines()
+                    self.assertIn("resolve-revision", failed)
+                    self.assertEqual("dependency-review" in failed, revision == "cancelled")
+
     def test_gate_mixed_results_report_only_rejected_jobs(self):
         # Only the push guard's skip is expected; the newly admitted jobs must
         # finish their no-work/failure path instead of silently skipping.
@@ -868,7 +1080,7 @@ class StepOrderWorkflowTests(unittest.TestCase):
 
 
 class CiMatrixWorkflowTests(unittest.TestCase):
-    """Evaluates the `ci` job's matrix expression for each event shape.
+    """Evaluates the test and Clippy matrices for each event shape.
 
     The expression uses only `&&`, `||`, `==`, `startsWith` and string literals,
     which map onto Python's short-circuit operators with the same operand-returning
@@ -879,10 +1091,11 @@ class CiMatrixWorkflowTests(unittest.TestCase):
     LINUX_ONLY_PREFIXES = ("work/", "split/", "app/", "docs" + "/")
 
     def matrix_for(self, event_name, head_ref="", head_repo=None, repository="ohdearquant/khive",
-                   ref="refs/heads/main", macos_required="false"):
-        text = workflow_text("ci.yml")
-        match = re.search(r"include: \$\{\{ fromJSON\((.*?)\) \}\}", text, re.S)
-        self.assertIsNotNone(match, "the ci job's matrix include expression was not found")
+                   ref="refs/heads/main", macos_required="false", job="ci"):
+        matrix = indented_block(indented_block(workflow_text("ci.yml"), job, 2), "matrix", 6)
+        field = "include" if job == "ci" else "os"
+        match = re.search(field + r": \$\{\{ fromJSON\((.*?)\) \}\}", matrix, re.S)
+        self.assertIsNotNone(match, f"missing {job} matrix {field} expression")
         expression = " ".join(match.group(1).split())
         names = {
             "needs.changed-paths.outputs.macos_required": "macos_required",
@@ -912,6 +1125,17 @@ class CiMatrixWorkflowTests(unittest.TestCase):
             "macos_required": macos_required,
         }
         return json.loads(eval(expression, {"__builtins__": {}}, scope))
+
+    def test_clippy_runs_once_per_full_suite_os(self):
+        train = "refs/heads/integration/train-12"
+        for event, ref in (("pull_request", "refs/pull/1/merge"), ("push", "refs/heads/main"),
+                           ("push", train), ("push", "refs/heads/integration/batch-7"),
+                           ("schedule", "refs/heads/main"), ("workflow_dispatch", train)):
+            with self.subTest(event=event, ref=ref):
+                # Both shards run on each full-suite OS. The focused macOS PR lane has only shard 1.
+                shards = self.matrix_for(event, ref=ref, macos_required="true")
+                full = [row["os"] for row in shards if row["shard"] == 2]
+                self.assertCountEqual(self.matrix_for(event, ref=ref, job="clippy-checks"), full)
 
     def test_prefix_inventory_matches_the_matrix(self):
         matrix = indented_block(indented_block(workflow_text("ci.yml"), "ci", 2), "strategy", 4)
@@ -2337,10 +2561,46 @@ class LockfilePhaseTests(unittest.TestCase):
 
 
 class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
+    def test_full_only_steps_and_always_on_checks(self):
+        job = indented_block(workflow_text("ci.yml"), "core-only", 2)
+        checks = {
+            "Pin the real toolchain bin on PATH", "Report Core-only mode",
+            "Compile every target without the optional packs",
+            "Keep Git's normal dependency graph independent of Exec and Tool",
+        }
+        named = job.split("      - name: ")[1:]
+        self.assertEqual(len(named), 18)
+        for step in named:
+            name = step.splitlines()[0]
+            required = "env.CORE_FULL == 'true'"
+            if name == "Warm the embedding model cache":
+                required += " && steps.model-cache.outputs.cache-hit != 'true'"
+            elif name == "Check each optional pack independently":
+                required = "${{ !cancelled() && env.CORE_FULL == 'true' }}"
+            self.assertEqual(re.findall(r"(?m)^        if: (.*)$", step),
+                             [] if name in checks else [required], name)
+
+    def test_git_dependency_probe_requires_git_and_refuses_exec_or_tool(self):
+        job = indented_block(workflow_text("ci.yml"), "core-only", 2)
+        step = step_block(job, "Keep Git's normal dependency graph independent of Exec and Tool")
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = pathlib.Path(tmp) / "cargo"
+            cargo.write_text('#!/bin/sh\necho "$@" > "$RUNNER_TEMP/args"\nprintf "%s\\n" "$PACKAGES"\n')
+            cargo.chmod(0o700)
+            for packages, ok in (("git", True), ("kg", False), ("git exec", False), ("git tool", False)):
+                result = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True, timeout=5,
+                    env={"PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                         "PACKAGES": "\n".join("khive-pack-" + p + " v1" for p in packages.split())})
+                self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+                self.assertEqual((pathlib.Path(tmp) / "args").read_text().strip(),
+                                 "tree --locked -p khive-pack-git --edges normal --target all --prefix none --format {p}")
+
     def run_feature_checks(self, failing_feature):
         job = indented_block(workflow_text("ci.yml"), "core-only", 2)
         step = step_block(job, "Check each optional pack independently")
-        self.assertIn("if: ${{ !cancelled() }}", step)
+        self.assertIn("if: ${{ !cancelled() && env.CORE_FULL == 'true' }}", step)
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory(prefix="core-features-") as directory:
             root = pathlib.Path(directory)
@@ -2738,6 +2998,20 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
                 self.assertIn("ref: ${{ github.sha }}\n          fetch-depth: 0", job)
                 self.assertNotIn("run: scripts/", job)
                 continue
+            if name == "changed-paths":
+                # Only the check name sees the replay input. Dispatches run no checkout here.
+                body = job.replace(REPLAY_NAME_PREFIX, "", 1)
+                self.assertNotRegex(body, r"(?im)\b(inputs|resolve-revision)\b|^    needs:")
+                self.assertEqual(job.count("actions/checkout@"), 1)
+                checkout = indented_block(job, "steps", 4).split("\n      - ", 1)[0]
+                self.assertEqual(checkout, (
+                    "      - uses: actions/checkout@v7\n"
+                    "        if: github.event_name == 'pull_request' || (github.event_name == 'push' && "
+                    "(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/integration/')))\n"
+                    "        with:\n"
+                    "          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}"
+                ))
+                continue
             self.assertRegex(job, r"(?m)^    needs: (?:resolve-revision|\[resolve-revision(?:, coverage-measurement)?"
                                   r"(?:, changed-paths)?\])$",
                              "every source job must wait for validation")
@@ -2766,8 +3040,8 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
         # Hosted R2 evidence showed literal name expressions when job-level
         # eligibility skipped a job. This prevents that source pattern; only a
         # hosted run can establish how GitHub renders the resulting check names.
-        # Two job-level predicates are admitted: the documentation lane, and
-        # on the coverage jobs the test scope beside it. A job they skip is
+        # The classifier admits documentation, Python and scoped lanes.
+        # Core-only also runs for all ready trains. A job they skip is
         # reported under its unevaluated name, which is neither a required
         # check name nor an ordinary job name, so the replay distinction holds;
         # CI gate and the secret scan never carry them, and the gate accepts
@@ -2791,14 +3065,12 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
                 conditions = re.findall(r"(?m)^    if: (.+)$", job)
                 self.assertNotRegex(job, r"(?m)^    if: [>|]",
                                     "CHECK_NAME_ADMISSION: no folded eligibility predicate")
+                if name in AggregateGateWorkflowTests.EXACT_CONDITIONS:
+                    self.assertEqual(conditions, [AggregateGateWorkflowTests.EXACT_CONDITIONS[name]])
+                    continue
                 self.assertIn(conditions, [[], ["always()"], [docs_lane], [f"always() && {docs_lane}"], [python_lane],
                                            [scoped_lane], [f"always() && {scoped_lane}"]],
                               "CHECK_NAME_ADMISSION: eligibility belongs on steps")
-                if name == "dependency-review":
-                    self.assertEqual(
-                        conditions, [f"always() && {docs_lane}"],
-                        "CHECK_NAME_ADMISSION: admit even after failed or skipped dependencies",
-                    )
                 if name == "coverage-ratchet":
                     self.assertEqual(
                         conditions, [f"always() && {scoped_lane}"],
@@ -3659,6 +3931,21 @@ class DocsOnlyClassifierTests(unittest.TestCase):
             cases.append(f'  */runs/{run_id}/artifacts*) echo {1 if record == "test-scope-full" else 0} ;;\n')
         return 'case "$2" in\n' + "".join(cases) + '  *) exit 1 ;;\nesac\n'
 
+    def test_job_baseline_query_only_considers_successful_main_pushes_and_schedules(self):
+        # A dispatch can record test-scope-full even if revision validation fails in parallel.
+        self.write("notes/guide.md", "# Guide\n\nMore.\n")
+        head = self.commit("documentation")
+        gh = '[[ -f "$GITHUB_OUTPUT.args" ]] || printf "%s\\n" "$@" > "$GITHUB_OUTPUT.args"\n'
+        gh += self.gh_listing(self.base, "success")
+        verdict, log = self.classify_job("push", head, gh_script=gh)
+        self.assertEqual(verdict, "docs_only=true", log)
+        self.assertEqual(self.outputs.get("base"), self.base, log)
+        args = (pathlib.Path(self.temp.name) / "output.args").read_text().splitlines()
+        self.assertEqual(args, [
+            "api", "repos/o/r/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=30", "--jq",
+            r'.workflow_runs[] | select(.event == "push" or .event == "schedule") | "\(.id) \(.head_sha) \(.conclusion)"',
+        ])
+
     def test_job_main_push_compares_with_the_newest_fully_tested_main_commit(self):
         self.write("src/lib.rs", "pub fn untested() {}\n")
         untested = self.commit("code that replaced a waiting run")
@@ -3706,7 +3993,10 @@ class DocsOnlyClassifierTests(unittest.TestCase):
         for event_name, ref in (("schedule", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main"),
                                 ("push", "refs/heads/release/v1")):
             with self.subTest(event_name=event_name, ref=ref):
-                self.assertEqual(self.classify_job(event_name, head, ref=ref)[0], "docs_only=false")
+                # Even with an eligible baseline, these events cannot enter the docs lane.
+                gh = self.gh_listing(self.base, "success")
+                verdict, log = self.classify_job(event_name, head, ref=ref, gh_script=gh)
+                self.assertEqual(verdict, "docs_only=false", log)
                 self.assertNotIn("base", self.outputs)
 
     def test_job_integration_push_compares_with_the_newest_fully_tested_main_commit(self):
@@ -4872,8 +5162,13 @@ esac
     def test_python_lane_is_explicit_only_for_pull_requests(self):
         head = self.change("python/pkg/__init__.py")
         self.assertEqual(self.run_step("pull_request", head, expect_python=True)[0], "full")
-        self.assertEqual(self.run_step("push", head, extra_env={
-            "REF": "refs/heads/integration/rollup", "TESTED_BASE": self.base})[0], "full")
+        for event, ref in (("push", "refs/heads/integration/rollup"), ("push", "refs/heads/main"),
+                           ("schedule", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main")):
+            with self.subTest(event=event, ref=ref):
+                # run_step requires test_scope to be the only output unless expect_python is set.
+                base = self.base if event == "push" else ""
+                scope, log = self.run_step(event, head, extra_env={"REF": ref, "TESTED_BASE": base})
+                self.assertEqual(scope, "full", log)
         self.assertEqual(self.run_step("pull_request", head, extra_env={"DEFAULT_BRANCH": "missing"})[0], "full")
         self.assertEqual(self.gh_calls(), [])
 
@@ -5671,6 +5966,30 @@ class NoDefaultFeaturesPlacementTests(unittest.TestCase):
     def test_no_test_shard_runs_the_check(self):
         self.assertIn("- name: Workspace tests (nextest shard", self.ci, "the ci job was read")
         self.assertNotIn("ci.sh no-default-features", self.ci)
+
+    def test_lint_and_stub_guard_run_after_the_pristine_scan(self):
+        gate = indented_block(self.workflow, "ci-gate", 2)
+        scan = "run: ../scripts/ci.sh no-stubs-scan"
+        for name, job in (("ci", self.ci), ("clippy-checks", self.clippy)):
+            self.assertIn(f"- {name}", mapping_entries(indented_block(gate, "needs", 4)))
+            self.assertIn("- name: No-stub placeholder scan (before any cargo)\n        " + scan, job)
+        self.assertLess(self.ci.index(scan), self.ci.index("run: ../scripts/ci.sh lockfile"))
+        self.assertIn("components: rustfmt, clippy", self.clippy)
+        self.assertIn("deno-version: v2.x", self.clippy)
+        steps = re.split(r"(?m)^      - ", indented_block(self.clippy, "steps", 4))
+        commands = ("run: ../scripts/ci.sh lint", "run: ../scripts/ci.sh no-stubs")
+        for command in commands:
+            self.assertEqual(self.workflow.count(command + "\n"), 1, command)
+        ordered = ("uses: dtolnay/rust-toolchain@1.95.0", scan, "uses: denoland/setup-deno@v2",
+                   "uses: astral-sh/setup-uv@v5", *commands, "run: ../scripts/ci.sh forward-deployed")
+        previous = -1
+        for command in ordered:
+            matches = [i for i, step in enumerate(steps) if command in mapping_entries(step)]
+            self.assertEqual(len(matches), 1, command)
+            index = matches[0]
+            self.assertGreater(index, previous, command)
+            self.assertNotRegex(steps[index], r"(?m)^\s*if:")
+            previous = index
 
     def test_the_clippy_job_runs_the_check_on_each_of_its_systems(self):
         step = step_block(self.clippy, self.STEP)

@@ -27,23 +27,24 @@ An always-machine-readable copy of this page is at
 | `schedule`  | 4     | `KHIVE_PACKS=kg,schedule`                  | Yes                 |
 | `knowledge` | 21    | `KHIVE_PACKS=kg,knowledge`                 | Yes                 |
 | `session`   | 7     | `KHIVE_PACKS=kg,session`                   | Yes                 |
-| `git`       | 34    | `KHIVE_PACKS=kg,git`                       | Yes                 |
+| `git`       | 40    | `KHIVE_PACKS=kg,git`                       | Yes                 |
 | `code`      | 7     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
-| `tool`      | 18    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
+| `tool`      | 19    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
 | `exec`      | 9     | `KHIVE_PACKS=kg,exec`                      | Yes                 |
 
 `git` also registers the `commit` / `issue` / `pull_request` note kinds and the shared
 `run_ingest` core (`crates/khive-pack-git/src/ingest.rs`) that both `git.digest` and the
-`kkernel git-ingest` CLI drive. Its 34 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
+`kkernel git-ingest` CLI drive. Its 40 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
 stored ingest cursor and checkpoint for one project and source kind), the four
 write verbs `git.commit` / `git.branch` / `git.update_ref` / `git.push` (ADR-108) that shell to system git
 with hardened, allowlisted argv construction, the four read verbs `git.status` /
 `git.log` / `git.is_ancestor` / `git.init`, and the dev-loop verbs `git.checkout` /
 `git.diff` / `git.gates` / `git.receipts` / `git.reconcile` / `git.pr_open` / `git.pr_review` /
-`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.issue_comment` / `git.issue_close` / `git.fetch` / `git.pr_edit` / `git.pr_close` /
-`git.pr_ready` / `git.pr_update_branch` / `git.merge` / `git.check_log` / `git.check_runs` / `git.branch_delete` (ADR-182). Initial remote cache setup failures and terminal refetch/reclone
+`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.issue_comment` / `git.issue_close` / `git.fetch` / `git.pr_edit` / `git.pr_close` / `git.pr_comment` / `git.check_cancel` / `git.check_rerun` /
+`git.pr_ready` / `git.pr_update_branch` / `git.merge` / `git.check_log` / `git.check_runs` /
+`git.runs` / `git.run_jobs` / `git.job_log` / `git.branch_delete` (ADR-182). Initial remote cache setup failures and terminal refetch/reclone
 cache failures in `git.digest` return `RemoteFetchError` in-process. On the MCP `request`
 wire, the failed `tool: "git.digest"` result carries
 `error: {kind: "remote_fetch_error", remote, message, domain_disposition}`. `remote`
@@ -82,7 +83,7 @@ use the filesystem backend; the S3 backend retains `blob.put` / `blob.get` / `bl
 and refuses creation of new staging with `Unsupported`. Server file transfers
 require a separate opt-in.
 
-`tool` (`tool.register`, `tool.ingest`, `tool.suggest`, `tool.describe`, `tool.list`, `tool.check`,
+`tool` (`tool.register`, `tool.ingest`, `tool.suggest`, `tool.describe`, `tool.read`, `tool.list`, `tool.check`,
 `tool.request`, `tool.grant`, `tool.deny`, `tool.revoke`, `tool.requests`, `tool.policy`, `tool.policies`)
 keeps a namespace-scoped registry of tools, skills, plugins and verbs as kg entities, joins them to
 capability concepts with `implements` edges, and answers what a caller may call (ADR-180).
@@ -1703,13 +1704,20 @@ Explicit GTD status transition with lifecycle validation.
 
 With `expected_version`, a task now at another version is refused with
 `reason=version_conflict` and `expected_version`/`current_version` in the details, and nothing is
-written. The response carries `version`, the task's version after the call: one more than before
-on a transition, unchanged on a same-status call.
+written. A status change advances `version` by one.
 
-A task already in the target status is a read assertion, not a lifecycle event: the response
-carries `transitioned=false`, `from`, `to` and `reason: "already in target status"`, no lifecycle
-audit row is written, and a `note` passed with the request is not persisted, reported as
-`note_recorded=false`.
+If the task already has the requested status, a standalone call returns `transitioned=false`,
+matching `from` and `to`, `reason: "already in target status"` and the resulting `version`.
+An omitted, null, empty or whitespace-only `note` writes nothing, preserves the version and
+returns `note_recorded=false`.
+
+A nonblank `note` replaces `properties.transition_note` and updates `updated_at`.
+The version advances by one. Status and transition history stay unchanged. The reply includes
+`note_recorded=true` and `audit_persisted`. If the separate audit append fails,
+`audit_persisted=false` and the annotation remains committed.
+
+Atomic v1 refuses a nonblank same-status note during preparation. Omit the note to make a
+guarded read assertion, or send the annotation outside the atomic batch.
 
 ```
 request(ops="gtd.transition(id=\"<task-id>\", status=\"active\")")
@@ -3602,11 +3610,11 @@ This does not change the separate `git.checkout` symlink-refusal contract.
 
 ---
 
-## `git` pack — 34 verbs
+## `git` pack — 40 verbs
 
 The entries below cover the ingest and write surface; the dev-loop verbs
 (`git.checkout`, `git.diff`, `git.gates`, `git.receipts`, `git.reconcile`, `git.status`,
-`git.log`, `git.is_ancestor`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.issue_comment`, `git.issue_close`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_ready`, `git.pr_update_branch`, `git.merge`, `git.check_log`, `git.check_runs`, `git.branch_delete`) are specified in
+`git.log`, `git.is_ancestor`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.issue_comment`, `git.issue_close`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_comment`, `git.check_cancel`, `git.check_rerun`, `git.pr_ready`, `git.pr_update_branch`, `git.merge`, `git.check_log`, `git.check_runs`, `git.runs`, `git.run_jobs`, `git.job_log`, `git.branch_delete`) are specified in
 ADR-182 and its amendments.
 
 Git-history ingester plus a hardened write surface (ADR-088,
@@ -4129,7 +4137,7 @@ request(ops="blob.commit(upload_id=\"<32-char-hex>\")")
 - [ADR-016: request DSL](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-016-request-dsl.md)
 - [ADR-002: Closed Edge Ontology](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-002-edge-ontology.md)
 
-## `tool` pack — 18 verbs
+## `tool` pack — 19 verbs
 
 Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb`, tagged
 `tool-registry`; capabilities are `concept` entities typed `capability` joined by `implements` edges
@@ -4138,9 +4146,16 @@ Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb
 
 ### `tool.register` — Commissive
 
-`tool.register(name, kind="tool", description, schema, source, side_effect="write", trust="external", network, executable_digest, capabilities=[], tags=[])`.
+`tool.register(name, kind="tool", description, schema, source, side_effect="write", trust="external", network, executable_digest, capabilities=[], tags=[], body, body_ref, media_type)`.
 Creates the object or returns the existing one by name (`created: false`); capabilities are created when
 absent and linked.
+
+`body` supplies text; `body_ref` names an existing blob. Supply at most one, with optional
+`media_type` (default `text/plain`). The body is stored as a role-keyed rendition of the registry
+row. Registering a changed body replaces that rendition and records the new content digest;
+omitting it preserves the existing rendition. Body publication requires the tool registry on the
+main backend and a configured blob store. The row and its body are written separately; a failed
+body publication can leave the row without the requested body.
 
 `network="outbound"` declares that runs of an `exec:` registration need outbound network, and requires
 `executable_digest`, the BLAKE3 digest of the registered file as 64 lowercase hexadecimal characters
@@ -4154,21 +4169,32 @@ before any update or capability link. A registration that passes neither key ret
 
 `tool.ingest(source="khive")` registers every loaded verb under `khive:<pack>` with one capability per
 pack; `tool.ingest(source="mcp", server, tools=[...])` registers an MCP `tools/list` payload under
-`mcp:<server>`. Returns `registered` and `existing` counts.
+`mcp:<server>`. `tool.ingest(source="skills:<dir>")` reads `SKILL.md` in that directory and its
+immediate subdirectories, storing each file as the body. The directory must be under the import root
+and server file transfers must be enabled. It accepts at most 1,000 entries and 1 MiB per skill file.
+Returns `registered` and `existing` counts.
 
 ### `tool.suggest` — Assertive
 
 `tool.suggest(query, limit=10, kind, actor)`: hybrid search over the registry merged with capability
 concepts expanded through `implements`; each hit carries `score`, `via` (capability names) and the
-caller's `decision`.
+caller's `decision`, as well as `has_body` and `body_size`. Body text is not indexed for suggestion.
 
 ### `tool.describe` / `tool.list` — Assertive
 
-`tool.describe(tool, actor)` returns the full object with `schema`, `capabilities` and `decision`;
+`tool.describe(tool, actor)` returns the full object with `schema`, `capabilities`, `decision`,
+`has_body` and `body_size`;
 `tool.list(kind, limit=100, offset=0)` pages the registry. `source` keeps rows whose source equals the value
 and `source_prefix` rows whose source starts with it (case-sensitive, for example `mcp:`); the two do not
 combine. With `include_decision=true` each row carries `decision` for `actor` (default the caller), as
 `tool.describe` reports it, and the response names the `actor`.
+
+### `tool.read` — Assertive
+
+`tool.read(tool, start_line, end_line)` reads the stored body as UTF-8 text after the decision
+for the caller as reported by `tool.describe`. Both line bounds are optional, one-based and inclusive. The result
+also carries the content reference, media type and size in bytes. A missing body or a decision
+other than `allow` is refused.
 
 ### `tool.check` — Assertive
 

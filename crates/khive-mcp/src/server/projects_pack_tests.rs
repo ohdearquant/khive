@@ -9,8 +9,8 @@ use khive_storage::note::Note;
 use serde_json::{json, Value};
 
 use super::{
-    entry, fixture_with_packs, refused_with, request, server, Fixture, ProjectInstall,
-    ProjectServing, MAINTAINER,
+    entry, fixture_with_packs, raw_reply, refused_with, request, server, Fixture, ProjectInstall,
+    ProjectServing, MAINTAINER, PROJECT_DENIED,
 };
 
 const PACKS: &[&str] = &["kg", "projects"];
@@ -289,7 +289,7 @@ async fn describe_refuses_an_unknown_an_unserved_and_an_unmaintained_project() {
     let server = server(&fixture, three_projects(&fixture));
 
     let unknown = request(&server, r#"projects.describe(project="nope")"#).await;
-    assert!(refused_with(&unknown, "unknown project"), "{unknown}");
+    assert!(refused_with(&unknown, PROJECT_DENIED), "{unknown}");
     let unserved = request(&server, r#"projects.describe(project="beta")"#).await;
     assert!(
         refused_with(
@@ -306,6 +306,62 @@ async fn describe_refuses_an_unknown_an_unserved_and_an_unmaintained_project() {
     // Control: the same caller is answered for a project it maintains.
     let maintained = request(&server, r#"projects.describe(project="alpha")"#).await;
     assert_eq!(maintained["ok"], true, "{maintained}");
+}
+
+#[tokio::test]
+async fn project_denials_are_identical_for_each_named_route() {
+    let own = fixture_with_packs(MAINTAINER, PACKS);
+    let maintainer = server(&own, three_projects(&own));
+    let other = fixture_with_packs("someone-else", PACKS);
+    let outsider = server(&other, three_projects(&other));
+    let empty = fixture_with_packs(MAINTAINER, PACKS);
+    let unconfigured = server(&empty, Arc::new(ProjectServing::default()));
+    for call in [
+        r#"search(kind="entity", query="x", project="#,
+        "projects.describe(project=",
+    ] {
+        let query = |name: &str| format!("{call}{name:?})");
+        let absent = raw_reply(&maintainer, &query("nope")).await;
+        assert!(absent.contains(PROJECT_DENIED), "{absent}");
+        assert_eq!(raw_reply(&unconfigured, &query("alpha")).await, absent);
+        for name in ["nope", "beta", "alpha"] {
+            assert_eq!(raw_reply(&outsider, &query(name)).await, absent);
+        }
+        assert_eq!(raw_reply(&maintainer, &query("gamma")).await, absent);
+        let failed = request(&maintainer, &query("beta")).await;
+        assert!(
+            refused_with(&failed, "install failed at store open"),
+            "{failed}"
+        );
+        let working = request(&maintainer, &query("alpha")).await;
+        assert_eq!(working["ok"], true, "{working}");
+    }
+}
+
+#[tokio::test]
+async fn fused_search_checks_each_project_before_returning_results() {
+    let other = fixture_with_packs("someone-else", PACKS);
+    let caller = server(&other, three_projects(&other));
+    let query =
+        |name: &str| format!(r#"search(kind="entity", query="x", projects=["gamma", {name:?}])"#);
+    let denied = raw_reply(&caller, &query("nope")).await;
+    assert!(denied.contains(PROJECT_DENIED), "{denied}");
+    for name in ["beta", "alpha"] {
+        assert_eq!(raw_reply(&caller, &query(name)).await, denied);
+    }
+    let own = fixture_with_packs(MAINTAINER, PACKS);
+    let maintainer = server(&own, three_projects(&own));
+    let mixed = r#"search(kind="entity", query="x", projects=["alpha", "gamma"])"#;
+    assert_eq!(raw_reply(&maintainer, mixed).await, denied);
+    let failed = request(
+        &maintainer,
+        r#"search(kind="entity", query="x", projects=["alpha", "beta"])"#,
+    )
+    .await;
+    assert!(
+        refused_with(&failed, "install failed at store open"),
+        "{failed}"
+    );
 }
 
 async fn project_entities(runtime: &KhiveRuntime) -> Vec<(String, Value)> {
@@ -325,6 +381,10 @@ async fn project_entities(runtime: &KhiveRuntime) -> Vec<(String, Value)> {
 
 #[tokio::test]
 async fn boot_records_the_installs_once_and_anchors_each_store() {
+    // A concurrent boot can change the process-wide forwarding role before this store opens.
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
     let fixture = fixture_with_packs(MAINTAINER, PACKS);
     // A main-store project entity that already exists is found, not doubled.
     let main_server = crate::server::KhiveMcpServer::new(fixture.main.clone()).unwrap();
@@ -472,6 +532,10 @@ async fn a_deleted_anchor_stays_deleted_and_the_boot_goes_on() {
 
 #[tokio::test]
 async fn two_project_entities_of_one_name_in_a_project_store_leave_it_served() {
+    // A concurrent boot can change the process-wide forwarding role before this store opens.
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
     let fixture = fixture_with_packs(MAINTAINER, PACKS);
     let root = fixture.root.to_str().unwrap().to_string();
     // Before the boot, alpha's store holds two live project entities whose

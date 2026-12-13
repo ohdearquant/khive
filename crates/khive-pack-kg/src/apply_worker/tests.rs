@@ -1682,6 +1682,10 @@ async fn apply_worker_rejects_legacy_multi_step_compound_without_partial_entity_
         "#423: failure payload must mention multi-step Compound; got: {payload_str}"
     );
     assert!(
+        payload_str.contains("supplied 2 steps, supported maximum 1"),
+        "{payload_str}"
+    );
+    assert!(
         payload_str.contains("\"applied_step_count\":0"),
         "#423: failure payload must report zero applied steps; got: {payload_str}"
     );
@@ -1712,9 +1716,9 @@ async fn propose_rejects_multi_step_compound_until_atomic_apply() {
         .expect_err("multi-step Compound propose must fail");
     match err {
         RuntimeError::InvalidInput(msg) => {
-            assert!(
-                msg.contains("multi-step Compound"),
-                "unexpected message: {msg}"
+            assert_eq!(
+                msg, "multi-step Compound proposals are not supported until atomic proposal apply is available \
+                      (supplied 2 steps, supported maximum 1)"
             );
         }
         other => panic!("unexpected error variant: {other}"),

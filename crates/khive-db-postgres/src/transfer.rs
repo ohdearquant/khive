@@ -19,9 +19,9 @@ use async_trait::async_trait;
 pub use khive_storage::transfer::TransferSummary;
 use khive_storage::transfer::{
     encode_hex, parity_report_from_ndjson, parse_ndjson, push_record_line,
-    verify_attachment_counts, AliasRecord, AttachmentCounts, EdgeRecord, EntityRecord,
-    EventObservationRecord, EventRecord, KeyRecord, NoteRecord, ParityReport, TransferRecord,
-    TransferStore, EXPORT_NDJSON_OP, IMPORT_NDJSON_OP,
+    verify_attachment_counts, AliasRecord, AttachmentCounts, EdgeRecord, EventObservationRecord,
+    EventRecord, KeyRecord, NoteRecord, ParityReport, TransferRecord, TransferStore,
+    EXPORT_NDJSON_OP, IMPORT_NDJSON_OP,
 };
 use khive_storage::{StorageCapability, StorageError, StorageResult};
 use tokio_postgres::types::Type;
@@ -29,6 +29,7 @@ use tokio_postgres::types::Type;
 use crate::attachment::{
     count_attachments_in_tx, insert_attachment_record_in_tx, list_attachment_records_in_tx,
 };
+use crate::entity::{read_entity_record, ENTITY_FIELDS};
 use crate::schema::quote_ident;
 use crate::store::PostgresStore;
 use crate::stores::PostgresStores;
@@ -76,46 +77,14 @@ pub async fn export_ndjson(store: &mut PostgresStore) -> StorageResult<String> {
     // 1. Entities
     let entity_rows = transaction
         .query_typed(
-            &format!(
-                "SELECT id, namespace, kind, entity_type, name, description, properties, tags, \
-                        created_at, updated_at, version, deleted_at, merged_into, \
-                        merge_event_id, content_ref \
-                 FROM {entities_tbl} \
-                 ORDER BY id ASC"
-            ),
+            &format!("SELECT {ENTITY_FIELDS} FROM {entities_tbl} e ORDER BY e.id ASC"),
             &[],
         )
         .await
         .map_err(failed(EXPORT_NDJSON_OP))?;
     for row in entity_rows {
-        let get = failed(EXPORT_NDJSON_OP);
-        let properties: Option<String> = row.try_get(6).map_err(&get)?;
-        let tags: String = row.try_get(7).map_err(&get)?;
-        let record = TransferRecord::Entity(EntityRecord {
-            id: row.try_get(0).map_err(&get)?,
-            namespace: row.try_get(1).map_err(&get)?,
-            entity_kind: row.try_get(2).map_err(&get)?,
-            entity_type: row.try_get(3).map_err(&get)?,
-            name: row.try_get(4).map_err(&get)?,
-            description: row.try_get(5).map_err(&get)?,
-            properties: properties
-                .map(|text| {
-                    serde_json::from_str(&text).map_err(|error| {
-                        undecodable(EXPORT_NDJSON_OP, "entities.properties", error)
-                    })
-                })
-                .transpose()?,
-            tags: serde_json::from_str(&tags)
-                .map_err(|error| undecodable(EXPORT_NDJSON_OP, "entities.tags", error))?,
-            created_at: row.try_get(8).map_err(&get)?,
-            updated_at: row.try_get(9).map_err(&get)?,
-            version: row.try_get(10).map_err(&get)?,
-            deleted_at: row.try_get(11).map_err(&get)?,
-            merged_into: row.try_get(12).map_err(&get)?,
-            merge_event_id: row.try_get(13).map_err(&get)?,
-            content_ref: row.try_get(14).map_err(&get)?,
-        });
-        push_record_line(&mut out, &record)?;
+        let entity = read_entity_record(&row, StorageCapability::Sql, EXPORT_NDJSON_OP)?;
+        push_record_line(&mut out, &TransferRecord::Entity(entity))?;
     }
 
     // 2. Entity keys

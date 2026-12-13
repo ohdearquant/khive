@@ -133,6 +133,24 @@ async fn record_serves_empty_input_does_not_acquire_writer() {
     assert!(sql.batches.lock().unwrap().is_empty());
 }
 
+#[test]
+fn ordered_targets_help_explains_duplicate_ranks() {
+    let help = crate::handlers::BRAIN_HANDLERS
+        .iter()
+        .find(|handler| handler.name == "brain.record_serve")
+        .expect("brain.record_serve handler")
+        .params
+        .iter()
+        .find(|param| param.name == "ordered_targets")
+        .expect("ordered_targets parameter")
+        .description;
+    assert!(
+        help.contains("zero-based position in target_ids")
+            && help.contains("skipped duplicate keeps its original rank, even if null")
+            && help.contains("Later positions do not shift")
+    );
+}
+
 #[tokio::test]
 async fn record_serves_uses_one_ordered_batch_and_affected_count() {
     let sql = CapturingSqlAccess::new(2);

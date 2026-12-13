@@ -12,12 +12,12 @@ use khive_runtime::Namespace;
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CatalogVerbosity {
     /// Include every verb's complete description.
-    #[default]
     Full,
     /// Include a bounded first-line summary and full-help pointer per verb.
     Compact,
     /// Include one row per pack with its verb count and the call that lists
-    /// its verbs.
+    /// its verbs. The default of `kkernel mcp`.
+    #[default]
     Index,
 }
 
@@ -110,8 +110,9 @@ pub struct Args {
     #[arg(long = "pack")]
     pub pack: Vec<String>,
 
-    /// Detail in the advertised verb catalog; full help remains available in every mode.
-    #[arg(long, value_enum, default_value = "full")]
+    /// Detail in the advertised verb catalog, `index` unless set; `full` lists every
+    /// verb's description, and full help remains available in every mode.
+    #[arg(long, value_enum, default_value = "index")]
     pub catalog_verbosity: CatalogVerbosity,
 
     /// Path to a khive TOML config file.
@@ -198,6 +199,25 @@ pub struct Args {
     pub resumed_generation: Option<u32>,
 }
 
+/// Opt in to an existing daemon only. An invalid value must not open a local store.
+pub fn daemon_only() -> anyhow::Result<bool> {
+    match std::env::var("KHIVE_DAEMON_ONLY").as_deref() {
+        Ok("0") | Err(std::env::VarError::NotPresent) => return Ok(false),
+        Ok("1") => {}
+        _ => anyhow::bail!("KHIVE_DAEMON_ONLY must be 0 or 1"),
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("KHIVE_DAEMON_ONLY requires Unix");
+    #[cfg(unix)]
+    {
+        anyhow::ensure!(
+            !khive_runtime::daemon::env_truthy("KHIVE_NO_DAEMON"),
+            "KHIVE_DAEMON_ONLY conflicts with KHIVE_NO_DAEMON"
+        );
+        Ok(true)
+    }
+}
+
 impl Args {
     /// Resolve the local stdio bridge setting using the selected operator file.
     pub fn resolve_bridge_read_only(&self, configured: bool) -> anyhow::Result<bool> {
@@ -275,11 +295,11 @@ mod catalog_verbosity_tests {
     use super::*;
 
     #[test]
-    fn catalog_verbosity_defaults_to_full_and_accepts_only_declared_values() {
-        assert_eq!(CatalogVerbosity::default(), CatalogVerbosity::Full);
+    fn catalog_verbosity_defaults_to_index_and_accepts_only_declared_values() {
+        assert_eq!(CatalogVerbosity::default(), CatalogVerbosity::Index);
         assert_eq!(
             Args::try_parse_from(["mcp"]).unwrap().catalog_verbosity,
-            CatalogVerbosity::Full
+            CatalogVerbosity::Index
         );
         for (value, expected) in [
             ("full", CatalogVerbosity::Full),

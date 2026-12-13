@@ -167,6 +167,7 @@ def test_unset_client_omits_op_namespace_and_keeps_local_frame(name, invoke, exp
     assert [entry["tool"] for entry in ops] == expected_tools
     assert all("namespace" not in entry["args"] for entry in ops)
     assert all(frame["namespace"] == "local" for frame in transport.dispatches)
+    assert all(frame["visible_namespaces"] == [] for frame in transport.dispatches)
 
 
 @pytest.mark.parametrize(
@@ -215,7 +216,7 @@ def test_entity_and_note_models_forward_their_namespace_and_call_arg_wins():
 
 def test_whoami_reports_server_connection_default_unless_namespace_explicit():
     transport = _GroupTransport()
-    db = Khive(transport=transport, namespace="work")
+    db = Khive(transport=transport, namespace="work", visible_namespaces=["shared", "archive"])
 
     res = db.whoami()
     assert res == {"namespace": "local", "visible_namespaces": ["local"]}
@@ -225,6 +226,10 @@ def test_whoami_reports_server_connection_default_unless_namespace_explicit():
     db.whoami(namespace="work")
     assert json.loads(transport.dispatches[-1]["ops"]) == [
         {"tool": "whoami", "args": {"namespace": "work"}}
+    ]
+    assert [frame["visible_namespaces"] for frame in transport.dispatches] == [
+        ["shared", "archive"],
+        ["shared", "archive"],
     ]
 
 
@@ -241,5 +246,9 @@ def test_local_defaults_namespace_to_none_and_forwards_explicit_namespace(monkey
             pass
 
     monkeypatch.setattr(local, "ensure_daemon", lambda **kwargs: Handle())
-    assert Khive.local().session.namespace is None
-    assert Khive.local(namespace="work").session.namespace == "work"
+    default = Khive.local().session
+    assert default.namespace is None
+    assert default.visible_namespaces == []
+    scoped = Khive.local(namespace="work", visible_namespaces=["shared"]).session
+    assert scoped.namespace == "work"
+    assert scoped.visible_namespaces == ["shared"]

@@ -279,49 +279,29 @@ pub fn adapt_prepared_gtd_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use khive_storage::test_support::{assert_query_inventory, QueryFiles};
 
     #[test]
     fn every_statement_renders_for_both_dialects_and_names_are_unique() {
-        let mut names = BTreeSet::new();
-        for &query in Query::ALL {
-            assert!(
-                names.insert(query.name()),
-                "duplicate query name {}",
-                query.name()
-            );
-            assert_eq!(Query::from_name(query.name()), Some(query));
-
-            let sqlite = select(query, SqlDialect::Sqlite);
-            assert!(
-                !sqlite.contains("{schema}"),
-                "SQLite text for {} still contains {{schema}}",
-                query.name()
-            );
-
-            let postgres_template = select(query, SqlDialect::Postgres);
-            assert!(
-                postgres_template.contains("{schema}."),
-                "Postgres template for {} is missing {{schema}}. qualifier",
-                query.name()
-            );
-            let rendered_pg = render_sql(&postgres_template, SqlDialect::Postgres, Some("s"))
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "Postgres template for {} failed to render: {err}",
-                        query.name()
-                    )
-                });
-            assert!(
-                rendered_pg.contains("\"s\"."),
-                "rendered Postgres SQL for {} missing quoted schema",
-                query.name()
-            );
-            assert!(
-                !rendered_pg.contains("{schema}"),
-                "rendered Postgres SQL for {} still contains {{schema}}",
-                query.name()
-            );
-        }
+        assert_query_inventory(
+            env!("CARGO_MANIFEST_DIR"),
+            &[],
+            Query::ALL,
+            Query::name,
+            Query::from_name,
+            select,
+            |q| match (q, source(q)) {
+                (
+                    Query::GtdEventInsert | Query::GtdEventObservationInsert,
+                    SqlSource::Shared(_),
+                )
+                | (
+                    Query::TaskTransitionUpdateDuplicate | Query::TaskNoopAssertionDuplicate,
+                    SqlSource::BuilderTwin { .. },
+                ) => QueryFiles::PostgresOnly,
+                (_, SqlSource::Shared(_)) => QueryFiles::Shared,
+                (_, SqlSource::Twin { .. } | SqlSource::BuilderTwin { .. }) => QueryFiles::Twin,
+            },
+        );
     }
 }

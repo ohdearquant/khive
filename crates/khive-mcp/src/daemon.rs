@@ -6,7 +6,7 @@
 //! return `None` so the caller can dispatch locally. `KHIVE_DAEMON_STRICT=1`
 //! (#947) is the exception: it turns a recordable fallback into a
 //! caller-visible per-op error instead, via `fallback_or_reject`.
-//! `KHIVE_NO_DAEMON` and `crate::server`'s `save_to` bypass remain
+//! `KHIVE_NO_DAEMON` and local fallback remain
 //! intentional, unconditional local paths — neither is affected by strict
 //! mode, since nothing is ever recorded or falls back for them.
 //!
@@ -36,6 +36,10 @@ mod recovery;
 mod self_heal;
 mod startup_pack;
 
+tokio::task_local! {
+    pub(crate) static SAVE_SINK: std::sync::Arc<std::sync::Mutex<Option<crate::save_sink::JsonlSaveSink>>>;
+}
+
 pub(crate) use startup_pack::ensure_stdio_pack_compatibility;
 
 use recovery::*;
@@ -51,12 +55,12 @@ use fallback::{
 
 #[cfg(test)]
 pub(crate) use fallback::{
-    fallback_count, reset_fallback_counters, test_recordable_fallback_rejected,
+    fallback_count, fallback_total, reset_fallback_counters, test_recordable_fallback_rejected,
 };
 #[cfg(test)]
 use fallback::{
-    fallback_strict_violations, fallback_total, first_config_mismatch_field, record_fallback,
-    FallbackSeverity, FALLBACK_NO_SOCKET, FALLBACK_PARSE_FAILURE,
+    fallback_strict_violations, first_config_mismatch_field, record_fallback, FallbackSeverity,
+    FALLBACK_NO_SOCKET, FALLBACK_PARSE_FAILURE,
 };
 
 use forward::{
@@ -74,6 +78,7 @@ use forward::{
     DEFAULT_SUPERVISOR_RESTART_INTERVAL,
 };
 
+pub use forward::forward_only;
 pub(crate) use forward_or_spawn::forward_or_spawn_with_replay_policy;
 #[cfg(any(test, feature = "test-forward-seam"))]
 pub use forward_or_spawn::test_forward_seam;
@@ -186,6 +191,9 @@ mod startup_pack_tests;
 
 #[cfg(all(test, unix))]
 mod daemon_slow_tests;
+
+#[cfg(all(test, unix))]
+mod notes_repair_responsiveness_tests;
 
 #[cfg(all(test, unix))]
 mod rendezvous_recovery_tests;

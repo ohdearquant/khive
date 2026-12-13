@@ -58,17 +58,23 @@ pub(crate) fn count_new_entries(changeset: &ProposalChangeset) -> u64 {
     }
 }
 
-/// Return true when a proposal changeset contains a Compound with more than one
-/// step. Multi-step Compound cannot be applied atomically with the current
-/// runtime/storage APIs, so pack-kg rejects it until an atomic apply primitive
-/// exists.
-pub(crate) fn has_multi_step_compound(changeset: &ProposalChangeset) -> bool {
-    match changeset {
-        ProposalChangeset::Compound { steps } => {
-            steps.len() > 1 || steps.iter().any(has_multi_step_compound)
+pub(super) fn compound_step_error(supplied: usize) -> String {
+    format!(
+        "multi-step Compound proposals are not supported until atomic proposal apply is available \
+         (supplied {supplied} steps, supported maximum 1)"
+    )
+}
+
+/// Report the first oversized compound's own arity, ignoring single-step wrappers.
+pub(crate) fn multi_step_refusal(mut changeset: &ProposalChangeset) -> Option<String> {
+    while let ProposalChangeset::Compound { steps } = changeset {
+        match steps.as_slice() {
+            [] => break,
+            [step] => changeset = step,
+            _ => return Some(compound_step_error(steps.len())),
         }
-        _ => false,
     }
+    None
 }
 
 /// Run an `AddNote` draft's owning pack's proposal-note hook, if it registered one
@@ -91,10 +97,8 @@ pub(crate) fn check_note_proposal_admission(
 }
 
 /// Walk a changeset tree and run [`check_note_proposal_admission`] against every `AddNote`
-/// step, at proposal creation, before a proposal row exists. Mirrors the recursion shape of
-/// `count_new_entries`/`has_multi_step_compound`: an arbitrarily deep single-step `Compound`
-/// is walked into, and multi-step `Compound` is rejected earlier by `has_multi_step_compound`
-/// so this never has to choose among siblings.
+/// step, at proposal creation, before a proposal row exists. Single-step wrappers are
+/// traversed here. [`multi_step_refusal`] has already ruled out multiple siblings.
 ///
 /// Unlike the apply-time call in `worker.rs`, no per-step canonical kind has been computed
 /// yet here, so each `AddNote`'s kind is trimmed and lowercased before the hook lookup. This

@@ -99,7 +99,8 @@ class Khive:
 
     ``namespace``, when given, is this client's default namespace for scoped
     helper ops; a per-call ``namespace=`` overrides it. ``None`` sends no op
-    namespace unless a call passes one.
+    namespace unless a call passes one. ``visible_namespaces`` sets the
+    session's visibility list for the local daemon connection.
     """
 
     def __init__(
@@ -109,11 +110,18 @@ class Khive:
         transport: Transport | None = None,
         namespace: str | None = None,
         actor_id: str | None = None,
+        visible_namespaces: list[str] | None = None,
         timeout: float = 30.0,
     ) -> None:
         if transport is None:
             transport = SocketTransport(socket_path)
-        self.session = Session(transport, namespace=namespace, actor_id=actor_id, timeout=timeout)
+        self.session = Session(
+            transport,
+            namespace=namespace,
+            actor_id=actor_id,
+            visible_namespaces=visible_namespaces,
+            timeout=timeout,
+        )
         self.daemon: DaemonHandle | None = None
         self.entities = _Entities(self)
         self.notes = _Notes(self)
@@ -131,6 +139,7 @@ class Khive:
         timeout: float = 30.0,
         namespace: str | None = None,
         actor_id: str | None = None,
+        visible_namespaces: list[str] | None = None,
     ) -> Self:
         """Connect to a local daemon, starting one if needed.
 
@@ -145,6 +154,7 @@ class Khive:
                 socket_path=str(daemon.socket_path),
                 namespace=namespace,
                 actor_id=actor_id,
+                visible_namespaces=visible_namespaces,
                 timeout=timeout,
             )
         except BaseException:
@@ -693,14 +703,24 @@ class _Operations:
     def _call(self, verb: str, /, *, namespace: str | None = None, **args: Any) -> Any:
         return self._db._call(f"operation.{verb}", namespace=namespace, **args)
 
-    def define(self, document: dict[str, Any], *, namespace: str | None = None) -> dict[str, Any]:
-        return self._call("define", document=document, namespace=namespace)
+    def define(
+        self,
+        document: dict[str, Any],
+        *,
+        effective_from: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._call(
+            "define", document=document, effective_from=effective_from, namespace=namespace
+        )
 
     def open(
         self,
         *,
         type: str | None = None,
         version: int | None = None,
+        as_of: str | None = None,
+        unapproved: bool | None = None,
         type_namespace: str | None = None,
         bindings: dict[str, Any] | None = None,
         parent: str | None = None,
@@ -712,6 +732,8 @@ class _Operations:
             "open",
             type=type,
             version=version,
+            as_of=as_of,
+            unapproved=unapproved,
             type_namespace=type_namespace,
             bindings=bindings,
             parent=parent,
@@ -756,6 +778,7 @@ class _Operations:
         as_of: str | None = None,
         basis: str | None = None,
         group_by: str | None = None,
+        forms: list[str] | None = None,
         namespace: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
@@ -764,7 +787,21 @@ class _Operations:
             as_of=as_of,
             basis=basis,
             group_by=group_by,
+            forms=forms,
             namespace=namespace,
+        )
+
+    def facts(
+        self,
+        operation: str,
+        *,
+        as_of: str | None = None,
+        basis: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        """Read the facts in force, optionally at a cutoff or in recorded order."""
+        return self._call(
+            "facts", operation=operation, as_of=as_of, basis=basis, namespace=namespace
         )
 
     def check(
@@ -853,6 +890,7 @@ class _Operations:
         document_type: str | None = None,
         act_type: str | None = None,
         typed: bool | None = None,
+        identity: dict[str, Any] | None = None,
         voided: str | None = None,
         namespace: str | None = None,
     ) -> dict[str, Any]:
@@ -862,6 +900,7 @@ class _Operations:
             document_type=document_type,
             act_type=act_type,
             typed=typed,
+            identity=identity,
             voided=voided,
             namespace=namespace,
         )
@@ -876,6 +915,8 @@ class _Operations:
         trace: str | None = None,
         voided: str | None = None,
         identity: dict[str, Any] | None = None,
+        type: str | None = None,
+        parent: str | None = None,
         page: dict[str, Any] | None = None,
         namespace: str | None = None,
     ) -> dict[str, Any]:
@@ -888,12 +929,58 @@ class _Operations:
             trace=trace,
             voided=voided,
             identity=identity,
+            type=type,
+            parent=parent,
             page=page,
             namespace=namespace,
         )
 
     def get(self, id: str, *, namespace: str | None = None) -> dict[str, Any]:
         return self._call("get", id=id, namespace=namespace)
+
+    def contract(
+        self,
+        *,
+        type: str | None = None,
+        version: int | None = None,
+        type_namespace: str | None = None,
+        proposal: str | None = None,
+        as_of: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a published type and version or a proposal with its approval parts."""
+        return self._call(
+            "contract",
+            type=type,
+            version=version,
+            type_namespace=type_namespace,
+            proposal=proposal,
+            as_of=as_of,
+            namespace=namespace,
+        )
+
+    def conform(
+        self,
+        operation: str | None = None,
+        *,
+        operations: list[str] | None = None,
+        type: str | None = None,
+        version: int | None = None,
+        type_namespace: str | None = None,
+        proposal: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        """Read departures for one operation, or counts for a population."""
+        return self._call(
+            "conform",
+            operation=operation,
+            operations=operations,
+            type=type,
+            version=version,
+            type_namespace=type_namespace,
+            proposal=proposal,
+            namespace=namespace,
+        )
 
     def propose(
         self,

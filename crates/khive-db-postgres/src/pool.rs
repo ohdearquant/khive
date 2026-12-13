@@ -367,6 +367,9 @@ impl PostgresPool {
 }
 
 #[cfg(test)]
+mod checkout_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

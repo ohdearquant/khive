@@ -841,7 +841,7 @@ parsed single- and multi-backend construction paths, and mounted refresh failure
 
 ## Amendment 4 (2026-12-02): optional pack index discovery catalog
 
-**Status: Proposed.** Refs #7130. Like Amendment 3, this qualifies only the
+**Status: Accepted 2026-12-12 (#7130).** Like Amendment 3, this qualifies only the
 request tool's discovery catalog presentation; it changes no callable verb,
 request argument, or help text. It serves row K21 of the user friction list
 (#7119), whose acceptance reads: "Initial discovery stays compact with several
@@ -940,3 +940,44 @@ verbs to a pack changes the index only by the width of its count.
 - `verbs(pack=...)` and `verb(help=true)` return the same results as in `full`.
 - An unknown `--catalog-verbosity` value is refused before the host opens, and
   the refusal names `full`, `compact` and `index`.
+
+## Amendment 5 (2026-12-12): `index` is the default catalog of `kkernel mcp`
+
+**Status: Accepted 2026-12-12 (#7845).** This changes only which catalog `kkernel mcp` serves when
+`--catalog-verbosity` is not given. Amendment 4's three renderings and their
+guarantees are unchanged.
+
+### Context
+
+Amendment 4 kept `full` as the default because a client in `index` mode sees no
+verb names until it calls `verbs(pack=...)`. The other side of that trade is
+the size every client reads at connection: by Amendment 4's table, 84,696 bytes
+for the default 14 packs and 109,711 bytes with every linked pack; the default
+set's catalog alone is 79,748 bytes for 177 verbs, about 450 bytes a verb. The index stays within 1,536 bytes
+under the heading whatever the verb count. One round trip to
+`verbs(pack=...)` costs less than that read on every connection, so the
+default moves to `index` from 1.0.
+
+### Decision
+
+- `kkernel mcp` with no `--catalog-verbosity` serves `index`.
+  `--catalog-verbosity full` serves the complete catalog, byte for byte what the
+  default served before this amendment. `compact` is unchanged.
+- `CatalogVerbosity::default()` is `Index`, the same as the command.
+- Server constructors that take no verbosity keep `full`, as Amendment 4 states,
+  so a Rust caller's output does not change; `with_catalog_verbosity` selects
+  any mode.
+- The setting still changes neither runtime configuration identity nor daemon
+  forwarding, and still has no environment-variable or TOML binding.
+- The release notes carry an upgrade note that names
+  `--catalog-verbosity full`.
+
+### Acceptance
+
+- With no option, the parsed single- and multi-backend hosts and the
+  `kkernel mcp` coordinator host serve a request tool descriptor byte-equal to
+  the one `--catalog-verbosity index` serves, and different from `full`.
+- A server built by a constructor that takes no verbosity serves a descriptor
+  byte-equal to explicit `full`.
+- `verbs()` returns the same result in every mode.
+- The changelog's upgrade notes name `--catalog-verbosity full`.

@@ -155,6 +155,11 @@ pub async fn run_with_registrations(
     registrations
         .require_local_dispatch(&args, khive_runtime::daemon::env_truthy("KHIVE_NO_DAEMON"))?;
     #[cfg(unix)]
+    if crate::args::daemon_only()? {
+        registrations.require_daemon_client_compatible()?;
+        return super::server_build::serve_daemon_client(&args).await;
+    }
+    #[cfg(unix)]
     if !args.daemon && args.transport.as_deref().unwrap_or("stdio") == "stdio" {
         crate::daemon::capture_bridge_executable();
     }

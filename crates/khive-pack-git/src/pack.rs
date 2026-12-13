@@ -134,21 +134,41 @@ impl PackRuntime for GitPack {
             | "git.pr_review"
             | "git.pr_merge"
             | "git.pr_edit"
+            | "git.pr_comment"
             | "git.pr_close"
             | "git.pr_ready"
             | "git.pr_update_branch"
+            | "git.check_cancel"
+            | "git.check_rerun"
             | "git.issue_open"
             | "git.issue_comment"
             | "git.issue_close" => self.handle_remote(token, registry, verb, params).await,
             "git.init" | "git.checkout" | "git.diff" | "git.reconcile" => {
                 self.handle_local(token, registry, verb, params).await
             }
+            #[cfg(unix)]
             "git.pr_state" => self.handle_pr_state(token, registry, params).await,
+            #[cfg(unix)]
             "git.pr_list" => self.handle_pr_list(token, registry, params).await,
+            #[cfg(unix)]
             "git.issue" => self.handle_issue(token, registry, params).await,
+            #[cfg(unix)]
             "git.issue_list" => self.handle_issue_list(token, registry, params).await,
+            #[cfg(unix)]
             "git.check_log" => self.handle_check_log(token, registry, params).await,
+            #[cfg(unix)]
             "git.check_runs" => self.handle_check_runs(token, registry, params).await,
+            #[cfg(unix)]
+            "git.runs" => self.handle_runs(token, registry, params).await,
+            #[cfg(unix)]
+            "git.run_jobs" => self.handle_run_jobs(token, registry, params).await,
+            #[cfg(unix)]
+            "git.job_log" => self.handle_job_log(token, registry, params).await,
+            #[cfg(not(unix))]
+            "git.pr_state" | "git.pr_list" | "git.issue" | "git.issue_list" | "git.check_log"
+            | "git.check_runs" | "git.runs" | "git.run_jobs" | "git.job_log" => {
+                Err(RuntimeError::InvalidInput("actor_unmapped".into()))
+            }
             "git.receipts" => self.handle_receipts(token, registry, params).await,
             "git.gates" => self.handle_gates(token, registry, params).await,
             "git.status" => self.handle_status(token, registry, params).await,

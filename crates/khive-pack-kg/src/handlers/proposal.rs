@@ -16,7 +16,7 @@ use khive_types::{
 use super::common::{
     deser, to_json, ListProposalsParams, ProposeParams, ReviewParams, WithdrawParams,
 };
-use crate::apply_worker::has_multi_step_compound;
+use crate::apply_worker::multi_step_refusal;
 use crate::sql::sql;
 use crate::KgPack;
 
@@ -268,11 +268,8 @@ impl KgPack {
         crate::apply_worker::ProposalApplyWorker::new(self.runtime.clone())
             .validate_supersede_entity_preconditions(token, &changeset)
             .await?;
-        if has_multi_step_compound(&changeset) {
-            return Err(RuntimeError::InvalidInput(
-                "multi-step Compound proposals are not supported until atomic proposal apply is available"
-                    .into(),
-            ));
+        if let Some(reason) = multi_step_refusal(&changeset) {
+            return Err(RuntimeError::InvalidInput(reason));
         }
         crate::apply_worker::validate_note_proposal_admission(&changeset, registry)?;
 

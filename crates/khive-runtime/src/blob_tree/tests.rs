@@ -326,9 +326,9 @@ impl BlobStore for CountingPutStore {
 
 #[tokio::test]
 async fn store_publishes_at_byte_limit_and_refuses_over_limit_before_put() {
-    let dir = tempfile::tempdir().unwrap();
+    // CountingPutStore needs no file, and a disk fixture can time out waiting for a volume lease.
     let rt = KhiveRuntime::new(RuntimeConfig {
-        db_path: Some(dir.path().join("runtime.db")),
+        db_path: None,
         ..RuntimeConfig::no_embeddings()
     })
     .unwrap();

@@ -17,6 +17,71 @@ where
 }
 
 #[cfg(unix)]
+pub(super) async fn write_saved_parts<W>(
+    stream: &mut W,
+    field: &str,
+    text: &str,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    // JSON escaping expands any input byte by at most six bytes. Leave room
+    // for the frame's field names and split only on UTF-8 boundaries.
+    const PART_BYTES: usize = MAX_FRAME_BYTES / 8;
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + PART_BYTES).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut part = serde_json::Map::new();
+        part.insert(field.to_owned(), serde_json::json!(&text[start..end]));
+        part.insert(
+            "saved_response_complete".to_owned(),
+            serde_json::json!(false),
+        );
+        let payload = serde_json::to_vec(&part).map_err(std::io::Error::other)?;
+        write_response_frame(stream, &payload).await?;
+        start = end;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn write_saved_response<W>(
+    stream: &mut W,
+    response: &mut DaemonResponseFrame,
+    mut envelope: serde_json::Value,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    response.result = None;
+    let header = serde_json::to_vec(response).map_err(std::io::Error::other)?;
+    write_response_frame(stream, &header).await?;
+
+    let rows = envelope["results"]
+        .as_array_mut()
+        .expect("validated result rows");
+    for row in rows {
+        let mut line = serde_json::to_string(row).map_err(std::io::Error::other)?;
+        line.push('\n');
+        write_saved_parts(stream, "saved_response_part", &line).await?;
+    }
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("summary".to_owned(), envelope["summary"].take());
+    if let Some(atomic) = envelope
+        .as_object_mut()
+        .and_then(|value| value.remove("atomic"))
+    {
+        metadata.insert("atomic".to_owned(), atomic);
+    }
+    let metadata = serde_json::to_string(&metadata).map_err(std::io::Error::other)?;
+    write_saved_parts(stream, "saved_response_metadata_part", &metadata).await?;
+    write_response_frame(stream, br#"{"saved_response_complete":true}"#).await
+}
+
+#[cfg(unix)]
 pub(super) async fn wait_for_peer_disconnect(read: &mut tokio::net::unix::OwnedReadHalf) {
     let mut byte = [0u8; 1];
     // One request is admitted per connection. EOF, a read error, or any
@@ -170,7 +235,8 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
     let (mut peer_read, mut peer_write) = stream.into_split();
 
     let served_config_id = Some(dispatcher.config_id().to_string());
-    let resp = if frame.protocol_version != PROTOCOL_VERSION {
+    let save_response = frame.save_response;
+    let mut resp = if frame.protocol_version != PROTOCOL_VERSION {
         let msg = format!(
             "daemon protocol mismatch: client={} daemon={} — \
              rebuild/update the client binary (make local)",
@@ -462,6 +528,7 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
                                     frame.format_per_op,
                                     frame.from_wire,
                                     Some(identity),
+                                    frame.save_response,
                                 ),
                             ),
                         ),
@@ -512,6 +579,26 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
             }
         }
     };
+
+    if save_response && resp.ok {
+        let envelope = resp.result.as_deref().and_then(|result| {
+            let value: serde_json::Value = serde_json::from_str(result).ok()?;
+            (value.get("__khive_save_response") == Some(&serde_json::Value::Bool(true))
+                && value
+                    .get("results")
+                    .is_some_and(serde_json::Value::is_array)
+                && value
+                    .get("summary")
+                    .is_some_and(serde_json::Value::is_object))
+            .then_some(value)
+        });
+        if let Some(envelope) = envelope {
+            if let Err(error) = write_saved_response(&mut peer_write, &mut resp, envelope).await {
+                tracing::debug!(%error, "failed to write saved response frames");
+            }
+            return;
+        }
+    }
 
     let payload = if supervisor_probe {
         serde_json::to_value(&resp).and_then(|mut value| {

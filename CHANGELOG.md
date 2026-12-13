@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Git
+
+- `git.pr_comment` posts a conversation comment on an open, closed or merged pull request.
+  An optional head check applies to the read before publication. A lost or unverifiable
+  response leaves the outcome unknown (#7897).
+- `git.check_rerun` and `git.check_cancel` request a rerun or cancellation of the workflow
+  behind a pull request check. The result reports the observed attempt and status after
+  the platform accepts the request (#7892).
+
 ### Forms and operations
 
 - Operation reads and writes that need a pinned definition read it in the caller's read scope;
@@ -146,6 +155,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two or more operations now places a step after the step the group's `on_document_order` puts
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
+- A stored `computed_from` source whose field id names no field is now refused as malformed:
+  `forms.check` refuses the check with `computed_source_malformed`, naming the item, where it
+  listed the source as missing under its bare id, and `forms.lint` reports the same code where it
+  reported `computed_source_missing`. A read of the item still shows the stored entry, so the
+  damaged source can be repaired (#7704).
+- `forms.check` settles computed lines in dependency order, looking each source up once, where it
+  rescanned the checked forms for every source on every pass; a long chain of computed lines no
+  longer costs time quadratic in its length. The reply is unchanged (#7705).
+- `forms.neighbourhood` tells a missing form from a form ID loaded at several revisions in its
+  one form lookup, so a node name that names no form goes on to fields and terms without a second
+  scan of the forms. Replies are unchanged (#7791).
+
+### Knowledge graph
+
+- A refused compound proposal now names how many steps it supplied and the one-step limit, also
+  when the compound sits inside single-step wrappers. `propose`, the apply worker and the apply
+  fallback give the same message (#7119).
+- `get` accepts `fields`, a nonempty list of unique top-level field names, and returns only those
+  fields of an entity, note or edge, always with the full `id` and `kind`; an absent optional
+  value is null. Visibility checks run before the projection. Explicit null, unknown or nested
+  names, `parse_content=true`, nonempty `hydrate`, and a projection of an event, proposal or
+  pack-private record are refused. Omitting `fields` returns the full record as before (#7558).
 
 ### Storage
 
@@ -163,6 +194,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `search` on a Postgres backend reads the text index and vectors in the backend's schema. An
   entity search reads only entity documents and a note search only note documents, and the
   project's local SQLite files are not opened (#7697).
+- A `search` on a Postgres backend sends each returned hit's body over the connection only as a
+  window of at most `2 * snippet_chars + 2` characters around the match, and sends no body when
+  `snippet_chars` is 0. The body is read only for the hits returned, after ranking and `top_k`.
+  The snippet text is the same as before (#7826).
 - `link` on a Postgres backend writes the edge to the backend's schema and records its event in the
   backend's event log, without opening the project's local SQLite files. It checks both endpoints
   and any deleted edge with the same endpoints and relation inside the transaction that writes the
@@ -191,12 +226,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Server, configuration and CLI
 
+- Inspect GitHub Actions runs with `git.runs`, see the jobs and timings for one attempt
+  with `git.run_jobs`, and save a completed job's cleaned log with `git.job_log` (#6985).
+- Project selectors and `projects.describe` report installation status only to that project's maintainers.
 - **Changed: `kkernel exec --namespace <ns>` now routes the operations it runs.** Before, the
   flag set only the namespace the gate saw, and an operation that named no namespace still read
   and wrote `local`. Now every operation that names no `namespace` is sent with `namespace=<ns>`
   and reads and writes `<ns>`; an operation's own `namespace` wins, and `--namespace local` (the
   default) sends nothing (#7758). A verb whose own `namespace` argument scopes something other
   than storage, such as the brain binding verbs, receives it too.
+- **Changed: `kkernel mcp` advertises the pack index by default.** With no
+  `--catalog-verbosity`, the `request` tool description lists one row per pack with its verb
+  count and the `verbs(pack=...)` call that lists its verbs, instead of every verb's description.
+  The text before the catalog, `verbs`, `verb(help=true)` and dispatch are unchanged. Server
+  constructors that take no verbosity still serve the full catalog.
+- **Fixed: a message whose delivery-unknown hold could not be written leaves the outbox skip set
+  once the hold is written.** Each outbox pass first retries the hold for every message it is
+  skipping, before it reads the page of due messages. A message whose hold is now written, or was
+  already written, leaves the set and is excluded by the store as a held row, so it no longer
+  takes a place on the page. Nothing is sent again and the attempt count is unchanged (#7703).
+- **Saved requests follow the daemon path.** `request(save_to=...)` forwards its
+  operations when a daemon is configured and the bridge writes their JSONL reply.
+  The daemon sends a saved reply in parts ending with a completion frame, so a
+  saved result is not limited to one 8 MiB frame, and the file is published only
+  after the complete reply arrives. The manifest's `served_by` says `daemon`
+  or `local`. Strict mode refuses an unavailable daemon rather than dispatching
+  locally. Destinations remain confined to `KHIVE_SAVE_TO_ROOT` (default
+  `~/.khive/exports`) (#7606).
+
+### Python client
+
+- **`Khive` and `Khive.local` accept `visible_namespaces`.** The list is passed to the session
+  for the local daemon connection, travels on each request frame and defaults to empty. An
+  operation's own `namespace` argument is unchanged, and `HttpTransport` still omits the list and
+  takes identity from the API key (#7784).
+- **Added: the Python client reads operation facts, contracts and conformance.**
+  `db.operation.facts`, `db.operation.contract` and `db.operation.conform` call the verbs of the
+  same names; `list` filters headers by `type` and `parent`, `traces` filters by `identity`,
+  `frontier` takes `forms`, `define` takes `effective_from`, and `open` takes `as_of` and
+  `unapproved` (#7758).
 
 ### Packaging
 
@@ -215,9 +283,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The task's status is not moved and no transition is counted. It used to refuse the call so the
   note would not be lost. Without a note it is still a read assertion that writes nothing. Inside
   an atomic batch a same-status note is still refused, since that step cannot write (#7558).
+- **Added: `gtd.assign` takes `to` as an alias for `assignee`.** A request that supplies both
+  spellings is refused, even when they agree or one is null (#7558).
+
+### Tool registry
+
+- **Registry rows can store and return a body.** `tool.register` accepts text or an existing blob reference as a body rendition. `tool.read` returns its text under the registry decision, optionally restricted to a line range. `tool.ingest` can read skill files under the configured import root and store their bodies. `tool.describe` and `tool.suggest` report body presence and size. Body text is not indexed for suggestion (#7606).
 
 ### Upgrade notes
 
+- **Daemon protocol version 9 requires matching bridge and daemon versions.**
+  Upgrade and restart both sides when deploying this change. Version mismatch
+  follows the existing refusal and recovery rules. Rust crates: `DaemonRequestFrame`
+  gains `save_response`; full struct literals must supply it. The
+  `DaemonDispatch::dispatch_with_error_detail` method gains a `save_response`
+  parameter, so callers and overrides must supply it. Its default implementation
+  refuses requests for complete saved replies (#7606).
+- **The first open of a store from before migration 065 builds a graph index.** Migration 065
+  adds `idx_graph_edges_target_relation` on `graph_edges(target_id, relation)` inside that open,
+  so the open takes longer as the edge count grows, about 1.3 s per million edges as measured.
+  For 5,000,000 edges the 065 step took 6.5 s of a 6.9 s open, and for 100,000 edges 0.19 s of
+  0.22 s; an open with nothing left to migrate took under 2 ms. Measured with a release build on a
+  16-core Linux x86_64 machine, SQLite 3.54.1 in WAL mode, without controlling the operating
+  system's file cache. The pause happens once per store, and a store already past 065 does not
+  see it (#6459).
+- **`kkernel mcp` lists packs, not verbs, unless told otherwise.** A client that reads verb names
+  from the `request` tool description now finds one row per pack; it calls `verbs(pack=...)` for
+  the names. To keep the full catalog, add `--catalog-verbosity full` to the client's `kkernel mcp`
+  arguments.
 - **`kkernel exec --namespace <ns>` writes to `<ns>`.** A script that passes a namespace other
   than `local` and relies on its operations writing to `local` now writes to `<ns>`, including
   each line of an `--ops-file`. To keep writing to `local`, leave the flag out or name
@@ -283,6 +376,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Publishing a held version again with another `effective_from` is refused.** A caller that
   republished a version to move the time it takes effect from publishes a new version with that
   time; the held version keeps its own.
+
+### Documentation
+
+- The multi-backend guide says which `link` calls cross backends: a single link sent through the
+  multi-backend MCP server with full UUIDs for both endpoints. A bulk `links` array, a name or a
+  short ID, and a direct registry call resolve both endpoints on the local backend.
 
 ### Security
 

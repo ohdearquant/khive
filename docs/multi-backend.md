@@ -488,8 +488,16 @@ does not claim those durability guarantees.
 
 ### Cross-backend link and federated search
 
-Cross-backend `link` operations work: the coordinator stores the edge on the
-source's backend with a `target_backend` column naming the target's backend.
+To link records on different backends, send a single `link` through the
+multi-backend MCP server with full UUIDs for both `source_id` and `target_id`.
+The coordinator locates both endpoints, stores the edge on the source's
+backend and records the target's backend in `target_backend`.
+
+Direct verb registry calls resolve both endpoints on the local backend.
+The MCP server also takes this local path for a bulk `links` array or when
+either endpoint is a name or a short ID. A record visible through `get` on
+another backend can therefore appear missing to a local `link`.
+
 Federated `search(kind=entity)` and `search(kind=note)` fan out across all
 backends whose `served_kinds` declaration includes that substrate and fuse
 results with unweighted RRF. Backends without a declaration remain included

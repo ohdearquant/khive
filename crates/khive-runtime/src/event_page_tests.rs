@@ -302,6 +302,7 @@ fn cursor_decoder_is_bounded_canonical_and_preserves_physical_uuid_bytes() {
     let decoded = decode_cursor(&cursor).unwrap();
     assert_eq!(decoded.key, key);
     assert_eq!(decoded.binding, binding);
+    let id = hex(key.physical_id.as_bytes());
     for malformed in [
         "x".repeat(513),
         cursor.replacen("ep1", "ep2", 1),
@@ -309,6 +310,10 @@ fn cursor_decoder_is_bounded_canonical_and_preserves_physical_uuid_bytes() {
         cursor.replacen("123456", "+123456", 1),
         format!("{cursor}:extra"),
         cursor.replacen(&binding, &"A".repeat(64), 1),
+        cursor.replacen(&id, "", 1),
+        cursor.replacen(&id, &format!("{id}0"), 1),
+        cursor.replacen(&id, &id.to_ascii_uppercase(), 1),
+        cursor.replacen(&id, &"zz".repeat(36), 1),
         format!("ep1:999999:123456:{}:{binding}", "00".repeat(36)),
     ] {
         assert!(decode_cursor(&malformed).is_err());

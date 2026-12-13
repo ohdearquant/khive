@@ -69,7 +69,14 @@ pub trait DaemonDispatch: Clone + Send + Sync + 'static {
         format_per_op: Option<Vec<Option<String>>>,
         from_wire: bool,
         identity: Option<RequestIdentity>,
+        save_response: bool,
     ) -> Result<String, DaemonDispatchError> {
+        if save_response {
+            return Err(DaemonDispatchError::new(
+                "unabridged response is not supported",
+                None,
+            ));
+        }
         self.dispatch(
             ops,
             presentation,

@@ -40,14 +40,16 @@ This ADR reuses the OPERATIONAL PATTERN and deliberately changes the STORAGE TAR
 
 ## Decision
 
-A background mirror service — architecturally identical to ADR-080 §6's session mirror —
+A background mirror service follows ADR-080 §6's polling pattern. It
 walks configured `.khive/` subpaths and, for each file, creates or updates a `document`
 entity per ADR-086's shape (`description`=file content, `properties`={`source_uri`,
 `source_type`, `checksum`}, `entity_type` set from the governed vocabulary where the path
 maps cleanly, e.g. `notes/handoffs/*` → `entity_type="handoff"`).
 
-1. **Reused operational pattern (from ADR-080 §6, unchanged):**
-   - `warm()`-spawned poller, config-driven interval (`KHIVE_MIRROR_WORKSPACE_POLL_SECS`,
+1. **Polling and start ownership (Amendment 2):**
+   - Only the persistent daemon's post-bind callback may start the workspace poller.
+     Pack `warm()` alone cannot authorize a writer.
+   - Config-driven interval (`KHIVE_MIRROR_WORKSPACE_POLL_SECS`,
      validated nonzero per the PACKSESSION-AUD-002 fix precedent — reject or clamp zero,
      do not repeat the hot-loop defect).
    - Cursor-based idempotent progression via a small pack-owned tracking table (outside
@@ -127,12 +129,9 @@ see. The requirement, not just the analogy, decides the storage target.
 taken literally).** Rejected. Satisfies the literal analogy but not the
 "on record, kept, queryable" requirement — the whole point of folding `.khive/` in.
 
-**A2: A new dedicated pack crate for the mirror.** Rejected. The mirror is a service that
-calls ADR-086's existing `document`-entity write path; it needs no verbs, no new entity or
-note kinds, and no edge rules of its own. A thin mirror module (mirroring
-`khive-pack-session/src/mirror/`'s module shape) inside `khive-mcp`'s daemon warm() path,
-or a small submodule of whichever crate owns the `document` pattern, is sufficient —
-consistent with ADR-086 itself introducing no new pack.
+**A2: A new dedicated pack crate for the mirror.** Rejected. The mirror uses the
+existing `document` write path. The workspace pack hosts the service, and the
+persistent daemon owns its lifetime (Amendment 2).
 
 **A3: Mirror everything under `.khive/` unconditionally, no include/exclude config.**
 Rejected. `.khive/kg/*.ndjson` mirrored back into the graph it was exported from is
@@ -161,11 +160,10 @@ config, defaulting to the high-value subpaths, avoids both.
 
 ## Implementation
 
-- New `mirror` submodule (module shape mirrors `khive-pack-session/src/mirror/`), wired
-  into the same `warm()` daemon startup path as the session mirror.
-- New pack-owned `workspace_mirror_cursor` table (migration under
-  `crates/khive-db/sql/`), outside the entity/note/edge substrate.
-- No new pack crate; no new verbs.
+- `khive-pack-workspace` supplies the service and declares `workspace_mirror_cursor`
+  in its schema plan, outside the entity/note/edge substrate.
+- `khive-mcp` starts and drains the service as described in Amendment 2.
+- The poller adds no pack crate or verbs.
 
 ## References
 
@@ -443,3 +441,20 @@ repositories) are backfilled by ONE canonical, idempotent ingest script:
 9. Merge anchor (A9): merging a fixture PR stamps `properties.merge_commit_sha` on its
    `pull_request` note and produces an `annotates` edge to the merge commit's note; a
    query from the merge commit reaches every review round of the PR in two hops.
+
+## Amendment 2 (2026-12-12) — Persistent poller ownership
+
+**Status**: Accepted 2026-12-12 (#7874).
+
+Pack warming can run before a daemon has bound its listener and on hosts that
+will never serve persistently. Starting a writer there could leave a failed or
+on-demand host polling the workspace. The persistent daemon therefore starts
+the service only after bind. It tracks the task through shutdown and drains
+any admitted pass. The workspace host can prepare the service once, for a
+configured, authorized namespace on the writable main backend.
+
+This amends the start rule and records the implementation in #7512. The
+poll interval, one-way flow from disk, per-file cursor and restart guarantees
+are unchanged. The host tests in
+[`workspace_mirror_tests.rs`](../../crates/khive-mcp/src/serve/workspace_mirror_tests.rs)
+cover warming alone, post-bind start, disabled operation and shutdown.

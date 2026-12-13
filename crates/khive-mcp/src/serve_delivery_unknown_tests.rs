@@ -258,7 +258,7 @@ async fn an_unknown_result_whose_hold_is_refused_is_not_sent_again_and_is_counte
     let cancellation = tokio_util::sync::CancellationToken::new();
     let mut pause_until = None;
     let mut unrecorded = outbox::UnrecordedUnknownHolds::default();
-    for _ in 0..2 {
+    let mut pass = async |unrecorded: &mut outbox::UnrecordedUnknownHolds| {
         outbox::outbox_pass(
             outbox::OutboxChannels::Single(&channel),
             outbox::OutboxPolicy::Email {
@@ -269,12 +269,13 @@ async fn an_unknown_result_whose_hold_is_refused_is_not_sent_again_and_is_counte
             &Namespace::local(),
             &cancellation,
             &mut pause_until,
-            &mut unrecorded,
+            unrecorded,
         )
         .await
         .unwrap();
-    }
-
+    };
+    pass(&mut unrecorded).await;
+    pass(&mut unrecorded).await;
     assert_eq!(
         channel.sent.lock().unwrap().len(),
         1,
@@ -287,20 +288,51 @@ async fn an_unknown_result_whose_hold_is_refused_is_not_sent_again_and_is_counte
         "the hold write was refused, so the row still reads pending: {props}"
     );
 
-    let reply = fixture
-        .server
-        .dispatch_request_local(crate::tools::request::RequestParams {
-            ops: "comm.health()".into(),
-            format: Some("json".into()),
-            presentation: Some("verbose".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let reply: Value = serde_json::from_str(&reply).unwrap();
-    let outbox = &reply["results"][0]["result"]["channels"][0]["outbox"];
-    assert_eq!(outbox["unrecorded_delivery_unknown_results"], 1, "{reply}");
-    assert_eq!(outbox["held_delivery_unknown_rows"], 0, "{reply}");
+    let health = async || {
+        let reply = fixture
+            .server
+            .dispatch_request_local(crate::tools::request::RequestParams {
+                ops: "comm.health()".into(),
+                format: Some("json".into()),
+                presentation: Some("verbose".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut reply: Value = serde_json::from_str(&reply).unwrap();
+        reply["results"][0]["result"]["channels"][0]["outbox"].take()
+    };
+    let outbox = health().await;
+    assert_eq!(outbox["unrecorded_delivery_unknown_results"], 1, "{outbox}");
+    assert_eq!(outbox["held_delivery_unknown_rows"], 0, "{outbox}");
+    assert_eq!(outbox["pending_rows_seen"], 1, "{outbox}");
+
+    for event in ["UPDATE", "INSERT"] {
+        runtime
+            .sql()
+            .writer()
+            .await
+            .unwrap()
+            .execute(khive_storage::types::SqlStatement {
+                sql: format!("DROP TRIGGER refuse_unknown_hold_{event}"),
+                params: vec![],
+                label: Some("restore_unknown_hold_fixture".into()),
+            })
+            .await
+            .unwrap();
+    }
+    pass(&mut unrecorded).await;
+    assert!(unrecorded.is_empty());
+    assert_eq!(channel.sent.lock().unwrap().len(), 1);
+    let held = fixture.note(uncertain).await.properties.unwrap();
+    assert_eq!(held["delivery_hold"], "delivery_unknown");
+    assert_eq!(held["delivery_attempts"], 2);
+    assert_eq!(held["external_id"], props["external_id"]);
+    assert!(held.get("next_attempt_at").is_none());
+    let outbox = health().await;
+    assert_eq!(outbox["unrecorded_delivery_unknown_results"], 0, "{outbox}");
+    assert_eq!(outbox["held_delivery_unknown_rows"], 1, "{outbox}");
+    assert_eq!(outbox["pending_rows_seen"], 0, "{outbox}");
 }
 
 #[test]

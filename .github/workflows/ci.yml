@@ -122,7 +122,6 @@ jobs:
   # An isolated Python client pull request keeps Python integration and general checks.
   changed-paths:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Classify changed paths
-    needs: resolve-revision
     runs-on: ubuntu-26.04
     # The Scope step fetches a binary and ingests the workspace map. Its own bounds (60 s of path rules, up to
     # ten 120 s downloads, a 300 s ingest) can add up to more than this job's limit; a job that reaches the limit
@@ -140,7 +139,6 @@ jobs:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/integration/')))
         with:
-          ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Require macOS for protected paths
         id: macos
@@ -501,7 +499,7 @@ jobs:
       # The workspace test suite is nextest-partitioned 2-way per OS (see the
       # "Workspace tests" step below). Non-partitioned phases run exactly once
       # per OS: the daemon recovery flake gate and the production audit batch
-      # run on shard 2, the lints on shard 1.
+      # run on shard 2. The lints run in clippy-checks on each full-suite OS.
       # The release build with the checks that run its binary, the channel
       # feature tests, and Clippy with the forward-deployed and
       # no-default-features checks run in their own jobs (release-checks, channel-tests, clippy-checks) beside the
@@ -648,14 +646,6 @@ jobs:
         if: steps.model-cache.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
         run: scripts/warm-model-cache.sh all-minilm-l6-v2
-      # The lint phase on shard 1 runs the ADR anchor lint under deno and the contract harness self-test
-      # under uv.
-      - uses: denoland/setup-deno@v2
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
-        with:
-          deno-version: v2.x
-      - uses: astral-sh/setup-uv@v5
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
       # SECURITY ORDERING (#560): the placeholder-stub scan runs before any cargo
       # phase so no PR-controlled build script or proc-macro executes before the
       # guard; it reads the pristine checkout. Keep this step ahead of every cargo
@@ -686,12 +676,6 @@ jobs:
       - name: Lockfile freshness
         if: env.CI_SUITE == 'full' && matrix.shard == 1
         run: ../scripts/ci.sh lockfile
-      - name: Format, SQL, and ADR lints
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
-        run: ../scripts/ci.sh lint
-      - name: No-stub guard
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
-        run: ../scripts/ci.sh no-stubs
       # Rustdoc is already the separately gated doc-build job below; keep it in
       # ci.sh's local all-mode without paying for duplicate per-OS CI builds.
       - name: Install cargo-nextest
@@ -980,7 +964,7 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
-          components: clippy
+          components: rustfmt, clippy
       - name: Pin the real toolchain bin on PATH
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
@@ -1017,6 +1001,15 @@ jobs:
       # PR-controlled build script or proc-macro runs.
       - name: No-stub placeholder scan (before any cargo)
         run: ../scripts/ci.sh no-stubs-scan
+      # The ADR anchor lint uses Deno and the contract harness self-test uses uv.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: astral-sh/setup-uv@v5
+      - name: Format, SQL, and ADR lints
+        run: ../scripts/ci.sh lint
+      - name: No-stub guard
+        run: ../scripts/ci.sh no-stubs
       - name: Forward-deployed crate checks
         run: ../scripts/ci.sh forward-deployed
       - name: Clippy
@@ -1489,8 +1482,8 @@ jobs:
   dependency-review:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Dependency review
     needs: [resolve-revision, changed-paths]
-    # Admit the job so GitHub evaluates its check name even when no PR work applies.
-    if: always() && needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    # Keep named failures and non-PR results. A PR with cancelled validation needs no runner here.
+    if: always() && needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true && (github.event_name != 'pull_request' || needs.resolve-revision.result != 'cancelled')
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     # Declare the read scope the action needs explicitly so the gate does not
@@ -1877,7 +1870,31 @@ jobs:
         with:
           go-version: "1.24.8"
           check-latest: false
-          cache-dependency-path: .minio-src/go.sum
+          cache: false
+      # The automatic cache also saves on pull requests. Only main should fill this cache.
+      - name: Locate MinIO Go caches
+        id: minio-go
+        if: steps.changed.outputs.run == 'true'
+        working-directory: .minio-src
+        env:
+          GOTOOLCHAIN: local
+          GO_SUM: ${{ hashFiles('.minio-src/go.sum') }}
+        run: |
+          test -n "$GO_SUM"
+          version=$(go env GOVERSION)
+          {
+            echo "key=minio-$RUNNER_OS-$RUNNER_ARCH-$version-$GO_SUM"
+            echo 'paths<<EOF'
+            go env GOMODCACHE GOCACHE
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore MinIO Go caches
+        if: steps.changed.outputs.run == 'true'
+        id: minio-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.minio-go.outputs.paths }}
+          key: ${{ steps.minio-go.outputs.key }}
       - name: Build and start MinIO
         if: steps.changed.outputs.run == 'true'
         working-directory: .minio-src
@@ -1902,7 +1919,8 @@ jobs:
             --address 127.0.0.1:9000 > "$RUNNER_TEMP/minio.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/minio.pid"
           for _ in $(seq 1 30); do
-            if curl -sf --connect-timeout 5 --max-time 10 http://127.0.0.1:9000/minio/health/live >/dev/null; then
+            if status=$(curl -s --connect-timeout 5 --max-time 10 -o /dev/null \
+                -w '%{http_code}' http://127.0.0.1:9000/minio/health/cluster) && [[ "$status" == 200 ]]; then
               pid="$(cat "$RUNNER_TEMP/minio.pid")"
               kill -0 "$pid"
               ss -Hltnp 'sport = :9000' | grep -F "pid=$pid,"
@@ -1948,6 +1966,12 @@ jobs:
           if [ -f "$RUNNER_TEMP/minio.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/minio.pid")" || true
           fi
+      - name: Save MinIO Go caches
+        if: steps.changed.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.minio-cache.outputs.cache-hit != 'true' && steps.minio-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.minio-go.outputs.paths }}
+          key: ${{ steps.minio-cache.outputs.cache-primary-key }}
 
   # Postgres comes from the PGDG apt repository rather than a container image, because
   # Docker Hub refuses anonymous pulls (see the MinIO job's comment). PgBouncer runs in
@@ -2004,6 +2028,11 @@ jobs:
             ':(top)crates/khive-storage/' \
             ':(top)crates/khive-runtime/' \
             ':(top)crates/khive-pack-kg/' \
+            ':(top)crates/khive-pack-charter/' \
+            ':(top)crates/khive-pack-comm/' \
+            ':(top)crates/khive-pack-gtd/' \
+            ':(top)crates/khive-pack-knowledge/' \
+            ':(top)crates/khive-pack-memory/' \
             ':(top,glob)docs/adr/ADR-228*' \
             ':(top).github/workflows/ci.yml' \
             ':(top)scripts/ci-install-postgres.sh' \
@@ -2085,6 +2114,9 @@ jobs:
           export KHIVE_TEST_POSTGRES_NO_VECTOR_URL="postgres://${PG_USER}:${PG_PASSWORD}@127.0.0.1:5432/${PG_DATABASE}_novector?sslmode=disable"
           cargo test --locked -p khive-db-postgres --features postgres --tests
           cargo test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads
+          # each pack's Postgres statements against the live server
+          cargo test --locked -p khive-pack-charter -p khive-pack-comm -p khive-pack-gtd \
+            -p khive-pack-knowledge -p khive-pack-memory --features postgres --test postgres_statements
       - name: Store integration tests through the transaction pooler
         if: steps.changed.outputs.run == 'true'
         env:
@@ -2097,7 +2129,7 @@ jobs:
           # the test user, so those two run on the server's port alone.
           cargo test --locked -p khive-db-postgres --features postgres \
             --test live --test pack_schema --test pool --test pools --test reads \
-            --test sql_access --test write_unit --test writer_claim
+            --test sql_access --test trait_suite --test write_unit --test writer_claim
           cargo test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads
       - name: A default build pulls in no Postgres crate
         if: steps.changed.outputs.run == 'true'
@@ -2124,10 +2156,11 @@ jobs:
   core-only:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Core-only feature set build and tests
     needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true' && github.event.pull_request.draft != true
+    if: ((needs.changed-paths.outputs.docs_only != 'true' && needs.changed-paths.outputs.python_only != 'true') || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/'))) && github.event.pull_request.draft != true
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
+      CORE_FULL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/')) }}
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
@@ -2148,10 +2181,14 @@ jobs:
           workspaces: crates
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Report Core-only mode
+        run: |
+          if [[ "$CORE_FULL" == true ]]; then echo 'Core-only mode is full'; else echo 'Core-only mode is reduced'; fi
       # The same embedding model cache the ci job restores, under the same key. With
       # LATTICE_OFFLINE set above, a library test that needs the model fails naming
       # the missing directory instead of fetching from huggingface.co.
       - name: Resolve the embedding model cache key
+        if: env.CORE_FULL == 'true'
         id: model-cache-key
         working-directory: ${{ github.workspace }}
         run: |
@@ -2165,16 +2202,18 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "resolved lattice-inference $version"
       - name: Restore the embedding model cache
+        if: env.CORE_FULL == 'true'
         id: model-cache
         uses: actions/cache@v4
         with:
           path: ~/.lattice/models
           key: lattice-models-${{ runner.os }}-all-minilm-l6-v2-${{ steps.model-cache-key.outputs.version }}
       - name: Warm the embedding model cache
-        if: steps.model-cache.outputs.cache-hit != 'true'
+        if: env.CORE_FULL == 'true' && steps.model-cache.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
         run: scripts/warm-model-cache.sh all-minilm-l6-v2
       - name: Build and boot each default pack set
+        if: env.CORE_FULL == 'true'
         run: |
           cargo build -p kkernel --bin kkernel --no-default-features --locked
           python3 ../scripts/ci-pack-default-probe.py target/debug/kkernel kg
@@ -2196,41 +2235,50 @@ jobs:
             exit 1
           fi
       - name: Run the library tests without the optional packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel -p khive-mcp --no-default-features --lib --locked
       # These integration tests assert which packs are linked and selectable. Their
       # feature-off branches are what catch a core crate linking an optional pack.
       - name: Run all available kkernel tests without the optional packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --no-default-features --locked
       # Exercise these individually selectable packs and their feature-on suites.
       - name: Run the library tests with all packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel -p khive-mcp --features full --lib --locked
       - name: Run the pack composition tests with all packs
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --features full --locked --test optional_pack_features --test gate_operation_census --test descriptions_are_written_for_callers --test pack_schema_scope --test pack_metadata_accessors --test mount_fixture
       # The mount suite selects the agent pack in every scenario, and the agent pack is
       # not part of `full`, so it is named here. The suite starts the fixture binary
       # built beside it, so the fixture is named in the same command.
       - name: Run the kkernel mount suite with the agent pack
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --features full,pack-agent --locked --test mount_fixture --test mounts
       - name: Run the server suites that need an optional pack
+        if: env.CORE_FULL == 'true'
         run: cargo test -p khive-mcp --features pack-agent,pack-telemetry,pack-web --locked --test mcp_mount_fixture --test mounts --test telemetry_activation --test web_backend_routing
       - name: Run full-pack server catalog and namespace census
+        if: env.CORE_FULL == 'true'
         run: cargo test -p khive-mcp --features full --locked --test namespace_move_pack_census --test verb_surface_conformance
       # kg-adapters and repo-showcase are off by default, so the ci job runs only the
       # refusal side of kg import and none of the repo commands. This step runs the
       # import adapter and repository showcase suites with both features on.
       - name: Run the kg import adapter and repository showcase suites
+        if: env.CORE_FULL == 'true'
         run: cargo test -p kkernel --features full,kg-adapters,repo-showcase --locked --lib --test kg_import_csv --test kg_import_bibtex --test kg_import_schema --test kg_import_conflicts --test repo_showcase_cli
       # The install gate probes the operator build with an isolated config, and a pack
       # that refuses to register under that config fails every install. This step
       # builds kkernel with the build-local feature set and runs the same probe on it,
       # so that refusal fails the pull request instead.
       - name: Probe a kkernel built with the operator feature set
+        if: env.CORE_FULL == 'true'
         run: |
           cargo build -p kkernel --bin kkernel --locked --features full,channel-email,channel-telegram,pack-agent,pack-telemetry,pack-web,pack-formal,pack-moodboard,kg-adapters,repo-showcase
           make -C .. fleet-check FLEET_ARTIFACT="$PWD/target/debug/kkernel"
 
       - name: Check each optional pack independently
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CORE_FULL == 'true' }}
         shell: bash
         run: |
           status=0
@@ -2729,6 +2777,7 @@ jobs:
           exit 1
       - name: Check aggregated job results
         env:
+          CORE_TRAIN: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') }}
           NEEDS: ${{ toJSON(needs) }}
           COVERAGE_SKIPS: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/integration/') }}
         run: |
@@ -2767,6 +2816,7 @@ jobs:
             | to_entries[] | .key as $job
             | select(.value.result != "success" and
                 (.value.result != "skipped"
+                  or ($job == "core-only" and env.CORE_TRAIN == "true")
                   or (($allowed_skips + $docs_lane_skips + $python_lane_skips + $scoped_skips + $event_skips) | index($job) | not)))
             | .key')
           if [ -n "$bad" ]; then

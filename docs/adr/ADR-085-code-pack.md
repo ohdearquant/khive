@@ -3351,3 +3351,61 @@ both counts unchanged. A refusal after positive exclusion also leaves both count
 closes the descriptor. An ordinary run without injected post-open faults or identity swaps must
 finish with zero quarantine occupants. Intentional fault controls report their expected occupancy
 separately. Amendment 17's parent-sampling proposal keeps its existing scope.
+
+## Amendment 19 (2026-12-13) — limit concurrent code map analyses
+
+**Proposed** for [#7680](https://github.com/ohdearquant/khive/issues/7680). This amends
+Amendment 4's admission rule and acceptance item 12. The ADR's status and the other
+acceptance items stand.
+
+### Decision
+
+A process admits at most two concurrent analyses across all its code maps. Each of
+`code.coupling` at either level, `code.health` and `code.cycles` consumes one slot for
+the whole call. The existing limit of one analysis per physical database file still
+applies. Different map names, registries, runtime instances, requests and actors in the
+same process share both limits. A request for a smaller result consumes the same slot.
+
+After validating arguments and resolving the registered map's physical file identity,
+check both limits and reserve that identity in one critical section. Refuse immediately
+if the identity is present or two identities are already held. Use the existing busy
+error naming only the requested map. The refusal opens no map read transaction,
+loads no snapshot, reserves no slot and does not wait for another analysis to finish.
+Never hold the admission lock during the scan.
+
+The blocking operation owns its slot from admission through the read, aggregation,
+ranking and report construction. Release on every exit, including read or computation
+failure. If a caller stops waiting while work continues, the worker retains the slot
+until that work ends. Ingest, ordinary map reads and descriptor ownership keep their
+existing rules. The limit bounds simultaneous scans. One admitted scan can still read
+the entire graph it needs.
+
+Project coupling omits the unused module id and name list. It still reads projects,
+membership, module dependencies and direct project dependencies in one transaction.
+Preserve the live-row and local-edge filters, multi-parent membership, deduplication,
+ranking, tie breaks and truncation. Module coupling, health and cycles retain their
+own inputs. No reply shape changes.
+
+### Acceptance
+
+1. **Amendment 4 acceptance item 12 now reads as follows.** While any analysis of a
+   physical database is running, a second analysis of that database immediately gets
+   the existing busy error, including through an alias or hard link. A concurrent
+   analysis of a different physical database is admitted while one slot is free.
+   With two different databases held in the process, an analysis of a third immediately
+   gets the same busy error before a read, even through another registry. The error
+   names the requested map and reveals no path or other map. A refusal leaves both
+   holders intact.
+2. Hold two distinct files across registries. For each verb and both coupling levels,
+   prove that the third database's read path was never entered. Release one holder,
+   observe a successful read and admit another call. Inject a read failure after
+   admission and verify immediate reuse of that slot while the other holder remains
+   busy. Coordinate the holders explicitly, without timed sleeps.
+3. Use a fixture in which selecting module names fails. Project coupling must return
+   the same ordered rows as on the unmodified fixture. Include a dependency derived
+   only through module membership, a direct project dependency and a duplicate.
+   Module coupling must reach the failing read as a control.
+
+Removing the process limit must fail item 2. Counting names instead of physical files
+must fail item 1. Loading module names or dropping module dependency edges from project
+coupling must fail item 3.

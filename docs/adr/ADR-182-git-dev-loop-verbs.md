@@ -3165,3 +3165,190 @@ tag or at an abbreviated id, and following a branch that moves.
 Mutation expectations, stated before running: resolving the branch through the prefix-matching
 reference listing turns 235 red; answering an empty list for the platform's 422 turns 232 red;
 filtering before counting turns 231 red; accepting both selectors turns 234 red.
+
+## Amendment 44 (2026-12-12) — a pull request conversation comment
+
+**Status**: Accepted 2026-12-13 (#7921), for #7897. The ADR's Accepted status and earlier amendments stand.
+
+A caller that closes a pull request may need to say where the change landed. A conversation
+comment can leave that disposition beside the close. Amendment 37 keeps `git.issue_comment`
+exclusive to issues. A pull request number there still refuses `target_is_pull_request`.
+
+### A44.1 Target and admission
+
+`git.pr_comment(repo, number, body, expected_head?, session_id?)` adds one conversation comment to
+an open, closed or merged pull request. It grants no edit, review, approval, merge or close
+authority. It changes no branch. There is no inline review target. A computer may serve this write
+where it serves the repository writes of Amendment 37, under the same credential, allowance and
+receipt requirements. Enabling another write grants no access to this one.
+
+1. Admit only these keys. Apply Amendment 37's positive number normalization and nonempty,
+   NUL-free string body, the common session rule and the 1 MiB serialized mutation-input bound.
+   A supplied `expected_head` is a full 40-digit hexadecimal commit id, compared in lowercase as
+   in Amendment 17. A null, short or malformed head refuses `invalid_params`. Reject invalid
+   arguments before any network request.
+2. Require the repository write grant and this verb's own `git.pr_comment` policy. Apply
+   Amendment 17 item 3's admission order, HTTPS mapping, dispatching actor's credential, verified
+   account, repository identity and visibility, and Amendment 37's repository write allowance.
+   No branch pattern is needed. Only the configured repository is addressed.
+3. Read `GET /repos/{owner}/{repo}/pulls/{number}` afresh on every call. Require that number,
+   the verified base repository, author login, head id and a valid pull request state. Apply
+   the existing pull request read refusals. A plain issue, missing pull request or malformed
+   reply cannot authorize a comment. A supplied head that differs refuses
+   `expected_head_mismatch` before publication intent. The head is observed even when the
+   caller omits the check.
+4. Require opener authority under Amendment 17 item 4. The verified platform login matches
+   the author, or a corresponding successful `git.pr_open` receipt for this repository and
+   number belongs to the actor or its credential reference. Everyone else needs an explicit
+   allow from `git.pr_comment.others` in addition to the ordinary checks. Missing, unavailable
+   or denying alternate authority refuses `not_opener`. Record the authority source and any
+   policy decision as for `git.pr_edit`.
+5. Apply Amendment 41 to this verb's `body`, including its visibility rule, product wording,
+   text-free attempt, `public_text_refused` evidence and redaction. Persist the admitted
+   publication intent, target, observed head and authority before sending. A failed intent
+   write sends nothing.
+
+### A44.2 Publication and evidence
+
+Send exactly one `POST /repos/{owner}/{repo}/issues/{number}/comments` with only `body`.
+The [conversation endpoint](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment)
+takes no head condition. The check above binds the preceding read only. A head change between
+the read and the POST can leave a comment on a newer revision. The receipt and help describe
+`head_sha` as the head observed before publication. Never claim an atomic head check.
+
+Accept a 201 reply only with a positive comment id, the verified account as author, the exact
+body bytes and both target URLs. For configured slug `S`, number `N` and comment id `I`,
+`issue_url` must equal `https://api.github.com/repos/S/issues/N` and `html_url` must equal
+`https://github.com/S/pull/N#issuecomment-I`. Return
+`{repo, slug, number, head_sha, comment_id, url, authority, receipt_id}` with the verified HTML
+URL. The successful receipt carries the same evidence. Preserve the existing response bound,
+rate-limit reporting, redaction and definite platform rejection handling. A lost response or an
+unverifiable success after send leaves an unknown outcome. Never retry automatically or infer
+success by searching for the same text.
+
+### Acceptance
+
+237. The opener comments on an open, closed and merged pull request. Cover platform login,
+     actor receipt and credential-reference receipt. A non-opener succeeds only with the
+     separate allow. Missing, denying and unavailable alternate policy send no POST. An issue
+     comment grant alone also sends none.
+238. A plain issue, wrong repository or number, malformed head, stale head, missing credential,
+     denied grant, spent allowance or local mapping sends no POST. The issue verb keeps its
+     prior refusal. With no head supplied the fresh read still runs. Move the head after that
+     read and verify the one POST carries only the body and the receipt keeps the observed head.
+239. Cover the input boundary, unknown arguments, an empty or NUL-containing body, visibility
+     and Amendment 41's text refusal on a computer. Inspect the attempt, reply, audit and logs
+     for refused text. A failed durable intent prevents the write.
+240. Verify the success fields and mutate each target URL, author, id and body independently.
+     Each unverifiable success and a dropped reply after publication leave one POST and an
+     unknown outcome. Exercise a definite rejection separately. The classifier and published
+     catalogs count one additional write.
+
+Mutation expectations before execution — accepting issue URLs as browser URLs breaks 240,
+sharing the issue comment permission breaks 237, skipping the read on an omitted head breaks
+238, and retaining the body in the initial receipt breaks 239.
+
+## Amendment 45 (2026-12-13) — request a rerun or cancellation for a pull request
+
+**Status**: Accepted 2026-12-13 (#7932), for #7892. The ADR's Accepted status and earlier amendments stand.
+
+`git.check_rerun(repo, number, check_run, expected_head, session_id?)` requests another
+attempt of the entire workflow run that owns a check. `git.check_cancel` takes the same
+arguments and requests ordinary cancellation of that run. One check identifies the run.
+All its jobs can be affected. Neither verb changes a ref, enables debug logging, forces
+cancellation or targets an individual job.
+
+### A45.1 Admission
+
+1. Use closed arguments, the existing positive number normalization for `number` and
+   `check_run`, a required 40-hex commit id in either case compared in lowercase, and the
+   common optional session rule. Invalid arguments refuse `invalid_params` before any
+   credential or platform access.
+2. Apply Amendment 42 item 3 in order. Require a repository write row, this verb's own
+   policy, the HTTPS mapping, the dispatching actor's credential, verified account,
+   repository identity and visibility. Charge the shared remote allowance. A computer may
+   serve these writes under the same requirements. Neither write implies the other. Both
+   are classified as writes, unavailable during degraded admission.
+3. Read the numbered pull request afresh. Require it open and unmerged in the verified
+   repository, its head in that same repository and at `expected_head`. Use Amendment 42's
+   refusals and opener test. For these two writes, opener authority by receipt requires a
+   committed `git.pr_open` receipt whose URL exactly matches this pull request in the
+   currently verified repository. Anyone else needs an explicit allow from this verb's own
+   `.others` policy. Carry the authority source and decision as there.
+
+### A45.2 Bind the check to one current attempt
+
+Use GET under the configured repository `S` for every read. Assemble paths locally.
+A response URL is data to compare. Never follow it or select a run by a display name.
+
+1. Read `check-runs/{check_run}`. Require that id, the `github-actions` app, a positive
+   check suite id, the expected head SHA and a single association to this pull request.
+   Parse only `https://github.com/S/actions/runs/R/job/J` as the details URL, with canonical
+   positive decimal ids. The check id and job id need not coincide.
+2. Read `actions/jobs/J`. Require id J, run id R, a positive attempt A and the expected
+   head SHA. Verify its HTML URL against the details URL and its run and check links
+   against the exact API URLs for R and the original check (Amendment 38).
+3. Read `actions/runs/R` for the current attempt. Require id R, a positive workflow id,
+   the same suite, attempt A, event `pull_request`, the verified repository for both base
+   and head, the pull request's exact head branch, and the expected head SHA. Require one
+   associated pull request. Both associations must name this number, branch and head SHA.
+   A pull request link can follow a newer head. Verify the three objects' own SHAs
+   independently. A suite can span attempts.
+4. Rerun requires the workflow run to be `completed`. Cancel requires `queued` or
+   `in_progress`. Use the run's status even if the selected job has finished. Immediately
+   before recording intent re-read the pull request and repeat the checks in A45.1 item 3, requiring
+   the same branch. Refuse a changed head, fork or closure as above.
+
+A different app, association, event, repository, branch, SHA, suite or attempt refuses
+`check_run_mismatch`. An ineligible run state refuses `workflow_state`. Malformed replies,
+ids or links refuse `remote_response`. All refuse before the POST. Preserve the existing
+size, redaction, rate-limit and remote refusal rules.
+
+### A45.3 One request and one observation
+
+Persist one intent recording verb, repository, actor, authority, number, observed head and
+branch, check, suite, job, workflow, run, attempt and prior state. If intent fails, send
+nothing. Under `/repos/S/actions/runs/R` issue exactly one bodyless POST. GitHub documents
+[rerun](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-workflow) at
+`/rerun` with 201 and [cancel](https://docs.github.com/en/rest/actions/workflow-runs#cancel-a-workflow-run)
+at `/cancel` with 202. Both need `actions:write`. Name the required permission on a write
+authorization refusal without guessing what credentials the caller holds. Neither endpoint
+takes a head or attempt condition. Concurrent changes remain possible after the reads.
+Never claim an atomic comparison or retry a write.
+
+After the expected response, GET the same run once. Verify its identity, workflow,
+repository, event, association, branch and head as above. Require the same attempt for
+cancel. For rerun require A or exactly A+1. Check the addition for overflow. Return and record
+`{repo, slug, number, head_sha, authority, check_run, job_id, workflow_id, run_id,
+prior_attempt, run_attempt, status, conclusion, accepted, receipt_id}`. The committed operation is the
+accepted request (`accepted: true`). Report the observed attempt, status and nullable
+conclusion literally. An unchanged status is possible. A 202 never proves that execution
+stopped. A 201 never proves that any new job ran.
+
+A definite rejection including cancel's 409 gives Amendment 30's `remote_refused` and
+`not_committed`. A lost reply, unexpected success status or failed or inconsistent
+observation after send leaves `unknown` with the receipt id. Preserve any observed
+acknowledgment and do not describe a failed follow-up as a rejected write.
+`git.reconcile` leaves an unknown receipt unchanged without credentials or traffic.
+A later state cannot identify who caused it.
+
+### Acceptance
+
+241. Exercise each opener path, each independent policy and alternate authority, malformed
+     arguments, absent write admission, a closed pull request, fork, wrong and moving head.
+     Check admission order, catalogs and both write classifications. Where a computer serves
+     either write, parity with this path is checked in that computer's own suite, outside this
+     repository.
+242. Use unequal job and check ids. Mutate each id, link, app, suite, repository, branch,
+     event, association and SHA separately. Include a current linked pull request on an old
+     SHA and an earlier job in the same suite. No rejected case sends a POST.
+243. Rerun a completed run. Cancel queued and running runs including a completed job in a
+     running workflow. Invert each state check. Fail the intent. Count exactly one durable
+     intent before each admitted POST, one POST and one subsequent read on acknowledgment.
+244. Cover unchanged and advanced observations, a skipped or changed attempt, 409, denial,
+     unexpected 2xx, lost reply and failed read. Verify disposition, redaction, receipt
+     evidence and inert reconciliation. No test touches a live workflow.
+
+Mutation expectations before execution — equating job and check ids or ignoring the attempt
+breaks 242. Using job status breaks 243. Reporting an immediate cancellation or retrying after
+a lost response breaks 244.

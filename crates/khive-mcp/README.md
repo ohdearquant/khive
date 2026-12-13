@@ -25,7 +25,13 @@ lifetime.
   and tools discovery, with the daemon configuration remedy
 - **Result sinking** — `RequestParams::save_to` writes results as JSONL and returns a
   manifest (`path`, `rows`, `per_column_null_counts`, `schema_fingerprint`, `checksum`,
-  `summary`, optional `failures`) instead of inlining a large result set
+  `summary`, optional `failures`, and `served_by`) instead of inlining a large result set.
+  The bridge writes the file after daemon or local execution; `served_by` identifies
+  the execution path. MCP destinations must be under `KHIVE_SAVE_TO_ROOT` (default
+  `~/.khive/exports`). Strict daemon mode refuses an unavailable daemon. Daemon
+  replies are limited to 8 MiB; an oversized reply fails after execution without
+  publishing the file. Daemon protocol version 9 requires matching bridge and
+  daemon versions.
 - **Cross-backend coordinator seam** — `CoordinatorService` is a trait khive-mcp defines
   and `kkernel` implements, avoiding a dependency cycle for multi-backend link/traverse
 

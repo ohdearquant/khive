@@ -64,6 +64,20 @@ fn box_exec_continuation<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
 /// skipped entirely, and all ops are dispatched through the in-process runtime
 /// in chunks (see module-level docs).
 pub async fn run_exec(args: ExecArgs) -> Result<()> {
+    if khive_mcp::args::daemon_only()?
+        && (args.plan
+            || args.pending_events
+            || args.read_only
+            || args.save_file.is_some()
+            || args.ops_file.is_some()
+            || args.dry_run
+            || args.serial
+            || args.atomic
+            || args.atomic_max_ops.is_some()
+            || args.db.as_deref() == Some(":memory:"))
+    {
+        return Err(super::refusal::local_mode_refusal());
+    }
     if args.read_only {
         if args.plan {
             anyhow::bail!("--read-only conflicts with --plan");
@@ -1296,23 +1310,54 @@ pub(super) fn apply_actor_pin_and_expectation(
 ///   converts loud op-level rejections into silent drops.
 /// - `--strict` only: `Err` when any op failed or aborted (partial failure).
 pub(super) fn enforce_strict_batch_result(raw: &str, strict: bool) -> Result<()> {
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
-        // Non-JSON output (e.g. --output-format table/auto): nothing to
-        // inspect here. Exit-code enforcement only applies to the default
-        // JSON shape.
-        return Ok(());
+    enforce_batch_result(raw, strict, false)
+}
+
+fn enforce_batch_result(raw: &str, strict: bool, daemon_only: bool) -> Result<()> {
+    let parsed = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(parsed) if parsed.is_object() || !daemon_only => parsed,
+        // A daemon's reply envelope is a JSON object in every output format
+        // (only successful `result` payloads are rendered). Anything else
+        // cannot say whether an operation's outcome is unknown.
+        _ if daemon_only => {
+            anyhow::bail!(
+                "daemon reply is not a JSON envelope, so its outcome is unknown (see printed reply)"
+            )
+        }
+        // Local non-JSON output (e.g. --output-format table/auto on a
+        // non-batch reply): nothing to inspect here.
+        _ => return Ok(()),
     };
-    let succeeded = parsed["summary"]["succeeded"].as_u64().unwrap_or(0);
-    let failed = parsed
-        .get("summary")
-        .and_then(|summary| summary.get("failed"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let aborted = parsed
-        .get("summary")
-        .and_then(|summary| summary.get("aborted"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    let summary = &parsed["summary"];
+    let (succeeded, failed) = (summary["succeeded"].as_u64(), summary["failed"].as_u64());
+    if daemon_only {
+        let uncertain = |entry: &serde_json::Value| {
+            [entry, &entry["error"]].into_iter().any(|v| {
+                v["domain_disposition"] == "unknown"
+                    || v["reason"] == "daemon_unreachable"
+                    || v["code"] == "daemon_unreachable"
+            })
+        };
+        if uncertain(&parsed)
+            || ["results", "failures"]
+                .into_iter()
+                .filter_map(|key| parsed[key].as_array())
+                .flatten()
+                .any(uncertain)
+        {
+            anyhow::bail!("unreachable daemon or unknown operation outcome (see printed reply)");
+        }
+        // Every reply the daemon forwards carries a results list and a summary
+        // with its counts; a request it refuses arrives as an error instead. An
+        // object without them cannot say how its operations ended.
+        if !parsed["results"].is_array() || succeeded.is_none() || failed.is_none() {
+            anyhow::bail!(
+                "daemon reply has no results list and summary counts, so its outcome is unknown (see printed reply)"
+            );
+        }
+    }
+    let (succeeded, failed) = (succeeded.unwrap_or(0), failed.unwrap_or(0));
+    let aborted = summary["aborted"].as_u64().unwrap_or(0);
     if succeeded == 0 && (failed > 0 || aborted > 0) {
         anyhow::bail!(
             "every op failed: {failed} failed, {aborted} aborted, 0 succeeded (see printed output above)"
@@ -1412,24 +1457,20 @@ enum ExecMode {
     OpsFile(PathBuf),
 }
 
-fn preflight_inline_ops(ops: &str) -> Result<()> {
-    if let Err(error) = khive_request::parse_request(ops) {
+fn preflight_inline_ops(ops: &str) -> Result<khive_request::ParsedRequest> {
+    khive_request::parse_request(ops).map_err(|error| {
         // Keep the CLI's established rendered prose byte-for-byte unchanged;
         // the invocation-level error object carries the structured reason.
         let error = rmcp::ErrorData::invalid_params(error.to_string(), None);
-        return Err(report_unscoped_refusal(
-            RefusalReason::ParseError,
-            error.to_string(),
-        ));
-    }
-    Ok(())
+        report_unscoped_refusal(RefusalReason::ParseError, error.to_string())
+    })
 }
 
 /// Validate the selected carrier before any actor expectation or dispatch gate.
 /// The operation list remains authoritative only after this succeeds.
 fn preflight_exec_mode(mode: &ExecMode) -> Result<()> {
     match mode {
-        ExecMode::Inline(ops) => preflight_inline_ops(ops),
+        ExecMode::Inline(ops) => preflight_inline_ops(ops).map(drop),
         ExecMode::OpsFile(path) => match validate_ops_file(path) {
             Ok(_) => Ok(()),
             Err(error) => {
@@ -1745,7 +1786,10 @@ pub(super) async fn run_exec_inline_with_forward(
     // Keep this local preflight even though `run_exec` already performs it:
     // tests and internal callers exercise this seam directly, and no caller may
     // let an identity refusal mask malformed DSL.
-    preflight_inline_ops(&ops)?;
+    let includes_share = preflight_inline_ops(&ops)?
+        .ops
+        .iter()
+        .any(|op| op.tool == "bridge.share");
 
     // ── strict-actor gate (before any forwarding) ─────────────────────────────
     // Must run BEFORE the daemon fast-path so that a comm-capable anonymous daemon
@@ -1789,13 +1833,29 @@ pub(super) async fn run_exec_inline_with_forward(
     // every call.
     let (khive_cfg, config_source) = load_exec_config(&db_context)?;
 
+    #[cfg(unix)]
+    let daemon_only = khive_mcp::args::daemon_only()?;
+    #[cfg(unix)]
+    if daemon_only
+        && (save_file.is_some()
+            || khive_cfg.share.is_some()
+            || khive_cfg.computer.is_some()
+            || includes_share)
+    {
+        return Err(super::refusal::local_mode_refusal());
+    }
+
     // ADR-220 Amendment 1: `bridge.share` is answered by this process, which
     // resolved the caller's configuration, and never by a daemon.
     #[cfg(unix)]
-    if let Some(answer) =
-        khive_mcp::server::answer_bridge_share_for_exec(&khive_cfg, config_source.as_deref(), &ops)
-            .await
-    {
+    if includes_share {
+        let answer = khive_mcp::server::answer_bridge_share_for_exec(
+            &khive_cfg,
+            config_source.as_deref(),
+            &ops,
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("bridge.share has no local route"))?;
         let output = answer.map_err(|error| anyhow::anyhow!("config error: {error}"))?;
         let output = prepare_exec_output(&output, strict);
         println!("{output}");
@@ -1847,6 +1907,7 @@ pub(super) async fn run_exec_inline_with_forward(
     #[cfg(unix)]
     if save_file.is_none() {
         let frame = DaemonRequestFrame {
+            save_response: false,
             ops: ops.clone(),
             presentation: presentation.clone(),
             presentation_per_op: None,
@@ -1926,13 +1987,21 @@ pub(super) async fn run_exec_inline_with_forward(
         // (which folds `packs`) instead of re-deriving its own selection from
         // ambient env/config and risking a mismatch (khive-oss#1941).
         let spawn_packs = cfg.packs.clone();
-        if let Some(res) = forward_fn(&frame, spawn_config, spawn_db.as_deref(), spawn_packs).await
-        {
-            let output = res.map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        let forwarded = if daemon_only {
+            Some(khive_mcp::daemon::forward_only(&frame).await)
+        } else {
+            forward_fn(&frame, spawn_config, spawn_db.as_deref(), spawn_packs).await
+        };
+        if let Some(res) = forwarded {
+            let output = if daemon_only {
+                res.map_err(super::refusal::daemon_client_error)?
+            } else {
+                res.map_err(|e| anyhow::anyhow!("{}", e.message))?
+            };
             disclose_daemon_execution();
             let output = prepare_exec_output(&output, strict);
             println!("{output}");
-            enforce_strict_batch_result(&output, strict)?;
+            enforce_batch_result(&output, strict, daemon_only)?;
             return Ok(());
         }
     }
