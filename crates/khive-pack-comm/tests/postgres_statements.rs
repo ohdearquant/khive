@@ -3393,22 +3393,6 @@ async fn pg_note_properties(sql: &dyn SqlAccess, id: &str) -> (Value, i64) {
     (properties, row.i64("updated_at").expect("updated_at"))
 }
 
-async fn pg_note_properties_text(sql: &dyn SqlAccess, id: &str) -> String {
-    let mut reader = sql.reader().await.expect("pg reader");
-    let row = reader
-        .query_row(SqlStatement::new(
-            "SELECT properties FROM {schema}.notes WHERE id = ?1",
-            vec![SqlValue::Text(id.to_owned())],
-        ))
-        .await
-        .expect("read pg note")
-        .expect("pg note row");
-    match row.get("properties") {
-        Some(SqlValue::Text(text)) => text.clone(),
-        other => panic!("properties column: {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
     use khive_pack_comm::quarantine_readdress::{readdress_legacy_quarantine, QuarantineReaddress};
@@ -3469,22 +3453,22 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
     for (id, _, _) in rows {
         before.insert(id.clone(), pg_note_properties(pg, id).await);
     }
-    // Properties that do not parse are neither moved nor counted.
-    let malformed = Uuid::new_v4().to_string();
-    let malformed_properties = r#"{"direction":"inbound","to_actor":"alice","quarantined":true"#;
+    // A quarantined message whose `to_actor` is not text is neither moved nor counted.
+    let untyped = Uuid::new_v4().to_string();
     insert_note_row(
         pg,
         NoteRow {
-            id: &malformed,
+            id: &untyped,
             namespace: "local",
             kind: "message",
             content: "inbound",
-            properties: Some(malformed_properties),
+            properties: Some(r#"{"direction":"inbound","to_actor":7,"quarantined":true}"#),
             created_at: now_us,
             deleted_at: None,
         },
     )
     .await;
+    let untyped_before = pg_note_properties(pg, &untyped).await;
 
     // No configured actor: nothing moves and nothing is recorded.
     assert_eq!(
@@ -3512,10 +3496,7 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
     for id in [&already, &deleted, &ordinary] {
         assert_eq!(pg_note_properties(pg, id).await, before[id.as_str()]);
     }
-    assert_eq!(
-        pg_note_properties_text(pg, &malformed).await,
-        malformed_properties
-    );
+    assert_eq!(pg_note_properties(pg, &untyped).await, untyped_before);
     assert_eq!(table_count(pg, "comm_maintenance").await, 1);
 
     // A second run reads the record and changes nothing.

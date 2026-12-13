@@ -16,14 +16,15 @@
 //!
 //! What it leaves as it is:
 //!
-//! - A message whose properties do not parse, or whose `to_actor` is not text, is not selected,
-//!   so it is neither moved nor counted.
+//! - A message whose `to_actor` is not text is not selected, so it is neither moved nor counted.
 //! - A message that changed between its page read and its update keeps its change. If it is still
 //!   a quarantined message naming another actor, the next pass moves it; the step is recorded only
 //!   after a pass in which every selected message moved.
 //!
-//! SQLite's JSON expression indexes on `notes.properties` refuse a live message whose properties
-//! do not parse, so only a Postgres store, which keeps properties as text, can hold one.
+//! Neither store holds a live note whose properties do not parse: SQLite's JSON expression
+//! indexes on `notes.properties` refuse one, and so does the Postgres external-id index, which
+//! casts properties to `jsonb`. The page query still checks that properties parse before it
+//! reads them.
 //!
 //! No quarantined message is a stream member, so no update here meets the stream rewrite trigger.
 //! Ingest writes no stream entry, and the only other write to `note_streams` is the runtime's
