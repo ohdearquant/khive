@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Git
 
+- Public repository rules now screen supplied titles and bodies before opening an issue,
+  commenting on an issue, opening a pull request or editing its title or body. Refused text
+  stays out of the attempt receipt. A rule match reports the rule id and field (#7296).
 - `git.pr_comment` posts a conversation comment on an open, closed or merged pull request.
   An optional head check applies to the read before publication. A lost or unverifiable
   response leaves the outcome unknown (#7897).

@@ -4,8 +4,6 @@
 use super::{endpoint, GitPack, GitWriteRepositoryConfig, Receipt};
 use super::{text, Failure};
 #[cfg(unix)]
-use crate::receipts;
-#[cfg(unix)]
 use serde_json::json;
 use serde_json::Value;
 
@@ -35,8 +33,9 @@ impl GitPack {
         params: &Value,
         receipt: &mut Receipt,
     ) -> Result<Value, Failure> {
-        receipt.result = json!({"slug":target.slug, "remote":target.remote, "intent":"open_issue"});
-        receipts::persist(self.runtime(), receipt).await?;
+        receipt.result = json!({"slug":target.slug, "remote":target.remote});
+        self.admit_publication(target, params, receipt, "open_issue")
+            .await?;
         let issue = self
             .api(
                 secret,

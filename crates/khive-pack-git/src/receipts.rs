@@ -272,6 +272,52 @@ pub async fn insert(rt: &KhiveRuntime, receipt: &Receipt) -> Result<(), RuntimeE
     Ok(())
 }
 
+/// Admit the supplied text and intent together on the same unfinished, text-free attempt.
+/// Settlement keeps comparing the exact inputs, including the text once admitted.
+pub(super) async fn record_publication(
+    rt: &KhiveRuntime,
+    receipt: &mut Receipt,
+    params: &Value,
+    intent: &str,
+) -> Result<(), RuntimeError> {
+    receipt.validate()?;
+    let mut inputs = receipt.inputs.clone();
+    for field in ["title", "body"] {
+        if let Some(value) = params.get(field) {
+            inputs[field] = value.clone();
+        }
+    }
+    let mut result = receipt.result.clone();
+    result["intent"] = json!(intent);
+    let changed = rt
+        .sql()
+        .writer()
+        .await?
+        .execute(SqlStatement {
+            sql: sql!("git_receipts_publication").into(),
+            params: vec![
+                SqlValue::Text(inputs.to_string()),
+                SqlValue::Text(result.to_string()),
+                SqlValue::Text(receipt.id.clone()),
+                SqlValue::Text(receipt.namespace.clone()),
+                SqlValue::Text(receipt.actor.clone()),
+                SqlValue::Text(receipt.repo.clone()),
+                SqlValue::Text(receipt.verb.clone()),
+                opt_text(receipt.session_id.as_deref()),
+                SqlValue::Integer(receipt.started_at),
+                SqlValue::Text(receipt.inputs.to_string()),
+            ],
+            label: Some("git_receipts_publication".into()),
+        })
+        .await?;
+    if changed != 1 {
+        return Err(RuntimeError::Internal("publication attempt changed".into()));
+    }
+    receipt.inputs = inputs;
+    receipt.result = result;
+    Ok(())
+}
+
 pub async fn persist(rt: &KhiveRuntime, receipt: &Receipt) -> Result<(), RuntimeError> {
     receipt.validate()?;
     let mut writer = rt.sql().writer().await?;
