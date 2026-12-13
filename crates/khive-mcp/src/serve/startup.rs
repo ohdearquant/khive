@@ -371,6 +371,12 @@ pub(super) fn start_host_background_tasks(
         start_daemon_components_if_daemon(args, server, None);
         return report;
     }
+    #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
+    start_quarantine_readdress_if_ingest_daemon(
+        server,
+        args,
+        &configured_ingest_namespaces(&prepared),
+    );
     #[cfg(feature = "channel-email")]
     spawn_email_channel_loops_if_daemon_registered(
         server,
@@ -437,6 +443,58 @@ pub(super) fn channel_loop_plan(
     } else {
         crate::server::ChannelLoopAdmission::default()
     }
+}
+
+/// The ingest namespace of each inbound channel this process has configured.
+#[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
+fn configured_ingest_namespaces(prepared: &PreparedHostBackgroundTasks) -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut namespaces = Vec::new();
+    #[cfg(feature = "channel-email")]
+    if let Some(email) = &prepared.email {
+        namespaces.push(email.ingest_namespace().to_owned());
+    }
+    #[cfg(feature = "channel-telegram")]
+    if prepared.telegram.is_some() {
+        namespaces.push(telegram_ingest_namespace_from_env());
+    }
+    namespaces
+}
+
+/// Start the one-time move of legacy quarantined messages to this process's actor
+/// (`khive_pack_comm::quarantine_readdress`). The step runs in the daemon that ingests: it has an
+/// inbound channel configured, its comm runtime admits writes, and one of those channels' ingest
+/// namespaces passes the same preflight its polling uses. It does not wait for inbound polling to
+/// be admitted, so a daemon whose polling is refused still moves the rows out of the actor they
+/// landed with. A client process, or a daemon with no inbound channel, never runs it: the rows
+/// would move to whichever actor started first. Returns whether the step was started.
+#[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
+pub(super) fn start_quarantine_readdress_if_ingest_daemon(
+    server: &KhiveMcpServer,
+    args: &Args,
+    ingest_namespaces: &[String],
+) -> bool {
+    if !args.daemon || ingest_namespaces.is_empty() {
+        return false;
+    }
+    if !channel_loop_plan(server, args).outbound_delivery {
+        tracing::info!(target: "khive_mcp::serve",
+            "quarantine readdress step skipped: the comm runtime does not admit writes"
+        );
+        return false;
+    }
+    let registry = server.verb_registry_clone();
+    if !ingest_namespaces
+        .iter()
+        .any(|namespace| preflight_ingest_namespace(namespace, &registry))
+    {
+        return false;
+    }
+    let runtime = server.channel_outbox_runtime_clone();
+    khive_runtime::track_named_background_task("quarantine_readdress", async move {
+        readdress_legacy_quarantine_at_start(runtime.as_ref()).await;
+    });
+    true
 }
 
 /// Name the reason inbound polling was refused when the comm runtime is

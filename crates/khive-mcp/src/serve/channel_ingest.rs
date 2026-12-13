@@ -32,6 +32,10 @@ impl PreparedEmailChannelLoops {
     pub(super) fn registered_channel(&self) -> std::sync::Arc<dyn khive_channel::Channel> {
         self.registered.clone()
     }
+
+    pub(super) fn ingest_namespace(&self) -> &str {
+        &self.ingest_namespace
+    }
 }
 
 #[cfg(all(test, feature = "channel-email"))]
@@ -158,8 +162,7 @@ pub(super) fn spawn_email_channel_loops_registered(
     let ingest_ns_outbox = ingest_ns.clone();
     let mailbox_clone = mailbox.clone();
     let email_ch_clone = registered;
-    let runtime_outbox = runtime.clone();
-    let runtime_readdress = runtime;
+    let runtime_outbox = runtime;
 
     let spawned = run_if_authorized(&ingest_ns, &verb_reg, || {
         if admission.inbound_poll {
@@ -172,7 +175,6 @@ pub(super) fn spawn_email_channel_loops_registered(
                     );
                     return;
                 }
-                readdress_legacy_quarantine_at_start(runtime_readdress.as_ref()).await;
                 channel_poll_loop_registered(
                     ch_registry,
                     selected_keys,
@@ -658,11 +660,11 @@ impl ChannelIngestFailureOutcome {
 }
 
 /// Move quarantined messages stored before ingest addressed every quarantine to the configured
-/// actor, once per store (`khive_pack_comm::quarantine_readdress`). Every poll task that stores
-/// quarantined messages calls it before its first poll, email and Telegram alike, so a store
-/// that runs only one of those channels still moves its rows, to the actor this process ingests
-/// for. A failure leaves the step unrecorded and the next start resumes it; polling goes on
-/// either way.
+/// actor, once per store (`khive_pack_comm::quarantine_readdress`). The ingest daemon calls it
+/// once at start, whether or not its inbound polling is admitted
+/// ([`start_quarantine_readdress_if_ingest_daemon`]), so the rows move to the actor this process
+/// ingests for. A failure leaves the step unrecorded and the next start resumes it; polling goes
+/// on either way.
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
 pub(super) async fn readdress_legacy_quarantine_at_start(
     runtime: Option<&khive_runtime::KhiveRuntime>,

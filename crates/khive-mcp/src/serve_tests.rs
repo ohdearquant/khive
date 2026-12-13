@@ -9626,7 +9626,8 @@ mod spawn_email_channel_loops_tests {
 
     #[tokio::test(start_paused = true)]
     #[serial]
-    async fn only_the_ingest_process_moves_legacy_quarantines_to_its_actor() {
+    async fn only_the_ingest_daemon_moves_legacy_quarantines_to_its_actor() {
+        use clap::Parser;
         let _env_guard = EmailEnvGuard::clear();
         configure_test_email();
         khive_channel_email::EmailChannel::from_env().expect("email config takes the Ok arm");
@@ -9667,15 +9668,27 @@ mod spawn_email_channel_loops_tests {
                 .expect("seed legacy quarantine");
         }
 
-        // A process that does not poll inbound mail boots first, with another actor.
+        // A client process with another actor and the same email configuration starts first,
+        // then a daemon of that actor with no inbound channel configured. Neither runs the step.
+        let namespaces = [ingest_namespace_from_env()];
         let other = email_server_over(&backend, "other", blob_dirs[0].path());
-        let mut admission = other.channel_loop_admission();
-        admission.inbound_poll = false;
-        admission.outbound_delivery = false;
-        if let Some(prepared) = prepare_email_channel_loops(&other, true).unwrap() {
-            let channels = isolated_test_registry(prepared.registered_channel());
-            spawn_email_channel_loops_registered(&other, admission, prepared, channels);
-        }
+        assert!(
+            other.channel_loop_admission().outbound_delivery,
+            "the other process's comm runtime admits writes"
+        );
+        assert!(
+            !start_quarantine_readdress_if_ingest_daemon(
+                &other,
+                &Args::parse_from(["mcp"]),
+                &namespaces
+            ),
+            "a client process never runs the step"
+        );
+        let daemon = Args::parse_from(["mcp", "--daemon"]);
+        assert!(
+            !start_quarantine_readdress_if_ingest_daemon(&other, &daemon, &[]),
+            "a daemon with no inbound channel never runs the step"
+        );
         for _ in 0..8 {
             tokio::time::advance(std::time::Duration::from_millis(250)).await;
             tokio::task::yield_now().await;
@@ -9685,35 +9698,20 @@ mod spawn_email_channel_loops_tests {
         assert!(properties.get("quarantine_readdressed_from").is_none());
         assert_eq!(maintenance_rows(&backend).await, 0, "no record");
 
-        // The ingest process moves it to its own actor and records the step.
+        // The ingest daemon moves it to its own actor and records the step, with its inbound
+        // polling refused.
         let ingest = email_server_over(&backend, "maintainer", blob_dirs[1].path());
         let mut admission = ingest.channel_loop_admission();
         assert!(
-            admission.inbound_poll,
+            admission.inbound_poll && admission.outbound_delivery,
             "writable comm runtime admits polling"
         );
-        admission.outbound_delivery = false;
-        let test_shutdown = tokio_util::sync::CancellationToken::new();
-        EMAIL_POLL_TEST_SHUTDOWN.with(|slot| {
-            assert!(slot.borrow().is_none());
-            *slot.borrow_mut() = Some(test_shutdown.clone());
-        });
-        EMAIL_POLL_TEST_CHANNEL.with(|slot| {
-            assert!(slot.borrow().is_none());
-            *slot.borrow_mut() = Some(Arc::new(OneMessageEmailChannel {
-                envelope: Mutex::new(None),
-            }));
-        });
-        if let Some(prepared) = prepare_email_channel_loops(&ingest, true).unwrap() {
-            let channels = isolated_test_registry(prepared.registered_channel());
-            spawn_email_channel_loops_registered(&ingest, admission, prepared, channels);
-        }
-        EMAIL_POLL_TEST_SHUTDOWN.with(|slot| {
-            assert!(
-                slot.borrow_mut().take().is_none(),
-                "spawn consumed test-scoped shutdown token"
-            );
-        });
+        admission.inbound_poll = false;
+        let ingest = ingest.with_channel_loop_admission(admission);
+        assert!(
+            start_quarantine_readdress_if_ingest_daemon(&ingest, &daemon, &namespaces),
+            "the ingest daemon starts the step with polling refused"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while maintenance_rows(&backend).await == 0 {
             assert!(
@@ -9727,7 +9725,6 @@ mod spawn_email_channel_loops_tests {
         assert_eq!(properties["to_actor"], "maintainer");
         assert_eq!(properties["quarantine_readdressed_from"], "alice");
         assert_eq!(maintenance_rows(&backend).await, 1);
-        test_shutdown.cancel();
     }
 
     #[tokio::test]
