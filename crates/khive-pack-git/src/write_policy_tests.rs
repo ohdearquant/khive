@@ -222,6 +222,7 @@ fn every_git_verb_is_classified_for_repository_access() {
         ("git.log", Some(Read)),
         ("git.merge", Some(Write)),
         ("git.pr_close", Some(Write)),
+        ("git.pr_comment", Some(Write)),
         ("git.pr_edit", Some(Write)),
         ("git.pr_list", Some(Read)),
         ("git.pr_merge", Some(Write)),
