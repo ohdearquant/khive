@@ -104,6 +104,7 @@ struct State {
     merge_race: Option<String>,
     lost_ack: bool,
     api_failure: bool,
+    disable_policy_on_pr_read: bool,
     reported_failures: BTreeMap<(&'static str, String), ApiFailure>,
     rate_limited: Option<u64>,
     malformed_merge_reply: bool,
@@ -348,11 +349,10 @@ impl RemoteTransport for Recording {
         if self.read_hangs(token, &request) {
             return std::future::pending().await;
         }
-        if request.method == "GET"
+        let disable_policy = request.method == "GET"
             && request.path.starts_with(&format!("repos/{SLUG}/pulls/"))
-            && self.receipt_runtime.config().git_write.fault.as_deref()
-                == Some("policy-offline-after-read")
-        {
+            && std::mem::take(&mut self.state.lock().unwrap().disable_policy_on_pr_read);
+        if disable_policy {
             pr_comment_tests::execute(
                 &self.receipt_runtime,
                 "ALTER TABLE tool_policy RENAME TO unavailable_policy",
@@ -1049,6 +1049,7 @@ impl Fixture {
                 merge_race: None,
                 lost_ack: false,
                 api_failure: false,
+                disable_policy_on_pr_read: false,
                 reported_failures: BTreeMap::new(),
                 rate_limited: None,
                 malformed_merge_reply: false,

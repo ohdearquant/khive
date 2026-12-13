@@ -106,9 +106,10 @@ async fn a44_237_only_committed_opens_on_the_same_platform_target_grant_authorit
 
 #[tokio::test]
 async fn a44_237_alternate_policy_unavailable() {
-    let f = Fixture::new(true, Some("policy-offline-after-read")).await;
+    let f = Fixture::new(true, None).await;
     let n = f.open().await;
     f.policy(&f.reviewer, OTHERS, "allow").await;
+    f.remote.state.lock().unwrap().disable_policy_on_pr_read = true;
     let receipt = f.refusal(&f.reviewer, VERB, args(n), "not_opener").await;
     assert_eq!(
         receipt.result["authority"]["policy"]["source"],
