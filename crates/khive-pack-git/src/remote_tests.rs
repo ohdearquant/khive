@@ -348,6 +348,12 @@ impl RemoteTransport for Recording {
         crate::remote_transport::fetch_native(Path::new("git"), None, request, true).await
     }
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError> {
+        if request.method != "GET"
+            && self.receipt_runtime.config().git_write.fault.as_deref()
+                == Some("observe-publication")
+        {
+            public_text_tests::check_intent(&self.receipt_runtime, &request).await;
+        }
         if self.read_hangs(token, &request) {
             return std::future::pending().await;
         }
@@ -1275,6 +1281,9 @@ include!("remote_tests/pull_request_change_tests.rs");
 
 #[path = "remote_tests/pr_comment_tests.rs"]
 mod pr_comment_tests;
+
+#[path = "remote_tests/public_text_tests.rs"]
+mod public_text_tests;
 
 include!("remote_tests/pull_request_ready_tests.rs");
 
