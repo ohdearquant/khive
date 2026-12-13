@@ -1114,7 +1114,7 @@ impl KhiveRuntime {
     /// tombstone policy inside its own write.
     ///
     /// Stores that run the edge and its event in one transaction (a Postgres project, ADR-228
-    /// Amendment 6) write both or neither. A `COMMIT` that gets no reply returns
+    /// Amendment 6) write both or neither. A `COMMIT` that gets no success reply returns
     /// `StorageError::WriteOutcomeUnknown`: the caller reads the edge back before linking again,
     /// since a second link after a commit that landed writes a second event.
     ///

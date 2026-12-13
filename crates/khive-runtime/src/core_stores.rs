@@ -129,7 +129,7 @@ pub trait CoreStores: Send + Sync + 'static {
     /// `event_for` builds from the written result, in one transaction of these stores.
     ///
     /// A refusal leaves the graph unchanged and appends no event. A failed upsert or append
-    /// rolls both back. A `COMMIT` that gets no reply is
+    /// rolls both back. A `COMMIT` that gets no success reply is
     /// [`StorageError::WriteOutcomeUnknown`]: the edge and its event landed together or not at
     /// all, and the caller reads back before writing again.
     ///

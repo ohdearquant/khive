@@ -351,12 +351,8 @@ async fn bound_link_rolls_the_edge_back_when_its_event_append_fails() {
 /// What a deferred trigger on `graph_edges` does when the link's `COMMIT` runs it.
 #[derive(Clone, Copy, Debug)]
 enum AtCommit {
-    /// Raise an `ERROR` with this SQLSTATE, so the server rolls the transaction back. The flag
-    /// says whether the call may report that as a rollback or must report an unknown outcome.
-    Raise {
-        code: &'static str,
-        confirms_rollback: bool,
-    },
+    /// Raise an `ERROR` with this SQLSTATE, so the server rolls the transaction back.
+    Raise { code: &'static str },
     /// Raise a `WARNING` and let the commit go on.
     Warn,
 }
@@ -400,21 +396,13 @@ async fn link_with_commit_trigger(test_name: &str, label: &str, at_commit: AtCom
         let edges =
             edges_with_key(&url, &schema, seeded.note_a, seeded.entity_b, "annotates").await;
         let events = link_events_between(&url, &schema, seeded.note_a, seeded.entity_b).await;
-        let AtCommit::Raise {
-            code,
-            confirms_rollback,
-        } = at_commit
-        else {
+        let AtCommit::Raise { code } = at_commit else {
             outcome.expect("a COMMIT that warns and then succeeds commits the link");
             assert_eq!(edges.len(), 1, "the commit landed: {edges:?}");
             assert_eq!(events, created_event(), "one event, with the edge");
             return;
         };
         match &outcome {
-            Err(error) if confirms_rollback => assert!(
-                !outcome_unknown(error),
-                "an ERROR {code} reply to COMMIT is a confirmed rollback, got {error:?}"
-            ),
             Err(error) => assert!(
                 outcome_unknown(error),
                 "an ERROR {code} reply to COMMIT settles nothing, got {error:?}"
@@ -445,60 +433,39 @@ async fn link_with_commit_trigger(test_name: &str, label: &str, at_commit: AtCom
     .await;
 }
 
-/// A `COMMIT` refused by a deferred integrity check (class `23`) is a confirmed rollback: the call
-/// fails with that refusal, not an unknown outcome, and neither the edge nor its event is there.
+/// A `COMMIT` refused by a deferred integrity check (class `23`) settles nothing: the call reports
+/// an unknown outcome, though here the server rolled back and neither the edge nor its event is
+/// there.
 #[tokio::test]
-async fn bound_link_leaves_nothing_when_its_commit_fails_an_integrity_check() {
+async fn bound_link_reports_an_unknown_outcome_when_its_commit_fails_an_integrity_check() {
     link_with_commit_trigger(
-        "bound_link_leaves_nothing_when_its_commit_fails_an_integrity_check",
+        "bound_link_reports_an_unknown_outcome_when_its_commit_fails_an_integrity_check",
         "link_commit_integrity",
-        AtCommit::Raise {
-            code: "23514",
-            confirms_rollback: true,
-        },
+        AtCommit::Raise { code: "23514" },
     )
     .await;
 }
 
-/// A `COMMIT` refused with a serialization failure (`40001`) is a confirmed rollback.
+/// A `COMMIT` refused with a serialization failure (`40001`) settles nothing, though here the
+/// server rolled back.
 #[tokio::test]
-async fn bound_link_leaves_nothing_when_its_commit_fails_to_serialize() {
+async fn bound_link_reports_an_unknown_outcome_when_its_commit_fails_to_serialize() {
     link_with_commit_trigger(
-        "bound_link_leaves_nothing_when_its_commit_fails_to_serialize",
+        "bound_link_reports_an_unknown_outcome_when_its_commit_fails_to_serialize",
         "link_commit_serialization",
-        AtCommit::Raise {
-            code: "40001",
-            confirms_rollback: true,
-        },
+        AtCommit::Raise { code: "40001" },
     )
     .await;
 }
 
-/// A `COMMIT` refused with a detected deadlock (`40P01`) is a confirmed rollback.
+/// A `COMMIT` refused with a detected deadlock (`40P01`) settles nothing, though here the server
+/// rolled back.
 #[tokio::test]
-async fn bound_link_leaves_nothing_when_its_commit_hits_a_deadlock() {
+async fn bound_link_reports_an_unknown_outcome_when_its_commit_hits_a_deadlock() {
     link_with_commit_trigger(
-        "bound_link_leaves_nothing_when_its_commit_hits_a_deadlock",
+        "bound_link_reports_an_unknown_outcome_when_its_commit_hits_a_deadlock",
         "link_commit_deadlock",
-        AtCommit::Raise {
-            code: "40P01",
-            confirms_rollback: true,
-        },
-    )
-    .await;
-}
-
-/// A `COMMIT` answered with an `ERROR` whose code is outside the rollback set settles nothing: the
-/// call reports an unknown outcome, though here the server did roll back.
-#[tokio::test]
-async fn bound_link_reports_an_unknown_outcome_when_its_commit_gets_another_error() {
-    link_with_commit_trigger(
-        "bound_link_reports_an_unknown_outcome_when_its_commit_gets_another_error",
-        "link_commit_other_error",
-        AtCommit::Raise {
-            code: "P0001",
-            confirms_rollback: false,
-        },
+        AtCommit::Raise { code: "40P01" },
     )
     .await;
 }
@@ -664,6 +631,10 @@ enum CommitCut {
     /// The `COMMIT` reaches the server, which commits; the client gets a `FATAL` reply in place of
     /// the server's, as when the backend is terminated after its commit record is durable.
     FatalAfterTheServerCommits,
+    /// The `COMMIT` reaches the server, which commits; the client gets an `ERROR` reply with a
+    /// serialization-failure code in place of the server's, as when an error is raised after the
+    /// commit record is durable.
+    ErrorAfterTheServerCommits,
 }
 
 /// The simple-query message `batch_execute("COMMIT")` sends.
@@ -706,14 +677,14 @@ impl CommitCutRelay {
     }
 }
 
-/// A `FATAL` error reply with the code an administrator's termination carries.
-fn fatal_reply() -> Vec<u8> {
+/// An error reply with this severity, SQLSTATE and message.
+fn error_reply(severity: &str, code: &str, message: &str) -> Vec<u8> {
     let mut fields = Vec::new();
     for (tag, value) in [
-        (b'S', "FATAL"),
-        (b'V', "FATAL"),
-        (b'C', "57P01"),
-        (b'M', "terminating connection due to administrator command"),
+        (b'S', severity),
+        (b'V', severity),
+        (b'C', code),
+        (b'M', message),
     ] {
         fields.push(tag);
         fields.extend_from_slice(value.as_bytes());
@@ -753,10 +724,23 @@ async fn relay_connection(
                 Ok(read) => read,
             };
             if pump_cutting.load(Ordering::SeqCst) {
-                // The reply to the cut COMMIT: it never reaches the client. A FATAL cut sends a
-                // FATAL reply in its place before the connection closes.
-                if matches!(cut, CommitCut::FatalAfterTheServerCommits) {
-                    let _ = to_client.write_all(&fatal_reply()).await;
+                // The reply to the cut COMMIT: it never reaches the client. A FATAL or an ERROR
+                // cut sends that reply in its place before the connection closes.
+                let substitute = match cut {
+                    CommitCut::FatalAfterTheServerCommits => Some(error_reply(
+                        "FATAL",
+                        "57P01",
+                        "terminating connection due to administrator command",
+                    )),
+                    CommitCut::ErrorAfterTheServerCommits => Some(error_reply(
+                        "ERROR",
+                        "40001",
+                        "could not serialize access due to concurrent update",
+                    )),
+                    CommitCut::AfterTheServerCommits | CommitCut::BeforeTheServerSeesIt => None,
+                };
+                if let Some(reply) = substitute {
+                    let _ = to_client.write_all(&reply).await;
                 }
                 pump_replied.store(true, Ordering::SeqCst);
                 return;
@@ -788,7 +772,8 @@ async fn relay_connection(
                     cutting.store(true, Ordering::SeqCst);
                     match cut {
                         CommitCut::AfterTheServerCommits
-                        | CommitCut::FatalAfterTheServerCommits => {
+                        | CommitCut::FatalAfterTheServerCommits
+                        | CommitCut::ErrorAfterTheServerCommits => {
                             let _ = to_server.write_all(chunk).await;
                             let deadline = Instant::now() + Duration::from_secs(10);
                             while !replied.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -874,7 +859,9 @@ async fn link_with_commit_cut(test_name: &str, label: &str, cut: CommitCut) {
             edges_with_key(&url, &schema, seeded.note_a, seeded.entity_b, "annotates").await;
         let events = link_events_between(&url, &schema, seeded.note_a, seeded.entity_b).await;
         match cut {
-            CommitCut::AfterTheServerCommits | CommitCut::FatalAfterTheServerCommits => {
+            CommitCut::AfterTheServerCommits
+            | CommitCut::FatalAfterTheServerCommits
+            | CommitCut::ErrorAfterTheServerCommits => {
                 assert_eq!(edges.len(), 1, "the commit landed: {edges:?}");
                 assert_eq!(events, created_event(), "one event, with the edge");
             }
@@ -919,6 +906,19 @@ async fn bound_link_reports_an_unknown_outcome_when_a_landed_commit_gets_a_fatal
         "bound_link_reports_an_unknown_outcome_when_a_landed_commit_gets_a_fatal_reply",
         "link_cut_fatal",
         CommitCut::FatalAfterTheServerCommits,
+    )
+    .await;
+}
+
+/// `COMMIT` lands and the client gets an `ERROR` reply with a code a pre-commit check also raises:
+/// the call reports an unknown outcome, not a rollback, and reading back finds the edge and its
+/// event.
+#[tokio::test]
+async fn bound_link_reports_an_unknown_outcome_when_a_landed_commit_gets_an_error_reply() {
+    link_with_commit_cut(
+        "bound_link_reports_an_unknown_outcome_when_a_landed_commit_gets_an_error_reply",
+        "link_cut_error",
+        CommitCut::ErrorAfterTheServerCommits,
     )
     .await;
 }
