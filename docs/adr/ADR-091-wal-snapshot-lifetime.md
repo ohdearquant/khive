@@ -2292,7 +2292,7 @@ remains a grant-decision timestamp.
 
 ### 2026-12-13 amendment (Amendment 30) — persisted FTS5 merge settings
 
-**Proposed for #7216.** Each SQLite database report in `db_diagnostics` adds `fts_settings` for
+**Accepted 2026-12-13 (#7937), for #7216.** Each SQLite database report in `db_diagnostics` adds `fts_settings` for
 `fts_entities`, `fts_notes`, `fts_knowledge` and `fts_sections`. A table reports `table_absent`,
 `unavailable` or `present`. For a present table, each of `automerge`, `crisismerge` and `usermerge`
 reports `present` with the stored integer (including zero), `key_absent` when SQLite supplies the
