@@ -1619,7 +1619,7 @@ async fn bound_link_leaves_nothing_when_the_server_refuses_its_commit() {
         match &refused {
             Err(error) => assert!(
                 !outcome_unknown(error),
-                "a COMMIT the server answers is a confirmed rollback, got {error:?}"
+                "a COMMIT the server answers with ERROR is a confirmed rollback, got {error:?}"
             ),
             Ok(value) => panic!("the refused COMMIT must fail the link, got {value}"),
         }
@@ -1800,6 +1800,9 @@ enum CommitCut {
     AfterTheServerCommits,
     /// The `COMMIT` never reaches the server, which rolls back when the connection closes.
     BeforeTheServerSeesIt,
+    /// The `COMMIT` reaches the server, which commits; the client gets a `FATAL` reply in place of
+    /// the server's, as when the backend is terminated after its commit record is durable.
+    FatalAfterTheServerCommits,
 }
 
 /// The simple-query message `batch_execute("COMMIT")` sends.
@@ -1807,7 +1810,8 @@ const COMMIT_QUERY: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
 const INSERT_STATEMENT: &[u8] = b"INSERT INTO";
 
 /// A TCP relay in front of the test server. While armed, it cuts the first `COMMIT` sent on a
-/// connection that sent an `INSERT` since arming, then closes that connection with no reply.
+/// connection that sent an `INSERT` since arming, then closes that connection with no reply that
+/// settles the outcome.
 struct CommitCutRelay {
     addr: std::net::SocketAddr,
     armed: Arc<AtomicBool>,
@@ -1841,6 +1845,27 @@ impl CommitCutRelay {
     }
 }
 
+/// A `FATAL` error reply with the code an administrator's termination carries.
+fn fatal_reply() -> Vec<u8> {
+    let mut fields = Vec::new();
+    for (tag, value) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', "57P01"),
+        (b'M', "terminating connection due to administrator command"),
+    ] {
+        fields.push(tag);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let length = u32::try_from(fields.len() + 4).expect("reply length");
+    let mut reply = vec![b'E'];
+    reply.extend_from_slice(&length.to_be_bytes());
+    reply.extend_from_slice(&fields);
+    reply
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -1867,7 +1892,11 @@ async fn relay_connection(
                 Ok(read) => read,
             };
             if pump_cutting.load(Ordering::SeqCst) {
-                // The reply to the cut COMMIT: it never reaches the client.
+                // The reply to the cut COMMIT: it never reaches the client. A FATAL cut sends a
+                // FATAL reply in its place before the connection closes.
+                if matches!(cut, CommitCut::FatalAfterTheServerCommits) {
+                    let _ = to_client.write_all(&fatal_reply()).await;
+                }
                 pump_replied.store(true, Ordering::SeqCst);
                 return;
             }
@@ -1897,7 +1926,8 @@ async fn relay_connection(
                     cuts.fetch_add(1, Ordering::SeqCst);
                     cutting.store(true, Ordering::SeqCst);
                     match cut {
-                        CommitCut::AfterTheServerCommits => {
+                        CommitCut::AfterTheServerCommits
+                        | CommitCut::FatalAfterTheServerCommits => {
                             let _ = to_server.write_all(chunk).await;
                             let deadline = Instant::now() + Duration::from_secs(10);
                             while !replied.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -1970,9 +2000,11 @@ async fn link_with_commit_cut(test_name: &str, label: &str, cut: CommitCut) {
         match &outcome {
             Err(error) => assert!(
                 outcome_unknown(error),
-                "a COMMIT with no reply is an unknown outcome, got {error:?}"
+                "a COMMIT with no reply that settles it is an unknown outcome, got {error:?}"
             ),
-            Ok(value) => panic!("a COMMIT with no reply must not report success, got {value}"),
+            Ok(value) => panic!(
+                "a COMMIT with no reply that settles it must not report success, got {value}"
+            ),
         }
 
         // Both rows or neither, and at most one event, since the call did not send the write
@@ -1981,7 +2013,7 @@ async fn link_with_commit_cut(test_name: &str, label: &str, cut: CommitCut) {
             edges_with_key(&url, &schema, seeded.note_a, seeded.entity_b, "annotates").await;
         let events = link_events_between(&url, &schema, seeded.note_a, seeded.entity_b).await;
         match cut {
-            CommitCut::AfterTheServerCommits => {
+            CommitCut::AfterTheServerCommits | CommitCut::FatalAfterTheServerCommits => {
                 assert_eq!(edges.len(), 1, "the commit landed: {edges:?}");
                 assert_eq!(events, created_event(), "one event, with the edge");
             }
@@ -2014,6 +2046,18 @@ async fn bound_link_reports_an_unknown_outcome_when_its_commit_never_arrives() {
         "bound_link_reports_an_unknown_outcome_when_its_commit_never_arrives",
         "link_cut_lost",
         CommitCut::BeforeTheServerSeesIt,
+    )
+    .await;
+}
+
+/// `COMMIT` lands and the client gets a `FATAL` reply: the call reports an unknown outcome, not a
+/// rollback, and the edge and its event are both there.
+#[tokio::test]
+async fn bound_link_reports_an_unknown_outcome_when_a_landed_commit_gets_a_fatal_reply() {
+    link_with_commit_cut(
+        "bound_link_reports_an_unknown_outcome_when_a_landed_commit_gets_a_fatal_reply",
+        "link_cut_fatal",
+        CommitCut::FatalAfterTheServerCommits,
     )
     .await;
 }
