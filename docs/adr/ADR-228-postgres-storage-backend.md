@@ -359,7 +359,7 @@ Alternatives considered:
 
 ## Amendment 6 (2026-12-13): a bound link commits its edge and its event together
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-13 (#7942)
 - **Issue:** [#7830](https://github.com/ohdearquant/khive/issues/7830)
 
 On a runtime bound to a Postgres project, `link` writes the edge through the bound graph store and then appends the link event through the bound event store as a second write (`link_on_bound_stores` in [`link_ops.rs`](../../crates/khive-runtime/src/operations/link_ops.rs)). When the append fails, the edge stays with no event and the call returns an internal error that names the edge. The unbound path writes the edge and its event in one transaction. A Postgres project holds its graph and event tables in one schema of one database, and `PgWriteUnit` ([`write_unit.rs`](../../crates/khive-db-postgres/src/write_unit.rs)) already holds one transaction in which `GraphStore` and `EventStore` calls commit or roll back together, so the same guarantee is available there. This amendment gives it to `link`, states the outcomes a caller sees, and orders the other bound writes that append their event separately. It is written in the types the crates hold today and decides nothing about where those types sit in the base.
