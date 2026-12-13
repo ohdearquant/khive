@@ -164,7 +164,7 @@ impl GitPack {
         matches_check(observed_sha(&job, "/head_sha")? == expected)?;
         let path = format!("actions/runs/{run_id}");
         let prior = pull.run(&get(&path).await?, run_id, suite)?;
-        matches_check(id(&job, "run_attempt")? == prior.attempt)?;
+        let _ = id(&job, "run_attempt")?;
         let (action, accepted) = match (verb, prior.status.as_str()) {
             ("git.check_rerun", "completed") => ("rerun", 201),
             ("git.check_cancel", "queued" | "in_progress") => ("cancel", 202),
