@@ -223,6 +223,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   skipping, before it reads the page of due messages. A message whose hold is now written, or was
   already written, leaves the set and is excluded by the store as a held row, so it no longer
   takes a place on the page. Nothing is sent again and the attempt count is unchanged (#7703).
+- **Saved requests follow the daemon path.** `request(save_to=...)` forwards its
+  operations when a daemon is configured and the bridge writes their JSONL reply.
+  The daemon sends a saved reply in parts ending with a completion frame, so a
+  saved result is not limited to one 8 MiB frame, and the file is published only
+  after the complete reply arrives. The manifest's `served_by` says `daemon`
+  or `local`. Strict mode refuses an unavailable daemon rather than dispatching
+  locally. Destinations remain confined to `KHIVE_SAVE_TO_ROOT` (default
+  `~/.khive/exports`) (#7606).
 
 ### Packaging
 
@@ -244,6 +252,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Daemon protocol version 9 requires matching bridge and daemon versions.**
+  Upgrade and restart both sides when deploying this change. Version mismatch
+  follows the existing refusal and recovery rules. Rust crates: `DaemonRequestFrame`
+  gains `save_response`; full struct literals must supply it. The
+  `DaemonDispatch::dispatch_with_error_detail` method gains a `save_response`
+  parameter, so callers and overrides must supply it. Its default implementation
+  refuses requests for complete saved replies (#7606).
 - **The first open of a store from before migration 065 builds a graph index.** Migration 065
   adds `idx_graph_edges_target_relation` on `graph_edges(target_id, relation)` inside that open,
   so the open takes longer as the edge count grows, about 1.3 s per million edges as measured.

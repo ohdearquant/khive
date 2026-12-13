@@ -121,7 +121,7 @@ pub fn enforce_strict_actor_mode(
 
 /// Select the local pool size before an MCP host opens any store.
 ///
-/// A forwarding client retains these pools for boot work, `save_to`, and local
+/// A forwarding client retains these pools for boot work and local
 /// fallback. Counts are fixed for the process lifetime; daemon and direct hosts
 /// retain the ordinary default. An explicit reader count always wins.
 pub fn mcp_max_readers(

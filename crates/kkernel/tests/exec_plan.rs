@@ -113,7 +113,7 @@ mod daemon {
             "config_mismatch": false,
             "served_config_id": frame["config_id"],
             "version_mismatch": false,
-            "daemon_protocol_version": 8
+            "daemon_protocol_version": khive_runtime::daemon::PROTOCOL_VERSION
         })
     }
 
@@ -171,7 +171,7 @@ mod daemon {
             assert_eq!(frame["plan"], true);
             assert_eq!(frame["ops"], ops);
             assert_eq!(frame["namespace"], "");
-            assert_eq!(frame["protocol_version"], 8);
+            assert_eq!(frame["protocol_version"], khive_runtime::daemon::PROTOCOL_VERSION);
             assert!(frame["config_id"].as_str().is_some_and(|id| !id.is_empty()));
             assert_eq!(frame.as_object().unwrap().len(), 5);
         }

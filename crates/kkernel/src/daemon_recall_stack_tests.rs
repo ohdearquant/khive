@@ -180,6 +180,7 @@ impl DaemonDispatch for MarkedDispatch {
         format_per_op: Option<Vec<Option<String>>>,
         from_wire: bool,
         identity: Option<RequestIdentity>,
+        save_response: bool,
     ) -> Result<String, DaemonDispatchError> {
         if ops == RECALL_OPS {
             eprintln!("DAEMON_RECALL_STACK_RECALL_ENTERED");
@@ -193,6 +194,7 @@ impl DaemonDispatch for MarkedDispatch {
                 format_per_op,
                 from_wire,
                 identity,
+                save_response,
             )
             .await
     }
