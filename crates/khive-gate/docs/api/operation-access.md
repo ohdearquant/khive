@@ -267,6 +267,9 @@ store, just as `git.check_log` does. All three use repository read access.
 Revision `domain-effects-v63` classifies `tool.read` as `Read`: it evaluates the
 caller's decision and reads the stored body without writing a receipt.
 
+Revision `domain-effects-v65` classifies `git.check_cancel` and `git.check_rerun` as `Write`.
+Both ask the platform to change a workflow run and record an operation receipt.
+
 Revision `domain-effects-v64` classifies `git.pr_comment` as `Write` because it posts a
 pull request conversation comment after recording a durable intent.
 
@@ -384,7 +387,9 @@ pull request conversation comment after recording a durable intent.
 | `get`                             | Read   | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |
 | `git.branch`                      | Write  | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
 | `git.branch_delete`               | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
+| `git.check_cancel`                | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.check_log`                   | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.check_rerun`                 | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.check_runs`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.checkout`                    | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.commit`                      | Write  | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |

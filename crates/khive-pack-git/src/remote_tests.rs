@@ -117,6 +117,8 @@ struct State {
     combined: Value,
     jobs: BTreeMap<u64, Value>,
     actions: BTreeMap<String, Vec<Value>>,
+    control_status: Option<u16>,
+    observation_error: Option<ApiFailure>,
     logs: BTreeMap<u64, Vec<u8>>,
     log_failure: Option<RemoteError>,
     open_pulls_reply: Option<Value>,
@@ -806,6 +808,9 @@ impl RemoteTransport for Recording {
         token: &str,
         request: ApiRequest,
     ) -> Result<(u16, Value), ApiFailure> {
+        if request.method == "POST" && request.path.contains("/actions/runs/") {
+            return check_request_tests::post(self, request).await;
+        }
         let update = request.method == "PUT" && request.path.ends_with("/update-branch");
         let comment = request.method == "POST" && request.path.ends_with("/comments");
         if comment {
@@ -1061,6 +1066,8 @@ impl Fixture {
                 combined: json!({"state":"pending","total_count":0,"statuses":[]}),
                 jobs: BTreeMap::new(),
                 actions: BTreeMap::new(),
+                control_status: None,
+                observation_error: None,
                 logs: BTreeMap::new(),
                 log_failure: None,
                 open_pulls_reply: None,
@@ -1130,6 +1137,8 @@ impl Fixture {
                 "git.pr_comment",
                 "git.pr_ready",
                 "git.pr_update_branch",
+                "git.check_rerun",
+                "git.check_cancel",
                 "git.reconcile",
             ] {
                 f.policy(actor, verb, "allow").await;
@@ -1279,6 +1288,9 @@ include!("remote_tests/check_runs_tests.rs");
 
 #[path = "remote_tests/actions_tests.rs"]
 mod actions_tests;
+
+#[path = "remote_tests/check_request_tests.rs"]
+mod check_request_tests;
 
 include!("remote_tests/identity_proof_tests.rs");
 

@@ -73,7 +73,7 @@ impl GitPack {
     /// Who may change this pull request: its opener by platform login, its opener by a
     /// `git.pr_open` receipt of this actor or credential, or a caller the `<verb>.others`
     /// policy allows. The answer is named on the result.
-    async fn pr_change_authority(
+    pub(super) async fn pr_change_authority(
         &self,
         token: &NamespaceToken,
         registry: &VerbRegistry,

@@ -3250,7 +3250,7 @@ sharing the issue comment permission breaks 237, skipping the read on an omitted
 
 ## Amendment 45 (2026-12-13) — request a rerun or cancellation for a pull request
 
-**Proposed** for #7892. The ADR's accepted status and earlier amendments stand.
+**Status**: Accepted 2026-12-13 (#7932), for #7892. The ADR's Accepted status and earlier amendments stand.
 
 `git.check_rerun(repo, number, check_run, expected_head, session_id?)` requests another
 attempt of the entire workflow run that owns a check. `git.check_cancel` takes the same
@@ -3336,7 +3336,9 @@ A later state cannot identify who caused it.
 
 241. Exercise each opener path, each independent policy and alternate authority, malformed
      arguments, absent write admission, a closed pull request, fork, wrong and moving head.
-     Check admission order, computer parity, catalogs and both write classifications.
+     Check admission order, catalogs and both write classifications. Where a computer serves
+     either write, parity with this path is checked in that computer's own suite, outside this
+     repository.
 242. Use unequal job and check ids. Mutate each id, link, app, suite, repository, branch,
      event, association and SHA separately. Include a current linked pull request on an old
      SHA and an earlier job in the same suite. No rejected case sends a POST.

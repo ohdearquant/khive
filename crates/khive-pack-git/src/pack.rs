@@ -138,6 +138,8 @@ impl PackRuntime for GitPack {
             | "git.pr_close"
             | "git.pr_ready"
             | "git.pr_update_branch"
+            | "git.check_cancel"
+            | "git.check_rerun"
             | "git.issue_open"
             | "git.issue_comment"
             | "git.issue_close" => self.handle_remote(token, registry, verb, params).await,

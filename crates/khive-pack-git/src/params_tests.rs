@@ -181,6 +181,8 @@ async fn assert_refusal_evidence(
             | "git.pr_edit"
             | "git.pr_close"
             | "git.pr_comment"
+            | "git.check_rerun"
+            | "git.check_cancel"
             | "git.pr_ready"
             | "git.pr_update_branch"
     ) || (verb == "git.commit" && params.get("tree").is_some());
@@ -202,6 +204,8 @@ async fn assert_refusal_evidence(
             | "git.pr_edit"
             | "git.pr_close"
             | "git.pr_comment"
+            | "git.check_rerun"
+            | "git.check_cancel"
             | "git.pr_ready"
             | "git.pr_update_branch"
     );
@@ -423,6 +427,16 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             "body",
         ),
         ("git.issue_close", json!({"repo":repo,"number":1}), "number"),
+        (
+            "git.check_cancel",
+            json!({"repo":repo,"number":1,"check_run":10,"expected_head":head}),
+            "check_run",
+        ),
+        (
+            "git.check_rerun",
+            json!({"repo":repo,"number":1,"check_run":10,"expected_head":head}),
+            "check_run",
+        ),
         (
             "git.check_log",
             json!({"repo":repo,"check_run":1}),

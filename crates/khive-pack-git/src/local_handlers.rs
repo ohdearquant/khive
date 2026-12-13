@@ -1056,6 +1056,8 @@ impl GitPack {
                         | "git.pr_close"
                         | "git.pr_ready"
                         | "git.pr_update_branch"
+                        | "git.check_cancel"
+                        | "git.check_rerun"
                 ) {
                     // No such platform operation has receipt-specific evidence. An absent PR or
                     // review cannot prove that the original write did not happen, and a later
@@ -1176,6 +1178,8 @@ impl GitPack {
                 | "git.pr_close"
                 | "git.pr_ready"
                 | "git.pr_update_branch"
+                | "git.check_cancel"
+                | "git.check_rerun"
         ) {
             self.emit_write_result_audit(
                 token,

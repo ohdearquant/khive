@@ -69,6 +69,8 @@ A refused item has a reason such as `stale_observed`, `not_found`, `not_task`,
 non-object property documents are refused as `invalid_properties`; SQL NULL
 properties are treated as an empty object. Stored timestamp values without a
 faithful JSON scalar representation are refused as `unsupported_stored_value`.
+A backend transfer keeps these values exactly or refuses; see ADR-228 Amendment 3,
+point 10.
 
 Malformed request shapes, duplicate IDs, and an out-of-bound batch are rejected
 before any row is applied. Otherwise application is per row: an accepted item can
