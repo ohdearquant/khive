@@ -158,7 +158,7 @@ exact edge exceptions apply. A smaller measured value on connection wins.
 
 | Package             |  Lines | Workspace | External | Permitted normal external names                                                                                                                                                                                           |
 | ------------------- | -----: | --------: | -------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| khive-abi           |  3,000 |         0 |        2 | serde, uuid                                                                                                                                                                                                               |
+| khive-abi           |  9,758 |         0 |        5 | chrono, ciborium, serde, sha2, uuid                                                                                                                                                                                       |
 | khive-capability    |  6,721 |         1 |        7 | blake3, hmac, serde, serde_json, sha2, thiserror, uuid                                                                                                                                                                    |
 | khive-process       |  4,096 |         3 |        4 | libc, rustix, tokio, uuid                                                                                                                                                                                                 |
 | khive-close-range   |    384 |         0 |        1 | libc                                                                                                                                                                                                                      |
@@ -226,8 +226,8 @@ the answer is proved. Do not substitute a local cryptographic implementation.
 ### D5. Enforcement and review
 
 The first change adds the two records and a checker under `scripts/` before `ci-gate`. It adds no
-crate, external dependency or product change. A new `khive-abi` member waits for a real caller and
-provider across a layer boundary.
+crate, external dependency or product change. `khive-abi` is the first base crate. It enters whole
+under its own design, and its row in the table is the tree measured under D3 when it enters.
 
 Run the boundary and budget check in the required CI gate on proposed changes and the assembled
 train. Use trusted rules for the comparison, with base and head inputs pinned. If the checker
