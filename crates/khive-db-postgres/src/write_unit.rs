@@ -116,12 +116,12 @@ impl<'a> PgWriteUnit<'a> {
     /// Commit the unit's transaction, return its connection to the pool, and release the write
     /// gate.
     ///
-    /// When the server answers `COMMIT` with an `ERROR` reply, the transaction did not commit and
-    /// this returns that error after rolling back. When `COMMIT` gets no reply (the connection
-    /// ends or fails first), or the reply is `FATAL` or `PANIC`, the transaction may or may not
-    /// have committed: this returns [`StorageError::WriteOutcomeUnknown`] with a fixed cause,
-    /// discards the connection, and claims no rollback. A caller reads the outcome back before
-    /// writing again.
+    /// When the server answers `COMMIT` with an `ERROR` reply whose code is in
+    /// [`COMMIT_ROLLBACK_SQLSTATES`], the transaction did not commit and this returns that error
+    /// after rolling back. Any other reply that is not success, and a `COMMIT` that gets no reply
+    /// (the connection ends or fails first), may follow a commit that landed: this returns
+    /// [`StorageError::WriteOutcomeUnknown`] with a fixed cause, discards the connection, and
+    /// claims no rollback. A caller reads the outcome back before writing again.
     pub async fn commit(mut self) -> StorageResult<()> {
         let held = self
             .guard
@@ -164,16 +164,35 @@ impl<'a> PgWriteUnit<'a> {
     }
 }
 
+/// The SQLSTATE codes that confirm a rollback when they answer `COMMIT` with severity `ERROR`.
+///
+/// Each comes from a check the server runs before it writes the commit record: class `23`
+/// (integrity constraint violation, which covers a deferred constraint checked at commit), `40001`
+/// (serialization failure) and `40P01` (deadlock detected). A two-character entry names a whole
+/// class. Every other code settles nothing, so the outcome stays unknown and the caller reads it
+/// back.
+const COMMIT_ROLLBACK_SQLSTATES: [&str; 3] = ["23", "40001", "40P01"];
+
 /// Whether the server's reply to `COMMIT` confirms that the transaction rolled back.
 ///
-/// Only an `ERROR` reply does: the server raises one during commit only before it writes the
-/// commit record. A `FATAL` or `PANIC` reply can come after the commit record is durable, for
-/// example when the backend is terminated while it waits for a synchronous standby, so it settles
-/// nothing. A reply without a parsed severity settles nothing either.
+/// Only an `ERROR` reply whose code is in [`COMMIT_ROLLBACK_SQLSTATES`] does. A `FATAL` or `PANIC`
+/// reply can come after the commit record is durable, for example when the backend is terminated
+/// while it waits for a synchronous standby, so it settles nothing. An `ERROR` with any other
+/// code, and a reply without a parsed severity, settle nothing either.
 fn commit_reply_confirms_rollback(error: &tokio_postgres::Error) -> bool {
     error.as_db_error().is_some_and(|reply| {
         reply.parsed_severity() == Some(tokio_postgres::error::Severity::Error)
+            && sqlstate_confirms_rollback(reply.code().code())
     })
+}
+
+fn sqlstate_confirms_rollback(code: &str) -> bool {
+    COMMIT_ROLLBACK_SQLSTATES
+        .iter()
+        .any(|entry| match entry.len() {
+            2 => code.len() == 5 && code.starts_with(entry),
+            _ => code == *entry,
+        })
 }
 
 /// The outcome of a `COMMIT` that was sent and got no reply that settles it.
@@ -263,5 +282,25 @@ impl PostgresStores {
             return Err(error);
         }
         Ok(unit)
+    }
+}
+
+#[cfg(test)]
+mod commit_reply_tests {
+    use super::sqlstate_confirms_rollback;
+
+    #[test]
+    fn only_the_listed_codes_confirm_a_rollback() {
+        for code in ["23505", "23514", "23P01", "40001", "40P01"] {
+            assert!(
+                sqlstate_confirms_rollback(code),
+                "{code} confirms a rollback"
+            );
+        }
+        for code in [
+            "P0001", "57014", "40003", "40000", "40002", "XX000", "08006", "2350", "235050",
+        ] {
+            assert!(!sqlstate_confirms_rollback(code), "{code} settles nothing");
+        }
     }
 }
