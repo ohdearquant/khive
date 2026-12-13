@@ -556,17 +556,17 @@ impl EventStore for PostgresStores {
         filter: EventFilter,
         page: PageRequest,
     ) -> StorageResult<Page<Event>> {
-        self.query_events_in_namespace(DEFAULT_NAMESPACE, filter, page)
+        self.query_events_in_namespace(self.namespace().unwrap_or(DEFAULT_NAMESPACE), filter, page)
             .await
     }
 
     async fn query_event_page(&self, query: EventPageQuery) -> StorageResult<EventPageWindow> {
-        self.query_event_page_in_namespace(DEFAULT_NAMESPACE, query)
+        self.query_event_page_in_namespace(self.namespace().unwrap_or(DEFAULT_NAMESPACE), query)
             .await
     }
 
     async fn count_events(&self, filter: EventFilter) -> StorageResult<u64> {
-        self.count_events_in_namespace(DEFAULT_NAMESPACE, filter)
+        self.count_events_in_namespace(self.namespace().unwrap_or(DEFAULT_NAMESPACE), filter)
             .await
     }
 
@@ -575,8 +575,12 @@ impl EventStore for PostgresStores {
         filter: EventFilter,
         group_by: EventGroupBy,
     ) -> StorageResult<BTreeMap<String, u64>> {
-        self.count_events_grouped_in_namespace(DEFAULT_NAMESPACE, filter, group_by)
-            .await
+        self.count_events_grouped_in_namespace(
+            self.namespace().unwrap_or(DEFAULT_NAMESPACE),
+            filter,
+            group_by,
+        )
+        .await
     }
 }
 
