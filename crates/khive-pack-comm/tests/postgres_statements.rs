@@ -3470,12 +3470,14 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
     .await;
     let untyped_before = pg_note_properties(pg, &untyped).await;
 
-    // No configured actor: nothing moves and nothing is recorded.
+    // No configured actor: nothing moves and nothing is recorded. The count covers every live
+    // quarantined message whose `to_actor` is text, the one already naming the maintainer
+    // included; the deleted, ordinary and untyped rows are not counted.
     assert_eq!(
         readdress_legacy_quarantine(pg, None)
             .await
             .expect("no actor"),
-        QuarantineReaddress::NoConfiguredActor { remaining: 2 }
+        QuarantineReaddress::NoConfiguredActor { remaining: 3 }
     );
     assert_eq!(table_count(pg, "comm_maintenance").await, 0);
     for (id, _, _) in rows {
