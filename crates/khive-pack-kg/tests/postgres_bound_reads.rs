@@ -203,7 +203,21 @@ async fn seed_postgres(url: &PostgresUrl, schema: &str) -> Seeded {
         other_ns_entity,
         created_at_micros,
     };
+    seed_rows(url, schema, &seeded).await;
+    seeded
+}
 
+/// Write the rows `seed_postgres` describes for `seeded` into `schema`.
+async fn seed_rows(url: &PostgresUrl, schema: &str, seeded: &Seeded) {
+    let Seeded {
+        entity_a,
+        entity_b,
+        edge_ab,
+        note_a,
+        annotates_edge,
+        other_ns_entity,
+        ..
+    } = seeded.clone();
     let mut writer = PostgresStore::open(url, schema, OpenMode::ReadWrite)
         .await
         .expect("open read-write store for seeding");
@@ -231,7 +245,6 @@ async fn seed_postgres(url: &PostgresUrl, schema: &str) -> Seeded {
         .expect("seed tx");
     transaction.batch_execute(&sql).await.expect("seed rows");
     transaction.commit().await.expect("commit seed");
-    seeded
 }
 
 /// Seed an in-memory SQLite runtime with the exact same rows as `seed_postgres`.
@@ -1226,3 +1239,6 @@ async fn read_write_binding_waits_out_a_stopped_holders_claim() {
     })
     .await;
 }
+
+#[path = "postgres_bound_reads/bound_link.rs"]
+mod bound_link;

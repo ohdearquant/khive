@@ -115,6 +115,13 @@ impl<'a> PgWriteUnit<'a> {
 
     /// Commit the unit's transaction, return its connection to the pool, and release the write
     /// gate.
+    ///
+    /// Only a success reply to `COMMIT` settles the outcome. Every other result may follow a
+    /// commit that landed: an `ERROR` reply of any code (the server can raise one after the commit
+    /// record is durable, and the reply does not say where it was raised), a `FATAL` or `PANIC`
+    /// reply, and a `COMMIT` that gets no reply because the connection ends or fails first. Each
+    /// returns [`StorageError::WriteOutcomeUnknown`] with a fixed cause, discards the connection,
+    /// and claims no rollback. A caller reads the outcome back before writing again.
     pub async fn commit(mut self) -> StorageResult<()> {
         let held = self
             .guard
@@ -134,17 +141,24 @@ impl<'a> PgWriteUnit<'a> {
                 drop(held);
                 Ok(())
             }
-            Err(error) => {
-                if !held.store.roll_back_abandoned_transaction().await {
-                    let HeldUnit { store, _write_gate } = held;
-                    store.discard();
-                    drop(_write_gate);
-                } else {
-                    drop(held);
-                }
-                Err(driver(WRITE_UNIT_COMMIT)(error))
+            Err(_) => {
+                // Nothing read on this connection can say whether the commit landed. The
+                // connection is not reused, and the error names no driver text.
+                let HeldUnit { store, _write_gate } = held;
+                store.discard();
+                drop(_write_gate);
+                Err(commit_outcome_unknown())
             }
         }
+    }
+}
+
+/// The outcome of a `COMMIT` that was sent and got no success reply.
+fn commit_outcome_unknown() -> StorageError {
+    StorageError::WriteOutcomeUnknown {
+        source: Box::new(std::io::Error::other(
+            "COMMIT got no reply that settles its outcome",
+        )),
     }
 }
 
