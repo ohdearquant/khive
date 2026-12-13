@@ -43,6 +43,10 @@ pub(super) async fn prepare_multi_backend_mcp_command(
     a: &khive_mcp::args::Args,
     registrations: &khive_mcp::serve::ServeRegistrations,
 ) -> Result<Option<PreparedMultiBackendMcpHost>> {
+    // Only the daemon opens the stores in this mode, even with multiple backends.
+    if khive_mcp::args::daemon_only()? {
+        return Ok(None);
+    }
     a.resolve_bridge_read_only(false)?;
     // Discover topology with the shared database anchor (ADR-028, ADR-029).
     // Explicit --db/KHIVE_DB anchors it; otherwise discovery starts at cwd:

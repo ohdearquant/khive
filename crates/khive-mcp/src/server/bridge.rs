@@ -269,7 +269,7 @@ impl KhiveMcpServer {
         } else {
             #[cfg(unix)]
             {
-                bridge_diagnostics_value().ok_or_else(|| {
+                let mut result = bridge_diagnostics_value().ok_or_else(|| {
                     McpError::internal_error(
                         "bridge fallback total overflow",
                         Some(error_with_disposition(
@@ -277,33 +277,25 @@ impl KhiveMcpServer {
                             DomainDisposition::NotCommitted,
                         )),
                     )
-                })?
+                })?;
+                if self.daemon_only {
+                    result["daemon_only"] = json!(true);
+                }
+                if let Some(computer) = &self.computer {
+                    result["computer"] = json!({
+                        "label": computer.label(),
+                        "routed_requests": computer.routed_requests(),
+                    });
+                }
+                if let Some(share) = &self.share.bridge {
+                    result["share"] = share.diagnostics();
+                }
+                result
             }
             #[cfg(not(unix))]
             {
                 bridge_diagnostics_value()
             }
-        };
-        #[cfg(unix)]
-        let result = match (&self.computer, is_help) {
-            (Some(computer), false) => {
-                let mut result = result;
-                result["computer"] = json!({
-                    "label": computer.label(),
-                    "routed_requests": computer.routed_requests(),
-                });
-                result
-            }
-            _ => result,
-        };
-        #[cfg(unix)]
-        let result = match (&self.share.bridge, is_help) {
-            (Some(share), false) => {
-                let mut result = result;
-                result["share"] = share.diagnostics();
-                result
-            }
-            _ => result,
         };
         self.bridge_result_envelope(p, "bridge.diagnostics", result)
     }
@@ -520,6 +512,29 @@ impl KhiveMcpServer {
         p: RequestParams,
     ) -> Result<String, McpError> {
         let parsed = parse_request(&p.ops);
+        #[cfg(unix)]
+        if self.daemon_only {
+            let parsed = parsed.map_err(dsl_err_to_mcp)?;
+            if p.save_to.is_some()
+                || p.plan == Some(true)
+                || super::bridge_share::parsed_contains_bridge_share(&parsed)
+            {
+                return Err(invalid_request_error(
+                    "KHIVE_DAEMON_ONLY refuses save_to, plan=true and bridge.share".into(),
+                ));
+            }
+            if parsed_contains_bridge_diagnostics(&parsed) {
+                return self.bridge_diagnostics_response(&p, &parsed);
+            }
+            validate_request_overrides(&p, parsed.ops.len())?;
+            let mut p = p;
+            ensure_bridge_request_id(&mut p);
+            return self
+                .request_on_store(p, &parsed, |frame, _, _, _, _| {
+                    Box::pin(async move { Some(crate::daemon::forward_only(&frame).await) })
+                })
+                .await;
+        }
         if self.bridge_read_only {
             if let Some(plan) = self.plan_response(&p)? {
                 return Ok(plan);
@@ -900,6 +915,12 @@ impl KhiveMcpServer {
                     })),
                 ));
             }
+        }
+        #[cfg(unix)]
+        if self.daemon_only {
+            return Err(super::request_internal_error(
+                "daemon-only client has no local route".into(),
+            ));
         }
         self.dispatch_request_wire(p).await
     }

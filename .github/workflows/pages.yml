@@ -254,6 +254,13 @@ jobs:
           - [Architecture Decision Records](https://github.com/ohdearquant/khive/tree/main/docs/adr): the design contract
           EOF
 
+          # Reuse the README count checked against the live registry by the smoke test.
+          catalog=$(sed -n '/^The documented catalog exposes /p' README.md)
+          pattern='^The documented catalog exposes ([1-9][0-9]* verbs across [1-9][0-9]* packs) when those packs are selected together\.$'
+          if [[ ! $catalog =~ $pattern ]]; then
+            echo "Expected one catalog count in README.md" >&2
+            exit 1
+          fi
           # llms.txt — the llms.txt convention: short summary + linked index,
           # HTML and raw-markdown URLs for every page.
           {
@@ -261,7 +268,7 @@ jobs:
             echo
             echo "> A research knowledge graph runtime for AI agents: typed entities, a closed"
             echo "> 20-relation edge ontology, hybrid FTS+vector search, and GQL/SPARQL queries,"
-            echo "> all dispatched through one MCP tool (\`request\`). 197 verbs across 14 packs."
+            echo "> all dispatched through one MCP tool (\`request\`). ${BASH_REMATCH[1]}."
             echo
             echo "## Docs"
             echo

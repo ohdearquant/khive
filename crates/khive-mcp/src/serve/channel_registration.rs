@@ -23,6 +23,16 @@ pub struct ServeRegistrations {
 }
 
 impl ServeRegistrations {
+    #[cfg(unix)]
+    pub(super) fn require_daemon_client_compatible(&self) -> anyhow::Result<()> {
+        self.require_prebuilt_compatible()?;
+        anyhow::ensure!(
+            self.channels.is_empty() && self.residents.is_empty(),
+            "KHIVE_DAEMON_ONLY refuses local channels and residents"
+        );
+        Ok(())
+    }
+
     /// Create an empty per-boot registration bundle.
     pub fn new() -> Self {
         Self::default()

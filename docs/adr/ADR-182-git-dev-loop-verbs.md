@@ -3271,7 +3271,9 @@ cancellation or targets an individual job.
    are classified as writes, unavailable during degraded admission.
 3. Read the numbered pull request afresh. Require it open and unmerged in the verified
    repository, its head in that same repository and at `expected_head`. Use Amendment 42's
-   refusals and opener test. Anyone else needs an explicit allow from this verb's own
+   refusals and opener test. For these two writes, opener authority by receipt requires a
+   committed `git.pr_open` receipt whose URL exactly matches this pull request in the
+   currently verified repository. Anyone else needs an explicit allow from this verb's own
    `.others` policy. Carry the authority source and decision as there.
 
 ### A45.2 Bind the check to one current attempt
