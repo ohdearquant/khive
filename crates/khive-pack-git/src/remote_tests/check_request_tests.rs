@@ -450,7 +450,8 @@ async fn a45_243_workflow_state() {
     }
 }
 
-async fn uncertain(f: &Fixture, verb: &str, accepted: bool) {
+/// Returns the request's own receipt, read before `git.reconcile` writes a receipt of its own.
+async fn uncertain(f: &Fixture, verb: &str, accepted: bool) -> Receipt {
     let error = f
         .call(&f.actor, verb, args(f))
         .await
@@ -476,8 +477,10 @@ async fn uncertain(f: &Fixture, verb: &str, accepted: bool) {
         .await
         .unwrap();
     assert_eq!(reply["receipt"]["disposition"], "unknown");
+    assert_eq!(reply["receipt"]["id"].as_str(), Some(receipt.id.as_str()));
     assert_eq!(f.remote.state.lock().unwrap().calls.len(), before);
     assert_eq!(std::fs::read(f.dir.path().join("reads")).unwrap(), reads);
+    receipt
 }
 
 #[tokio::test]
@@ -523,24 +526,21 @@ async fn a45_244_outcomes() {
     for (verb, status) in [(CANCEL, "queued"), (RERUN, "completed")] {
         seed(&f, status);
         f.remote.state.lock().unwrap().control_status = Some(200);
-        uncertain(&f, verb, false).await;
-        assert_eq!(f.last(&f.actor).await.result["remote_status"], 200);
+        let receipt = uncertain(&f, verb, false).await;
+        assert_eq!(receipt.result["remote_status"], 200);
         seed(&f, status);
         f.remote.state.lock().unwrap().observation_error = Some(ApiFailure::Refused(
             ApiRefusal::from_response(403, b"", None),
         ));
-        uncertain(&f, verb, true).await;
-        assert_eq!(
-            f.last(&f.actor).await.result["observation_error"],
-            "remote_refused"
-        );
+        let receipt = uncertain(&f, verb, true).await;
+        assert_eq!(receipt.result["observation_error"], "remote_refused");
         seed(&f, status);
         f.remote.state.lock().unwrap().observation_error =
             Some(ApiFailure::Remote(RemoteError::RateLimited {
                 reset: Some(123),
             }));
-        uncertain(&f, verb, true).await;
-        assert!(f.last(&f.actor).await.result["rate_limit"]
+        let receipt = uncertain(&f, verb, true).await;
+        assert!(receipt.result["rate_limit"]
             .as_str()
             .unwrap()
             .contains("123"));
