@@ -917,16 +917,25 @@ making it binding would change what rows already granted allow. This amendment a
    before any capability is linked. An omitted `program` returns the stored row and never removes a restriction. No
    update verb is added.
 
-4. **Every decision source is held to the program.** `exec.run` builds the run from the stored definition: the
-   registered executable, then `fixed_args` in order (a file element contributes its path as one argument), then the
-   caller's `args` only when `extra_args` is `"append"`. Before materializing anything it checks, on the entries it is
-   about to materialize: each file element names a regular file (mode 644 or 755, not a symbolic link, with no
-   symbolic link among its parent directories) whose content ref equals the stored one; `cwd` is the tree root; the
-   tree id equals `tree` when one is stored; and no `args` were passed under `"none"`. A failed check refuses the run
-   whatever answered the policy question. This matters because a grant that does not match falls through to policy
-   and then to the side-effect default (`decide` in `crates/khive-pack-tool/src/policy.rs`), so a program constraint
-   enforced only as "the grant stops matching" would let a policy `allow`, or the `read` default, run a mismatching
-   program. A run that passes the policy question and fails this check is a refusal, not a different grant search.
+4. **Every decision source is held to the program.** Build the launch vector in order from the registered
+   executable, the fixed arguments (one path argument per file element) and, only under `"append"`, the caller's
+   arguments. Before materializing anything, check the immutable entries of the content-addressed input tree.
+   Each file element must name a regular file of mode 644 or 755 at the exact path, with no symbolic link in any
+   parent, and its content ref must equal the registered ref. Require the tree root as `cwd`, equality with
+   `tree` when pinned and an empty caller argument list under `"none"`.
+
+   For each invocation the daemon creates a fresh, empty, owner-only directory under an exec root no other
+   account can write (ADR-181, Run step 2). Refuse an existing directory, including an empty one. Materialize
+   only the checked entries from the same immutable objects, preserving their bytes and modes. Keep exclusive
+   control of the directory, its binding to the launch and the materialized paths through launch. This
+   excludes writes by every principal outside the daemon account and by the program before launch.
+   On supported hosts the daemon must establish and maintain the root and directory protections above,
+   supply exactly the checked entries and never reuse a root from another run. Refuse before spawning if
+   the host cannot maintain that exclusion, if the binding changes or if the checked inputs cannot be
+   supplied exactly. A final path check alone cannot establish exclusion.
+
+   A grant, an explicit policy and the side-effect default all require these checks. A failed check refuses
+   the run and ends the decision. Never fall through to another allow source.
 
 5. **The interpreter's bytes are pinned too.** A row carrying `program` also carries `executable_digest`, and the run
    executes the staged copy whose digest was compared, under ADR-181 Amendment 14's staging, deadline, size cap and
@@ -936,14 +945,23 @@ making it binding would change what rows already granted allow. This amendment a
    condition that failed, not a network one. Replacing the interpreter at its registered path would otherwise change
    the meaning of every approved program without moving any pin.
 
-6. **The receipts say which definition approved the run.** Amendment 6's `tool_check_decided` event gains the registry
-   id and definition digest the decision was evaluated against, and for `exec.run` the run's receipt id (null for
-   `tool.check`). The exec receipt records, outside its `sandbox` block so that a preflight refusal carries it: the
-   canonical program object or a content ref to its exact bytes, its BLAKE3 digest, the input tree id, the caller's
-   `args`, the effective argument vector, each file element's expected and observed content ref and mode, the expected
-   and observed executable digest, and a validation state of `not_checked`, `matched`, `mismatch` or `invalid` with the
-   failed condition named. An `allow` event beside a refused receipt is a valid pair: the policy question and the run's
-   admission are separate answers, as ADR-181 Amendment 14 item 7 already states for networked rows.
+6. **Receipts identify the approved definition without copying arguments.** Amendment 6's `tool_check_decided`
+   event gains the registry id and definition digest used for the decision and the `exec.run` receipt id
+   (null for `tool.check`). On the exec receipt, outside `sandbox`, include the registry id, definition digest,
+   the existing BLAKE3 digest of the canonical program, input tree id, expected and observed executable digests
+   and, in fixed-argument order, the file elements' positions, expected content refs, observed content refs and
+   allowed modes (644 or 755) and observed modes. Preserve an unavailable value as null.
+
+   Record `caller_arg_count` for the number of caller-supplied arguments and `effective_arg_count` for the length of
+   the built vector including the executable. Each is null until known. Zero supplied arguments count as zero.
+   Record the last validation stage and the state `not_checked`, `matched`, `mismatch` or `invalid`. A refusal
+   names the failed condition with a stable code. Mark `matched` only after all program checks have passed.
+   An `allow` event may accompany a refused receipt (ADR-181 Amendment 14 item 7).
+
+   On success and on refusal, including preflight, keep argument values, the program object, a reference to
+   the object's bytes and any new hashes of caller values or individual arguments out of the receipt, events,
+   refusal details and their read views. This includes literal fixed arguments, file path arguments and the
+   effective vector. Refer to a failing element by position. Do not echo the offending value in a reason.
 
 7. **Amendment 7's by-id check uses a pin that includes the program.** Its signature and predicate
    stay the same. A result of `true` means only that the grant is live for that pin and never asserts
@@ -965,7 +983,16 @@ read-only. Each limit, with what shows it:
   `PYTHONPATH`), and `HOME` is the run directory, so a tree can carry per-user startup files. An approver who wants an
   interpreter's isolation mode puts its flag among `fixed_args` (for Python, `-I`); khive does not add flags, classify
   interpreters or claim that any loader path is closed.
-- Materialized input files are writable, so the program can change a pinned file before it reads it again.
+- Exclusive control in item 4 ends at launch. The admitted program can write its tree and change a file
+  before reading it again. A host unable to maintain exclusivity through launch must refuse the run.
+- The daemon account is trusted. Owner-only permissions do not prevent interference by another process
+  running as that account. The amendment provides no guarantee against that interference.
+- The registry still holds the program definition. Receipt counts reveal lengths of argument lists.
+  Under `"append"` the receipt shows only the count of caller arguments. It cannot recover the suffix.
+  File content refs and the input tree id are retained deliberately as identifiers. Access to the bytes
+  they name is subject to blob access checks. Program output and files can contain values the program
+  writes. The rule for receipts does not redact those artifacts or make an argument a suitable place
+  for a secret.
 - An interpreter that evaluates its input, or a networked row that fetches code (ADR-181 Amendment 13), runs code no pin
   names.
 - `"append"` is broader than `"none"` by design, not certified safe: an appended argument can change what a pinned
@@ -1003,11 +1030,17 @@ control and asserts that no child process was spawned.
    arguments with spaces and quotes stay single arguments; `"none"` refuses any suffix; under `"append"` a suffix that
    changes the fixture's behaviour runs, showing that `"append"` admits more than the fixed program. Control: spawn
    with the caller's `args` in place of the built vector.
-4. File identity. Changed bytes at the pinned path, a missing entry, a symbolic link entry and a symbolic link parent
-   are each refused; a matching regular file runs. Control: check the path only, ignoring content ref and mode.
-   Beside a passing canonical path, register the same file with each forbidden spelling from item 1
-   and assert its named refusal. Run against a tree that would match only after path normalization
-   or case folding and assert exact lookup refuses it.
+4. File identity. Refuse changed bytes, a different content ref, a disallowed mode, a missing entry and a
+   symbolic link at the file or a parent. Run each permitted mode with matching bytes. Refuse each forbidden
+   spelling in item 1 at registration. Refuse a tree requiring normalization or case folding to match.
+   Two concurrent invocations of the same input use disjoint fresh roots and launch the checked bytes.
+   Verify the daemon created each directory with owner-only permissions and wrote the checked objects.
+   Force an existing empty directory, a directory created by another principal, permissions admitting
+   another account, an exec root writable by another account, premature program access, a changed root
+   binding and a substituted file between check and launch, one at a time. Each refuses with zero launches.
+   A host lacking the required exclusion refuses even when the file is unchanged. After a successful launch
+   the fixture can still write its tree. Controls ignore a content ref, reuse a directory or allow launch
+   after exclusion is lost. Each must break the corresponding assertion.
 5. Working directory. The root runs; a subdirectory holding a same-named different script is refused, and so is a
    symbolic link resolving to the root. Rows without `program` keep accepting a valid subdirectory. Control: join the
    requested `cwd` silently.
@@ -1022,10 +1055,19 @@ control and asserts that no child process was spawned.
    startup file under `HOME`, and a module on an allowed `PYTHONPATH`, each printing a marker. Each marker is first
    shown to load without isolation on that exact interpreter, then shown absent with `-I` among `fixed_args`. An
    interpreter or version not present is reported as not run, never as passed. Control: remove `-I`.
-10. Receipts. A grant-allowed, file-mismatching run leaves one `allow` event naming the definition and the run and a
-    correlated refused receipt in state `mismatch`; `tool.check` leaves no match state; an event append failure prevents
-    the launch; a passing run's recorded argument vector equals the spawned one and its recorded program bytes rehash to
-    its recorded digest. Control: record `matched` at the policy answer, before the file checks.
+10. Receipts. A grant-allowed file mismatch leaves one `allow` event naming the definition and run, and a
+    correlated refusal in state `mismatch`. A check by `tool.check` has no run id or match state. Failure to
+    append the required event prevents launch. Compare the definition and program digests with independently
+    computed values from the registration fixture. Use fresh synthetic markers for literal, path and caller
+    arguments. Construct a synthetic credential-shaped caller argument at test time and include it among
+    the markers. Keep the value out of source and test diagnostics. Compare the exact launch vector in the
+    fixture. Check both counts, file positions, refs, modes, stage and state in the receipt for an empty
+    suffix, multiple arguments, an early refusal before vector construction and a refusal after construction.
+    Distinguish null counts from zero.
+    Inspect stored rows, audit payloads, refusal details, `exec.receipt` and `exec.runs` for both successful
+    and refused calls. Require absence of the markers, copied program or reference to its bytes, caller hashes
+    and individual argument hashes. Controls mark `matched` at the policy decision, persist a marker or
+    its digest, or record a zero count before building the vector. Each must fail its own assertion.
 11. Malformed state. A malformed, null or unknown-version `program`, a non-`exec` source, a bad content ref or digest,
     an unsafe path and an argument list one over each size limit are refused at registration and again at run time when
     written straight to storage, whatever policy answers. Controls: read a malformed `program` as absent; default
