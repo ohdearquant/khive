@@ -31,7 +31,7 @@ An always-machine-readable copy of this page is at
 | `code`      | 7     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
-| `tool`      | 18    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
+| `tool`      | 19    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
 | `exec`      | 9     | `KHIVE_PACKS=kg,exec`                      | Yes                 |
 
 `git` also registers the `commit` / `issue` / `pull_request` note kinds and the shared
@@ -83,7 +83,7 @@ use the filesystem backend; the S3 backend retains `blob.put` / `blob.get` / `bl
 and refuses creation of new staging with `Unsupported`. Server file transfers
 require a separate opt-in.
 
-`tool` (`tool.register`, `tool.ingest`, `tool.suggest`, `tool.describe`, `tool.list`, `tool.check`,
+`tool` (`tool.register`, `tool.ingest`, `tool.suggest`, `tool.describe`, `tool.read`, `tool.list`, `tool.check`,
 `tool.request`, `tool.grant`, `tool.deny`, `tool.revoke`, `tool.requests`, `tool.policy`, `tool.policies`)
 keeps a namespace-scoped registry of tools, skills, plugins and verbs as kg entities, joins them to
 capability concepts with `implements` edges, and answers what a caller may call (ADR-180).
@@ -4137,7 +4137,7 @@ request(ops="blob.commit(upload_id=\"<32-char-hex>\")")
 - [ADR-016: request DSL](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-016-request-dsl.md)
 - [ADR-002: Closed Edge Ontology](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-002-edge-ontology.md)
 
-## `tool` pack — 18 verbs
+## `tool` pack — 19 verbs
 
 Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb`, tagged
 `tool-registry`; capabilities are `concept` entities typed `capability` joined by `implements` edges
@@ -4146,9 +4146,16 @@ Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb
 
 ### `tool.register` — Commissive
 
-`tool.register(name, kind="tool", description, schema, source, side_effect="write", trust="external", network, executable_digest, capabilities=[], tags=[])`.
+`tool.register(name, kind="tool", description, schema, source, side_effect="write", trust="external", network, executable_digest, capabilities=[], tags=[], body, body_ref, media_type)`.
 Creates the object or returns the existing one by name (`created: false`); capabilities are created when
 absent and linked.
+
+`body` supplies text; `body_ref` names an existing blob. Supply at most one, with optional
+`media_type` (default `text/plain`). The body is stored as a role-keyed rendition of the registry
+row. Registering a changed body replaces that rendition and records the new content digest;
+omitting it preserves the existing rendition. Body publication requires the tool registry on the
+main backend and a configured blob store. The row and its body are written separately; a failed
+body publication can leave the row without the requested body.
 
 `network="outbound"` declares that runs of an `exec:` registration need outbound network, and requires
 `executable_digest`, the BLAKE3 digest of the registered file as 64 lowercase hexadecimal characters
@@ -4162,21 +4169,32 @@ before any update or capability link. A registration that passes neither key ret
 
 `tool.ingest(source="khive")` registers every loaded verb under `khive:<pack>` with one capability per
 pack; `tool.ingest(source="mcp", server, tools=[...])` registers an MCP `tools/list` payload under
-`mcp:<server>`. Returns `registered` and `existing` counts.
+`mcp:<server>`. `tool.ingest(source="skills:<dir>")` reads `SKILL.md` in that directory and its
+immediate subdirectories, storing each file as the body. The directory must be under the import root
+and server file transfers must be enabled. It accepts at most 1,000 entries and 1 MiB per skill file.
+Returns `registered` and `existing` counts.
 
 ### `tool.suggest` — Assertive
 
 `tool.suggest(query, limit=10, kind, actor)`: hybrid search over the registry merged with capability
 concepts expanded through `implements`; each hit carries `score`, `via` (capability names) and the
-caller's `decision`.
+caller's `decision`, as well as `has_body` and `body_size`. Body text is not indexed for suggestion.
 
 ### `tool.describe` / `tool.list` — Assertive
 
-`tool.describe(tool, actor)` returns the full object with `schema`, `capabilities` and `decision`;
+`tool.describe(tool, actor)` returns the full object with `schema`, `capabilities`, `decision`,
+`has_body` and `body_size`;
 `tool.list(kind, limit=100, offset=0)` pages the registry. `source` keeps rows whose source equals the value
 and `source_prefix` rows whose source starts with it (case-sensitive, for example `mcp:`); the two do not
 combine. With `include_decision=true` each row carries `decision` for `actor` (default the caller), as
 `tool.describe` reports it, and the response names the `actor`.
+
+### `tool.read` — Assertive
+
+`tool.read(tool, start_line, end_line)` reads the stored body as UTF-8 text after the decision
+for the caller as reported by `tool.describe`. Both line bounds are optional, one-based and inclusive. The result
+also carries the content reference, media type and size in bytes. A missing body or a decision
+other than `allow` is refused.
 
 ### `tool.check` — Assertive
 

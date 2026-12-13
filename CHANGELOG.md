@@ -252,6 +252,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   note would not be lost. Without a note it is still a read assertion that writes nothing. Inside
   an atomic batch a same-status note is still refused, since that step cannot write (#7558).
 
+### Tool registry
+
+- **Registry rows can store and return a body.** `tool.register` accepts text or an existing blob reference as a body rendition. `tool.read` returns its text under the registry decision, optionally restricted to a line range. `tool.ingest` can read skill files under the configured import root and store their bodies. `tool.describe` and `tool.suggest` report body presence and size. Body text is not indexed for suggestion (#7606).
+
 ### Upgrade notes
 
 - **Daemon protocol version 9 requires matching bridge and daemon versions.**

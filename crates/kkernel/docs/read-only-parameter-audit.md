@@ -2,8 +2,8 @@
 
 The `gate_operation_census` test pins the declared parameter names, type hints and
 required flags of every registered operation classified as `Read`. The baseline
-in `tests/fixtures/read-parameter-signatures.json` contains 128 handlers and 552
-parameters at domain-effects-v62. The first review used the literal `HandlerDef`
+in `tests/fixtures/read-parameter-signatures.json` contains 129 handlers and 556
+parameters at domain-effects-v63. The first review used the literal `HandlerDef`
 and `ParamDef` declarations at `a4d5ca7b3715cdf7f0bcb4f7dae0e4acc92e00c1` and
 `08293b5f52f81a37da94310938a5abac4c3d5467`. Later additions are recorded
 below. Shared constants and constant parameter
@@ -166,6 +166,10 @@ from verified bytes after hydration. These parameters do not write an object.
   the repository and reads the run and its current attempt's jobs. Neither
   listing stores a log. `git.job_log` publishes a blob and is classified as
   `Write` alongside `git.check_log`.
+
+`tool.read` (`tool`, `start_line`, `end_line`) resolves the registry row, evaluates its decision
+without a receipt, reads the body rendition and returns the selected lines of the hydrated text.
+The line bounds do not write.
 
 ## Validation
 

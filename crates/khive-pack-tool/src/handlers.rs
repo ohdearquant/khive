@@ -25,10 +25,13 @@ use crate::vocab::{
 };
 use crate::RegistryPin;
 
+mod body_read;
 mod call;
 mod correct_source;
 mod restore;
+mod skills;
 mod unregister;
+pub(crate) use body_read::read;
 pub(crate) use call::call;
 pub(crate) use correct_source::correct_source;
 pub(crate) use restore::restore;
@@ -186,6 +189,33 @@ fn full(e: &Entity) -> Value {
     v["created_at"] = json!(micros_to_iso(e.created_at));
     v["updated_at"] = json!(micros_to_iso(e.updated_at));
     v
+}
+
+async fn body_metadata(
+    rt: &KhiveRuntime,
+    id: Uuid,
+) -> Result<Option<khive_storage::Attachment>, RuntimeError> {
+    if rt.backend_id().as_str() != "main" {
+        return Ok(None);
+    }
+    Ok(rt.core().attachments()?.get_attachment(id, "body").await?)
+}
+
+async fn publish_body(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    id: Uuid,
+    bytes: Vec<u8>,
+    media_type: Option<String>,
+) -> Result<(khive_storage::Attachment, bool), RuntimeError> {
+    if rt.backend_id().as_str() != "main" {
+        return Err(RuntimeError::InvalidInput(
+            "registry bodies require the main backend".into(),
+        ));
+    }
+    rt.core()
+        .publish_record_attachment(token, id, "body".into(), bytes, media_type)
+        .await
 }
 
 /// The side effect a decision on this registration uses: the stricter of the
@@ -981,6 +1011,61 @@ pub(crate) async fn register(
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
+    let body = match params.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_bytes().to_vec()),
+        Some(_) => return Err(RuntimeError::InvalidInput("body must be a string".into())),
+    };
+    let body_ref = opt_str(&params, "body_ref")?;
+    if body.is_some() && body_ref.is_some() {
+        return Err(RuntimeError::InvalidInput(
+            "body and body_ref cannot be supplied together".into(),
+        ));
+    }
+    let media_type = opt_str(&params, "media_type")?;
+    if media_type.is_some() && body.is_none() && body_ref.is_none() {
+        return Err(RuntimeError::InvalidInput(
+            "media_type requires body or body_ref".into(),
+        ));
+    }
+    let body = if let Some(reference) = body_ref {
+        let reference = khive_storage::ContentRef::from_hex(reference).map_err(|_| {
+            RuntimeError::InvalidInput("body_ref must be a valid content reference".into())
+        })?;
+        let core = rt.core();
+        let size = core
+            .require_blob_store()?
+            .size(&reference)
+            .await?
+            .ok_or_else(|| RuntimeError::NotFound(format!("body blob {reference}")))?;
+        if size > khive_storage::MAX_BLOB_WHOLE_BYTES {
+            return Err(RuntimeError::InvalidInput(
+                "body exceeds the blob size limit".into(),
+            ));
+        }
+        let verified = core
+            .require_blob_hydrator()?
+            .hydrate_verified(&reference, size)
+            .await?;
+        Some(verified.bytes().to_vec())
+    } else {
+        body
+    };
+    if let Some(bytes) = &body {
+        if rt.backend_id().as_str() != "main" {
+            return Err(RuntimeError::InvalidInput(
+                "registry bodies require the main backend".into(),
+            ));
+        }
+        rt.core().require_blob_store()?;
+        if bytes.len() as u64 > khive_storage::MAX_BLOB_WHOLE_BYTES {
+            return Err(RuntimeError::InvalidInput(
+                "body exceeds the blob size limit".into(),
+            ));
+        }
+        std::str::from_utf8(bytes)
+            .map_err(|_| RuntimeError::InvalidInput("body must be valid UTF-8".into()))?;
+    }
     let schema = match params.get("schema") {
         None | Some(Value::Null) => None,
         Some(v @ Value::Object(_)) => Some(v.clone()),
@@ -1013,6 +1098,19 @@ pub(crate) async fn register(
     };
     let (entity, created, updated, capabilities) =
         register_with_updates(rt, token, spec, Some(supplied)).await?;
+    let mut body_attachment = None;
+    let mut body_changed = false;
+    if let Some(bytes) = body {
+        let media_type = Some(media_type.unwrap_or_else(|| "text/plain".into()));
+        let previous = body_metadata(rt, entity.id).await?;
+        let digest = khive_storage::ContentRef::from_digest_bytes(blake3::hash(&bytes).as_bytes());
+        let changed = previous
+            .as_ref()
+            .is_none_or(|old| old.content_ref != digest || old.media_type != media_type);
+        let (attachment, _) = publish_body(rt, token, entity.id, bytes, media_type).await?;
+        body_changed = changed;
+        body_attachment = Some(attachment);
+    }
     Ok(json!({
         "ok": true,
         "created": created,
@@ -1020,6 +1118,8 @@ pub(crate) async fn register(
         "unchanged": !created && !updated,
         "tool": summary(&entity),
         "capabilities": capabilities,
+        "body_changed": body_changed,
+        "body": body_attachment.map(|a| json!({"content_ref": a.content_ref, "media_type": a.media_type, "size_bytes": a.size_bytes})),
     }))
 }
 
@@ -1116,9 +1216,16 @@ pub(crate) async fn ingest(
                 }
             }
         }
+        other if other.starts_with("skills:") => {
+            let (new_count, existing_count, new_names) =
+                skills::ingest(rt, token, other, trust.as_deref()).await?;
+            registered += new_count;
+            existing += existing_count;
+            names.extend(new_names);
+        }
         other => {
             return Err(RuntimeError::InvalidInput(format!(
-                "source must be khive or mcp; got {other:?}"
+                "source must be khive, mcp or skills:<dir>; got {other:?}"
             )))
         }
     }
@@ -1251,6 +1358,9 @@ pub(crate) async fn suggest(
         )
         .await?;
         let mut item = summary(&entity);
+        let body = body_metadata(rt, entity.id).await?;
+        item["has_body"] = json!(body.is_some());
+        item["body_size"] = json!(body.and_then(|attachment| attachment.size_bytes));
         item["score"] = json!(score);
         item["via"] = json!(caps);
         item["decision"] = decision.to_json();
@@ -1288,6 +1398,9 @@ pub(crate) async fn describe(
     )
     .await?;
     let mut v = full(&entity);
+    let body = body_metadata(rt, entity.id).await?;
+    v["has_body"] = json!(body.is_some());
+    v["body_size"] = json!(body.and_then(|attachment| attachment.size_bytes));
     v["capabilities"] = json!(capabilities);
     v["decision"] = decision.to_json();
     v["actor"] = json!(actor);
