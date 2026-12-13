@@ -456,6 +456,46 @@ async fn missing_sources_name_direct_sources_through_a_chain() {
 }
 
 #[tokio::test]
+async fn check_settles_a_reverse_chain_with_linear_source_lookups() {
+    use crate::text::NORMALIZATIONS;
+
+    const N: u32 = 128;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    // Graph items are visited by name. Only the last depends on an answer.
+    let name = |i| format!("Line {i:03}");
+    let mut items: Vec<_> = (0..N)
+        .map(|i| computes(&name(i), i + 1, &name(i), &[&name(i + 1)]))
+        .collect();
+    items.push(asks("Input", N + 1, &name(N)));
+    let mut doc = document(json!(items));
+    doc["fields"] = Value::Array((0..=N).map(|i| field(&name(i))).collect());
+    load(&ctx, json!({"document": doc})).await.expect("load");
+
+    // Each source lookup folds its subject. The old fixed-point loop alone
+    // needs at least N*(N+1)/2 folds. Allow room for the rest of the check.
+    NORMALIZATIONS.set(0);
+    let reply = check(
+        &ctx,
+        json!({"forms": ["CL-1"],
+        "answers": [{"subject":"applicant", "field":name(N), "value":"a"}]}),
+    )
+    .await
+    .expect("check");
+    let folds = NORMALIZATIONS.get();
+    let lines = reply["computed_lines"].as_array().expect("computed lines");
+    assert_eq!(lines.len(), N as usize);
+    for (line, i) in lines.iter().zip(0..N) {
+        assert_eq!(line["label"], name(i));
+        assert_eq!(line["missing_sources"], json!([]));
+        assert_eq!(line["computed_from"][0]["field"], name(i + 1));
+        assert_eq!(line["evaluated"], false);
+    }
+    assert!(folds > 0 && folds <= 24 * lines.len(), "{folds} folds");
+}
+
+#[tokio::test]
 async fn a_rule_on_a_computed_line_is_unchecked_and_an_answer_to_it_holds_no_premise() {
     let harness = Harness::new();
     let token = harness.token();
@@ -570,7 +610,7 @@ async fn lint_reads_the_revision_clean_and_flags_a_missing_source_field() {
         problems[0]["problem"]
             .as_str()
             .expect("problem")
-            .contains("computed_source_missing"),
+            .contains("computed_source_malformed"),
         "{flagged}"
     );
     assert_eq!(flagged["clean"], false, "{flagged}");
@@ -888,6 +928,44 @@ async fn check_refuses_a_computing_line_whose_stored_sources_cannot_be_read() {
         assert!(
             message.contains("computed_source_malformed") && message.contains("Age band"),
             "{case}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stored_source_must_name_a_field_but_its_id_remains_readable() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    load(
+        &ctx,
+        json!({"document": document(json!([dob(), age_band()]))}),
+    )
+    .await
+    .expect("load");
+    let form = graph(&ctx).await.of_type(FORM)[0].id;
+    for id in [Uuid::nil(), form] {
+        let stored = json!([{"subject": "applicant", "field": id.to_string()}]);
+        store_member(&ctx, "Age band", "computed_from", stored.clone()).await;
+        let message = refused(check(&ctx, json!({"forms": ["CL-1"]})).await);
+        let report = lint(&ctx, json!({})).await.expect("lint");
+        let problems = report["computed_lines"].as_array().expect("computed_lines");
+        assert_eq!(problems.len(), 1, "{report}");
+        for problem in [
+            message.as_str(),
+            problems[0]["problem"].as_str().expect("problem"),
+        ] {
+            assert!(
+                problem.contains("computed_source_malformed") && problem.contains("Age band"),
+                "{problem}"
+            );
+        }
+        let read = neighbourhood(&ctx, json!({"node": "CL-1"}))
+            .await
+            .expect("read");
+        assert_eq!(
+            item_labelled(&read, "Age band").expect("item")["computed_from"],
+            stored
         );
     }
 }

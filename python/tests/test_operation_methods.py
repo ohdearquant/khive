@@ -81,7 +81,41 @@ OPERATION_CASES = [
         {"approvers": {}},
         {"goal": "goal", "trace": "trace", "type": "type", "approvers": {}},
     ),
+    ("facts", ["op"], {}, {"operation": "op"}),
+    ("conform", ["op"], {}, {"operation": "op"}),
+    ("frontier", ["op"], {"forms": ["F"]}, {"operation": "op", "forms": ["F"]}),
+    (
+        "define",
+        [{}],
+        {"effective_from": "2026-01-01T00:00:00Z"},
+        {"document": {}, "effective_from": "2026-01-01T00:00:00Z"},
+    ),
 ]
+
+# Exercise keyword-only filters with the same default and override checks.
+for method, options in (
+    ("open", {"type": "permit", "as_of": "2026-01-01T00:00:00Z"}),
+    ("open", {"type": "permit", "version": 2, "unapproved": False}),
+    ("facts", {"operation": "op", "as_of": "2026-01-01T00:00:00Z", "basis": "recorded"}),
+    ("traces", {"identity": {"kind": "party", "key": "a"}, "typed": False}),
+    ("list", {"type": "permit", "parent": "op", "page": {"size": 3}}),
+    (
+        "contract",
+        {
+            "type": "permit",
+            "version": 2,
+            "type_namespace": "office",
+            "as_of": "2026-01-01T00:00:00Z",
+        },
+    ),
+    ("contract", {"proposal": "proposal-id"}),
+    (
+        "conform",
+        {"operations": ["a", "b"], "type": "permit", "version": 2, "type_namespace": "office"},
+    ),
+    ("conform", {"operation": "op", "proposal": "proposal-id"}),
+):
+    OPERATION_CASES.append((method, [], options, copy.deepcopy(options)))
 
 
 @pytest.mark.parametrize("method,args,kwargs,expected", OPERATION_CASES)

@@ -16,7 +16,8 @@ use super::Ctx;
 use super::{params, premises, rule_origin};
 use crate::store::{
     aliases, definition, invalid, is_general, is_stating, is_system, label, line_relation, prop,
-    prop_text, props, scalar, strings, type_of, wordings, Graph, FORM_KEY_SEPARATOR,
+    prop_text, props, scalar, strings, type_of, wordings, FormLookupError, Graph,
+    FORM_KEY_SEPARATOR,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -236,17 +237,8 @@ fn find_node<'g>(graph: &'g Graph, spec: &str) -> Result<&'g Entity, RuntimeErro
     }
     match graph.find_form(spec) {
         Ok(found) => return Ok(found),
-        // A form ID loaded at several revisions is refused naming them, as forms.fields refuses
-        // it, and is never read as a field or a term spelled the same.
-        Err(several)
-            if graph
-                .of_type(FORM)
-                .iter()
-                .any(|f| prop_text(f, "form_id").as_deref() == Some(spec)) =>
-        {
-            return Err(several)
-        }
-        Err(_) => {}
+        Err(error @ FormLookupError::Ambiguous(_)) => return Err(error.into()),
+        Err(FormLookupError::Missing(_)) => {}
     }
     if let Ok(found) = graph.find_field(spec) {
         return Ok(found);

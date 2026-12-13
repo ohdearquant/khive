@@ -1374,14 +1374,11 @@ fn every_member() -> Value {
     })
 }
 
-/// forms.load refuses a member outside `DOCUMENT_MEMBERS` before it reads the document, so the
-/// list and what the load reads must hold the same members. Each listed member is read: a
-/// document carrying all of them loads, and the same document with one member given a value of
-/// the wrong shape is refused naming that member. Each member the load reads by name is listed:
-/// the readers in write.rs and lines.rs take a member as `(doc, "name")`, and the two printed
-/// identifiers are read by `params::validate_printed_identifiers`.
+/// Every allowed name has an observable shape check. A reader requesting an
+/// unlisted member is refused even when that member is absent.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_document_members_are_the_members_the_load_reads() {
+    use super::params::DOCUMENT_MEMBERS;
     let listed: std::collections::BTreeSet<&str> = DOCUMENT_MEMBERS.iter().copied().collect();
     assert_eq!(
         listed.len(),
@@ -1419,18 +1416,12 @@ async fn the_document_members_are_the_members_the_load_reads() {
         );
     }
 
-    let mut read = std::collections::BTreeSet::new();
-    for source in [include_str!("write.rs"), include_str!("lines.rs")] {
-        for (at, opening) in source.match_indices("(doc, \"") {
-            let rest = &source[at + opening.len()..];
-            read.insert(&rest[..rest.find('"').expect("a closing quote")]);
-        }
+    let doc = LoadDocument::new(document.as_object().expect("document"));
+    for member in DOCUMENT_MEMBERS {
+        assert!(doc.member(member).expect("listed member").is_some());
     }
-    read.extend(["printed_number", "printed_edition"]);
-    assert_eq!(
-        read, listed,
-        "the members the load reads by name are the listed members"
-    );
+    let refusal = params::list(&doc, "misspelled_items").expect_err("an undeclared read must fail");
+    assert!(refusal.to_string().contains("misspelled_items"));
 }
 
 #[path = "write_replay_units_tests.rs"]

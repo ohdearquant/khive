@@ -450,6 +450,23 @@ struct EdgeReads {
     incoming: HashSet<Uuid>,
 }
 
+/// Only a miss permits looking up the same spelling as a field or term.
+#[derive(Debug)]
+pub(crate) enum FormLookupError {
+    Missing(String),
+    Ambiguous(String),
+}
+
+impl From<FormLookupError> for RuntimeError {
+    fn from(error: FormLookupError) -> Self {
+        match error {
+            FormLookupError::Missing(message) | FormLookupError::Ambiguous(message) => {
+                invalid(message)
+            }
+        }
+    }
+}
+
 /// Every live forms node of a namespace and the forms edges between them.
 pub(crate) struct Graph {
     nodes: HashMap<Uuid, Entity>,
@@ -847,12 +864,12 @@ impl Graph {
     }
 
     /// A form by id, by form id, or by `form_id@revision`.
-    pub(crate) fn find_form(&self, spec: &str) -> Result<&Entity, RuntimeError> {
+    pub(crate) fn find_form(&self, spec: &str) -> Result<&Entity, FormLookupError> {
         if let Ok(id) = Uuid::parse_str(spec) {
             return self
                 .get(id)
                 .filter(|e| type_of(e) == FORM)
-                .ok_or_else(|| invalid(format!("no form has id {spec}")));
+                .ok_or_else(|| FormLookupError::Missing(format!("no form has id {spec}")));
         }
         let (form_id, revision) = match spec.rsplit_once(FORM_KEY_SEPARATOR) {
             Some((form_id, revision)) => (form_id, Some(revision)),
@@ -868,8 +885,8 @@ impl Graph {
             .collect();
         match hits.as_slice() {
             [one] => Ok(one),
-            [] => Err(invalid(format!("no form {spec} is loaded"))),
-            many => Err(invalid(format!(
+            [] => Err(FormLookupError::Missing(format!("no form {spec} is loaded"))),
+            many => Err(FormLookupError::Ambiguous(format!(
                 "form {form_id} is loaded at several revisions ({}); name one as {form_id}@<revision>",
                 many.iter()
                     .filter_map(|e| prop_text(e, "revision"))
@@ -982,13 +999,12 @@ impl Graph {
     pub(crate) fn items_in(&self, container: Uuid) -> Vec<Uuid> {
         let mut items = Vec::new();
         let mut pending = vec![container];
-        let mut seen = vec![container];
+        let mut seen = HashSet::from([container]);
         while let Some(next) = pending.pop() {
             for child in self.out(next, EdgeRelation::Contains) {
-                if seen.contains(&child) {
+                if !seen.insert(child) {
                     continue;
                 }
-                seen.push(child);
                 if self.is(child, FORM_ITEM) {
                     items.push(child);
                 } else if self.is(child, FORM_SECTION) {

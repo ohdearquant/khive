@@ -146,6 +146,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two or more operations now places a step after the step the group's `on_document_order` puts
   directly before it, and that line's source names the pairs it read; a candidate from such a
   group can therefore differ from the one proposed before (ADR-222 Amendment 44, #7758).
+- A stored `computed_from` source whose field id names no field is now refused as malformed:
+  `forms.check` refuses the check with `computed_source_malformed`, naming the item, where it
+  listed the source as missing under its bare id, and `forms.lint` reports the same code where it
+  reported `computed_source_missing`. A read of the item still shows the stored entry, so the
+  damaged source can be repaired (#7704).
+- `forms.check` settles computed lines in dependency order, looking each source up once, where it
+  rescanned the checked forms for every source on every pass; a long chain of computed lines no
+  longer costs time quadratic in its length. The reply is unchanged (#7705).
+- `forms.neighbourhood` tells a missing form from a form ID loaded at several revisions in its
+  one form lookup, so a node name that names no form goes on to fields and terms without a second
+  scan of the forms. Replies are unchanged (#7791).
 
 ### Knowledge graph
 
@@ -234,6 +245,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   locally. Destinations remain confined to `KHIVE_SAVE_TO_ROOT` (default
   `~/.khive/exports`) (#7606).
 
+### Python client
+
+- **`Khive` and `Khive.local` accept `visible_namespaces`.** The list is passed to the session
+  for the local daemon connection, travels on each request frame and defaults to empty. An
+  operation's own `namespace` argument is unchanged, and `HttpTransport` still omits the list and
+  takes identity from the API key (#7784).
+- **Added: the Python client reads operation facts, contracts and conformance.**
+  `db.operation.facts`, `db.operation.contract` and `db.operation.conform` call the verbs of the
+  same names; `list` filters headers by `type` and `parent`, `traces` filters by `identity`,
+  `frontier` takes `forms`, `define` takes `effective_from`, and `open` takes `as_of` and
+  `unapproved` (#7758).
+
 ### Packaging
 
 - **Added: a standalone `kkernel` archive on each stable release.** Publishing a release now
@@ -251,6 +274,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The task's status is not moved and no transition is counted. It used to refuse the call so the
   note would not be lost. Without a note it is still a read assertion that writes nothing. Inside
   an atomic batch a same-status note is still refused, since that step cannot write (#7558).
+- **Added: `gtd.assign` takes `to` as an alias for `assignee`.** A request that supplies both
+  spellings is refused, even when they agree or one is null (#7558).
 
 ### Tool registry
 
@@ -342,6 +367,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Publishing a held version again with another `effective_from` is refused.** A caller that
   republished a version to move the time it takes effect from publishes a new version with that
   time; the held version keeps its own.
+
+### Documentation
+
+- The multi-backend guide says which `link` calls cross backends: a single link sent through the
+  multi-backend MCP server with full UUIDs for both endpoints. A bulk `links` array, a name or a
+  short ID, and a direct registry call resolve both endpoints on the local backend.
 
 ### Security
 
