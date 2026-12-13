@@ -264,6 +264,9 @@ They list workflow runs and jobs without changing the repository. `git.job_log`
 is `Write` because it publishes the cleaned log of a completed job to the blob
 store, just as `git.check_log` does. All three use repository read access.
 
+Revision `domain-effects-v63` classifies `tool.read` as `Read`: it evaluates the
+caller's decision and reads the stored body without writing a receipt.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -530,6 +533,7 @@ store, just as `git.check_log` does. All three use repository read access.
 | `tool.policies`                   | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.policy`                     | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.policy_delete`              | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
+| `tool.read`                       | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.register`                   | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.request`                    | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |
 | `tool.requests`                   | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                               |

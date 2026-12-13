@@ -8,7 +8,7 @@ WHERE namespace = ?3
         OR (
             registry_id IS NULL AND definition_digest IS NULL
             AND status IN ('requested', 'granted', 'denied')
-            AND CAST(tool AS BLOB) = CAST(?5 AS BLOB)
+            AND CAST(lower(tool) AS BLOB) = CAST(lower(?5) AS BLOB)
             AND instr(CAST(tool AS BLOB), X'2A') = 0
         )
     );
