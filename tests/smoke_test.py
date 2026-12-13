@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 
 from documented_verb_counts import validate_documented_counts
 from documented_guide_tables import validate_guide_verb_tables
+import mcp_stdio
 from kkernel_binary import resolve_binary_path
 
 BINARY = resolve_binary_path()
@@ -56,11 +57,7 @@ def smoke_child_env(source=None) -> dict[str, str]:
     dropped (config, packs, namespace, actor, output format alike), so the
     child resolves its own defaults; a test that needs a KHIVE_* value sets
     it on the returned mapping."""
-    base = os.environ if source is None else source
-    env = {k: v for k, v in base.items() if not k.startswith("KHIVE_")}
-    env["HOME"] = _SMOKE_HOME.name
-    env["KHIVE_NO_DAEMON"] = "1"
-    return env
+    return mcp_stdio.child_env(_SMOKE_HOME.name, source)
 
 
 request_id = 0
@@ -73,19 +70,11 @@ def next_id():
 
 
 def send(proc, method, params=None):
-    msg = {"jsonrpc": "2.0", "id": next_id(), "method": method}
-    if params is not None:
-        msg["params"] = params
-    line = json.dumps(msg) + "\n"
-    proc.stdin.write(line.encode())
-    proc.stdin.flush()
+    mcp_stdio.write_request(proc, next_id(), method, params)
 
 
 def recv(proc):
-    line = proc.stdout.readline()
-    if not line:
-        raise RuntimeError("MCP server closed stdout")
-    return json.loads(line)
+    return mcp_stdio.read_response(proc)
 
 
 def _call_request_raw(proc, ops_string):
@@ -95,23 +84,7 @@ def _call_request_raw(proc, ops_string):
     JSON regardless of the server's default_output_format configuration.
     """
     send(proc, "tools/call", {"name": "request", "arguments": {"ops": ops_string, "format": "json"}})
-    resp = recv(proc)
-    if "error" in resp:
-        raise RuntimeError(f"MCP error calling request: {resp['error']}")
-    result = resp.get("result", {})
-    content = result.get("content", [])
-    text = content[0]["text"] if content else ""
-    try:
-        body = json.loads(text) if text else None
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"request returned invalid JSON: {text}") from exc
-    if result.get("isError") and not (
-        isinstance(body, dict)
-        and isinstance(body.get("results"), list)
-        and isinstance(body.get("summary"), dict)
-    ):
-        raise RuntimeError(f"request returned protocol error: {text or '(no text)'}")
-    return body
+    return mcp_stdio.request_body(recv(proc))
 
 
 def call_verb(proc, name, args):
@@ -123,15 +96,7 @@ def call_verb(proc, name, args):
     """
     ops = json.dumps([{"tool": name, "args": args}])
     body = _call_request_raw(proc, ops)
-    if body is None:
-        raise RuntimeError(f"request returned empty body for verb {name}")
-    results = body.get("results") or []
-    if not results:
-        raise RuntimeError(f"request returned no results for verb {name}: {body}")
-    first = results[0]
-    if not first.get("ok", False):
-        raise RuntimeError(f"verb {name} failed: {first.get('error', '<no error string>')}")
-    return first.get("result")
+    return mcp_stdio.verb_result(name, body)
 
 
 def main():
@@ -150,11 +115,7 @@ def main():
 
     try:
         # 1. Initialize
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "smoke-test", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("smoke-test"))
         init = recv(proc)
         assert init["result"]["serverInfo"]["name"] == "khive-mcp", f"unexpected: {init}"
         instructions = init["result"].get("instructions") or ""
@@ -164,9 +125,7 @@ def main():
         print("  [ok] initialize — instructions carry docs address")
 
         # Send initialized notification
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # 2. List tools — must be exactly `request` (single-tool surface).
         #    The default index directs clients to verbs(pack="kg") below.
@@ -619,15 +578,9 @@ def gtd_smoke():
         env=env,
     )
     try:
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "gtd-smoke", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("gtd-smoke"))
         recv(proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # gtd.assign → gtd.next → gtd.complete round-trip
         assigned = call_verb(proc, "gtd.assign", {
@@ -714,15 +667,9 @@ def memory_smoke():
         env=env,
     )
     try:
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "memory-smoke", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("memory-smoke"))
         recv(proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # memory.remember: store a memory note
         mem = call_verb(proc, "memory.remember", {
@@ -825,15 +772,9 @@ def formal_smoke():
         env=env,
     )
     try:
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "formal-smoke", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("formal-smoke"))
         recv(proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # Create a concept entity with entity_type="theorem".
         # entity_type is stored via Entity::with_entity_type (operations.rs:487),
@@ -911,15 +852,9 @@ def epistemic_smoke():
         env=env,
     )
     try:
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "epistemic-smoke", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("epistemic-smoke"))
         recv(proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # --- entity-form: document → concept (supports) ---
         # ADR-055 §"Secondary rail": document is a legal evidence source; concept is
@@ -1086,15 +1021,9 @@ def brain_smoke():
         env=env,
     )
     try:
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "brain-smoke", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("brain-smoke"))
         recv(proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # brain.create_profile: create a profile in the inactive state
         created = call_verb(proc, "brain.create_profile", {"name": "smoke-brain-v1"})
@@ -1254,15 +1183,9 @@ def comm_smoke():
         env=env,
     )
     try:
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "comm-smoke", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("comm-smoke"))
         recv(proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # comm.send: send a message to the local actor so it appears in the inbox.
         # comm.inbox filters by to_actor matching the caller's actor id ("local" in
@@ -1354,15 +1277,9 @@ def schedule_smoke():
         env=env,
     )
     try:
-        send(no_comm_proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "schedule-smoke-no-comm", "version": "0.1.0"},
-        })
+        send(no_comm_proc, "initialize", mcp_stdio.initialize_params("schedule-smoke-no-comm"))
         recv(no_comm_proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        no_comm_proc.stdin.write((json.dumps(notify) + "\n").encode())
-        no_comm_proc.stdin.flush()
+        mcp_stdio.notify_initialized(no_comm_proc)
 
         try:
             call_verb(no_comm_proc, "schedule.remind", {
@@ -1392,15 +1309,9 @@ def schedule_smoke():
         env=env,
     )
     try:
-        send(proc, "initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "schedule-smoke", "version": "0.1.0"},
-        })
+        send(proc, "initialize", mcp_stdio.initialize_params("schedule-smoke"))
         recv(proc)
-        notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notify) + "\n").encode())
-        proc.stdin.flush()
+        mcp_stdio.notify_initialized(proc)
 
         # schedule.remind: create a time-triggered reminder 30 days in the future
         remind = call_verb(proc, "schedule.remind", {

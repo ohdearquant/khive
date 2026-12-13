@@ -1,12 +1,58 @@
-use super::*;
+use crate::backend::{StorageBackend, StoreSchemaKind};
+use crate::pool::PoolConfig;
 use khive_storage::note::{FilterOp, Note, NoteFilter, PropertyFilter};
 use khive_storage::types::{
     Direction, Edge, PageRequest, SqlValue, TraversalExecutionBudget, TraversalOptions,
     TraversalRequest,
 };
+use khive_storage::{GraphStore, NoteStore};
 use khive_storage::{StorageCapability, StorageError};
+use std::ops::Deref;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+// The lazy core tests call these same six cases through StorageBackend itself.
+// Keep stores borrowed on that path and owned on the accessor path. Acquiring an
+// accessor earlier would change when the schema is checked.
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    LazyCore,
+    Accessor,
+}
+
+enum Store<'a, T: ?Sized> {
+    Borrowed(&'a T),
+    Owned(Arc<T>),
+}
+
+impl<T: ?Sized> Deref for Store<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(store) => store,
+            Self::Owned(store) => store.as_ref(),
+        }
+    }
+}
+
+impl Route {
+    fn graph(self, backend: &StorageBackend) -> Store<'_, dyn GraphStore> {
+        match self {
+            Self::LazyCore => Store::Borrowed(backend),
+            Self::Accessor => Store::Owned(backend.graph().unwrap()),
+        }
+    }
+
+    fn notes(self, backend: &StorageBackend) -> Store<'_, dyn NoteStore> {
+        match self {
+            Self::LazyCore => Store::Borrowed(backend),
+            Self::Accessor => Store::Owned(backend.notes().unwrap()),
+        }
+    }
+}
 
 fn attempts(backend: &StorageBackend, kind: StoreSchemaKind) -> usize {
     backend.store_schemas[kind as usize]
@@ -51,9 +97,9 @@ fn edge(source: Uuid, target: Uuid) -> Edge {
     }
 }
 
-async fn annotation(backend: &StorageBackend) -> (Uuid, Uuid, i64) {
-    let notes = backend.notes().unwrap();
-    let graph = backend.graph().unwrap();
+async fn annotation(access: Route, backend: &StorageBackend) -> (Uuid, Uuid, i64) {
+    let notes = access.notes(backend);
+    let graph = access.graph(backend);
     let target = Uuid::new_v4();
     let mut expected = None;
     for micros in [10_i64, 20, 30] {
@@ -122,13 +168,13 @@ fn message_filter(index: &str) -> NoteFilter {
     }
 }
 
-async fn message(backend: &StorageBackend) -> Uuid {
+async fn message(access: Route, backend: &StorageBackend) -> Uuid {
     let mut note = Note::new("local", "message", "inbound");
     note.properties = Some(
         serde_json::json!({"direction":"inbound", "to_actor":"lambda:reader", "read":false, "thread_id":"repair-thread"}),
     );
     let id = note.id;
-    backend.notes().unwrap().upsert_note(note).await.unwrap();
+    access.notes(backend).upsert_note(note).await.unwrap();
     id
 }
 
@@ -163,8 +209,7 @@ fn missing_index(
     assert_eq!(message, &format!("no such index: {index}"));
 }
 
-#[tokio::test]
-async fn annotation_reads_repair_graph_and_notes_owned_indexes_without_reopen() {
+pub(super) async fn annotation_index_repair(access: Route) {
     for (index, owner) in [
         ("idx_graph_edges_ns_tgt_rel", StoreSchemaKind::Graph),
         ("idx_graph_edges_unique_triple", StoreSchemaKind::Graph),
@@ -173,8 +218,8 @@ async fn annotation_reads_repair_graph_and_notes_owned_indexes_without_reopen() 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("annotation-index.db");
         let backend = StorageBackend::sqlite_for_test(&path).unwrap();
-        let (target, note, micros) = annotation(&backend).await;
-        let graph = backend.graph().unwrap();
+        let (target, note, micros) = annotation(access, &backend).await;
+        let graph = access.graph(&backend);
         let external = rusqlite::Connection::open(&path).unwrap();
         for with_property in [false, true] {
             let graph_before = attempts(&backend, StoreSchemaKind::Graph);
@@ -214,8 +259,7 @@ async fn annotation_reads_repair_graph_and_notes_owned_indexes_without_reopen() 
     }
 }
 
-#[tokio::test]
-async fn message_reads_repair_each_owned_forced_index_on_every_pinned_read_route() {
+pub(super) async fn message_index_repair(access: Route) {
     for index in [
         "idx_comm_message_thread",
         "idx_notes_message_recipient_direction",
@@ -225,8 +269,8 @@ async fn message_reads_repair_each_owned_forced_index_on_every_pinned_read_route
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("message-index.db");
         let backend = StorageBackend::sqlite_for_test(&path).unwrap();
-        let id = message(&backend).await;
-        let notes = backend.notes().unwrap();
+        let id = message(access, &backend).await;
+        let notes = access.notes(&backend);
         let filter = message_filter(index);
         let external = rusqlite::Connection::open(&path).unwrap();
         for route in 0..5 {
@@ -298,8 +342,7 @@ async fn message_reads_repair_each_owned_forced_index_on_every_pinned_read_route
     }
 }
 
-#[tokio::test]
-async fn traversal_repairs_forced_indexes_before_walk_without_spending_work_budget() {
+pub(super) async fn traversal_index_repair(access: Route) {
     for (direction, index) in [
         (Direction::Out, "idx_graph_edges_ns_src_rel"),
         (Direction::In, "idx_graph_edges_ns_tgt_rel"),
@@ -307,7 +350,7 @@ async fn traversal_repairs_forced_indexes_before_walk_without_spending_work_budg
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traversal-index.db");
         let backend = StorageBackend::sqlite_for_test(&path).unwrap();
-        let graph = backend.graph().unwrap();
+        let graph = access.graph(&backend);
         let root = Uuid::new_v4();
         let child = Uuid::new_v4();
         graph
@@ -344,8 +387,7 @@ async fn traversal_repairs_forced_indexes_before_walk_without_spending_work_budg
     }
 }
 
-#[tokio::test]
-async fn readonly_forced_index_failures_do_not_repair_or_acquire_writer() {
+pub(super) async fn readonly_index_failure(access: Route) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("readonly-index.db");
     // Rollback journal mode preserves visibility of the later external index drops.
@@ -358,16 +400,16 @@ async fn readonly_forced_index_failures_do_not_repair_or_acquire_writer() {
         None,
     )
     .unwrap();
-    let (target, receipt, _) = annotation(&writable).await;
-    message(&writable).await;
+    let (target, receipt, _) = annotation(access, &writable).await;
+    message(access, &writable).await;
     let external = rusqlite::Connection::open(&path).unwrap();
     let journal_mode: String = external
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .unwrap();
     assert_eq!(journal_mode.to_ascii_lowercase(), "delete");
     let readonly = StorageBackend::sqlite_read_only_for_test(&path).unwrap();
-    let graph = readonly.graph().unwrap();
-    let notes = readonly.notes().unwrap();
+    let graph = access.graph(&readonly);
+    let notes = access.notes(&readonly);
     let before = readonly.pool.writer_acquisition_snapshot();
     drop_index(&external, "idx_graph_edges_ns_tgt_rel");
     missing_index(
@@ -439,13 +481,12 @@ async fn readonly_forced_index_failures_do_not_repair_or_acquire_writer() {
     assert!(!present(&external, "idx_notes_message_recipient_direction"));
 }
 
-#[tokio::test]
-async fn other_sqlite_failures_keep_their_original_read_label_and_do_not_repair() {
+pub(super) async fn unrelated_sqlite_failure(access: Route) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("other-sqlite-error.db");
     let backend = StorageBackend::sqlite_for_test(&path).unwrap();
-    let (target, _, _) = annotation(&backend).await;
-    let graph = backend.graph().unwrap();
+    let (target, _, _) = annotation(access, &backend).await;
+    let graph = access.graph(&backend);
     let external = rusqlite::Connection::open(&path).unwrap();
     external.execute_batch("DROP TABLE graph_edges").unwrap();
     let error = graph
@@ -473,11 +514,10 @@ async fn other_sqlite_failures_keep_their_original_read_label_and_do_not_repair(
     assert_eq!(attempts(&backend, StoreSchemaKind::Notes), 1);
 }
 
-#[tokio::test]
-async fn in_memory_missing_index_repair_releases_the_shared_writer_reader_lease() {
+pub(super) async fn writer_lease_release(access: Route) {
     let backend = StorageBackend::memory().unwrap();
-    message(&backend).await;
-    let notes = backend.notes().unwrap();
+    message(access, &backend).await;
+    let notes = access.notes(&backend);
     {
         let writer = backend.pool.writer().unwrap();
         drop_index(writer.conn(), "idx_notes_message_recipient_direction");
@@ -498,4 +538,34 @@ async fn in_memory_missing_index_repair_releases_the_shared_writer_reader_lease(
     .unwrap();
     assert_eq!(result.items.len(), 1);
     assert_eq!(attempts(&backend, StoreSchemaKind::Notes), 2);
+}
+
+#[tokio::test]
+async fn annotation_reads_repair_graph_and_notes_owned_indexes_without_reopen() {
+    annotation_index_repair(Route::Accessor).await;
+}
+
+#[tokio::test]
+async fn message_reads_repair_each_owned_forced_index_on_every_pinned_read_route() {
+    message_index_repair(Route::Accessor).await;
+}
+
+#[tokio::test]
+async fn traversal_repairs_forced_indexes_before_walk_without_spending_work_budget() {
+    traversal_index_repair(Route::Accessor).await;
+}
+
+#[tokio::test]
+async fn readonly_forced_index_failures_do_not_repair_or_acquire_writer() {
+    readonly_index_failure(Route::Accessor).await;
+}
+
+#[tokio::test]
+async fn other_sqlite_failures_keep_their_original_read_label_and_do_not_repair() {
+    unrelated_sqlite_failure(Route::Accessor).await;
+}
+
+#[tokio::test]
+async fn in_memory_missing_index_repair_releases_the_shared_writer_reader_lease() {
+    writer_lease_release(Route::Accessor).await;
 }

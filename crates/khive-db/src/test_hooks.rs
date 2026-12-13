@@ -11,11 +11,11 @@
 //! and a [`crate::ProgressConn`] removes its entry when it gives up the connection.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
 use parking_lot::Mutex;
-use rusqlite::hooks::{Action, AuthContext, Authorization};
+use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
 use rusqlite::Connection;
 
 type AuthorizerDelegate = Box<dyn for<'r> FnMut(AuthContext<'r>) -> Authorization + Send>;
@@ -317,34 +317,30 @@ impl TestHooks for Connection {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_test_authorizer_delegate_runs_on_a_registered_connection() {
-        let conn = registered(Connection::open_in_memory().unwrap());
-        conn.test_authorizer(Some(|context: AuthContext<'_>| match context.action {
-            rusqlite::hooks::AuthAction::Select => Authorization::Deny,
-            _ => Authorization::Allow,
-        }))
+/// Count insert authorizations on `notes_seq` during a cold repair.
+pub fn observe_note_repairs(backend: &crate::StorageBackend) -> Arc<AtomicUsize> {
+    let inserts = Arc::new(AtomicUsize::new(0));
+    let observed = inserts.clone();
+    backend
+        .pool()
+        .try_writer()
+        .unwrap()
+        .autocommit_sqlite(|conn| {
+            conn.test_authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Insert {
+                        table_name: "notes_seq"
+                    }
+                ) {
+                    observed.fetch_add(1, Ordering::Release);
+                }
+                Authorization::Allow
+            }))
+        })
         .unwrap();
-        assert!(
-            conn.prepare("SELECT 1").is_err(),
-            "the delegate denies SELECT"
-        );
-        conn.test_authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-            .unwrap();
-        assert!(conn.prepare("SELECT 1").is_ok());
-    }
-
-    #[test]
-    fn a_test_authorizer_refuses_after_a_raw_authorizer_replaced_the_delegate() {
-        let mut conn = registered(Connection::open_in_memory().unwrap());
-        conn.authorizer(Some(|_: AuthContext<'_>| Authorization::Allow))
-            .unwrap();
-        let refused = conn.test_authorizer(Some(|_: AuthContext<'_>| Authorization::Deny));
-        assert!(refused.is_err(), "the delegate would never run");
-        assert!(slots(&conn).authorizer.lock().is_none());
-    }
+    inserts
 }
+
+#[cfg(test)]
+mod tests;

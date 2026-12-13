@@ -1,12 +1,11 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use khive_db::test_hooks::TestHooks;
+use khive_db::test_hooks::observe_note_repairs as observe_repairs;
 use khive_db::StorageBackend;
 use khive_pack_kg::KgPack;
 use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig, VerbRegistryBuilder};
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -39,30 +38,6 @@ fn legacy_notes(backend: &StorageBackend) -> Vec<Uuid> {
         .unwrap();
     assert_eq!(backend.notes_seq_repair_run_count(), 0);
     ids
-}
-
-fn observe_repairs(backend: &StorageBackend) -> Arc<AtomicUsize> {
-    let inserts = Arc::new(AtomicUsize::new(0));
-    let observed = inserts.clone();
-    backend
-        .pool()
-        .try_writer()
-        .unwrap()
-        .autocommit_sqlite(|conn| {
-            conn.test_authorizer(Some(move |context: AuthContext<'_>| {
-                if matches!(
-                    context.action,
-                    AuthAction::Insert {
-                        table_name: "notes_seq"
-                    }
-                ) {
-                    observed.fetch_add(1, Ordering::Release);
-                }
-                Authorization::Allow
-            }))
-        })
-        .unwrap();
-    inserts
 }
 
 #[tokio::test(flavor = "current_thread")]
