@@ -9,6 +9,10 @@ use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::process::Command;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "exec_daemon_disclosure/daemon_only.rs"]
+mod daemon_only;
+
 const DISCLOSURE: &str = "execution: answered by daemon; --log and KHIVE_LOG set the client process log level only; the daemon log level is fixed at startup";
 const WATCHDOG: Duration = Duration::from_secs(20);
 
@@ -21,6 +25,10 @@ fn fixture() -> TempDir {
 }
 
 fn exec_command(root: &TempDir, ops: &str) -> Command {
+    client_command(root, &["exec", ops])
+}
+
+fn client_command(root: &TempDir, args: &[&str]) -> Command {
     let config = root.path().join("khive.toml");
     std::fs::write(&config, "[packs.kg]\nbackend = \"main\"\nno_embed = true\n").unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_kkernel"));
@@ -29,12 +37,14 @@ fn exec_command(root: &TempDir, ops: &str) -> Command {
             command.env_remove(name);
         }
     }
+    command.args(args).arg("--config").arg(config);
+    if !args.contains(&"--plan") {
+        command.args(["--actor", "actor:exec-log"]);
+    }
+    if !args.contains(&"--db") {
+        command.arg("--db").arg(root.path().join("fixture.db"));
+    }
     command
-        .args(["exec", ops, "--actor", "actor:exec-log"])
-        .arg("--config")
-        .arg(config)
-        .arg("--db")
-        .arg(root.path().join("fixture.db"))
         .current_dir(root.path())
         .env("HOME", root.path())
         .env("KHIVE_VOLUME_LOCK_DIR", root.path().join("volume-locks"))

@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use khive_pack_kg::KgPack;
@@ -43,6 +44,10 @@ fn policy(raw_candidates: usize) -> QueryExpansionPolicy {
 enum Generated {
     Error,
     Texts(Vec<String>),
+    Pending {
+        started: tokio::sync::mpsc::UnboundedSender<Instant>,
+        stopped: CancellationToken,
+    },
 }
 
 struct Generator {
@@ -68,8 +73,8 @@ impl QueryExpander for Generator {
     async fn generate(
         &self,
         original_query_utf8_bytes: &[u8],
-        _deadline: Instant,
-        _cancelled: CancellationToken,
+        deadline: Instant,
+        cancelled: CancellationToken,
         limits: &ExpansionLimits,
     ) -> RuntimeResult<Vec<String>> {
         limits.validate()?;
@@ -78,11 +83,18 @@ impl QueryExpander for Generator {
             .lock()
             .unwrap()
             .push(original_query_utf8_bytes.to_vec());
-        match self.next.lock().unwrap().clone() {
+        let next = self.next.lock().unwrap().clone();
+        match next {
             Generated::Error => Err(RuntimeError::InvalidInput(
                 "controlled provider error".into(),
             )),
             Generated::Texts(texts) => Ok(texts),
+            Generated::Pending { started, stopped } => {
+                started.send(deadline).unwrap();
+                cancelled.cancelled().await;
+                stopped.cancel();
+                Ok(vec!["citrus".into()])
+            }
         }
     }
 }
@@ -350,6 +362,47 @@ async fn missing_failed_empty_and_invalid_generation_return_exact_canonical_base
         .unwrap()
         .iter()
         .all(|bytes| bytes == b"orchard"));
+}
+
+#[tokio::test]
+async fn provider_deadline_returns_the_exact_canonical_reply_and_cancels_generation() {
+    let fixture = Fixture::new(Some(policy(1536)), true).await;
+    let baseline = fixture.search().await;
+    assert_baseline(&baseline);
+    let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let stopped = CancellationToken::new();
+    let generator = Generator::new(Generated::Pending {
+        started,
+        stopped: stopped.clone(),
+    });
+    fixture.register(&generator);
+
+    // Keep real time for the database work. Pause only once the provider is
+    // inside generate and cannot finish until the supervisor cancels it.
+    let search = fixture.search();
+    tokio::pin!(search);
+    let deadline = tokio::select! {
+        _ = &mut search => panic!("search returned before generation blocked"),
+        result = tokio::time::timeout(Duration::from_secs(60), entered.recv()) => {
+            result.expect("provider did not start").expect("provider dropped")
+        }
+    };
+    tokio::time::pause();
+    assert!(Instant::now() < deadline);
+    let limit = deadline + Duration::from_secs(1);
+    let actual = tokio::time::timeout_at(limit, search)
+        .await
+        .expect("search waited for a stalled generator");
+    assert!(Instant::now() >= deadline);
+    tokio::time::timeout_at(limit, stopped.cancelled())
+        .await
+        .expect("provider did not observe cancellation");
+    tokio::time::resume();
+    assert_eq!(generator.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        serde_json::to_vec(&actual).unwrap(),
+        serde_json::to_vec(&baseline).unwrap()
+    );
 }
 
 #[tokio::test]

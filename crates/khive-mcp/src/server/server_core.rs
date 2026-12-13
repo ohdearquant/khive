@@ -68,6 +68,8 @@ pub struct KhiveMcpServer {
     pub(super) bridge_executable:
         Option<Arc<std::sync::Mutex<crate::daemon::executable::BridgeExecutable>>>,
     pub(super) stdio_bridge: bool,
+    #[cfg(unix)]
+    pub(super) daemon_only: bool,
     /// The caller's computer (ADR-220). Present only when the configuration
     /// this process resolved has a `[computer]` table, and never in the daemon.
     #[cfg(unix)]

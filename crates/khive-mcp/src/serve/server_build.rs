@@ -346,6 +346,38 @@ pub(super) fn prepare_server_boot(
     })
 }
 
+/// ADR-049 A19. Stop at configuration resolution. No store claims or pack construction.
+#[cfg(unix)]
+pub(super) async fn serve_daemon_client(args: &Args) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.daemon && args.transport.as_deref().unwrap_or("stdio") == "stdio"
+            && args.bind.is_none() && args.resumed_generation.is_none()
+            && args.db.as_deref() != Some(":memory:"),
+        "KHIVE_DAEMON_ONLY requires a foreground stdio client with persistent storage on the daemon"
+    );
+    mark_mcp_host_role(args);
+    let (explicit, namespace) = resolve_cli_namespace(args).map_err(anyhow::Error::msg)?;
+    let boot = prepare_server_boot(args, namespace, explicit, explicit)?;
+    let config = boot.config;
+    let selected = boot.khive_cfg;
+    anyhow::ensure!(
+        !boot.bridge_read_only && selected.computer.is_none() && selected.share.is_none(),
+        "KHIVE_DAEMON_ONLY refuses --read-only, [mcp].read_only, [computer] and [share]"
+    );
+    enforce_strict_actor_mode(
+        config.actor_id.as_deref(),
+        &config.packs,
+        config.require_attributed_actor,
+    )?;
+    let fingerprint = crate::server::compute_config_id(&config, Some(&selected));
+    KhiveMcpServer::daemon_client(config, &fingerprint)?
+        .with_default_output_format(apply_env_output_format(
+            selected.runtime.default_output_format,
+        ))
+        .serve_stdio()
+        .await
+}
+
 pub(super) async fn build_server_from_prepared(
     args: &Args,
     prepared: PreparedServerBoot,
