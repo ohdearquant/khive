@@ -343,6 +343,87 @@ async fn refused_in_an_honoured_run(
     table
 }
 
+/// How many times arm 50's unsandboxed control is tried, and the wait between
+/// tries. A hosted runner can lose name resolution for some seconds; a
+/// control that misses every try is still the arm not run, and fails it.
+const CONTROL_ATTEMPTS: usize = 3;
+const CONTROL_RETRY_WAIT: Duration = Duration::from_secs(5);
+
+/// Runs `attempt` up to `attempts` times, `wait` apart, and returns the first
+/// output that answered with a status other than `0...`. Otherwise returns one
+/// line per miss: its exit, what it answered and its error.
+fn control_reaching(
+    mut attempt: impl FnMut() -> std::process::Output,
+    attempts: usize,
+    wait: Duration,
+) -> Result<std::process::Output, Vec<String>> {
+    let mut misses = Vec::new();
+    for n in 0..attempts {
+        if n > 0 {
+            std::thread::sleep(wait);
+        }
+        let output = attempt();
+        let answered = String::from_utf8_lossy(&output.stdout).into_owned();
+        if output.status.success() && !answered.is_empty() && !answered.starts_with('0') {
+            return Ok(output);
+        }
+        misses.push(format!(
+            "exit {:?}, answered {answered:?}, error {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Err(misses)
+}
+
+fn control_output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn a_control_that_misses_once_and_then_reaches_runs_the_arm() {
+    let mut replies = vec![
+        control_output(28, "", "Resolving timed out after 20034 milliseconds"),
+        control_output(0, "200", ""),
+    ]
+    .into_iter();
+    let reached = control_reaching(|| replies.next().unwrap(), 3, Duration::ZERO)
+        .expect("the second try reached the endpoint");
+    assert_eq!(reached.stdout, b"200");
+    assert!(replies.next().is_none());
+}
+
+#[test]
+fn a_control_that_misses_every_try_is_the_arm_not_run() {
+    let mut calls = 0;
+    let misses = control_reaching(
+        || {
+            calls += 1;
+            control_output(28, "", "Resolving timed out after 20034 milliseconds")
+        },
+        3,
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(calls, 3);
+    assert_eq!(misses.len(), 3);
+    assert!(misses[0].starts_with("exit Some(28)"), "{misses:?}");
+}
+
+#[test]
+fn a_control_that_answers_status_zero_has_not_reached() {
+    let misses = control_reaching(|| control_output(0, "000", ""), 2, Duration::ZERO).unwrap_err();
+    assert_eq!(
+        misses,
+        vec!["exit Some(0), answered \"000\", error ".to_string(); 2]
+    );
+}
+
 /// Arm 50: an honoured run resolves the endpoint's public name and reaches
 /// it over HTTPS with `/usr/bin/curl`, beside the same call unsandboxed.
 /// Both print the addresses curl tried and how each connect ended.
@@ -372,14 +453,15 @@ async fn arm_50_an_honoured_run_reaches_the_configured_https_endpoint() {
         "20",
         url.as_str(),
     ];
-    let control = Command::new("/usr/bin/curl").args(args).output().unwrap();
+    let control = control_reaching(
+        || Command::new("/usr/bin/curl").args(args).output().unwrap(),
+        CONTROL_ATTEMPTS,
+        CONTROL_RETRY_WAIT,
+    )
+    .unwrap_or_else(|misses| {
+        panic!("arm 50 not run: the control did not reach {url} in {CONTROL_ATTEMPTS} attempts: {misses:#?}")
+    });
     let answered = String::from_utf8_lossy(&control.stdout).into_owned();
-    assert!(
-        control.status.success() && !answered.is_empty() && !answered.starts_with('0'),
-        "arm 50 not run: the control did not reach {url}: exit {:?}, answered {answered:?}, error {}",
-        control.status.code(),
-        String::from_utf8_lossy(&control.stderr).trim()
-    );
 
     let f = networked("/usr/bin/curl").await;
     let receipt = honoured_run(&f, json!(args), None).await;
