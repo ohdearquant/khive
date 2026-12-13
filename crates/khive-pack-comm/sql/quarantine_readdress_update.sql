@@ -4,7 +4,9 @@ SET properties = json_set(properties, '$.to_actor', ?2, '$.quarantine_readdresse
 WHERE id = ?1
   AND kind = 'message'
   AND deleted_at IS NULL
-  AND (json_extract(properties, '$.quarantined') = 'true'
-       OR json_type(properties, '$.quarantined') = 'true')
-  AND json_type(properties, '$.to_actor') = 'text'
-  AND json_extract(properties, '$.to_actor') = ?3
+  AND CASE WHEN json_valid(properties) = 1
+           THEN (json_extract(properties, '$.quarantined') = 'true'
+                 OR json_type(properties, '$.quarantined') = 'true')
+                AND json_type(properties, '$.to_actor') = 'text'
+                AND json_extract(properties, '$.to_actor') = ?3
+           ELSE 0 END

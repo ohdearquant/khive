@@ -111,6 +111,74 @@ impl Fixture {
         (properties, row.i64("updated_at").expect("updated_at"))
     }
 
+    async fn text_column(&self, id: &str, column: &str) -> String {
+        let sql = self.runtime.sql();
+        let mut reader = sql.reader().await.expect("reader");
+        let row = reader
+            .query_row(SqlStatement {
+                sql: format!("SELECT {column} FROM notes WHERE id = ?1"),
+                params: vec![SqlValue::Text(id.to_owned())],
+                label: None,
+            })
+            .await
+            .expect("read note")
+            .expect("note row");
+        match row.get(column) {
+            Some(SqlValue::Text(text)) => text.clone(),
+            other => panic!("{column} column: {other:?}"),
+        }
+    }
+
+    async fn call(&self, actor: &str, verb: &str, args: Value) -> Option<Value> {
+        self.registry
+            .dispatch_with_identity(
+                verb,
+                args,
+                Some(RequestIdentity {
+                    namespace: "local".to_owned(),
+                    actor_id: Some(actor.to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .ok()
+    }
+
+    /// The read paths through which `actor` finds the message `id`, in the order inbox, thread,
+    /// read, get, search. `query` is a word of the message's stored content.
+    async fn paths_finding(&self, actor: &str, id: &str, query: &str) -> Vec<&'static str> {
+        let names =
+            |value: Option<Value>| value.is_some_and(|value| value.to_string().contains(id));
+        let mut found = Vec::new();
+        if self.inbox_ids(actor).await.iter().any(|seen| seen == id) {
+            found.push("inbox");
+        }
+        if names(self.call(actor, "comm.thread", json!({"id": id})).await) {
+            found.push("thread");
+        }
+        if names(self.call(actor, "comm.read", json!({"id": id})).await) {
+            found.push("read");
+        }
+        if names(self.call(actor, "get", json!({"id": id})).await) {
+            found.push("get");
+        }
+        let hits = self
+            .call(actor, "search", json!({"kind": "note", "query": query}))
+            .await;
+        if hits.as_ref().and_then(Value::as_array).is_some_and(|hits| {
+            hits.iter().any(|hit| {
+                ["id", "full_id"].iter().any(|key| {
+                    hit[*key]
+                        .as_str()
+                        .is_some_and(|hit_id| hit_id.len() >= 8 && id.starts_with(hit_id))
+                })
+            })
+        }) {
+            found.push("search");
+        }
+        found
+    }
+
     async fn markers(&self) -> Vec<(String, String)> {
         let sql = self.runtime.sql();
         let mut reader = sql.reader().await.expect("reader");
@@ -255,16 +323,18 @@ async fn no_configured_actor_moves_nothing_and_records_nothing() {
 }
 
 #[tokio::test]
-async fn messages_move_in_pages_and_the_record_lands_with_the_last_one() {
-    // 130 leaves exactly one full page to move, so the record lands in an empty last page; 131
+async fn messages_move_in_pages_and_the_record_follows_the_last_one() {
+    // 131 leaves exactly one full page to move, so the record lands in an empty last page; 132
     // leaves a full page and one more message.
-    for count in [130_usize, 131] {
+    for count in [131_usize, 132] {
         let f = Fixture::new();
         let mut ids = Vec::with_capacity(count);
         for n in 0..count {
             ids.push(f.ingest(&format!("legacy-{n}"), true).await);
         }
         // One already addressed to the configured actor and one soft-deleted stay as they are.
+        // SQLite's JSON expression indexes refuse a live message whose properties do not
+        // parse; the Postgres statement test covers that row.
         f.execute(
             "UPDATE notes SET properties = json_set(properties, '$.to_actor', ?2) WHERE id = ?1",
             vec![
@@ -300,4 +370,79 @@ async fn messages_move_in_pages_and_the_record_lands_with_the_last_one() {
         }
         assert_eq!(f.markers().await, done_marker());
     }
+}
+
+/// A message that another writer readdresses between its page read and its update is read again
+/// in a second pass and moved; the step is recorded only after a pass in which every selected
+/// message moved.
+#[tokio::test]
+async fn a_message_changed_under_the_step_moves_in_a_second_pass() {
+    let f = Fixture::new();
+    let mut ids = [
+        f.ingest("legacy-a", true).await,
+        f.ingest("legacy-b", true).await,
+    ];
+    ids.sort();
+    let (first, second) = (&ids[0], &ids[1]);
+    // While the first message moves, another writer readdresses the second to a third actor,
+    // so the second's update, which checks the actor its page read, changes nothing.
+    f.execute(
+        &format!(
+            "CREATE TRIGGER fixture_concurrent_readdress AFTER UPDATE OF properties ON notes \
+             WHEN NEW.id = '{first}' AND json_extract(NEW.properties, '$.to_actor') = '{MAINTAINER}' \
+             BEGIN UPDATE notes SET properties = json_set(properties, '$.to_actor', 'bob') \
+             WHERE id = '{second}' AND json_extract(properties, '$.to_actor') = '{LANDING}'; END"
+        ),
+        vec![],
+    )
+    .await;
+
+    assert_eq!(
+        f.readdress(Some(MAINTAINER)).await,
+        QuarantineReaddress::Completed { moved: 2 }
+    );
+    let (first_row, _) = f.row(first).await;
+    assert_eq!(first_row["to_actor"], MAINTAINER);
+    assert_eq!(first_row["quarantine_readdressed_from"], LANDING);
+    let (second_row, _) = f.row(second).await;
+    assert_eq!(second_row["to_actor"], MAINTAINER);
+    assert_eq!(second_row["quarantine_readdressed_from"], "bob");
+    assert_eq!(f.markers().await, done_marker());
+}
+
+/// After the move the landing actor finds the message through none of inbox, thread, read, get
+/// and search, and the configured actor finds it through each.
+#[tokio::test]
+async fn every_read_path_follows_the_moved_message_to_the_configured_actor() {
+    let f = Fixture::new();
+    let quarantined = f.ingest("legacy-quarantine", true).await;
+    let content = f.text_column(&quarantined, "content").await;
+    let query = content
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|word| word.len() >= 5)
+        .expect("a searchable word in the stored content")
+        .to_owned();
+    let every = vec!["inbox", "thread", "read", "get", "search"];
+
+    // Control: before the step the landing actor finds it through every path and the configured
+    // actor through none.
+    assert_eq!(f.paths_finding(LANDING, &quarantined, &query).await, every);
+    assert_eq!(
+        f.paths_finding(MAINTAINER, &quarantined, &query).await,
+        Vec::<&str>::new()
+    );
+
+    assert_eq!(
+        f.readdress(Some(MAINTAINER)).await,
+        QuarantineReaddress::Completed { moved: 1 }
+    );
+
+    assert_eq!(
+        f.paths_finding(LANDING, &quarantined, &query).await,
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        f.paths_finding(MAINTAINER, &quarantined, &query).await,
+        every
+    );
 }

@@ -172,34 +172,7 @@ pub(super) fn spawn_email_channel_loops_registered(
                     );
                     return;
                 }
-                // Quarantined messages stored before ingest addressed every quarantine to the
-                // configured actor are moved to it once per store. Only this task runs the step,
-                // so it moves rows to the actor this process ingests for. A failure leaves the
-                // step unrecorded and the next start resumes it; polling goes on either way.
-                match runtime_readdress.as_ref() {
-                    Some(rt) => {
-                        let sql = rt.sql();
-                        match khive_pack_comm::quarantine_readdress::readdress_legacy_quarantine(
-                            sql.as_ref(),
-                            rt.config().actor_id.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(outcome) => tracing::debug!(target: "khive_mcp::serve",
-                                ?outcome,
-                                "quarantine readdress step checked"
-                            ),
-                            Err(error) => tracing::error!(target: "khive_mcp::serve",
-                                error = %error,
-                                "quarantine readdress step failed; it resumes at the next start"
-                            ),
-                        }
-                    }
-                    None => tracing::warn!(target: "khive_mcp::serve",
-                        "quarantine readdress step skipped: server has no comm-routed runtime \
-                         handle"
-                    ),
-                }
+                readdress_legacy_quarantine_at_start(runtime_readdress.as_ref()).await;
                 channel_poll_loop_registered(
                     ch_registry,
                     selected_keys,
@@ -681,6 +654,40 @@ impl ChannelIngestFailureOutcome {
     /// Whether the page may advance past this message.
     pub(super) fn released(self) -> bool {
         !matches!(self, Self::Held)
+    }
+}
+
+/// Move quarantined messages stored before ingest addressed every quarantine to the configured
+/// actor, once per store (`khive_pack_comm::quarantine_readdress`). Every poll task that stores
+/// quarantined messages calls it before its first poll, email and Telegram alike, so a store
+/// that runs only one of those channels still moves its rows, to the actor this process ingests
+/// for. A failure leaves the step unrecorded and the next start resumes it; polling goes on
+/// either way.
+#[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
+pub(super) async fn readdress_legacy_quarantine_at_start(
+    runtime: Option<&khive_runtime::KhiveRuntime>,
+) {
+    let Some(runtime) = runtime else {
+        tracing::warn!(target: "khive_mcp::serve",
+            "quarantine readdress step skipped: server has no comm-routed runtime handle"
+        );
+        return;
+    };
+    let sql = runtime.sql();
+    match khive_pack_comm::quarantine_readdress::readdress_legacy_quarantine(
+        sql.as_ref(),
+        runtime.config().actor_id.as_deref(),
+    )
+    .await
+    {
+        Ok(outcome) => tracing::debug!(target: "khive_mcp::serve",
+            ?outcome,
+            "quarantine readdress step checked"
+        ),
+        Err(error) => tracing::error!(target: "khive_mcp::serve",
+            error = %error,
+            "quarantine readdress step failed; it resumes at the next start"
+        ),
     }
 }
 

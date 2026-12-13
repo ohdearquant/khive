@@ -6,7 +6,8 @@ use super::{
     channel_cycle_wait, channel_ingest_attempt_key, channel_loop_plan,
     cleanup_expired_channel_quarantine, default_inbound_actor_from_env,
     ensure_channel_quarantine_storage, handle_channel_ingest_failure,
-    log_inbound_refused_for_read_only_blob, nonblank_env_or, outbox, run_if_authorized, Arc, Args,
+    log_inbound_refused_for_read_only_blob, nonblank_env_or, outbox,
+    readdress_legacy_quarantine_at_start, run_if_authorized, Arc, Args,
     ChannelIngestFailureOutcome, KhiveMcpServer, OUTBOUND_RETRY_BASE,
 };
 
@@ -111,6 +112,7 @@ fn spawn_telegram_channel_loops(
 
     let verb_reg_poll = verb_reg.clone();
     let outbox_runtime = server.channel_outbox_runtime_clone();
+    let readdress_runtime = server.channel_outbox_runtime_clone();
     let ingest_ns_poll = ingest_ns.clone();
     let default_actor_poll = default_actor.clone();
     let ingest_ns_outbox = ingest_ns.clone();
@@ -127,6 +129,7 @@ fn spawn_telegram_channel_loops(
                     );
                     return;
                 }
+                readdress_legacy_quarantine_at_start(readdress_runtime.as_ref()).await;
                 telegram_poll_loop_registered(
                     tg_ch_poll,
                     poll_channels,

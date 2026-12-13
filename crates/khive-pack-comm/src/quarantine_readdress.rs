@@ -7,10 +7,28 @@
 //! `quarantine_readdressed_from`, and records in `comm_maintenance` that the store is done, so the
 //! step runs once per store.
 //!
-//! Only the process that hosts email ingest calls it, at the start of its poll task: the actor it
-//! moves rows to is that process's configured actor, the same one ingest addresses new
-//! quarantines to. A process with no configured actor moves nothing, records nothing and logs how
-//! many quarantined messages still name another actor.
+//! Each channel poll task that stores quarantined messages, email and Telegram, calls it at its
+//! start: the actor it moves rows to is that process's configured actor, the same one ingest
+//! addresses new quarantines to. A process with no configured actor moves nothing, records nothing
+//! and logs how many quarantined messages still name another actor. When two poll tasks of one
+//! process run it at once, the update checks each row again, so a message moves once; the second
+//! task's record insert fails on the record the first wrote, and is logged.
+//!
+//! What it leaves as it is:
+//!
+//! - A message whose properties do not parse, or whose `to_actor` is not text, is not selected,
+//!   so it is neither moved nor counted.
+//! - A message that changed between its page read and its update keeps its change. If it is still
+//!   a quarantined message naming another actor, the next pass moves it; the step is recorded only
+//!   after a pass in which every selected message moved.
+//!
+//! SQLite's JSON expression indexes on `notes.properties` refuse a live message whose properties
+//! do not parse, so only a Postgres store, which keeps properties as text, can hold one.
+//!
+//! No quarantined message is a stream member, so no update here meets the stream rewrite trigger.
+//! Ingest writes no stream entry, and the only other write to `note_streams` is the runtime's
+//! stream append, for a note created in that same append, whose properties pass comm's note-write
+//! validator, which refuses `quarantined`.
 
 use chrono::Utc;
 use khive_runtime::RuntimeError;
@@ -24,6 +42,9 @@ const STEP: &str = "quarantine_readdress";
 /// Messages moved per transaction.
 const PAGE_SIZE: i64 = 128;
 
+/// Passes over the store before a run that keeps meeting changed messages stops unrecorded.
+const MAX_PASSES: u32 = 3;
+
 /// What one call did on one store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuarantineReaddress {
@@ -35,16 +56,21 @@ pub enum QuarantineReaddress {
     NoConfiguredActor { remaining: u64 },
     /// `moved` messages now name the configured actor, and the step is recorded.
     Completed { moved: u64 },
+    /// `moved` messages now name the configured actor, but in every pass some selected message
+    /// changed before its update. The step is not recorded, so the next start runs it again.
+    Unsettled { moved: u64 },
 }
 
 /// Move every live quarantined message on `sql` that names an actor other than
 /// `configured_actor` to that actor, then record the step, unless the store already records it.
 ///
 /// The record is read before any message is selected. Messages move in pages of 128, each page
-/// in one transaction, and the record is written in the transaction of the last page, so a run
-/// that stops part way leaves no record and the next start moves what is left. A message moved
-/// keeps the actor it named in `quarantine_readdressed_from`. An update checks the row again,
-/// so a message that changed after its page was read is left as it is.
+/// in one transaction. A message moved keeps the actor it named in `quarantine_readdressed_from`.
+/// An update checks the row again, so a message that changed after its page was read is not
+/// changed by it; the pass then counts a miss, and another pass reads every message still
+/// eligible. The record is written on its own after a pass with no miss, so a run that stops part
+/// way leaves no record and the next start moves what is left. After three passes with misses
+/// the run returns [`QuarantineReaddress::Unsettled`] and records nothing.
 pub async fn readdress_legacy_quarantine(
     sql: &dyn SqlAccess,
     configured_actor: Option<&str>,
@@ -98,64 +124,85 @@ pub async fn readdress_legacy_quarantine(
     };
 
     let mut moved = 0_u64;
-    let mut after = String::new();
-    loop {
-        let rows = page(sql, dialect, &after, actor).await?;
-        let last = (rows.len() as i64) < PAGE_SIZE;
-        let now = Utc::now().timestamp_micros();
-        let mut batch = Vec::with_capacity(rows.len() + 1);
-        for (id, landed) in &rows {
-            batch.push(queries::labeled_statement(
-                Query::QuarantineReaddressUpdate,
-                dialect,
-                "comm_quarantine_readdress_update",
-                vec![
-                    SqlValue::Text(id.clone()),
-                    SqlValue::Text(actor.to_owned()),
-                    SqlValue::Text(landed.clone()),
-                    SqlValue::Integer(now),
-                ],
-            ));
+    for pass in 1..=MAX_PASSES {
+        let mut missed = 0_u64;
+        let mut after = String::new();
+        loop {
+            let rows = page(sql, dialect, &after, actor).await?;
+            if rows.is_empty() {
+                break;
+            }
+            let now = Utc::now().timestamp_micros();
+            let batch = rows
+                .iter()
+                .map(|(id, landed)| {
+                    queries::labeled_statement(
+                        Query::QuarantineReaddressUpdate,
+                        dialect,
+                        "comm_quarantine_readdress_update",
+                        vec![
+                            SqlValue::Text(id.clone()),
+                            SqlValue::Text(actor.to_owned()),
+                            SqlValue::Text(landed.clone()),
+                            SqlValue::Integer(now),
+                        ],
+                    )
+                })
+                .collect();
+            let changed = {
+                let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
+                writer
+                    .execute_batch(batch)
+                    .await
+                    .map_err(RuntimeError::Storage)?
+            };
+            moved += changed;
+            missed += (rows.len() as u64).saturating_sub(changed);
+            if (rows.len() as i64) < PAGE_SIZE {
+                break;
+            }
+            if let Some((id, _)) = rows.last() {
+                after = id.clone();
+            }
         }
-        if last {
-            batch.push(queries::labeled_statement(
+        if missed == 0 {
+            let record = queries::labeled_statement(
                 Query::CommMaintenanceInsert,
                 dialect,
                 "comm_maintenance_insert",
                 vec![
                     SqlValue::Text(STEP.to_owned()),
                     SqlValue::Text(actor.to_owned()),
-                    SqlValue::Integer(now),
+                    SqlValue::Integer(Utc::now().timestamp_micros()),
                 ],
-            ));
-        }
-        let changed = {
+            );
             let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
             writer
-                .execute_batch(batch)
+                .execute_batch(vec![record])
                 .await
-                .map_err(RuntimeError::Storage)?
-        };
-        // The record insert counts one row in the last page's total.
-        moved += if last {
-            changed.saturating_sub(1)
-        } else {
-            changed
-        };
-        if last {
-            break;
+                .map_err(RuntimeError::Storage)?;
+            tracing::info!(
+                target: "khive_pack_comm::quarantine_readdress",
+                moved,
+                actor,
+                "quarantined messages stored before the maintainer rule now name the configured actor"
+            );
+            return Ok(QuarantineReaddress::Completed { moved });
         }
-        if let Some((id, _)) = rows.last() {
-            after = id.clone();
-        }
+        tracing::warn!(
+            target: "khive_pack_comm::quarantine_readdress",
+            pass,
+            missed,
+            "quarantined messages changed between their page read and their update; reading them again"
+        );
     }
-    tracing::info!(
+    tracing::warn!(
         target: "khive_pack_comm::quarantine_readdress",
         moved,
-        actor,
-        "quarantined messages stored before the maintainer rule now name the configured actor"
+        "quarantined messages kept changing while the step moved them: the step is not recorded, \
+         and the next start runs it again"
     );
-    Ok(QuarantineReaddress::Completed { moved })
+    Ok(QuarantineReaddress::Unsettled { moved })
 }
 
 /// One page of live quarantined messages after `after` whose `to_actor` is text other than
