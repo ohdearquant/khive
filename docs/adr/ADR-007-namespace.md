@@ -898,6 +898,17 @@ resolution contract, for reads and for writes, full UUID and short prefix alike.
    multi-record reads (the primary namespace with the Rule 3b visible set, the single namespace an
    explicit `namespace` argument names, or the set a verified host names for the call), together with
    the namespace the request writes. This holds on every storage backend.
+
+   The namespace the request writes is fixed for the call before any id is looked up: it is the
+   token's write namespace (`'local'` by default, Rule 0), or the explicit `namespace` argument once
+   the rules that admit a write there have admitted it (Rule 3, the gate, and namespace bindings where
+   an operator configured them). It is never taken from a record an id resolves to. A named namespace
+   those rules refuse is refused as today and adds nothing to the set. The order is fixed: the write
+   namespace is established and admitted, then the read set is formed, then the id is looked up. An
+   explicit `namespace` argument already scopes the call's reads to that namespace under Rule 3, so
+   resolving an id there is the only reach the write namespace adds. That reach follows the caller's
+   admission to write there, which an update or delete in that namespace needs to resolve its id; it
+   does not come from the visible set.
 2. **The population is the contract, not a verb list.** It is every parameter that declares
    `UnscopedById` or `UnscopedFullUuidOnly`, and the full-UUID arm of `PrefixScopedToPrimary`. Today that
    covers `get`, `update`, `delete`, `restore`, `merge` (`into_id`, `from_id`), `link` (`source_id`,
