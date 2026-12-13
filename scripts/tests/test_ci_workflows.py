@@ -1044,6 +1044,64 @@ def steps_before_checkout_in_missing_directory(text: str) -> list[str]:
     return offenders
 
 
+class LinuxDiskWorkflowTests(unittest.TestCase):
+    def test_only_builds_share_the_space_check_and_report(self):
+        ci = workflow_text("ci.yml")
+        for name in ("ci", "release-checks", "channel-tests", "clippy-checks"):
+            job = indented_block(ci, name, 2)
+            anchor = "&" if name == "ci" else "*"
+            start = job.index(f"      - {anchor}linux-disk\n")
+            end = job.index(f"      - {anchor}linux-disk-after\n")
+            self.assertLess(job.index("actions/checkout"), start)
+            self.assertLess(start, job.index("dtolnay/rust-toolchain"))
+            self.assertLess(job.rindex("../scripts/ci.sh"), end)
+        self.assertEqual(ci.count("- *linux-disk"), 6)
+        job = indented_block(ci, "ci", 2)
+        self.assertIn("if: always() && runner.os == 'Linux'\n        working-directory: /\n"
+                      '        run: /usr/bin/df -k -- / "$GITHUB_WORKSPACE" "$RUNNER_TEMP"', job)
+        coverage = indented_block(ci, "coverage-measurement", 2)
+        self.assertNotIn("linux-disk", coverage)
+        self.assertIn("sudo rm -rf /usr/local/lib/android", coverage)
+        self.assertIn("sudo docker image prune --all --force", coverage)
+
+    def test_space_guard_requires_three_complete_successful_readings(self):
+        step = workflow_text("ci.yml").split("- &linux-disk\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: runner.os == 'Linux'", step)
+        self.assertIn("REPLAY_SHA: ${{ inputs.main_sha }}", step)
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        # No external commands on PATH. Replace both cleanup commands and the probes with recorders.
+        script = script.replace("/usr/bin/df", "probe").replace("sudo ", "record ")
+        doubles = """
+            probe() {
+                [[ $# == 6 && $1 == -k && $2 == --output=avail && $3 == -- && $4 == / &&
+                   $5 == "$GITHUB_WORKSPACE" && $6 == "$RUNNER_TEMP" ]] || return 2
+                printf '%s\\n' "$READING"
+                return "$STATUS"
+            }
+            df() { :; }
+            record() { echo "cleanup:$1"; }
+        """
+        ok = "    Avail\n 83886081\n83886080\n90000000"
+        cases = [(ok, 0, "", "/work dir", "/temp dir", False),
+                 (ok, 1, "", "/work", "/temp", True),
+                 (ok, 0, "a" * 40, "/work", "/temp", True),
+                 (ok, 0, "", "", "/temp", True), (ok, 0, "", "/work", "", True)]
+        for bad in ("", ok[:-9], ok + "\n90000000", ok.replace("Avail", "Used"),
+                    ok + " 1", ok + "x", ok.replace("83886080", "9e8")):
+            cases.append((bad, 0, "", "/work", "/temp", True))
+        for value in ("83886081", "83886080", "90000000"):
+            cases.append((ok.replace(value, "83886079"), 0, "", "/work", "/temp", True))
+        with tempfile.TemporaryDirectory() as tmp:
+            for reading, status, replay, work, temp, cleanup in cases:
+                with self.subTest(reading=reading, status=status, replay=replay, work=work, temp=temp):
+                    env = dict(PATH=tmp, READING=reading, STATUS=str(status), REPLAY_SHA=replay,
+                               GITHUB_WORKSPACE=work, RUNNER_TEMP=temp)
+                    result = subprocess.run(["/bin/bash", "-e", "-c", doubles + script], cwd=tmp, env=env,
+                                            check=True, capture_output=True, text=True)
+                    calls = re.findall(r"^cleanup:(.*)$", result.stdout, re.MULTILINE)
+                    self.assertEqual(calls, ["rm", "docker"] if cleanup else [])
+
+
 class StepOrderWorkflowTests(unittest.TestCase):
     def test_no_run_step_precedes_checkout_in_a_missing_working_directory(self):
         names = sorted(path.name for path in WORKFLOWS.glob("*.yml"))

@@ -572,14 +572,27 @@ jobs:
           ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
       - name: Test scope
         run: echo "TEST_SCOPE=$TEST_SCOPE"
-      # ubuntu-26.04 runners start with ~21GB free on /. The workspace's
-      # check + clippy + test + release passes exceed that, and ld's mmap'd
-      # writes turn ENOSPC into SIGBUS. Purge preinstalled toolchains this
-      # repo never uses (Android, .NET, GHC, CodeQL, docker images) to
-      # reclaim ~25GB before the build starts.
-      - name: Free runner disk (Linux)
+      # Runners starting near 21 GiB have hit ENOSPC while linking. Preserve the
+      # original cleanup unless all three paths have at least 80 GiB (in KiB).
+      # Keep the check here so a replay works with historical checkouts.
+      - &linux-disk
+        name: Free runner disk (Linux)
         if: runner.os == 'Linux'
+        env:
+          REPLAY_SHA: ${{ inputs.main_sha }}
         run: |
+          set -o pipefail
+          if [[ -z "$REPLAY_SHA" && -n "$GITHUB_WORKSPACE" && -n "$RUNNER_TEMP" ]] &&
+             LC_ALL=C /usr/bin/df -k --output=avail -- / "$GITHUB_WORKSPACE" "$RUNNER_TEMP" |
+             /usr/bin/awk '
+               { print }
+               NF != 1 || (NR == 1 ? $1 != "Avail" : $1 !~ /^[0-9]+$/ || $1 < 83886080) { bad = 1 }
+               END { exit (bad || NR != 4) }
+             '; then
+            echo "At least 80 GiB free on root, workspace and temp. Skipping cleanup."
+            exit 0
+          fi
+          echo "Replay or insufficient verified space. Running cleanup."
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
@@ -737,6 +750,11 @@ jobs:
           path: ${{ runner.temp }}/kkernel-scope/kkernel
           retention-days: 7
           if-no-files-found: error
+      - &linux-disk-after
+        name: Space after build (Linux)
+        if: always() && runner.os == 'Linux'
+        working-directory: /
+        run: /usr/bin/df -k -- / "$GITHUB_WORKSPACE" "$RUNNER_TEMP" || echo "Disk report unavailable"
 
   # The release build and the checks that run its binary. They ran at the end of shard 1, where the release
   # build alone took about 8 of the shard's 41 minutes; here they run beside the shards on the same
@@ -771,13 +789,7 @@ jobs:
           ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
       - name: Test scope
         run: echo "TEST_SCOPE=$TEST_SCOPE"
-      - name: Free runner disk (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h /
+      - *linux-disk
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Pin the real toolchain bin on PATH
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
@@ -842,6 +854,7 @@ jobs:
         run: ../scripts/ci.sh vector-smoke
       - name: khive-contract suite
         run: ../scripts/ci.sh contract-suite
+      - *linux-disk-after
 
   # The email and Telegram channel and retrieval executor feature tests, moved off shard 2 for the same
   # reason: about 10 of that shard's 41 minutes.
@@ -875,13 +888,7 @@ jobs:
           ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
       - name: Test scope
         run: echo "TEST_SCOPE=$TEST_SCOPE"
-      - name: Free runner disk (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h /
+      - *linux-disk
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Pin the real toolchain bin on PATH
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
@@ -921,6 +928,7 @@ jobs:
         run: ../scripts/ci.sh no-stubs-scan
       - name: Channel-email feature tests
         run: ../scripts/ci.sh channel-email
+      - *linux-disk-after
 
   # Clippy (default and all features) and the forward-deployed crate checks, moved off shard 2: about 10
   # of that shard's 37 minutes, compiled in check mode, so they share no artifacts with the test build.
@@ -955,13 +963,7 @@ jobs:
           ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
       - name: Test scope
         run: echo "TEST_SCOPE=$TEST_SCOPE"
-      - name: Free runner disk (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h /
+      - *linux-disk
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
@@ -1018,6 +1020,7 @@ jobs:
       # pushed the macOS shard past its time limit. It builds in check mode, like the steps above.
       - name: No-default-features check
         run: ../scripts/ci.sh no-default-features
+      - *linux-disk-after
 
   khive-py:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Python client tests
