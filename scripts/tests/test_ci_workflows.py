@@ -433,6 +433,52 @@ class MinioStorageChangeWorkflowTests(unittest.TestCase):
         self._assert_base_fetched(checkout, base, env)
 
 
+class MinioCacheWorkflowTests(unittest.TestCase):
+    def test_only_main_pushes_save_the_pinned_go_cache(self):
+        job = indented_block(workflow_text("ci.yml"), "minio-blob-compat", 2)
+        setup = job.split("uses: actions/setup-go@", 1)[1].split("\n      - ", 1)[0]
+        paths = step_block(job, "Locate MinIO Go caches")
+        restore = step_block(job, "Restore MinIO Go caches")
+        save = step_block(job, "Save MinIO Go caches")
+        changed = "steps.changed.outputs.run == 'true'"
+        for step in (setup, paths, restore):
+            self.assertEqual(re.findall(r"(?m)^        if: (.+)$", step), [changed])
+        self.assertIn('go-version: "1.24.8"', setup)
+        self.assertIn("cache: false", mapping_entries(setup))
+        self.assertIn("hashFiles('.minio-src/go.sum')", paths)
+        script = textwrap.dedent(paths.split("        run: |\n", 1)[1])
+        fake_go = """go() {
+          case "$*" in
+            "env GOVERSION") echo go1.24.8 ;;
+            "env GOMODCACHE GOCACHE") printf '/go/pkg/mod\\n/build cache\\n' ;;
+            *) exit 1 ;;
+          esac
+        }
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            output = pathlib.Path(temp) / "output"
+            result = subprocess.run(
+                ["bash", "-e", "-c", fake_go + script], cwd=temp, capture_output=True, text=True, timeout=5,
+                env={"GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "GO_SUM": "checksum"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text().splitlines(), [
+                "key=minio-Linux-X64-go1.24.8-checksum", "paths<<EOF", "/go/pkg/mod", "/build cache", "EOF",
+            ])
+        self.assertIn("key: ${{ steps.minio-go.outputs.key }}", restore)
+        self.assertIn("key: ${{ steps.minio-cache.outputs.cache-primary-key }}", save)
+        for step, action in ((restore, "restore"), (save, "save")):
+            self.assertIn(f"uses: actions/cache/{action}@v4", step)
+            self.assertIn("path: ${{ steps.minio-go.outputs.paths }}", step)
+        self.assertEqual(job.count("uses: actions/cache"), 2)
+        self.assertLess(job.index("Restore MinIO Go caches"), job.index("go mod verify"))
+        self.assertLess(job.index("Stop MinIO"), job.index("Save MinIO Go caches"))
+        self.assertEqual(re.findall(r"(?m)^        if: (.+)$", save), [
+            f"{changed} && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+            " && steps.minio-cache.outputs.cache-hit != 'true' && steps.minio-cache.outputs.cache-primary-key != ''"
+        ])
+
+
 class MinioReadinessTests(unittest.TestCase):
     def test_waits_for_writes_on_the_started_server(self):
         job = indented_block(workflow_text("ci.yml"), "minio-blob-compat", 2)
@@ -477,6 +523,39 @@ ss() {
                     self.assertIn("--connect-timeout 5 --max-time 10", probe)
                 if mode == "unavailable":
                     self.assertEqual(result.stderr.splitlines()[-1], "MinIO did not become healthy in time")
+
+
+class PostgresStoreWorkflowTests(unittest.TestCase):
+    def test_store_suites_on_the_server_and_transaction_pooler(self):
+        job = indented_block(workflow_text("ci.yml"), "postgres-store", 2)
+        store = "test --locked -p khive-db-postgres --features postgres"
+        reads = "test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads"
+        packs = ("test --locked -p khive-pack-charter -p khive-pack-comm -p khive-pack-gtd "
+                 "-p khive-pack-knowledge -p khive-pack-memory --features postgres --test postgres_statements")
+        pooled = (store + " --test live --test pack_schema --test pool --test pools --test reads"
+                  " --test sql_access --test trait_suite --test write_unit --test writer_claim")
+        # Record only the destinations and arguments. No external command is on PATH.
+        record = """cargo() {
+            printf '%s %s %s\\n' "${KHIVE_TEST_POSTGRES_URL#*@}" "${KHIVE_TEST_POSTGRES_NO_VECTOR_URL#*@}" "$*"
+        }
+        """
+        for label, port, commands in (
+            ("on the server's port", 5432, [store + " --tests", reads, packs]),
+            ("through the transaction pooler", 6432, [pooled, reads]),
+        ):
+            with self.subTest(port=port):
+                step = step_block(job, "Store integration tests " + label)
+                self.assertIn('KHIVE_TEST_POSTGRES_REQUIRED: "1"', step)
+                self.assertEqual(re.findall(r"(?m)^        if: (.+)$", step), ["steps.changed.outputs.run == 'true'"])
+                script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+                result = subprocess.run(
+                    [shutil.which("bash"), "-eu", "-c", record + script], timeout=5, capture_output=True, text=True,
+                    env={"PATH": os.devnull, "PG_USER": "u", "PG_PASSWORD": "p", "PG_DATABASE": "d"},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                target = f"127.0.0.1:{port}/d?sslmode=disable"
+                no_vector = "127.0.0.1:5432/d_novector?sslmode=disable"
+                self.assertEqual(result.stdout.splitlines(), [f"{target} {no_vector} {cmd}" for cmd in commands])
 
 
 class CoverageRatchetWorkflowTests(unittest.TestCase):
@@ -626,6 +705,13 @@ class AggregateGateWorkflowTests(unittest.TestCase):
     CORE_CONDITION = (f"(({DOCS_LANE_PREDICATE} && {PYTHON_PREDICATE}) || "
                       "(github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/')))"
                       f" && {DRAFT_PREDICATE}")
+    EXACT_CONDITIONS = {
+        "core-only": CORE_CONDITION,
+        "dependency-review": (
+            f"always() && {DOCS_LANE_PREDICATE} && {DRAFT_PREDICATE}"
+            " && (github.event_name != 'pull_request' || needs.resolve-revision.result != 'cancelled')"
+        ),
+    }
 
     def setUp(self):
         self.workflow = workflow_text("ci.yml")
@@ -661,8 +747,8 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         return re.findall(r"(?m)^    if: (.+)$", indented_block(self.workflow, job, 2))
 
     def lane_conditions(self, job):
-        if job == "core-only":
-            return [[self.CORE_CONDITION]]
+        if job in self.EXACT_CONDITIONS:
+            return [[self.EXACT_CONDITIONS[job]]]
         predicate = self.DOCS_LANE_PREDICATE
         if job in self.PYTHON_SKIPS:
             predicate += " && " + self.PYTHON_PREDICATE
@@ -885,6 +971,20 @@ class AggregateGateWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if outcome == "success" else 1,
                                  result.stdout + result.stderr)
 
+    def test_skipping_review_on_a_cancelled_pr_never_forgives_revision_validation(self):
+        for revision in ("success", "failure", "skipped", "cancelled"):
+            with self.subTest(revision=revision):
+                results = dict.fromkeys(self.needs, "success")
+                results["resolve-revision"] = revision
+                if revision == "cancelled":
+                    results["dependency-review"] = "skipped"
+                result = self.run_gate(results)
+                self.assertEqual(result.returncode, 0 if revision == "success" else 1, result.stdout)
+                if revision != "success":
+                    failed = result.stdout.split("Gate failure — jobs not green: ", 1)[1].splitlines()
+                    self.assertIn("resolve-revision", failed)
+                    self.assertEqual("dependency-review" in failed, revision == "cancelled")
+
     def test_gate_mixed_results_report_only_rejected_jobs(self):
         # Only the push guard's skip is expected; the newly admitted jobs must
         # finish their no-work/failure path instead of silently skipping.
@@ -980,7 +1080,7 @@ class StepOrderWorkflowTests(unittest.TestCase):
 
 
 class CiMatrixWorkflowTests(unittest.TestCase):
-    """Evaluates the `ci` job's matrix expression for each event shape.
+    """Evaluates the test and Clippy matrices for each event shape.
 
     The expression uses only `&&`, `||`, `==`, `startsWith` and string literals,
     which map onto Python's short-circuit operators with the same operand-returning
@@ -991,10 +1091,11 @@ class CiMatrixWorkflowTests(unittest.TestCase):
     LINUX_ONLY_PREFIXES = ("work/", "split/", "app/", "docs" + "/")
 
     def matrix_for(self, event_name, head_ref="", head_repo=None, repository="ohdearquant/khive",
-                   ref="refs/heads/main", macos_required="false"):
-        text = workflow_text("ci.yml")
-        match = re.search(r"include: \$\{\{ fromJSON\((.*?)\) \}\}", text, re.S)
-        self.assertIsNotNone(match, "the ci job's matrix include expression was not found")
+                   ref="refs/heads/main", macos_required="false", job="ci"):
+        matrix = indented_block(indented_block(workflow_text("ci.yml"), job, 2), "matrix", 6)
+        field = "include" if job == "ci" else "os"
+        match = re.search(field + r": \$\{\{ fromJSON\((.*?)\) \}\}", matrix, re.S)
+        self.assertIsNotNone(match, f"missing {job} matrix {field} expression")
         expression = " ".join(match.group(1).split())
         names = {
             "needs.changed-paths.outputs.macos_required": "macos_required",
@@ -1024,6 +1125,17 @@ class CiMatrixWorkflowTests(unittest.TestCase):
             "macos_required": macos_required,
         }
         return json.loads(eval(expression, {"__builtins__": {}}, scope))
+
+    def test_clippy_runs_once_per_full_suite_os(self):
+        train = "refs/heads/integration/train-12"
+        for event, ref in (("pull_request", "refs/pull/1/merge"), ("push", "refs/heads/main"),
+                           ("push", train), ("push", "refs/heads/integration/batch-7"),
+                           ("schedule", "refs/heads/main"), ("workflow_dispatch", train)):
+            with self.subTest(event=event, ref=ref):
+                # Both shards run on each full-suite OS. The focused macOS PR lane has only shard 1.
+                shards = self.matrix_for(event, ref=ref, macos_required="true")
+                full = [row["os"] for row in shards if row["shard"] == 2]
+                self.assertCountEqual(self.matrix_for(event, ref=ref, job="clippy-checks"), full)
 
     def test_prefix_inventory_matches_the_matrix(self):
         matrix = indented_block(indented_block(workflow_text("ci.yml"), "ci", 2), "strategy", 4)
@@ -2886,6 +2998,20 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
                 self.assertIn("ref: ${{ github.sha }}\n          fetch-depth: 0", job)
                 self.assertNotIn("run: scripts/", job)
                 continue
+            if name == "changed-paths":
+                # Only the check name sees the replay input. Dispatches run no checkout here.
+                body = job.replace(REPLAY_NAME_PREFIX, "", 1)
+                self.assertNotRegex(body, r"(?im)\b(inputs|resolve-revision)\b|^    needs:")
+                self.assertEqual(job.count("actions/checkout@"), 1)
+                checkout = indented_block(job, "steps", 4).split("\n      - ", 1)[0]
+                self.assertEqual(checkout, (
+                    "      - uses: actions/checkout@v7\n"
+                    "        if: github.event_name == 'pull_request' || (github.event_name == 'push' && "
+                    "(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/integration/')))\n"
+                    "        with:\n"
+                    "          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}"
+                ))
+                continue
             self.assertRegex(job, r"(?m)^    needs: (?:resolve-revision|\[resolve-revision(?:, coverage-measurement)?"
                                   r"(?:, changed-paths)?\])$",
                              "every source job must wait for validation")
@@ -2939,17 +3065,12 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
                 conditions = re.findall(r"(?m)^    if: (.+)$", job)
                 self.assertNotRegex(job, r"(?m)^    if: [>|]",
                                     "CHECK_NAME_ADMISSION: no folded eligibility predicate")
-                if name == "core-only":
-                    self.assertEqual(conditions, [AggregateGateWorkflowTests.CORE_CONDITION])
+                if name in AggregateGateWorkflowTests.EXACT_CONDITIONS:
+                    self.assertEqual(conditions, [AggregateGateWorkflowTests.EXACT_CONDITIONS[name]])
                     continue
                 self.assertIn(conditions, [[], ["always()"], [docs_lane], [f"always() && {docs_lane}"], [python_lane],
                                            [scoped_lane], [f"always() && {scoped_lane}"]],
                               "CHECK_NAME_ADMISSION: eligibility belongs on steps")
-                if name == "dependency-review":
-                    self.assertEqual(
-                        conditions, [f"always() && {docs_lane}"],
-                        "CHECK_NAME_ADMISSION: admit even after failed or skipped dependencies",
-                    )
                 if name == "coverage-ratchet":
                     self.assertEqual(
                         conditions, [f"always() && {scoped_lane}"],
@@ -3809,6 +3930,21 @@ class DocsOnlyClassifierTests(unittest.TestCase):
             cases.append(f'  */runs/{run_id}/jobs*) echo {1 if shard == "success" else 0} ;;\n')
             cases.append(f'  */runs/{run_id}/artifacts*) echo {1 if record == "test-scope-full" else 0} ;;\n')
         return 'case "$2" in\n' + "".join(cases) + '  *) exit 1 ;;\nesac\n'
+
+    def test_job_baseline_query_only_considers_successful_main_pushes_and_schedules(self):
+        # A dispatch can record test-scope-full even if revision validation fails in parallel.
+        self.write("notes/guide.md", "# Guide\n\nMore.\n")
+        head = self.commit("documentation")
+        gh = '[[ -f "$GITHUB_OUTPUT.args" ]] || printf "%s\\n" "$@" > "$GITHUB_OUTPUT.args"\n'
+        gh += self.gh_listing(self.base, "success")
+        verdict, log = self.classify_job("push", head, gh_script=gh)
+        self.assertEqual(verdict, "docs_only=true", log)
+        self.assertEqual(self.outputs.get("base"), self.base, log)
+        args = (pathlib.Path(self.temp.name) / "output.args").read_text().splitlines()
+        self.assertEqual(args, [
+            "api", "repos/o/r/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=30", "--jq",
+            r'.workflow_runs[] | select(.event == "push" or .event == "schedule") | "\(.id) \(.head_sha) \(.conclusion)"',
+        ])
 
     def test_job_main_push_compares_with_the_newest_fully_tested_main_commit(self):
         self.write("src/lib.rs", "pub fn untested() {}\n")
@@ -5830,6 +5966,30 @@ class NoDefaultFeaturesPlacementTests(unittest.TestCase):
     def test_no_test_shard_runs_the_check(self):
         self.assertIn("- name: Workspace tests (nextest shard", self.ci, "the ci job was read")
         self.assertNotIn("ci.sh no-default-features", self.ci)
+
+    def test_lint_and_stub_guard_run_after_the_pristine_scan(self):
+        gate = indented_block(self.workflow, "ci-gate", 2)
+        scan = "run: ../scripts/ci.sh no-stubs-scan"
+        for name, job in (("ci", self.ci), ("clippy-checks", self.clippy)):
+            self.assertIn(f"- {name}", mapping_entries(indented_block(gate, "needs", 4)))
+            self.assertIn("- name: No-stub placeholder scan (before any cargo)\n        " + scan, job)
+        self.assertLess(self.ci.index(scan), self.ci.index("run: ../scripts/ci.sh lockfile"))
+        self.assertIn("components: rustfmt, clippy", self.clippy)
+        self.assertIn("deno-version: v2.x", self.clippy)
+        steps = re.split(r"(?m)^      - ", indented_block(self.clippy, "steps", 4))
+        commands = ("run: ../scripts/ci.sh lint", "run: ../scripts/ci.sh no-stubs")
+        for command in commands:
+            self.assertEqual(self.workflow.count(command + "\n"), 1, command)
+        ordered = ("uses: dtolnay/rust-toolchain@1.95.0", scan, "uses: denoland/setup-deno@v2",
+                   "uses: astral-sh/setup-uv@v5", *commands, "run: ../scripts/ci.sh forward-deployed")
+        previous = -1
+        for command in ordered:
+            matches = [i for i, step in enumerate(steps) if command in mapping_entries(step)]
+            self.assertEqual(len(matches), 1, command)
+            index = matches[0]
+            self.assertGreater(index, previous, command)
+            self.assertNotRegex(steps[index], r"(?m)^\s*if:")
+            previous = index
 
     def test_the_clippy_job_runs_the_check_on_each_of_its_systems(self):
         step = step_block(self.clippy, self.STEP)
