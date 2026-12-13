@@ -79,8 +79,9 @@ bound by the composition package.
 
 Nothing imports composition. A pack never depends on another pack, even through a helper.
 The kernel cannot import substrate, a service or a pack. Admission can depend on a passive
-identifier in ABI. A type enters ABI only when an actual caller and provider need to cross
-a forbidden edge. Keep all engine handles, authority creation, I/O and application logic out.
+identifier in ABI. A public item is in `khive-abi` only with an entry in its admission register
+that names a producer and a consumer in disjoint layers, or a named exception. The register test
+enforces this. Keep all engine handles, authority creation, I/O and application logic out.
 An isolated optional app uses the daemon client and stateless services instead of linking state.
 A fixture that needs the assembled product belongs to composition tests.
 
@@ -153,35 +154,61 @@ without a corresponding actual member and row in the other file fails the check.
      files: 87 files and 3,138 lines at `945bb119`, including 6 files and 585 lines in
      `khive-db-postgres`. Renaming a file or changing its extension does not clear its charge.
 
-The table gives caps **on entry to the layer**. Until connection the recorded flat limits and
-exact edge exceptions apply. A smaller measured value on connection wins.
+The table gives caps **on entry to the layer**. Each row is the package's measured tree under
+rules 1 and 2 when it enters, at its path under `crates/`. Until connection the recorded flat
+limits and exact edge exceptions apply. A smaller measured value on connection wins.
 
-| Package             |  Lines | Workspace | External | Permitted normal external names                                                                                                                                                                                           |
-| ------------------- | -----: | --------: | -------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| khive-abi           |  9,758 |         0 |        5 | chrono, ciborium, serde, sha2, uuid                                                                                                                                                                                       |
-| khive-capability    |  6,721 |         1 |        7 | blake3, hmac, serde, serde_json, sha2, thiserror, uuid                                                                                                                                                                    |
-| khive-process       |  4,096 |         3 |        4 | libc, rustix, tokio, uuid                                                                                                                                                                                                 |
-| khive-close-range   |    384 |         0 |        1 | libc                                                                                                                                                                                                                      |
-| khive-files         |  1,024 |         1 |        1 | rustix                                                                                                                                                                                                                    |
-| khive-gate          |  1,915 |         2 |        5 | chrono, serde, serde_json, sha2, thiserror                                                                                                                                                                                |
-| khive-dispatch      |  3,072 |         4 |        2 | serde_json, uuid                                                                                                                                                                                                          |
-| khive-types         |  6,857 |         1 |        4 | blake3, serde, serde_json, sha2                                                                                                                                                                                           |
-| khive-db            | 91,227 |         4 |       22 | async-trait, blake3, bytes, chrono, crossbeam-queue, fs4, futures, icu_normalizer, libc, object_store, parking_lot, rusqlite, serde, serde_json, sha2, sqlite-vec, tempfile, thiserror, tokio, tracing, uuid, windows-sys |
-| khive-store         |  4,096 |         3 |        2 | serde_json, uuid                                                                                                                                                                                                          |
-| khive-testkit       |  1,024 |         3 |        2 | serde_json, uuid                                                                                                                                                                                                          |
-| khive-daemon-codec  |  1,536 |         1 |        3 | serde, serde_json, uuid                                                                                                                                                                                                   |
-| khive-daemon        |  4,096 |         5 |        3 | libc, tokio, serde_json                                                                                                                                                                                                   |
-| khive-daemon-client |  2,048 |         2 |        3 | tokio, serde_json, sha2                                                                                                                                                                                                   |
-| khive-storage       | 15,978 |         2 |       10 | async-trait, blake3, chrono, serde, serde_json, thiserror, tokio, tracing, unicode-general-category, uuid                                                                                                                 |
-| khive-db-postgres   | 18,232 |         2 |       13 | async-trait, chrono, futures, postgres-types, rustls, serde, serde_json, sha2, tokio, tokio-postgres, tokio-postgres-rustls, uuid, webpki-roots                                                                           |
+| Package             | Path under `crates/`          |  Lines | Workspace | External | Permitted normal external names                                                                                                     |
+| ------------------- | ----------------------------- | -----: | --------: | -------: | ----------------------------------------------------------------------------------------------------------------------------------- |
+| khive-abi           | abi                           |  9,758 |         0 |        5 | chrono, ciborium, serde, sha2, uuid                                                                                                 |
+| khive-capability    | kernel/capability             | 15,199 |         1 |       15 | arc-swap, ciborium, ed25519-dalek, getrandom, hmac, imbl, rusqlite, serde, serde_json, sha2, smallvec, subtle, tokio, uuid, zeroize |
+| khive-close-range   | kernel/close-range            |     39 |         0 |        1 | libc                                                                                                                                |
+| khive-dispatch      | kernel/dispatch               |  5,829 |         4 |        5 | arc-swap, serde_json, sha2, smallvec, uuid                                                                                          |
+| khive-files         | kernel/files                  |    174 |         1 |        1 | rustix                                                                                                                              |
+| khive-gate          | kernel/gate                   |  4,854 |         2 |        6 | arc-swap, getrandom, serde_json, sha2, smallvec, uuid                                                                               |
+| khive-process       | kernel/process                |  6,631 |         3 |        9 | arc-swap, imbl, landlock, libc, rustix, seccompiler, sha2, tokio, uuid                                                              |
+| khive-daemon-client | kernel/transport/client       |    956 |         2 |        6 | ed25519-dalek, serde_json, sha2, smallvec, tokio, zeroize                                                                           |
+| khive-daemon        | kernel/transport/daemon       |  2,990 |         5 |        5 | getrandom, libc, serde_json, smallvec, tokio                                                                                        |
+| khive-daemon-codec  | kernel/transport/daemon-codec |  2,325 |         1 |        4 | serde, serde_json, smallvec, uuid                                                                                                   |
+| khive-db            | substrate/db                  |  6,730 |         2 |        7 | chrono, rusqlite, serde, serde_json, sha2, tokio, uuid                                                                              |
+| khive-store         | substrate/store               |  2,517 |         3 |        3 | serde_json, sha2, uuid                                                                                                              |
+| khive-testkit       | substrate/testkit             |    276 |         3 |        2 | serde_json, uuid                                                                                                                    |
+| khive-types         | substrate/types               |  1,942 |         1 |        4 | chrono, chrono-tz, serde, serde_json                                                                                                |
+| khive-broker        | services/custody/broker       |  1,516 |         1 |       11 | bytes, http, http-body-util, hyper, hyper-util, rustls, tokio, tokio-rustls, uuid, webpki-roots, zeroize                            |
+| khive-redact        | services/privacy/redact       | 11,293 |         1 |        5 | blake3, serde, serde_json, unicode-general-category, zeroize                                                                        |
+| khive-bm25          | services/search/bm25          |    320 |         0 |        1 | serde                                                                                                                               |
+| khive-fold          | services/search/fold          |    107 |         0 |        0 | none                                                                                                                                |
+| khive-fusion        | services/search/fusion        |     74 |         1 |        0 | none                                                                                                                                |
+| khive-retrieval     | services/search/retrieval     |    729 |         1 |        0 | none                                                                                                                                |
+| khive-score         | services/search/score         |    602 |         0 |        1 | serde                                                                                                                               |
+| khive-text          | services/search/text          |    505 |         0 |        0 | none                                                                                                                                |
+| khive-mem           | apps/system/mem               |  3,144 |         2 |        4 | serde, serde_json, sha2, uuid                                                                                                       |
+| khive-sys           | apps/system/sys               |  1,490 |         1 |        6 | getrandom, hmac, serde, serde_json, sha2, uuid                                                                                      |
+| khive-lion          | apps/opt/lion                 |  1,402 |         1 |        4 | serde, serde_json, sha2, uuid                                                                                                       |
+| khive-mcp           | interface/mcp                 |  1,760 |         2 |        6 | rustix, serde, serde_json, tokio, uuid, zeroize                                                                                     |
+| khive-composition   | bin                           |  6,844 |        16 |        9 | ed25519-dalek, getrandom, serde, serde_json, sha2, smallvec, tokio, uuid, zeroize                                                   |
 
-- To reach 18,232 / 2 / 13, `khive-db-postgres` sheds at least 4,484 counted lines and its
-  direct edges to `khive-score`, `blake3` and `icu_normalizer` by consolidating shared scoring
-  and text handling in `khive-retrieval` through composition and digest work in
-  `khive-storage`, keeping native I/O in the Postgres store. Measure and obtain approval
-  before transferring the `icu_normalizer` declaration. Keep D2's dependency direction and
-  the recipients' caps.
-- Keep `khive-storage` at 15,978 lines. Move the 607-line inline test module at
+A name in a row that the shared lock does not hold yet is admitted under D4 when that package's
+design enters, not by this table.
+
+Eleven of these packages share a name with a flat member: `khive-bm25`, `khive-capability`,
+`khive-db`, `khive-fold`, `khive-fusion`, `khive-gate`, `khive-mcp`, `khive-retrieval`,
+`khive-score`, `khive-text` and `khive-types`. Each replaces its flat member under the rule for
+an existing name. Until then the flat member keeps its measured baseline under rule 4, and that
+baseline is not a layer cap.
+
+The entering substrate holds the SQLite engine (`substrate/db`) and the record stores with their
+one mutation surface (`substrate/store`). It holds no Postgres engine. `khive-db-postgres` enters
+`substrate` as its own package beside `substrate/db`: a second engine below `khive-store`, with
+ABI and substrate edges only. Until its design enters it keeps its rule 3 ceiling, and its row is
+then its measured tree. `khive-storage` has no row; ADR-230 decides where it connects.
+
+- Before entry, `khive-db-postgres` sheds its direct edges to `khive-score`, `blake3` and
+  `icu_normalizer` by consolidating shared scoring and text handling in `khive-retrieval` through
+  composition and digest work in the storage owner, keeping native I/O in the Postgres store.
+  Measure and obtain approval before transferring the `icu_normalizer` declaration. Keep D2's
+  dependency direction and the recipients' caps.
+- Keep `khive-storage` within its flat limits. Move the 607-line inline test module at
   `src/transfer.rs:815–1421` into `src/transfer/tests.rs`, retaining every test and a
   two-line conditional module declaration. This releases 605 counted lines for the first
   ADR-230 D3 registry and earns zero reduction in the tree. Further growth requires
@@ -191,8 +218,7 @@ exact edge exceptions apply. A smaller measured value on connection wins.
   leaving the store and proof implementations with their providers bound by composition.
 - `khive-gate` replaces its flat `khive-types` edge with `khive-abi` and `khive-capability`
   for request types and grant checks.
-- `khive-types` starts with zero workspace edges. Its one permitted edge is `khive-abi` for
-  shared identifiers.
+- `khive-types` has one workspace edge, `khive-abi`, for shared identifiers.
 
 A reservation in this table neither creates a member nor requires a new crate.
 New direct build and dev sets start empty. Enumerate transitive executable targets separately
