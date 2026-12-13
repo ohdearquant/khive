@@ -78,6 +78,7 @@ use forward::{
     DEFAULT_SUPERVISOR_RESTART_INTERVAL,
 };
 
+pub use forward::forward_only;
 pub(crate) use forward_or_spawn::forward_or_spawn_with_replay_policy;
 #[cfg(any(test, feature = "test-forward-seam"))]
 pub use forward_or_spawn::test_forward_seam;

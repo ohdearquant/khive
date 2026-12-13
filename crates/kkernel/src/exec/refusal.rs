@@ -120,6 +120,33 @@ pub(super) fn report_unscoped_refusal(
     anyhow::anyhow!(message)
 }
 
+pub(super) fn local_mode_refusal() -> anyhow::Error {
+    let message =
+        "KHIVE_DAEMON_ONLY requires inline operations without local execution, saves or routes";
+    emit_refusal(RefusalReason::PolicyRefusal);
+    let mut envelope = invocation_refusal_envelope(RefusalReason::PolicyRefusal, message);
+    envelope["error"]["domain_disposition"] = serde_json::json!("not_committed");
+    println!("{envelope}");
+    anyhow::anyhow!(message)
+}
+
+#[cfg(unix)]
+pub(super) fn daemon_client_error(err: rmcp::ErrorData) -> anyhow::Error {
+    // A lost reply can follow a commit. Never label it as an unstarted invocation.
+    let detail = err.data.unwrap_or_default();
+    let code = detail
+        .get("code")
+        .or_else(|| detail.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("daemon_error");
+    let envelope = serde_json::json!({"error": {
+        "code": code, "message": err.message,
+        "domain_disposition": detail["domain_disposition"].as_str().unwrap_or("unknown")
+    }});
+    println!("{envelope}");
+    anyhow::anyhow!("{}", err.message)
+}
+
 /// Emit a per-operation refusal envelope when the supplied DSL parses. If it
 /// does not parse, retain the invocation-level boundary instead of inventing a
 /// synthetic operation name.

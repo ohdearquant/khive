@@ -199,6 +199,25 @@ pub struct Args {
     pub resumed_generation: Option<u32>,
 }
 
+/// Opt in to an existing daemon only. An invalid value must not open a local store.
+pub fn daemon_only() -> anyhow::Result<bool> {
+    match std::env::var("KHIVE_DAEMON_ONLY").as_deref() {
+        Ok("0") | Err(std::env::VarError::NotPresent) => return Ok(false),
+        Ok("1") => {}
+        _ => anyhow::bail!("KHIVE_DAEMON_ONLY must be 0 or 1"),
+    }
+    #[cfg(not(unix))]
+    anyhow::bail!("KHIVE_DAEMON_ONLY requires Unix");
+    #[cfg(unix)]
+    {
+        anyhow::ensure!(
+            !khive_runtime::daemon::env_truthy("KHIVE_NO_DAEMON"),
+            "KHIVE_DAEMON_ONLY conflicts with KHIVE_NO_DAEMON"
+        );
+        Ok(true)
+    }
+}
+
 impl Args {
     /// Resolve the local stdio bridge setting using the selected operator file.
     pub fn resolve_bridge_read_only(&self, configured: bool) -> anyhow::Result<bool> {

@@ -776,6 +776,65 @@ pub(super) fn protocol_mismatch_error(
     McpError::internal_error(error.message, Some(error.error_detail))
 }
 
+/// ADR-049 A19. One exchange with no discovery, replay, spawn or local fallback.
+pub async fn forward_only(frame: &DaemonRequestFrame) -> Result<String, McpError> {
+    use super::recovery::{post_write_error, PostWriteFailure};
+    use khive_runtime::DomainDisposition::{NotCommitted, Unknown};
+    let refusal = |code: &str, disposition: khive_runtime::DomainDisposition| {
+        daemon_mcp_error(
+            format!("{code}: KHIVE_DAEMON_ONLY cannot dispatch locally"),
+            Some(serde_json::json!({
+                "kind": "transport", "code": code, "reason": code,
+                "domain_disposition": disposition.as_str(),
+            })),
+        )
+    };
+    let response = match try_forward_before(frame, None).await {
+        ForwardOutcome::Response(response) => *response,
+        ForwardOutcome::NoSocket | ForwardOutcome::Unreachable { .. } => {
+            return Err(refusal("daemon_unreachable", NotCommitted));
+        }
+        ForwardOutcome::RequestTooLarge { bytes } => return Err(request_too_large_error(bytes)),
+        ForwardOutcome::ProtocolMismatch {
+            daemon_protocol_version,
+        } => {
+            return Err(protocol_mismatch_error(format!(
+                "daemon protocol mismatch: expected {PROTOCOL_VERSION}, received {daemon_protocol_version}"
+            ), None));
+        }
+        failure => {
+            return Err(PostWriteFailure::from_outcome(&failure)
+                .map(post_write_error)
+                .unwrap_or_else(|| refusal("invalid_daemon_response", Unknown)))
+        }
+    };
+    if response.version_mismatch {
+        return Err(protocol_mismatch_error(
+            "daemon protocol mismatch".into(),
+            response.error_detail,
+        ));
+    }
+    if response.request_id != frame.request_id || response.ok != response.result.is_some() {
+        return Err(refusal("invalid_daemon_response", Unknown));
+    }
+    if !response.ok && response.namespace_mismatch {
+        return Err(refusal("namespace_mismatch", NotCommitted));
+    }
+    if !response.ok && response.config_mismatch {
+        return Err(refusal("config_mismatch", NotCommitted));
+    }
+    if response.namespace_mismatch
+        || response.config_mismatch
+        || !response
+            .served_config_id
+            .as_deref()
+            .is_some_and(|id| daemon::config_ids_compatible(&frame.config_id, id))
+    {
+        return Err(refusal("invalid_daemon_response", Unknown));
+    }
+    finish_response(response)
+}
+
 pub(super) fn map_response(
     resp: DaemonResponseFrame,
     expected_config_id: &str,
@@ -823,6 +882,10 @@ pub(super) fn map_response(
             daemon_reported_pid(resp.error_detail.as_ref()),
         );
     }
+    Some(finish_response(resp))
+}
+
+fn finish_response(resp: DaemonResponseFrame) -> Result<String, McpError> {
     if resp.ok {
         if resp
             .error_detail
@@ -833,7 +896,7 @@ pub(super) fn map_response(
         {
             tracing::warn!(target: "khive_mcp::daemon", source = "daemon_response", "lexical read timed out");
         }
-        Some(Ok(resp.result.unwrap_or_default()))
+        Ok(resp.result.unwrap_or_default())
     } else {
         let msg = resp.error.unwrap_or_else(|| {
             format!(
@@ -842,6 +905,6 @@ pub(super) fn map_response(
                 resp.served_config_id.as_deref().unwrap_or("unknown"),
             )
         });
-        Some(Err(daemon_mcp_error(msg, resp.error_detail)))
+        Err(daemon_mcp_error(msg, resp.error_detail))
     }
 }

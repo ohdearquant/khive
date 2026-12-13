@@ -1,6 +1,21 @@
 use super::*;
 use khive_runtime::{BlobConfig, Namespace, StorageSectionConfig};
 
+fn writable_backend(name: String, kind: BackendKind, path: Option<PathBuf>) -> BackendConfig {
+    BackendConfig {
+        name,
+        kind,
+        path,
+        cache_mb: None,
+        journal_mode: None,
+        wal_ceiling_bytes: None,
+        disk_reserve_bytes: None,
+        disk_guard_deadline_ms: None,
+        served_kinds: None,
+        read_only: false,
+    }
+}
+
 #[test]
 fn pack_backend_config_uses_main_or_explicit_assignment() {
     let mut config: KhiveConfig = toml::from_str(
@@ -381,18 +396,11 @@ fn resolved_actor_disclosure_marks_local_unattributed() {
 #[test]
 fn resolved_database_disclosure_names_backend_targets_in_multi_backend_mode() {
     let backends = vec![
-        BackendConfig {
-            name: "main".into(),
-            kind: BackendKind::Sqlite,
-            path: Some(std::path::PathBuf::from("/data/main.db")),
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        },
+        writable_backend(
+            "main".into(),
+            BackendKind::Sqlite,
+            Some(std::path::PathBuf::from("/data/main.db")),
+        ),
         BackendConfig {
             name: "scratch".into(),
             kind: BackendKind::Memory,
@@ -429,18 +437,11 @@ fn resolved_database_disclosure_names_backend_targets_in_multi_backend_mode() {
 // listing.
 #[test]
 fn resolved_database_disclosure_memory_override_wins_over_backends() {
-    let backends = vec![BackendConfig {
-        name: "main".into(),
-        kind: BackendKind::Sqlite,
-        path: Some(std::path::PathBuf::from("/data/main.db")),
-        cache_mb: None,
-        journal_mode: None,
-        wal_ceiling_bytes: None,
-        disk_reserve_bytes: None,
-        disk_guard_deadline_ms: None,
-        served_kinds: None,
-        read_only: false,
-    }];
+    let backends = vec![writable_backend(
+        "main".into(),
+        BackendKind::Sqlite,
+        Some(std::path::PathBuf::from("/data/main.db")),
+    )];
     let line = resolved_database_disclosure(None, &backends);
     assert!(
             line.contains("ephemeral") && !line.contains("/data/main.db"),
@@ -1885,30 +1886,12 @@ async fn db_diagnostics_lists_main_and_routed_secondary() {
     let second_path = dir.path().join("second.db");
     let config = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".into(),
-                kind: BackendKind::Sqlite,
-                path: Some(main_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "second".into(),
-                kind: BackendKind::Sqlite,
-                path: Some(second_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".into(), BackendKind::Sqlite, Some(main_path.clone())),
+            writable_backend(
+                "second".into(),
+                BackendKind::Sqlite,
+                Some(second_path.clone()),
+            ),
         ],
         packs: HashMap::from([(
             "comm".into(),
@@ -2032,17 +2015,8 @@ async fn db_diagnostics_deduplicates_shared_canonical_file_and_keeps_all_names()
     let main_path = dir.path().join("main.db");
     let shared_path = dir.path().join("shared.db");
     let alias_path = dir.path().join(".").join("shared.db");
-    let sqlite = |name: &str, path: &PathBuf| BackendConfig {
-        name: name.into(),
-        kind: BackendKind::Sqlite,
-        path: Some(path.clone()),
-        cache_mb: None,
-        journal_mode: None,
-        wal_ceiling_bytes: None,
-        disk_reserve_bytes: None,
-        disk_guard_deadline_ms: None,
-        served_kinds: None,
-        read_only: false,
+    let sqlite = |name: &str, path: &PathBuf| {
+        writable_backend(name.into(), BackendKind::Sqlite, Some(path.clone()))
     };
     let config = KhiveConfig {
         backends: vec![
@@ -2139,30 +2113,16 @@ async fn secondary_legacy_ref_blocks_before_zero_ref_main_can_enable_v21_gc() {
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(main_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(secondary_path),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(
+                "main".to_string(),
+                BackendKind::Sqlite,
+                Some(main_path.clone()),
+            ),
+            writable_backend(
+                "secondary".to_string(),
+                BackendKind::Sqlite,
+                Some(secondary_path),
+            ),
         ],
         ..KhiveConfig::default()
     };
@@ -2204,30 +2164,8 @@ async fn multi_backend_boots_ok_with_two_memory_backends() {
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".to_string(), BackendKind::Memory, None),
+            writable_backend("secondary".to_string(), BackendKind::Memory, None),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -2351,17 +2289,8 @@ async fn message_filter_accepts_distinct_backend_names_for_one_open_store() {
     let khive_cfg = KhiveConfig {
         backends: [BackendId::MAIN, "comm-alias"]
             .into_iter()
-            .map(|name| BackendConfig {
-                name: name.to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(db_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
+            .map(|name| {
+                writable_backend(name.to_string(), BackendKind::Sqlite, Some(db_path.clone()))
             })
             .collect(),
         packs: HashMap::from([(
@@ -2429,18 +2358,11 @@ async fn multi_backend_boot_installs_owned_note_kinds_so_update_is_refused() {
     use crate::tools::request::RequestParams;
 
     let khive_cfg = KhiveConfig {
-        backends: vec![BackendConfig {
-            name: "main".to_string(),
-            kind: BackendKind::Memory,
-            path: None,
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        }],
+        backends: vec![writable_backend(
+            "main".to_string(),
+            BackendKind::Memory,
+            None,
+        )],
         ..KhiveConfig::default()
     };
 
@@ -2571,18 +2493,11 @@ async fn multi_backend_boot_installs_note_write_validator_on_every_runtime() {
     use crate::tools::request::RequestParams;
 
     let khive_cfg = KhiveConfig {
-        backends: vec![BackendConfig {
-            name: "main".to_string(),
-            kind: BackendKind::Memory,
-            path: None,
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        }],
+        backends: vec![writable_backend(
+            "main".to_string(),
+            BackendKind::Memory,
+            None,
+        )],
         ..KhiveConfig::default()
     };
 
@@ -2690,18 +2605,11 @@ async fn multi_backend_boot_installs_note_write_validator_on_every_runtime() {
 #[serial_test::serial(config_ledger)]
 async fn multi_backend_brain_dispatch_hook_updates_state_visible_through_same_instance() {
     let khive_cfg = KhiveConfig {
-        backends: vec![BackendConfig {
-            name: "main".to_string(),
-            kind: BackendKind::Memory,
-            path: None,
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        }],
+        backends: vec![writable_backend(
+            "main".to_string(),
+            BackendKind::Memory,
+            None,
+        )],
         ..KhiveConfig::default()
     };
 
@@ -2776,18 +2684,11 @@ async fn kkernel_multi_backend_path_wires_pool_for_file_backed_main() {
     let main_path = dir.path().join("main.db");
 
     let khive_cfg = KhiveConfig {
-        backends: vec![BackendConfig {
-            name: "main".to_string(),
-            kind: BackendKind::Sqlite,
-            path: Some(main_path.clone()),
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        }],
+        backends: vec![writable_backend(
+            "main".to_string(),
+            BackendKind::Sqlite,
+            Some(main_path.clone()),
+        )],
         ..KhiveConfig::default()
     };
 
@@ -2813,18 +2714,11 @@ async fn kkernel_multi_backend_path_wires_pool_for_file_backed_main() {
 #[serial_test::serial(config_ledger)]
 async fn kkernel_multi_backend_path_leaves_pool_none_for_in_memory_main() {
     let khive_cfg = KhiveConfig {
-        backends: vec![BackendConfig {
-            name: "main".to_string(),
-            kind: BackendKind::Memory,
-            path: None,
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        }],
+        backends: vec![writable_backend(
+            "main".to_string(),
+            BackendKind::Memory,
+            None,
+        )],
         ..KhiveConfig::default()
     };
 
@@ -3598,18 +3492,11 @@ async fn read_only_blob_secondary_refuses_put_beside_writable_main() {
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: BackendId::MAIN.to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(main_path),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(
+                BackendId::MAIN.to_string(),
+                BackendKind::Sqlite,
+                Some(main_path),
+            ),
             BackendConfig {
                 name: "blob-snapshot".to_string(),
                 kind: BackendKind::Sqlite,
@@ -3682,18 +3569,11 @@ async fn writable_blob_secondary_accepts_put_beside_read_only_main() {
                 served_kinds: None,
                 read_only: true,
             },
-            BackendConfig {
-                name: "blob-writable".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(blob_db),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(
+                "blob-writable".to_string(),
+                BackendKind::Sqlite,
+                Some(blob_db),
+            ),
         ],
         packs: HashMap::from([(
             "blob".to_string(),
@@ -3744,30 +3624,8 @@ async fn secondary_pack_runtime_core_resolves_to_main_after_build_registry() {
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".to_string(), BackendKind::Memory, None),
+            writable_backend("secondary".to_string(), BackendKind::Memory, None),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -3836,42 +3694,17 @@ async fn secondary_pools_dedup_by_canonical_identity_across_alias_spellings() {
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "direct".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(real_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "alias".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(alias_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".to_string(), BackendKind::Memory, None),
+            writable_backend(
+                "direct".to_string(),
+                BackendKind::Sqlite,
+                Some(real_path.clone()),
+            ),
+            writable_backend(
+                "alias".to_string(),
+                BackendKind::Sqlite,
+                Some(alias_path.clone()),
+            ),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -3949,30 +3782,16 @@ async fn memory_override_forces_all_backends_in_memory_and_never_creates_sqlite_
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(main_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(secondary_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(
+                "main".to_string(),
+                BackendKind::Sqlite,
+                Some(main_path.clone()),
+            ),
+            writable_backend(
+                "secondary".to_string(),
+                BackendKind::Sqlite,
+                Some(secondary_path.clone()),
+            ),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -4119,18 +3938,11 @@ async fn code_pack_runtime_receives_every_declared_sqlite_backend_path() {
             no_embed: false,
         },
     );
-    config.backends.push(BackendConfig {
-        name: "volatile".to_string(),
-        kind: BackendKind::Memory,
-        path: None,
-        cache_mb: None,
-        journal_mode: None,
-        wal_ceiling_bytes: None,
-        disk_reserve_bytes: None,
-        disk_guard_deadline_ms: None,
-        served_kinds: None,
-        read_only: false,
-    });
+    config.backends.push(writable_backend(
+        "volatile".to_string(),
+        BackendKind::Memory,
+        None,
+    ));
     let mut base = base_runtime_config_for_multi_backend();
     base.packs = vec!["kg".into(), "code".into()];
 
@@ -4607,30 +4419,8 @@ async fn concrete_db_override_with_backends_declared_is_rejected() {
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".to_string(), BackendKind::Memory, None),
+            writable_backend("secondary".to_string(), BackendKind::Memory, None),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -4698,30 +4488,8 @@ async fn multi_backend_preserves_actor_filtering() {
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".to_string(), BackendKind::Memory, None),
+            writable_backend("secondary".to_string(), BackendKind::Memory, None),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -4850,18 +4618,11 @@ async fn multi_backend_registry_rejects_undefined_pack_backend() {
     use khive_runtime::PackConfig;
 
     let khive_cfg = KhiveConfig {
-        backends: vec![BackendConfig {
-            name: "main".to_string(),
-            kind: BackendKind::Memory,
-            path: None,
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        }],
+        backends: vec![writable_backend(
+            "main".to_string(),
+            BackendKind::Memory,
+            None,
+        )],
         packs: {
             let mut m = std::collections::HashMap::new();
             m.insert(
@@ -4915,18 +4676,11 @@ async fn multi_backend_server_rejects_undefined_pack_backend() {
     use khive_runtime::PackConfig;
 
     let khive_cfg = KhiveConfig {
-        backends: vec![BackendConfig {
-            name: "main".to_string(),
-            kind: BackendKind::Memory,
-            path: None,
-            cache_mb: None,
-            journal_mode: None,
-            wal_ceiling_bytes: None,
-            disk_reserve_bytes: None,
-            disk_guard_deadline_ms: None,
-            served_kinds: None,
-            read_only: false,
-        }],
+        backends: vec![writable_backend(
+            "main".to_string(),
+            BackendKind::Memory,
+            None,
+        )],
         packs: {
             let mut m = std::collections::HashMap::new();
             m.insert(
@@ -5052,18 +4806,7 @@ fn multi_backend_requires_read_only_mode_to_be_declared_explicitly() {
     std::fs::set_permissions(&db_path, permissions).unwrap();
     freeze_snapshot_sidecars(&db_path);
 
-    let config = BackendConfig {
-        name: "archive".to_string(),
-        kind: BackendKind::Sqlite,
-        path: Some(db_path),
-        cache_mb: None,
-        journal_mode: None,
-        wal_ceiling_bytes: None,
-        disk_reserve_bytes: None,
-        disk_guard_deadline_ms: None,
-        served_kinds: None,
-        read_only: false,
-    };
+    let config = writable_backend("archive".to_string(), BackendKind::Sqlite, Some(db_path));
     let error = match open_backend(&config, None) {
         Ok(_) => panic!("an undeclared multi-backend storage-mode change must fail closed"),
         Err(error) => error,
@@ -5433,18 +5176,7 @@ async fn targeted_secondary_rejects_conflicting_physical_alias_modes_before_open
     let aliased = dir.path().join("must-not-be-created.db");
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: BackendId::MAIN.to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(BackendId::MAIN.to_string(), BackendKind::Memory, None),
             BackendConfig {
                 name: "archive-ro".to_string(),
                 kind: BackendKind::Sqlite,
@@ -5457,18 +5189,11 @@ async fn targeted_secondary_rejects_conflicting_physical_alias_modes_before_open
                 served_kinds: None,
                 read_only: true,
             },
-            BackendConfig {
-                name: "archive-rw".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(aliased.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(
+                "archive-rw".to_string(),
+                BackendKind::Sqlite,
+                Some(aliased.clone()),
+            ),
         ],
         ..KhiveConfig::default()
     };
@@ -5495,42 +5220,17 @@ async fn main_alias_target_marks_physical_target_names_not_prerequisite() {
     let secondary = dir.path().join("secondary.db");
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: BackendId::MAIN.to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(main.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "main-alias".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(main),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(secondary),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(
+                BackendId::MAIN.to_string(),
+                BackendKind::Sqlite,
+                Some(main.clone()),
+            ),
+            writable_backend("main-alias".to_string(), BackendKind::Sqlite, Some(main)),
+            writable_backend(
+                "secondary".to_string(),
+                BackendKind::Sqlite,
+                Some(secondary),
+            ),
         ],
         ..KhiveConfig::default()
     };
@@ -6230,30 +5930,16 @@ async fn memory_override_forces_all_backends_in_memory_and_never_creates_sqlite_
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(main_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Sqlite,
-                path: Some(secondary_path.clone()),
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend(
+                "main".to_string(),
+                BackendKind::Sqlite,
+                Some(main_path.clone()),
+            ),
+            writable_backend(
+                "secondary".to_string(),
+                BackendKind::Sqlite,
+                Some(secondary_path.clone()),
+            ),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -6305,30 +5991,8 @@ async fn concrete_db_override_with_backends_declared_is_rejected_via_build_serve
 
     let khive_cfg = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".to_string(), BackendKind::Memory, None),
+            writable_backend("secondary".to_string(), BackendKind::Memory, None),
         ],
         packs: {
             let mut m = std::collections::HashMap::new();
@@ -6419,30 +6083,8 @@ fn config_id_folds_backend_topology_when_non_empty() {
 
     let cfg_a = KhiveConfig {
         backends: vec![
-            BackendConfig {
-                name: "main".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
-            BackendConfig {
-                name: "secondary".to_string(),
-                kind: BackendKind::Memory,
-                path: None,
-                cache_mb: None,
-                journal_mode: None,
-                wal_ceiling_bytes: None,
-                disk_reserve_bytes: None,
-                disk_guard_deadline_ms: None,
-                served_kinds: None,
-                read_only: false,
-            },
+            writable_backend("main".to_string(), BackendKind::Memory, None),
+            writable_backend("secondary".to_string(), BackendKind::Memory, None),
         ],
         packs: packs_a,
         ..KhiveConfig::default()
