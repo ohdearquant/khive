@@ -234,10 +234,13 @@ trips. Report gross retirements and net tracked lines and bytes, including fixtu
 tools. Moving code, reformatting, hiding it behind generation or relocating an unchanged test
 earns no reduction.
 
-The scoped handle applies the read-set qualification in [ADR-007](ADR-007-namespace.md) Rev 9 to
-by-ID resolution inside a tenant on both engines. Preserve narrower resolution modes, literal
-filter operands, endpoint checks and the qualified mailbox view. Test the same outcomes on both
-engines. One tenant's schema and role grants remain isolated from every other tenant.
+This record adds no access rule of its own. A change that moves or splits storage, binding or
+gate code keeps the scoping two other records define. The tenant boundary is the one in
+[ADR-228](ADR-228-postgres-storage-backend.md) Amendments 1 and 4: one schema and its role grants
+per tenant, taken by every transaction with `SET LOCAL ROLE`. Inside a tenant, by-ID resolution
+follows the read-set qualification in [ADR-007](ADR-007-namespace.md) Rev 9 on both engines.
+Preserve narrower resolution modes, literal filter operands, endpoint checks and the qualified
+mailbox view. The tests those records name keep running unchanged.
 
 ## Acceptance
 
@@ -260,6 +263,9 @@ engines. One tenant's schema and role grants remain isolated from every other te
   with exactly one final owner and no duplicate implementation passes.
 - A reproducible report spans a daylight-saving change. The complete member totals agree with
   the CI table, and a smaller source tree with a lost verb, test case or migration fails.
+- A change that moves storage, binding or gate code passes, unchanged, the cross-tenant tests of
+  ADR-228 Amendment 4 on Postgres and the by-ID read-set tests of ADR-007 Rev 9 on both engines.
+  Removing one of those tests without an equivalent assertion fails under D6.
 - D3's line count is tested independently on `test.rs`, `tests.rs`, `*_tests.rs`, `*_test.rs`,
   `test_support.rs` and a nested `tests/` directory under `src/`. Keep the file-size check's
   separate exclusions. Reject missing or ambiguous ownership.
