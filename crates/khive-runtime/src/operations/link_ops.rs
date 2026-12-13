@@ -1111,10 +1111,16 @@ impl KhiveRuntime {
     }
 
     /// `link` on bound core stores. The bound graph store guards the endpoints and the
-    /// tombstone policy inside its own write; the bound event store shares no transaction with
-    /// it, so the link event is appended after the edge is written, as an entity write on a
-    /// binding appends its event. A failed append is reported with the id of the edge that
-    /// persists.
+    /// tombstone policy inside its own write.
+    ///
+    /// Stores that run the edge and its event in one transaction (a Postgres project, ADR-228
+    /// Amendment 6) write both or neither. A `COMMIT` that gets no reply returns
+    /// `StorageError::WriteOutcomeUnknown`: the caller reads the edge back before linking again,
+    /// since a second link after a commit that landed writes a second event.
+    ///
+    /// Other bound stores share no transaction between graph and events, so the link event is
+    /// appended after the edge is written, as an entity write on a binding appends its event. A
+    /// failed append there is reported with the id of the edge that persists.
     async fn link_on_bound_stores(
         &self,
         token: &NamespaceToken,
@@ -1123,6 +1129,18 @@ impl KhiveRuntime {
         source_kind: EdgeEndpointKind,
         target_kind: EdgeEndpointKind,
     ) -> RuntimeResult<GuardedEdgeUpsertOutcome> {
+        if let Some(binding) = self.core_store_binding() {
+            let event_for = |result: &EdgeUpsertResult| {
+                Self::link_mutation_event(attribution, result, source_kind, target_kind)
+            };
+            if let Some(outcome) = binding
+                .stores()
+                .upsert_edge_with_event(token.namespace().as_str(), &request, &event_for)
+                .await?
+            {
+                return Ok(outcome);
+            }
+        }
         let outcome = self
             .graph(token)?
             .upsert_edge_guarded_observed(request)

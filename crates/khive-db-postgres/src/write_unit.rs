@@ -115,6 +115,12 @@ impl<'a> PgWriteUnit<'a> {
 
     /// Commit the unit's transaction, return its connection to the pool, and release the write
     /// gate.
+    ///
+    /// When the server answers `COMMIT` with an error, the transaction did not commit and this
+    /// returns that error after rolling back. When `COMMIT` gets no reply (the connection ends or
+    /// fails first), the transaction may or may not have committed: this returns
+    /// [`StorageError::WriteOutcomeUnknown`] with a fixed cause, discards the connection, and
+    /// claims no rollback. A caller reads the outcome back before writing again.
     pub async fn commit(mut self) -> StorageResult<()> {
         let held = self
             .guard
@@ -134,7 +140,7 @@ impl<'a> PgWriteUnit<'a> {
                 drop(held);
                 Ok(())
             }
-            Err(error) => {
+            Err(error) if error.as_db_error().is_some() => {
                 if !held.store.roll_back_abandoned_transaction().await {
                     let HeldUnit { store, _write_gate } = held;
                     store.discard();
@@ -144,7 +150,24 @@ impl<'a> PgWriteUnit<'a> {
                 }
                 Err(driver(WRITE_UNIT_COMMIT)(error))
             }
+            Err(_) => {
+                // No reply came, so nothing read on this connection can say whether the commit
+                // landed. The connection is not reused, and the error names no driver text.
+                let HeldUnit { store, _write_gate } = held;
+                store.discard();
+                drop(_write_gate);
+                Err(commit_reply_lost())
+            }
         }
+    }
+}
+
+/// The outcome of a `COMMIT` that was sent and got no reply.
+fn commit_reply_lost() -> StorageError {
+    StorageError::WriteOutcomeUnknown {
+        source: Box::new(std::io::Error::other(
+            "the connection gave no reply to COMMIT",
+        )),
     }
 }
 

@@ -29,8 +29,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use khive_storage::types::{SqlStatement, SqlValue};
 use khive_storage::{
-    EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit, NoteStore, SqlAccess,
-    StorageError, StorageResult, TextSearch, VectorStore,
+    EdgeRelation, EdgeUpsertRequest, EdgeUpsertResult, EntityStore, Event, EventStore, GraphStore,
+    GuardedEdgeUpsertOutcome, NeighborHit, NoteStore, SqlAccess, StorageError, StorageResult,
+    TextSearch, VectorStore,
 };
 use uuid::Uuid;
 
@@ -122,6 +123,26 @@ pub trait CoreStores: Send + Sync + 'static {
     /// [`Self::sql`] in the SQLite dialect.
     async fn annotating_edges(&self, target_id: Uuid) -> StorageResult<Vec<NeighborHit>> {
         annotating_edges_over_sql(self.sql().as_ref(), target_id).await
+    }
+
+    /// Upsert one edge in `namespace` with the endpoint guard on and append the event
+    /// `event_for` builds from the written result, in one transaction of these stores.
+    ///
+    /// A refusal leaves the graph unchanged and appends no event. A failed upsert or append
+    /// rolls both back. A `COMMIT` that gets no reply is
+    /// [`StorageError::WriteOutcomeUnknown`]: the edge and its event landed together or not at
+    /// all, and the caller reads back before writing again.
+    ///
+    /// `None` means these stores cannot run the two writes in one transaction, and the caller
+    /// writes them its own way. That is the default.
+    async fn upsert_edge_with_event(
+        &self,
+        namespace: &str,
+        request: &EdgeUpsertRequest,
+        event_for: &(dyn for<'r> Fn(&'r EdgeUpsertResult) -> Event + Send + Sync),
+    ) -> StorageResult<Option<GuardedEdgeUpsertOutcome>> {
+        let _ = (namespace, request, event_for);
+        Ok(None)
     }
 }
 
