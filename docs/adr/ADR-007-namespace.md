@@ -909,15 +909,38 @@ resolution contract, for reads and for writes, full UUID and short prefix alike.
    resolving an id there is the only reach the write namespace adds. That reach follows the caller's
    admission to write there, which an update or delete in that namespace needs to resolve its id; it
    does not come from the visible set.
-2. **The population is the contract, not a verb list.** It is every parameter that declares
-   `UnscopedById` or `UnscopedFullUuidOnly`, and the full-UUID arm of `PrefixScopedToPrimary`. Today that
-   covers `get`, `update`, `delete`, `restore`, `merge` (`into_id`, `from_id`), `link` (`source_id`,
-   `target_id`), the annotation and edge-target ids of `create` and `count`, the `neighbors` and
-   `traverse` anchors, `list(target_id)`, the gtd lifecycle and context ids, the brain `feedback` and
-   `auto_feedback` targets, and the by-ID parameters of the memory, comm, git, knowledge and web packs.
-   A parameter added later joins the population by declaring one of these contracts. A parameter that
-   already resolves a full UUID within the primary namespace only keeps that narrower scope. The
-   declared mode names are unchanged; what they resolve is decided in one runtime resolver.
+2. **The population is the contract, not a verb list.** The closed list of contracts is the
+   `IdResolutionMode` enum in `khive-types` (`src/pack.rs`). Each declared mode reads as follows:
+   - `NotApplicable`: not an id parameter; this qualification does not apply.
+   - `UnscopedById`: a full UUID resolves within the read set by point 1, and a prefix by the
+     short-prefix qualification.
+   - `PrefixScopedToPrimary`: the full UUID resolves within the read set by point 1, and a prefix by
+     the short-prefix qualification.
+   - `FullAndPrefixScopedToPrimary` and `FullUuidOnlyScopedToPrimary`: these already resolve within
+     the primary namespace only and keep that narrower scope.
+   - `UnscopedFullUuidOnly`: a parameter that names a record to resolve resolves its full UUID within
+     the read set by point 1. A parameter that is a filter operand follows the rule below instead.
+   - `EdgeOrEventTarget`, which `list(target_id)` declares. On the edge arm a full UUID resolves within
+     the read set by point 1, a prefix by the short-prefix qualification, and an entity name keeps
+     point 6 of that qualification. The event arm is a filter operand: an exact full subject UUID over
+     the event rows of the caller's own namespace, matching any subject including knowledge atoms,
+     with no graph lookup and no graph record required.
+
+   A parameter that resolves a record is in the population. A parameter that is an equality operand
+   of a filter is not a resolution: it takes a full UUID only, looks nothing up, and matches the stored
+   reference as given, and the read rules apply to the rows the filter returns, as they do on every
+   list. `gtd.tasks(context_entity_id)`, which still matches a retained reference after its context
+   entity is deleted, `list(kind=event)` with `session_id`, `observed` or `selected`, `comm.inbox(thread_id)`
+   and the event arm of `list(target_id)` are filter operands. Each parameter's description says which
+   of the two it is, and no lookup is added to a filter operand.
+
+   Today the population covers `get`, `update`, `delete`, `restore`, `merge` (`into_id`, `from_id`),
+   `link` (`source_id`, `target_id`), the annotation and edge-target ids of `create` and `count`, the
+   `neighbors` and `traverse` anchors, the edge arm of `list(target_id)`, the gtd lifecycle ids, the
+   brain `feedback` and `auto_feedback` targets, and the by-ID parameters of the memory, comm, git,
+   knowledge and web packs. A parameter added later joins the population by declaring one of these
+   contracts, and a mode added to the enum is added to this list in the same change. The declared mode
+   names are unchanged; what they resolve is decided in one runtime resolver.
 3. **A write resolves the same way.** A write by id resolves within the read set, then keeps its own
    namespace checks: `restore`'s ownership comparison, `merge`'s same-namespace guard (Rule 5), the
    placement rule for edges between memory rows and the `supersedes` rule of ADR-021 Delta 4. Resolving
@@ -937,13 +960,20 @@ resolution contract, for reads and for writes, full UUID and short prefix alike.
 6. **Tests**, on SQLite and on Postgres, for every parameter in the population, read from the verb
    registry:
    - (a) an id from a namespace outside the read set answers not found, and nothing is read, written
-     or recorded; a prefix that matches only records outside the set answers the same;
+     or recorded; on a parameter that accepts a prefix, a prefix that matches only records outside
+     the set answers the same;
    - (b) the same id from a caller whose visible set holds that namespace resolves;
    - (c) a write that resolves keeps its ownership refusal;
    - (d) a `link` or `merge` with one end inside the read set and one outside is refused as not found
-     for the outside end, and nothing is written for the inside end.
+     for the outside end, and nothing is written for the inside end;
+   - (e) `list(target_id)` on both arms: on the edge arm, a full UUID or a prefix of a target outside
+     the read set returns no edges and an entity name resolves in the primary namespace only; on the
+     event arm, a subject UUID returns the caller's own event rows for that subject, a knowledge atom
+     subject included, with no graph record, and no event row of another namespace;
+   - (f) filter operands: a visible task whose context entity was deleted is still listed by
+     `gtd.tasks(context_entity_id)`, and a task in a namespace outside the read set is not.
 
-   Removing the predicate turns (a) red for every parameter.
+   Removing the predicate turns (a) red for every parameter that resolves a record.
 
 **Effect on other text.** Rule 2 is replaced by point 1. In Rule 9, the opening paragraph, the
 population paragraph and the paragraph on how an id resolves read with points 1 and 2 in place of
