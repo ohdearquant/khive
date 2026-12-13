@@ -79,6 +79,15 @@ jobs:
                   if line.startswith(("running ", "test ", "error[", "thread '")):
                       print(line[:240], flush=True)
               matched = check_log(r.returncode, r.stdout, case)
+              if not matched:
+                  lines = r.stdout.splitlines()
+                  start = next((i for i, line in enumerate(lines) if line == "failures:"), None)
+                  tail = lines[start:] if start is not None else lines[-200:]
+                  print("Unexpected result, rc", r.returncode, "- captured output and panic messages follow", flush=True)
+                  for line in tail[:800]:
+                      print(line[:400], flush=True)
+                  if len(tail) > 800:
+                      print("Output cut after 800 of", len(tail), "lines", flush=True)
               if case and matched:
                   print("Verified reason", re.search("^" + case[4] + "$", r.stdout, re.M).group(), flush=True)
               return matched
