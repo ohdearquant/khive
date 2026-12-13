@@ -1345,6 +1345,18 @@ fn enforce_batch_result(raw: &str, strict: bool, daemon_only: bool) -> Result<()
         {
             anyhow::bail!("unreachable daemon or unknown operation outcome (see printed reply)");
         }
+        // Every reply the daemon forwards carries a results list and a summary
+        // with its counts; a request it refuses arrives as an error instead. An
+        // object without them cannot say how its operations ended.
+        let shaped = parsed["results"].is_array()
+            && ["succeeded", "failed"]
+                .into_iter()
+                .all(|key| parsed["summary"][key].is_u64());
+        if !shaped {
+            anyhow::bail!(
+                "daemon reply has no results list and summary counts, so its outcome is unknown (see printed reply)"
+            );
+        }
     }
     let succeeded = parsed["summary"]["succeeded"].as_u64().unwrap_or(0);
     let failed = parsed
