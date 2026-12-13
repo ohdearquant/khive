@@ -29,6 +29,9 @@ accepted 2026-12-06, #7527).
 lets an embedding host that holds a `VerbRegistry` dispatch one call as a verified actor with a read set it names
 for that call. A call made through any other entry keeps every rule as written (proposed 2026-12-07; accepted
 2026-12-07, #7567).
+**Qualified**: 2026-12-13, [a short id prefix resolves within the caller's read set](#qualification-a-short-id-prefix-resolves-within-the-callers-read-set)
+resolves every short prefix within the caller's read set through one resolver; a full UUID keeps Rules 2 and 9
+as written (proposed 2026-12-13).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -804,6 +807,72 @@ stored in `scope.write` and is read by a recipient whose read set holds it, and 
 `dispatch_with_identity` and the scoped entry.
 
 **Refs.** ADR-096, ADR-129, the qualification on namespace bindings.
+
+### Qualification: a short id prefix resolves within the caller's read set
+
+**Status**: proposed 2026-12-13. It changes how a short id prefix resolves on every parameter that
+accepts one. A full UUID keeps Rules 2 and 9 as written.
+
+**Context.** A short prefix names no record until a lookup picks one, so resolving it is a search.
+Today three lookups coexist, and the same prefix can resolve differently from one verb to the next:
+
+- **Unfiltered**, with no namespace predicate: the Rule 9 parameters (`get`, `update`, `delete`,
+  `restore`, `merge`, `link`, the gtd `complete` and `transition` ids, and the brain `feedback` and
+  `auto_feedback` targets), and beside them `attach(id)`, the edge and annotation references of
+  `create`, the id stage of `resolve`, the ids of `apply_changeset`, gtd's `duplicate_of` on
+  `transition` and `tasks`, the git pack's project anchor, and the knowledge pack's `get`, which
+  resolves a prefix over atoms and domains through its own statement.
+- **Primary namespace only**: `neighbors(node_id)`, `traverse(roots)`, message references in the
+  generic reads, the task references of `gtd.assign`, `memory.remember(source_id)`, the comm ids of
+  `read`, `reply`, `thread` and `withheld_body`, `schedule.cancel`, the session ids of `resume`
+  and `export`, tool references by id and `tool.unregister`, and the knowledge pack's other id
+  parameters.
+- **Pack tables** resolved through `resolve_prefix_in`, with a scope each caller states.
+
+An unfiltered prefix searches namespaces the caller cannot list, and its answer (one match, none,
+or ambiguous) tells the caller whether a record with that prefix exists there. A primary-only
+prefix refuses a record the caller reads through its visible set.
+
+**Decision.**
+
+1. **A full UUID is unchanged.** It is used as given, as Rules 2 and 9 state, and the message
+   qualification still applies to reads.
+2. **Every prefix resolves within the read set.** On every parameter that accepts a short prefix,
+   the lookup covers the caller's read set: the primary namespace with the Rule 3b visible set, or
+   the set a verified host names for the call. One runtime resolver serves every pack. The
+   unfiltered and primary-only prefix helpers are removed, and the implementation names each
+   removed helper and each call site it moves.
+3. **Two or more matches refuse.** The refusal states how many records in the read set match and
+   the namespaces that hold them, and asks for a longer prefix or the full id. It names no record.
+4. **No match refuses with the same answer everywhere.** The refusal says that no record in the read
+   set matches and asks for the full id. It does not say whether a record with that prefix exists
+   outside the read set.
+5. **Resolution is not a grant.** A prefix resolved inside the read set authorizes nothing. The Gate
+   still decides the request, and each write keeps its own namespace checks (Rule 9's
+   qualifications, the memory edge rules, `restore`'s comparison).
+6. **The entity-name fallback is unchanged.** Where a verb resolves an entity name, it keeps the
+   caller's primary namespace.
+
+**Effect on Rule 9.** Its sentences that a prefix on an unscoped-by-ID parameter resolves through an
+unfiltered lookup, and that some parameters resolve a prefix within the primary namespace, are
+replaced by point 2. Its population of unscoped-by-ID parameters stands for full UUIDs.
+
+**Tests.** The kg cross-namespace prefix cases and the knowledge prefix case change: a prefix of a
+record in a visible namespace resolves, a prefix that matches only outside the read set refuses with
+the point 4 answer, and the full UUID of that record still reads. Two records sharing a prefix in two
+visible namespaces refuse with a count of two and both namespaces. A comm and a schedule prefix of a
+record in a visible namespace resolve. A test fails when any handler resolves a prefix other than
+through the read-set resolver.
+
+**Alternatives considered.**
+
+- Keep the unfiltered prefix. Rejected: a prefix is a search, and Rule 3b bounds searches.
+- Move every prefix to the primary namespace. Rejected: it refuses records the caller already reads
+  through its visible set, so a prefix would fail where a list of the same records succeeds.
+- Scope full UUIDs too. Rejected: Rule 2 holds, and the boundary between tenants is the store
+  (Rule 9 point 4).
+
+**Refs.** Rules 2, 3b and 9, the qualification on a read set chosen per request by a verified host.
 
 ---
 
