@@ -13,8 +13,8 @@ The workspace combines independent libraries, storage implementations, packs and
 A small change can introduce a second owner of an existing responsibility, require an engine in
 a pack, or add an entire build-time dependency chain. A file-size limit cannot measure any of these.
 
-At `aec403bc27f82d2c9c7ff0879d8214af38c8c282` the 61 members have 675,787 non-test Rust lines
-under D3. The runtime alone has 127,290, 13 direct workspace dependencies and 27 external ones.
+At `aec403bc27f82d2c9c7ff0879d8214af38c8c282` the 61 members have 675,175 non-test Rust lines
+under D3. The runtime alone has 127,205, 13 direct workspace dependencies and 27 external ones.
 The shared lock has 533 external package versions. Of those, 70 declare a custom build target
 and 35 declare a procedural macro target. Two do both. This counts packages across targets.
 It does not assert which ran on a particular host.
@@ -34,13 +34,17 @@ Record its path, layer, one sentence of purpose, direct workspace edges by kind 
 and every permitted exception. Each shared responsibility has exactly one recorded owner.
 A transfer removes the old assignment and adds the new one in the same change.
 
-| Responsibility                                                             | Initial owner                                             | Boundary                                                                |
-| -------------------------------------------------------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Statement definitions, logical writer contract and tenant binding contract | `khive-storage`                                           | One registry and one set of storage capabilities shared by both engines |
-| SQLite transactions                                                        | `khive-db`                                                | Implements the shared contract                                          |
-| Postgres transactions                                                      | `khive-db-postgres`                                       | Implements the same contract, including the writer claim                |
-| Access decisions                                                           | `khive-gate`                                              | Project one decision through a scoped handle                            |
-| Configuration                                                              | `khive-runtime` until its reader transfers to composition | Read configuration once and give consumers typed inputs                 |
+| Responsibility                                                     | Initial owner                                             | Boundary                                                                                |
+| ------------------------------------------------------------------ | --------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Statement definitions, SQL access contract and SQLite transactions | `khive-db` (`substrate/db`)                               | One statement registry and one set of SQL access traits that both engines implement     |
+| Logical writer contract, record stores and the scoped binding      | `khive-store` (`substrate/store`)                         | One mutation surface above both engines; a caller never names an engine                 |
+| Postgres transactions                                              | `khive-db-postgres` (`substrate`, beside `substrate/db`)  | Implements the same SQL access contract below `khive-store`, including the writer claim |
+| Access decisions                                                   | `khive-gate`                                              | Project one decision through a scoped handle                                            |
+| Configuration                                                      | `khive-runtime` until its reader transfers to composition | Read configuration once and give consumers typed inputs                                 |
+
+The flat `khive-storage` member holds the record-store traits and the SQL half until it connects.
+Its connecting change hands the traits to `khive-store` and the SQL half to `khive-db`
+([ADR-230](ADR-230-store-writer-contract.md) D1).
 
 For the bound Postgres write in #7830, the edge and its required link event share one
 transaction in `khive-db-postgres` under the [ADR-230](ADR-230-store-writer-contract.md)
@@ -92,12 +96,12 @@ its workspace dependency is gone. File access through `khive-fs` remains effectf
 permitted operation and consumer. An allowed dependency grants no runtime access.
 
 **Storage boundary.** Reject engine-specific dependencies, imports, qualified names, dialect
-selection, statement text and query fragments in packs, apps and other consumers above storage.
-A pack supplies a logical table declaration and typed operations. It cannot choose a backend or
-submit arbitrary SQL. Only storage owns the executable statement definitions and dialect
-selection. A storage-owned factory constructs the concrete binding from validated configuration. The
-composition package connects it through the shared contract. A binding site cannot select an
-executable query, branch on a dialect or introduce an alternate store path.
+selection, statement text and query fragments in packs, apps and other consumers above
+`khive-store`. A pack supplies a logical table declaration and typed operations. It cannot choose a
+backend or submit arbitrary SQL. Only `khive-db` owns the executable statement definitions and
+dialect selection. A factory in `khive-store` constructs the concrete binding from validated
+configuration. The composition package connects it through the shared contract. A binding site
+cannot select an executable query, branch on a dialect or introduce an alternate store path.
 
 Check dependency metadata and source, including literals, includes, aliases, macro inputs and
 generated paths. Reject a new or moved violation. Freeze pre-existing sites individually by
@@ -117,14 +121,14 @@ without a corresponding actual member and row in the other file fails the check.
    Count direct dependencies of kind null, optional included. Workspace members reached by path
    count as workspace dependencies. Count all other normal declarations as external. Count a
    package once per member and classify all its separate kinds and target restrictions.
-2. Count Rust lines under each member's `src/`. Exclude `test.rs`, `tests.rs`, `*_tests.rs` and
-   files below a directory component called `tests` under `src/`. Count newline-terminated lines
-   and a final nonempty unterminated line. Inline tests count. In layer crates allow only a
-   test-module declaration under `#[cfg(test)]` in production files. Keep the body in the
-   test tree. Reject inclusion of executable production logic from exempt paths. Keep the
-   existing file-size check and its shrinking allowlist.
+2. Count Rust lines under each member's `src/`. Exclude `test.rs`, `tests.rs`, `*_tests.rs`,
+   `*_test.rs`, `test_support.rs` and files below a directory component called `tests` under `src/`.
+   Count newline-terminated lines and a final nonempty unterminated line. Inline tests count. In
+   layer crates allow only a test-module declaration under `#[cfg(test)]` in production files. Keep
+   the body in the test tree. Reject inclusion of executable production logic from exempt paths.
+   Keep the existing file-size check and its shrinking allowlist.
 3. The runtime ceiling is its measured value at `945bb119aa26adaa32d6f6dbeb041455134ad0f3`:
-   127,610 non-test lines, 13 direct workspace dependencies and 27 external ones.
+   127,525 non-test lines, 13 direct workspace dependencies and 27 external ones.
    `khive-db-postgres` has its own ceiling from the same commit: 22,716 lines, 3 workspace
    dependencies (one of them `khive-score`) and 15 external ones (among them `blake3` and
    `icu_normalizer`).
@@ -144,12 +148,12 @@ without a corresponding actual member and row in the other file fails the check.
      package's budget line, within both aggregate limits.
    - Count all other files as executable statements, including fixtures. Ratchet down both
      counts. A pack reaches zero executable statements when it connects under ADR-230.
-     Only the PR that connects a statement in `khive-storage` may transfer its exact file
-     and line balance from the source package to storage. Debit and credit together.
+     Only the PR that connects a statement to the registry in `khive-db` may transfer its
+     exact file and line balance from the source package to `khive-db`. Debit and credit together.
      Remove any savings from the ceilings.
-   - Moving text inline cannot evade the checks. Above storage, enforce the SQL construction
-     and unregistered-statement checks in D2 and ADR-230 D3. Inside `khive-storage` each
-     line of SQL in Rust counts toward the Rust ceiling.
+   - Moving text inline cannot evade the checks. Above `khive-db`, enforce the SQL construction
+     and unregistered-statement checks in D2 and ADR-230 D3. Inside `khive-db` each line
+     of SQL in Rust counts toward the Rust ceiling.
    - Apply the same two classes, ceilings and transfer rules separately to tracked `.pgsql`
      files: 87 files and 3,138 lines at `945bb119`, including 6 files and 585 lines in
      `khive-db-postgres`. Renaming a file or changing its extension does not clear its charge.
@@ -168,14 +172,14 @@ limits and exact edge exceptions apply. A smaller measured value on connection w
 | khive-gate          | kernel/gate                   |  4,854 |         2 |        6 | arc-swap, getrandom, serde_json, sha2, smallvec, uuid                                                                               |
 | khive-process       | kernel/process                |  6,631 |         3 |        9 | arc-swap, imbl, landlock, libc, rustix, seccompiler, sha2, tokio, uuid                                                              |
 | khive-daemon-client | kernel/transport/client       |    956 |         2 |        6 | ed25519-dalek, serde_json, sha2, smallvec, tokio, zeroize                                                                           |
-| khive-daemon        | kernel/transport/daemon       |  2,990 |         5 |        5 | getrandom, libc, serde_json, smallvec, tokio                                                                                        |
+| khive-daemon        | kernel/transport/daemon       |  2,878 |         5 |        5 | getrandom, libc, serde_json, smallvec, tokio                                                                                        |
 | khive-daemon-codec  | kernel/transport/daemon-codec |  2,325 |         1 |        4 | serde, serde_json, smallvec, uuid                                                                                                   |
 | khive-db            | substrate/db                  |  6,730 |         2 |        7 | chrono, rusqlite, serde, serde_json, sha2, tokio, uuid                                                                              |
 | khive-store         | substrate/store               |  2,517 |         3 |        3 | serde_json, sha2, uuid                                                                                                              |
 | khive-testkit       | substrate/testkit             |    276 |         3 |        2 | serde_json, uuid                                                                                                                    |
 | khive-types         | substrate/types               |  1,942 |         1 |        4 | chrono, chrono-tz, serde, serde_json                                                                                                |
 | khive-broker        | services/custody/broker       |  1,516 |         1 |       11 | bytes, http, http-body-util, hyper, hyper-util, rustls, tokio, tokio-rustls, uuid, webpki-roots, zeroize                            |
-| khive-redact        | services/privacy/redact       | 11,293 |         1 |        5 | blake3, serde, serde_json, unicode-general-category, zeroize                                                                        |
+| khive-redact        | services/privacy/redact       | 11,200 |         1 |        5 | blake3, serde, serde_json, unicode-general-category, zeroize                                                                        |
 | khive-bm25          | services/search/bm25          |    320 |         0 |        1 | serde                                                                                                                               |
 | khive-fold          | services/search/fold          |    107 |         0 |        0 | none                                                                                                                                |
 | khive-fusion        | services/search/fusion        |     74 |         1 |        0 | none                                                                                                                                |
@@ -197,21 +201,22 @@ Eleven of these packages share a name with a flat member: `khive-bm25`, `khive-c
 an existing name. Until then the flat member keeps its measured baseline under rule 4, and that
 baseline is not a layer cap.
 
-The entering substrate holds the SQLite engine (`substrate/db`) and the record stores with their
-one mutation surface (`substrate/store`). It holds no Postgres engine. `khive-db-postgres` enters
-`substrate` as its own package beside `substrate/db`: a second engine below `khive-store`, with
-ABI and substrate edges only. Until its design enters it keeps its rule 3 ceiling, and its row is
-then its measured tree. `khive-storage` has no row; ADR-230 decides where it connects.
+The entering substrate holds the SQLite engine (`substrate/db`) and the record stores with their one
+mutation surface (`substrate/store`). It holds no Postgres engine. `khive-db-postgres` enters
+`substrate` as its own package beside `substrate/db`: a second engine below `khive-store`, with ABI
+and substrate edges only. Until its design enters it keeps its rule 3 ceiling, and its row is then
+its measured tree. `khive-storage` has no row: under ADR-230 D1 its record-store traits connect to
+`khive-store` and its SQL half to `khive-db`.
 
 - Before entry, `khive-db-postgres` sheds its direct edges to `khive-score`, `blake3` and
   `icu_normalizer` by consolidating shared scoring and text handling in `khive-retrieval` through
-  composition and digest work in the storage owner, keeping native I/O in the Postgres store.
+  composition and digest work in `khive-store`, keeping native I/O in the Postgres store.
   Measure and obtain approval before transferring the `icu_normalizer` declaration. Keep D2's
   dependency direction and the recipients' caps.
 - Keep `khive-storage` within its flat limits. Move the 607-line inline test module at
   `src/transfer.rs:815–1421` into `src/transfer/tests.rs`, retaining every test and a
-  two-line conditional module declaration. This releases 605 counted lines for the first
-  ADR-230 D3 registry and earns zero reduction in the tree. Further growth requires
+  two-line conditional module declaration. This releases 605 counted lines
+  in the flat member and earns zero reduction in the tree. Further growth requires
   consolidation or a reviewed raise naming its ADR or issue.
 - `khive-capability` replaces its four flat dependencies on `khive-db`, `khive-storage`,
   `khive-lion-core` and `khive-types` with one edge to `khive-abi` for the contracts,
@@ -236,10 +241,13 @@ that adds no package or execution target follows ordinary review. Pin actions to
 Disclose the replaced implementation, why existing code cannot serve, maintainer, measured
 lock delta including transitives and what runs at build or install time.
 
-Set `cargo-deny` to deny wildcard requirements. Deny duplicate versions for new base packages
-and their closures. Limit legacy exceptions to exact versions and owners outside the new base.
-Keep the existing rules on registries, Git sources and yanked crates. The boundary check rejects
-a new base closure containing a duplicate even when an old package has an exception.
+Set `cargo-deny` to deny wildcard requirements. The normal and build closure of a new base
+package holds no duplicate version. Its dev-only closure may, and the package's budget line names
+each such duplicate with its reason. `khive-abi` names four, all brought by its dev-only
+`trybuild`: `toml` 1.2.1, `toml_datetime` 1.1.3, `serde_spanned` 1.1.3 and `winnow` 1.0.5.
+Limit legacy exceptions to exact versions and owners outside the new base. Keep the existing rules
+on registries, Git sources and yanked crates. The boundary check rejects a duplicate in a new base
+package's normal or build closure even when an old package has an exception.
 
 | Member        | Dependency       | Major versions allowed | Check                                                                                                                          |
 | ------------- | ---------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -295,7 +303,7 @@ engines. One tenant's schema and role grants remain isolated from every other te
 - A new member without a row, a renamed prohibited edge, a target-only or test-only back edge,
   an unauthorized macro, an added lock package and an unapproved duplicate version each fail.
 - A direct SQL fragment in an app, a new engine alias and a changed legacy fingerprint fail
-  independently. The intended deletion and a paired lowering in storage pass.
+  independently. The intended deletion and a paired lowering in `khive-db` pass.
 - Each of the three runtime ceilings and the three `khive-db-postgres` ceilings fails on a
   one-unit increase, even if another metric falls.
   Nested test directories, inline test blocks and a production include from a test path have

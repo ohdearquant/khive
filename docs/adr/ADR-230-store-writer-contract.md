@@ -22,19 +22,23 @@ builders from `khive-db`. A renderer for schema markers cannot qualify an unmark
 translate two conflict targets into a portable operation or infer the expected outcome.
 Selecting a second store must also select the implementation of every admitted operation.
 
-This decision extends the existing `khive-storage` contract. It depends on the checks in
-[ADR-229](ADR-229-layer-boundaries-and-package-budgets.md). It creates no additional database
-abstraction, new wire verb, format version or implicit transaction across projects.
+This decision extends the record-store contract that the flat `khive-storage` member holds today. It
+depends on the checks in [ADR-229](ADR-229-layer-boundaries-and-package-budgets.md). It creates no
+additional database abstraction, new wire verb, format version or implicit transaction across
+projects.
 
 ## Decision
 
 ### D1. Bind once, before admitting a write
 
-The connecting commit replaces the flat `khive-storage` member with `crates/substrate/storage`
-under the same package name and import paths, keeping exactly one owner and one statement registry
-throughout.
+The connecting commit hands the flat `khive-storage` member's record-store traits to `khive-store`
+(`crates/substrate/store`) and its SQL half, the SQL access traits, statement definitions and
+transaction registry, to `khive-db` (`crates/substrate/db`), keeping exactly one owner and one
+statement registry throughout. `khive-db-postgres` implements the same SQL access contract beside
+`khive-db`, below `khive-store`. A published `khive-storage` import path that must keep working
+is re-exported, and the export counts toward its new owner's size under ADR-229 D1.
 
-Composition reads the approved pack configuration and obtains an authorized binding. Storage
+Composition reads the approved pack configuration and obtains an authorized binding. `khive-store`
 keeps the project, store identity, access mode, logical schema and engine private to that
 binding. A scoped handle exposes the permitted operations to the caller. A request cannot
 replace its binding with a string, connection or statement. Carry the authenticated actor and
@@ -55,10 +59,10 @@ engines, including the existing cross-namespace cases.
 
 ### D2. Prepare data, then execute an ordered plan
 
-Use a closed set of typed operations defined by the storage contract. A prepared unit is
-inert data. It cannot carry SQL text, an engine enum, an executable callback, a connection,
-an authority mint or instructions for external I/O. Keep the caller's operation order and
-the mapping of each internal statement and guard back to its source operation.
+Use a closed set of typed operations defined by the `khive-store` writer contract. A prepared unit
+is inert data. It cannot carry SQL text, an engine enum, an executable callback, a connection, an
+authority mint or instructions for external I/O. Keep the caller's operation order and the mapping
+of each internal statement and guard back to its source operation.
 
 | Part      | Required information                                                                                                    |
 | --------- | ----------------------------------------------------------------------------------------------------------------------- |
@@ -83,14 +87,14 @@ the caller relied upon and recheck it under the writer. Earlier operations in th
 unit are visible to later operations. A zero-row cascade that promises no minimum is
 different from a single-row mutation that requires one affected row.
 
-The initial contract needs only the existing record, version, scope, request, refusal,
-guard and receipt types. Reuse their owners. Add a shared type to ABI only when ADR-229
-requires a cross-layer port and both sides have a concrete use for it.
+The initial contract needs only the existing record, version, scope, request, refusal, guard and
+receipt types. Reuse their owners. Add a shared type to ABI only with an admission register entry
+under ADR-229 D2.
 
-### D3. Keep one registry in storage
+### D3. Keep one statement registry
 
 A pack owns the meaning of its tables, logical migration sequence, statement names within
-its vocabulary and typed inputs and outputs. The storage registry in `khive-storage` owns
+its vocabulary and typed inputs and outputs. The statement registry in `khive-db` owns
 executable definitions. Its entry records the operation, schema prerequisites, parameter
 order, types and nullability, result columns and order, cardinality and any native conflict
 or ordering behavior. An entry supplies a single source verified on both engines or two
@@ -110,8 +114,8 @@ the treatment of literals, comments and quoted bodies. Fully qualify Postgres ta
 Never rely on a session search path, a previous checkout or a statement prepared on another
 connection. Keep dialect-specific locking, conflict handling and physical maintenance below
 the registry boundary. A top-level maintenance command or migration script cannot enter a
-user write plan. Use closed transaction and savepoint operations in storage, with internally
-assigned savepoint identities.
+user write plan. Use closed transaction and savepoint operations in the SQL access contract, with
+internally assigned savepoint identities.
 
 Extend `scripts/lint-sql.sh` to require completeness and parameter and result parity. Check
 the rendered statements on the installed schema of each engine, with positive and negative
@@ -226,7 +230,7 @@ evidence.
 | Sequential visibility | An earlier mutation changes a later predicate. A failed late guard rolls back an earlier released savepoint.                                       |
 | Evidence and retry    | A failed required event leaves no edge. A lost commit response cannot trigger a blind retry. A post-commit failure preserves the committed result. |
 | No-op and limits      | Exact snapshot assertion, no unintended mutation or audit, configured maximum accepted and one over refused.                                       |
-| Regression            | Compare catalog, client results, migration history, reopen, both transfer directions and the existing storage trait suites.                        |
+| Regression            | Compare catalog, client results, migration history, reopen, both transfer directions and the existing `khive-storage` trait suites.                |
 
 ## Consequences
 
