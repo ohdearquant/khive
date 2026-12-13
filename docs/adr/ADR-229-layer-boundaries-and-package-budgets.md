@@ -34,21 +34,21 @@ Record its path, layer, one sentence of purpose, direct workspace edges by kind 
 and every permitted exception. Each shared responsibility has exactly one recorded owner.
 A transfer removes the old assignment and adds the new one in the same change.
 
-| Responsibility                                                     | Initial owner                                             | Boundary                                                                                |
-| ------------------------------------------------------------------ | --------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Statement definitions, SQL access contract and SQLite transactions | `khive-db` (`substrate/db`)                               | One statement registry and one set of SQL access traits that both engines implement     |
-| Logical writer contract, record stores and the scoped binding      | `khive-store` (`substrate/store`)                         | One mutation surface above both engines; a caller never names an engine                 |
-| Postgres transactions                                              | `khive-db-postgres` (`substrate`, beside `substrate/db`)  | Implements the same SQL access contract below `khive-store`, including the writer claim |
-| Access decisions                                                   | `khive-gate`                                              | Project one decision through a scoped handle                                            |
-| Configuration                                                      | `khive-runtime` until its reader transfers to composition | Read configuration once and give consumers typed inputs                                 |
+| Responsibility                           | Initial owner                                             | Boundary                                                                                     |
+| ---------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| SQLite engine and SQL access contract    | `khive-db` (`substrate/db`)                               | Pools, the writer, migrations and the WAL, as built                                          |
+| Record stores and their mutation surface | `khive-store` (`substrate/store`)                         | One mutation surface, as built; a caller never names an engine                               |
+| Postgres engine                          | `khive-db-postgres`, a flat member                        | Keeps its rule 3 ceiling; its place in the base is decided when a substrate design covers it |
+| Access decisions                         | `khive-gate`                                              | Project one decision through a scoped handle                                                 |
+| Configuration                            | `khive-runtime` until its reader transfers to composition | Read configuration once and give consumers typed inputs                                      |
 
-The flat `khive-storage` member holds the record-store traits and the SQL half until it connects.
-Its connecting change hands the traits to `khive-store` and the SQL half to `khive-db`
-([ADR-230](ADR-230-store-writer-contract.md) D1).
+The flat `khive-storage` member keeps its record-store traits and the statement registry within
+its flat limits. Where they connect in the base is decided with the substrate design that covers
+the Postgres engine.
 
 For the bound Postgres write in #7830, the edge and its required link event share one
-transaction in `khive-db-postgres` under the [ADR-230](ADR-230-store-writer-contract.md)
-writer contract. The pack has no second commit path.
+transaction in `khive-db-postgres` under [ADR-228](ADR-228-postgres-storage-backend.md).
+The pack has no second commit path.
 
 A new crate needs an identified responsibility, consumer, dependency row and cap. A path change
 does not create another owner. A new manifest cannot reuse a registered package name. When
@@ -96,12 +96,14 @@ its workspace dependency is gone. File access through `khive-fs` remains effectf
 permitted operation and consumer. An allowed dependency grants no runtime access.
 
 **Storage boundary.** Reject engine-specific dependencies, imports, qualified names, dialect
-selection, statement text and query fragments in packs, apps and other consumers above
-`khive-store`. A pack supplies a logical table declaration and typed operations. It cannot choose a
-backend or submit arbitrary SQL. Only `khive-db` owns the executable statement definitions and
-dialect selection. A factory in `khive-store` constructs the concrete binding from validated
-configuration. The composition package connects it through the shared contract. A binding site
-cannot select an executable query, branch on a dialect or introduce an alternate store path.
+selection, statement text and query fragments in packs, apps and other consumers above the storage
+packages: `khive-storage`, `khive-db` and `khive-db-postgres` in the flat tree, and `khive-store`
+and `khive-db` in the base. A pack supplies a logical table declaration and typed operations. It
+cannot choose a backend or submit arbitrary SQL. Only the statement registry owns the executable
+statement definitions and dialect selection; it is in `khive-storage` until a substrate design moves
+it. A factory beside that registry constructs the concrete binding from validated configuration. The
+composition package connects it through the shared contract. A binding site cannot select an
+executable query, branch on a dialect or introduce an alternate store path.
 
 Check dependency metadata and source, including literals, includes, aliases, macro inputs and
 generated paths. Reject a new or moved violation. Freeze pre-existing sites individually by
@@ -147,13 +149,14 @@ without a corresponding actual member and row in the other file fails the check.
      checksums. A new migration requires a reviewed raise naming its ADR or issue on that
      package's budget line, within both aggregate limits.
    - Count all other files as executable statements, including fixtures. Ratchet down both
-     counts. A pack reaches zero executable statements when it connects under ADR-230.
-     Only the PR that connects a statement to the registry in `khive-db` may transfer its
-     exact file and line balance from the source package to `khive-db`. Debit and credit together.
+     counts. A pack reaches zero executable statements when it connects to the statement
+     registry. Only the PR that connects a statement to the registry may transfer its exact
+     file and line balance from the source package to the registry's package. Debit and
+     credit together.
      Remove any savings from the ceilings.
-   - Moving text inline cannot evade the checks. Above `khive-db`, enforce the SQL construction
-     and unregistered-statement checks in D2 and ADR-230 D3. Inside `khive-db` each line
-     of SQL in Rust counts toward the Rust ceiling.
+   - Moving text inline cannot evade the checks. Outside the registry's package, enforce the SQL
+     construction and unregistered-statement checks in D2. Inside it each line of SQL in Rust
+     counts toward the Rust ceiling.
    - Apply the same two classes, ceilings and transfer rules separately to tracked `.pgsql`
      files: 87 files and 3,138 lines at `945bb119`, including 6 files and 585 lines in
      `khive-db-postgres`. Renaming a file or changing its extension does not clear its charge.
@@ -202,15 +205,15 @@ an existing name. Until then the flat member keeps its measured baseline under r
 baseline is not a layer cap.
 
 The entering substrate holds the SQLite engine (`substrate/db`) and the record stores with their one
-mutation surface (`substrate/store`). It holds no Postgres engine. `khive-db-postgres` enters
-`substrate` as its own package beside `substrate/db`: a second engine below `khive-store`, with ABI
-and substrate edges only. Until its design enters it keeps its rule 3 ceiling, and its row is then
-its measured tree. `khive-storage` has no row: under ADR-230 D1 its record-store traits connect to
-`khive-store` and its SQL half to `khive-db`.
+mutation surface (`substrate/store`). It holds no Postgres engine. `khive-db-postgres` stays a
+flat member under its rule 3 ceiling; its place in the base is decided when a substrate design
+covers it, and its row is then its measured tree. `khive-storage` has no row: where its
+record-store traits and statement registry connect is decided with that design.
 
 - Before entry, `khive-db-postgres` sheds its direct edges to `khive-score`, `blake3` and
   `icu_normalizer` by consolidating shared scoring and text handling in `khive-retrieval` through
-  composition and digest work in `khive-store`, keeping native I/O in the Postgres store.
+  composition, keeping native I/O in the Postgres store. Where its digest work goes is
+  decided with its substrate design.
   Measure and obtain approval before transferring the `icu_normalizer` declaration. Keep D2's
   dependency direction and the recipients' caps.
 - Keep `khive-storage` within its flat limits. Move the 607-line inline test module at
