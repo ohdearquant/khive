@@ -1,6 +1,6 @@
 # ADR-229: Layer Boundaries and Package Budgets
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-13 (#7944)
 - **Date:** 2026-12-12
 
 **Requirement.** Give every package in the workspace a bounded job that CI can check. Let a pack
