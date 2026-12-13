@@ -169,8 +169,7 @@ def main():
         proc.stdin.flush()
 
         # 2. List tools — must be exactly `request` (single-tool surface).
-        #    The request tool's description must include each KG verb so MCP
-        #    clients can discover them via `tools/list`.
+        #    The default index directs clients to verbs(pack="kg") below.
         send(proc, "tools/list", {})
         tools_resp = recv(proc)
         tools = tools_resp["result"]["tools"]
@@ -179,17 +178,13 @@ def main():
             f"expected exactly [request], got {tool_names}"
         )
         request_desc = tools[0].get("description") or ""
-        for verb in (
-            "create", "get", "list", "update", "delete", "merge",
-            "search", "link", "neighbors", "traverse", "query",
-        ):
-            assert verb in request_desc, (
-                f"request description missing verb {verb!r}; got:\n{request_desc}"
-            )
+        assert "Index catalog:" in request_desc, (
+            f"request description missing default index; got:\n{request_desc}"
+        )
         assert '"status": "success" | "partial"' in request_desc, (
             f"request description missing batch status contract; got:\n{request_desc}"
         )
-        print(f"  [ok] tools/list — single `request` tool; description lists 11 verbs")
+        print("  [ok] tools/list — single `request` tool with default pack index")
 
         # 3. Create entities
         lora = call_verb(proc, "create", {
@@ -359,8 +354,17 @@ def main():
             f"every entry returned by pack=kg filter must have pack='kg': {kg_verb_packs}"
         )
         kg_verb_names = [v["verb"] for v in kg_verbs["verbs"]]
-        assert "create" in kg_verb_names, f"'create' must appear in kg-filtered verbs: {kg_verb_names}"
-        assert "stats" in kg_verb_names, f"'stats' must appear in kg-filtered verbs: {kg_verb_names}"
+        kg_row = f'kg: {kg_verbs["total"]} verbs — verbs(pack="kg")'
+        assert request_desc.splitlines().count(kg_row) == 1, (
+            f"expected one index row {kg_row!r}; got:\n{request_desc}"
+        )
+        for verb in (
+            "create", "get", "list", "update", "delete", "merge",
+            "search", "link", "neighbors", "traverse", "query", "stats",
+        ):
+            assert verb in kg_verb_names, (
+                f"{verb!r} must appear in kg-filtered verbs: {kg_verb_names}"
+            )
         print(
             f"  [ok] verbs — {verbs_result['total']} total verbs across "
             f"{len(verbs_result['pack_counts'])} packs, {kg_verbs['total']} in kg pack; "
