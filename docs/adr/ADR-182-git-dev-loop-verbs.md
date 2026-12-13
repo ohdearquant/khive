@@ -3247,3 +3247,104 @@ success by searching for the same text.
 Mutation expectations before execution — accepting issue URLs as browser URLs breaks 240,
 sharing the issue comment permission breaks 237, skipping the read on an omitted head breaks
 238, and retaining the body in the initial receipt breaks 239.
+
+## Amendment 45 (2026-12-13) — request a rerun or cancellation for a pull request
+
+**Proposed** for #7892. The ADR's accepted status and earlier amendments stand.
+
+`git.check_rerun(repo, number, check_run, expected_head, session_id?)` requests another
+attempt of the entire workflow run that owns a check. `git.check_cancel` takes the same
+arguments and requests ordinary cancellation of that run. One check identifies the run.
+All its jobs can be affected. Neither verb changes a ref, enables debug logging, forces
+cancellation or targets an individual job.
+
+### A45.1 Admission
+
+1. Use closed arguments, the existing positive number normalization for `number` and
+   `check_run`, a required 40-hex commit id in either case compared in lowercase, and the
+   common optional session rule. Invalid arguments refuse `invalid_params` before any
+   credential or platform access.
+2. Apply Amendment 42 item 3 in order. Require a repository write row, this verb's own
+   policy, the HTTPS mapping, the dispatching actor's credential, verified account,
+   repository identity and visibility. Charge the shared remote allowance. A computer may
+   serve these writes under the same requirements. Neither write implies the other. Both
+   are classified as writes, unavailable during degraded admission.
+3. Read the numbered pull request afresh. Require it open and unmerged in the verified
+   repository, its head in that same repository and at `expected_head`. Use Amendment 42's
+   refusals and opener test. Anyone else needs an explicit allow from this verb's own
+   `.others` policy. Carry the authority source and decision as there.
+
+### A45.2 Bind the check to one current attempt
+
+Use GET under the configured repository `S` for every read. Assemble paths locally.
+A response URL is data to compare. Never follow it or select a run by a display name.
+
+1. Read `check-runs/{check_run}`. Require that id, the `github-actions` app, a positive
+   check suite id, the expected head SHA and a single association to this pull request.
+   Parse only `https://github.com/S/actions/runs/R/job/J` as the details URL, with canonical
+   positive decimal ids. The check id and job id need not coincide.
+2. Read `actions/jobs/J`. Require id J, run id R, a positive attempt A and the expected
+   head SHA. Verify its HTML URL against the details URL and its run and check links
+   against the exact API URLs for R and the original check (Amendment 38).
+3. Read `actions/runs/R` for the current attempt. Require id R, a positive workflow id,
+   the same suite, attempt A, event `pull_request`, the verified repository for both base
+   and head, the pull request's exact head branch, and the expected head SHA. Require one
+   associated pull request. Both associations must name this number, branch and head SHA.
+   A pull request link can follow a newer head. Verify the three objects' own SHAs
+   independently. A suite can span attempts.
+4. Rerun requires the workflow run to be `completed`. Cancel requires `queued` or
+   `in_progress`. Use the run's status even if the selected job has finished. Immediately
+   before recording intent re-read the pull request and repeat the checks in A45.1 item 3, requiring
+   the same branch. Refuse a changed head, fork or closure as above.
+
+A different app, association, event, repository, branch, SHA, suite or attempt refuses
+`check_run_mismatch`. An ineligible run state refuses `workflow_state`. Malformed replies,
+ids or links refuse `remote_response`. All refuse before the POST. Preserve the existing
+size, redaction, rate-limit and remote refusal rules.
+
+### A45.3 One request and one observation
+
+Persist one intent recording verb, repository, actor, authority, number, observed head and
+branch, check, suite, job, workflow, run, attempt and prior state. If intent fails, send
+nothing. Under `/repos/S/actions/runs/R` issue exactly one bodyless POST. GitHub documents
+[rerun](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-workflow) at
+`/rerun` with 201 and [cancel](https://docs.github.com/en/rest/actions/workflow-runs#cancel-a-workflow-run)
+at `/cancel` with 202. Both need `actions:write`. Name the required permission on a write
+authorization refusal without guessing what credentials the caller holds. Neither endpoint
+takes a head or attempt condition. Concurrent changes remain possible after the reads.
+Never claim an atomic comparison or retry a write.
+
+After the expected response, GET the same run once. Verify its identity, workflow,
+repository, event, association, branch and head as above. Require the same attempt for
+cancel. For rerun require A or exactly A+1. Check the addition for overflow. Return and record
+`{repo, slug, number, head_sha, authority, check_run, job_id, workflow_id, run_id,
+prior_attempt, run_attempt, status, conclusion, accepted, receipt_id}`. The committed operation is the
+accepted request (`accepted: true`). Report the observed attempt, status and nullable
+conclusion literally. An unchanged status is possible. A 202 never proves that execution
+stopped. A 201 never proves that any new job ran.
+
+A definite rejection including cancel's 409 gives Amendment 30's `remote_refused` and
+`not_committed`. A lost reply, unexpected success status or failed or inconsistent
+observation after send leaves `unknown` with the receipt id. Preserve any observed
+acknowledgment and do not describe a failed follow-up as a rejected write.
+`git.reconcile` leaves an unknown receipt unchanged without credentials or traffic.
+A later state cannot identify who caused it.
+
+### Acceptance
+
+241. Exercise each opener path, each independent policy and alternate authority, malformed
+     arguments, absent write admission, a closed pull request, fork, wrong and moving head.
+     Check admission order, computer parity, catalogs and both write classifications.
+242. Use unequal job and check ids. Mutate each id, link, app, suite, repository, branch,
+     event, association and SHA separately. Include a current linked pull request on an old
+     SHA and an earlier job in the same suite. No rejected case sends a POST.
+243. Rerun a completed run. Cancel queued and running runs including a completed job in a
+     running workflow. Invert each state check. Fail the intent. Count exactly one durable
+     intent before each admitted POST, one POST and one subsequent read on acknowledgment.
+244. Cover unchanged and advanced observations, a skipped or changed attempt, 409, denial,
+     unexpected 2xx, lost reply and failed read. Verify disposition, redaction, receipt
+     evidence and inert reconciliation. No test touches a live workflow.
+
+Mutation expectations before execution — equating job and check ids or ignoring the attempt
+breaks 242. Using job status breaks 243. Reporting an immediate cancellation or retrying after
+a lost response breaks 244.
