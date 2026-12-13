@@ -896,8 +896,13 @@ resolution contract, for reads and for writes, full UUID and short prefix alike.
    and in what is recorded. A prefix that matches only records outside the set gets the same answer: it
    does not refuse as ambiguous and names no count. The read set is the one the request uses for
    multi-record reads (the primary namespace with the Rule 3b visible set, the single namespace an
-   explicit `namespace` argument names, or the set a verified host names for the call), together with
-   the namespace the request writes. This holds on every storage backend.
+   explicit `namespace` argument names, or the set a verified host names for the call). For a call
+   that writes, and only for that call, the namespace the request writes is added. A call that only
+   reads resolves ids within the multi-record read set alone; admission to write a namespace gives no
+   read of it. Under today's rules no caller writes a namespace outside its multi-record read set
+   (Rule 3b holds `local` and the actor's own namespace, an explicit `namespace` argument is the read
+   set, and a host's `scope.read` contains `scope.write`), so the limit changes no current call and
+   holds if a later rule lets the two differ. This holds on every storage backend.
 
    The namespace the request writes is fixed for the call before any id is looked up: it is the
    token's write namespace (`'local'` by default, Rule 0), or the explicit `namespace` argument once
@@ -971,7 +976,10 @@ resolution contract, for reads and for writes, full UUID and short prefix alike.
      event arm, a subject UUID returns the caller's own event rows for that subject, a knowledge atom
      subject included, with no graph record, and no event row of another namespace;
    - (f) filter operands: a visible task whose context entity was deleted is still listed by
-     `gtd.tasks(context_entity_id)`, and a task in a namespace outside the read set is not.
+     `gtd.tasks(context_entity_id)`, and a task in a namespace outside the read set is not;
+   - (g) a caller admitted to write a namespace outside its multi-record read set gets not found from
+     `get` on an id there, and its update of that id resolves; no configuration admits such a caller
+     today, so the test builds that token directly.
 
    Removing the predicate turns (a) red for every parameter that resolves a record.
 
