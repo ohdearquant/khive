@@ -103,6 +103,18 @@ def test_memory_request_description_contains_no_importance_param(
         f"Found in description:\n{description!r}"
     )
 
+    # The default catalog indexes packs in the description and lists each pack's
+    # verbs through `verbs`, so the memory verb lines are checked there as well.
+    listing = json.dumps(
+        khive_memory_session.verb("verbs", {"pack": "memory"}, presentation="verbose")
+    )
+    assert "memory.remember" in listing, f"memory verbs missing from listing:\n{listing}"
+    assert "importance" not in listing, (
+        "The word 'importance' must not appear in the memory verb listing — "
+        "it was eliminated in favour of 'salience' (ADR-021 §2, 2026-05-25). "
+        f"Found in listing:\n{listing}"
+    )
+
 
 # TODO: This test currently fails because `crates/khive-pack-memory/src/scoring.rs`
 # still contains residual `importance` identifiers (the salience rename is incomplete).

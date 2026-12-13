@@ -1131,6 +1131,20 @@ async fn spawned_renewal_renews_expired_own_claim_after_stall() {
     drop_schema(&mut admin).await;
 }
 
+/// This race assumes the winning lease stays live until both calls return. In
+/// `src/writer_claim.rs` the write checks the database clock under a row lock,
+/// a miss renews by holder even after expiry, and takeover rechecks under
+/// `FOR UPDATE`. The three SQL excerpts, in that order, are
+///
+/// ```text
+/// WHERE project = $1 AND holder = $2 AND expires_at > clock_timestamp() FOR KEY SHARE
+///
+/// SET heartbeat_at = clock_timestamp(), expires_at = clock_timestamp() + ($3 * interval '1 second')
+/// WHERE project = $1 AND holder = $2 RETURNING holder
+///
+/// WHERE {table}.expires_at <= clock_timestamp() OR {table}.holder = EXCLUDED.holder RETURNING holder
+/// ```
+/// A second expiry would allow B to take over legally after A's successful write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner() {
     let Some(url) = live_url() else { return };
@@ -1158,14 +1172,32 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                         .expect("open B"),
                 );
 
-                let lease_a = Duration::from_secs(2);
+                let lease = Duration::from_secs(60);
                 stores_a
-                    .take_writer_claim(&project, "host-a", lease_a)
+                    .take_writer_claim(&project, "host-a", lease)
                     .await
-                    .expect("A takes 2s lease");
-                let holder_a = held_holder(&stores_a, &project, lease_a);
+                    .expect("A takes claim");
+                let holder_a = held_holder(&stores_a, &project, lease);
 
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                // Expire only the initial claim. A short renewed lease could expire again
+                // before B runs, permitting both operations to succeed in sequence.
+                let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
+                    .await
+                    .expect("open admin");
+                let tx = admin.write_transaction("expire_initial_claim").await.expect("admin tx");
+                let expired = tx
+                    .query_typed(
+                        &format!(
+                            "UPDATE \"{schema}\".{WRITER_CLAIM_TABLE} \
+                             SET expires_at = clock_timestamp() \
+                             WHERE project = $1 AND holder = $2 RETURNING 1"
+                        ),
+                        &[(&project, Type::TEXT), (&holder_a, Type::TEXT)],
+                    )
+                    .await
+                    .expect("expire A's initial claim");
+                assert_eq!(expired.len(), 1, "round {round}: expire exactly A's claim");
+                tx.commit().await.expect("commit initial expiry");
 
                 let barrier = Arc::new(Barrier::new(2));
                 let entity = sample_entity(&format!("race-entity-{round}"));
@@ -1186,7 +1218,7 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                     let task_b = tokio::spawn(async move {
                         b_barrier.wait().await;
                         b_stores
-                            .take_writer_claim(&b_project, "host-b", Duration::from_secs(10))
+                            .take_writer_claim(&b_project, "host-b", lease)
                             .await
                     });
                     (
@@ -1197,7 +1229,7 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                     let task_b = tokio::spawn(async move {
                         b_barrier.wait().await;
                         b_stores
-                            .take_writer_claim(&b_project, "host-b", Duration::from_secs(10))
+                            .take_writer_claim(&b_project, "host-b", lease)
                             .await
                     });
                     let task_a = tokio::spawn(async move {
@@ -1221,9 +1253,6 @@ async fn race_between_expired_write_and_second_holder_takeover_leaves_one_winner
                 drop(stores_a);
                 drop(stores_b);
 
-                let mut admin = PostgresStore::open(&url, &schema, OpenMode::ReadWrite)
-                    .await
-                    .expect("open admin");
                 let row = claim_row_state(&mut admin, &project)
                     .await
                     .expect("claim row must exist after race");

@@ -202,7 +202,8 @@ async fn parsed_kkernel_multi_backend_catalog_verbosity_reaches_tools_list() {
     let default = request_descriptor(&observations[0].1);
     let full = request_descriptor(&observations[1].1);
     let compact = request_descriptor(&observations[2].1);
-    assert_eq!(default, full);
+    assert_eq!(default, request_descriptor(&observations[3].1));
+    assert_ne!(default, full);
     let without_description = |tool: &Value| {
         let mut tool = tool.clone();
         tool.as_object_mut().unwrap().remove("description");

@@ -3,6 +3,7 @@
 //! name.
 
 use async_trait::async_trait;
+use khive_storage::transfer::EntityRecord;
 use khive_storage::{
     BatchWriteSummary, DeleteMode, Entity, EntityAlias, EntityAliasOrigin, EntityFilter,
     EntityStore, Page, PageRequest, StorageCapability, StorageError, StorageResult,
@@ -23,12 +24,13 @@ fn failed(operation: &'static str) -> impl Fn(tokio_postgres::Error) -> StorageE
 
 /// A stored value that does not decode as its column's type.
 fn undecodable(
+    capability: StorageCapability,
     operation: &'static str,
     column: &str,
     error: impl std::fmt::Display,
 ) -> StorageError {
     StorageError::driver(
-        CAPABILITY,
+        capability,
         operation,
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -38,17 +40,18 @@ fn undecodable(
 }
 
 fn parse_uuid(operation: &'static str, column: &str, text: &str) -> StorageResult<Uuid> {
-    Uuid::parse_str(text).map_err(|error| undecodable(operation, column, error))
+    Uuid::parse_str(text).map_err(|error| undecodable(CAPABILITY, operation, column, error))
 }
 
-/// The columns an entity read selects from the entities table under the alias `e`, in the
-/// order [`read_entity`] takes them. The aliases come last, as one JSON array of
-/// `[alias, origin]` pairs.
+/// Both reads and export select these columns from entities under the alias `e`.
+pub(crate) const ENTITY_FIELDS: &str =
+    "e.id, e.namespace, e.kind, e.entity_type, e.name, e.description, e.properties, e.tags, \
+     e.created_at, e.updated_at, e.version, e.deleted_at, e.merged_into, e.merge_event_id, e.content_ref";
+
+/// Typed reads append aliases. The transfer format carries them as separate records.
 fn entity_columns(quoted_schema: &str) -> String {
     format!(
-        "e.id, e.namespace, e.kind, e.entity_type, e.name, e.description, e.properties, \
-         e.tags, e.created_at, e.updated_at, e.deleted_at, e.merged_into, e.merge_event_id, \
-         e.content_ref, e.version, \
+        "{ENTITY_FIELDS}, \
          COALESCE((SELECT json_agg(json_build_array(a.alias, a.origin))::text \
          FROM {aliases} a WHERE a.namespace = e.namespace AND a.entity_id = e.id), '[]')",
         aliases = PostgresStores::table_for(quoted_schema, "entity_aliases")
@@ -56,13 +59,14 @@ fn entity_columns(quoted_schema: &str) -> String {
 }
 
 fn read_aliases(operation: &'static str, text: &str) -> StorageResult<Vec<EntityAlias>> {
-    let pairs: Vec<(String, String)> =
-        serde_json::from_str(text).map_err(|error| undecodable(operation, "aliases", error))?;
+    let pairs: Vec<(String, String)> = serde_json::from_str(text)
+        .map_err(|error| undecodable(CAPABILITY, operation, "aliases", error))?;
     let mut aliases = pairs
         .into_iter()
         .map(|(alias, stored)| match EntityAliasOrigin::parse(&stored) {
             Some(origin) => Ok(EntityAlias { alias, origin }),
             None => Err(undecodable(
+                CAPABILITY,
                 operation,
                 "aliases",
                 format!("unknown origin {stored:?}"),
@@ -73,43 +77,66 @@ fn read_aliases(operation: &'static str, text: &str) -> StorageResult<Vec<Entity
     Ok(aliases)
 }
 
-/// One entity from a row of [`entity_columns`].
-fn read_entity(row: &Row, operation: &'static str) -> StorageResult<Entity> {
-    let get = failed(operation);
-    let id: String = row.try_get(0).map_err(&get)?;
-    let properties: Option<String> = row.try_get(6).map_err(&get)?;
-    let tags: String = row.try_get(7).map_err(&get)?;
-    let merged_into: Option<String> = row.try_get(11).map_err(&get)?;
-    let merge_event_id: Option<String> = row.try_get(12).map_err(&get)?;
-    let aliases: String = row.try_get(15).map_err(&get)?;
-    Ok(Entity {
-        id: parse_uuid(operation, "id", &id)?,
-        namespace: row.try_get(1).map_err(&get)?,
-        kind: row.try_get(2).map_err(&get)?,
-        entity_type: row.try_get(3).map_err(&get)?,
-        name: row.try_get(4).map_err(&get)?,
-        description: row.try_get(5).map_err(&get)?,
+/// Preserve the stored spelling of IDs for export. Typed reads parse them below.
+pub(crate) fn read_entity_record(
+    row: &Row,
+    capability: StorageCapability,
+    operation: &'static str,
+) -> StorageResult<EntityRecord> {
+    let get = |error: tokio_postgres::Error| StorageError::driver(capability, operation, error);
+    let properties: Option<&str> = row.try_get(6).map_err(get)?;
+    let tags: &str = row.try_get(7).map_err(get)?;
+    Ok(EntityRecord {
+        id: row.try_get(0).map_err(get)?,
+        namespace: row.try_get(1).map_err(get)?,
+        entity_kind: row.try_get(2).map_err(get)?,
+        entity_type: row.try_get(3).map_err(get)?,
+        name: row.try_get(4).map_err(get)?,
+        description: row.try_get(5).map_err(get)?,
         properties: properties
-            .map(|text| {
-                serde_json::from_str(&text)
-                    .map_err(|error| undecodable(operation, "properties", error))
-            })
-            .transpose()?,
-        tags: serde_json::from_str(&tags).map_err(|error| undecodable(operation, "tags", error))?,
-        created_at: row.try_get(8).map_err(&get)?,
-        updated_at: row.try_get(9).map_err(&get)?,
-        version: row.try_get(14).map_err(&get)?,
-        deleted_at: row.try_get(10).map_err(&get)?,
-        merged_into: merged_into
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| undecodable(capability, operation, "properties", error))?,
+        tags: serde_json::from_str(tags)
+            .map_err(|error| undecodable(capability, operation, "tags", error))?,
+        created_at: row.try_get(8).map_err(get)?,
+        updated_at: row.try_get(9).map_err(get)?,
+        version: row.try_get(10).map_err(get)?,
+        deleted_at: row.try_get(11).map_err(get)?,
+        merged_into: row.try_get(12).map_err(get)?,
+        merge_event_id: row.try_get(13).map_err(get)?,
+        content_ref: row.try_get(14).map_err(get)?,
+    })
+}
+
+fn read_entity(row: &Row, operation: &'static str) -> StorageResult<Entity> {
+    let fields = read_entity_record(row, CAPABILITY, operation)?;
+    let aliases: &str = row.try_get(15).map_err(failed(operation))?;
+    Ok(Entity {
+        id: parse_uuid(operation, "id", &fields.id)?,
+        namespace: fields.namespace,
+        kind: fields.entity_kind,
+        entity_type: fields.entity_type,
+        name: fields.name,
+        description: fields.description,
+        properties: fields.properties,
+        tags: fields.tags,
+        created_at: fields.created_at,
+        updated_at: fields.updated_at,
+        version: fields.version,
+        deleted_at: fields.deleted_at,
+        merged_into: fields
+            .merged_into
             .as_deref()
             .map(|text| parse_uuid(operation, "merged_into", text))
             .transpose()?,
-        merge_event_id: merge_event_id
+        merge_event_id: fields
+            .merge_event_id
             .as_deref()
             .map(|text| parse_uuid(operation, "merge_event_id", text))
             .transpose()?,
-        content_ref: row.try_get(13).map_err(&get)?,
-        aliases: read_aliases(operation, &aliases)?,
+        content_ref: fields.content_ref,
+        aliases: read_aliases(operation, aliases)?,
     })
 }
 
@@ -483,7 +510,7 @@ fn read_count(rows: &[Row], operation: &'static str) -> StorageResult<u64> {
         Some(row) => row.try_get(0).map_err(failed(operation))?,
         None => 0,
     };
-    u64::try_from(count).map_err(|error| undecodable(operation, "count", error))
+    u64::try_from(count).map_err(|error| undecodable(CAPABILITY, operation, "count", error))
 }
 
 #[async_trait]
@@ -732,8 +759,8 @@ impl EntityStore for PostgresStores {
             .map(|row| {
                 let entity_type: Option<String> = row.try_get(0).map_err(failed(OPERATION))?;
                 let count: i64 = row.try_get(1).map_err(failed(OPERATION))?;
-                let count =
-                    u64::try_from(count).map_err(|error| undecodable(OPERATION, "count", error))?;
+                let count = u64::try_from(count)
+                    .map_err(|error| undecodable(CAPABILITY, OPERATION, "count", error))?;
                 Ok((entity_type, count))
             })
             .collect::<StorageResult<Vec<_>>>()

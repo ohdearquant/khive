@@ -593,3 +593,108 @@ dimensions, and the original generated accounting key. A two-actor, two-namespac
 crosses midnight UTC and checks filtered and authorized fleet counts. Exercise delayed,
 failed and duplicate background writes and check the exact committed row count alongside
 unknown response coverage.
+
+### One attribution vocabulary for hits, events and rows
+
+[#7244](https://github.com/ohdearquant/khive/issues/7244) item 10 found that a recall with no
+profile binding returns hits marked `unspecified` and commits rows marked
+`configured_defaults`. A caller reading the hit cannot tell a confirmed decision to use the
+configured defaults from a failed attempt to resolve a binding. The cause is that the recall
+carries the core marker and a separate boolean, and translates them only on the way to the
+ledger.
+
+The serve-time attribution becomes one four-state value, decided once where the recall resolves
+its profile, and that same value is written to the hit, the recall event and the ledger row:
+
+| Resolution at serve time                         | Marker                | `served_by_profile_id` | Automatic feedback route   |
+| ------------------------------------------------ | --------------------- | ---------------------- | -------------------------- |
+| Explicit profile, or bound profile read          | `profile`             | the profile            | that profile               |
+| Binding lookup answered that none exists         | `configured_defaults` | absent                 | the default profile        |
+| Binding lookup failed with Brain loaded          | `unspecified`         | absent                 | the default profile        |
+| Brain not loaded                                 | `unspecified`, no row | absent                 | default profile, on replay |
+| Bound profile selected but its record unreadable | `unattributed`        | absent                 | skipped                    |
+
+The last column covers automatic feedback only: the recall-hit signal that Brain's dispatch hook
+folds, and replay of stored recall events. When Brain is not loaded the recall writes no ledger
+row and nothing folds at serve time, but the recall event is still stored with `unspecified`, so
+a later replay with Brain loaded routes it to the default profile.
+
+An explicit profile that cannot be read still fails the recall and writes no row. The core
+attribution type gains the `configured_defaults` state, and the event decoder and the column
+decoder both accept it. Automatic feedback routes `configured_defaults` exactly as it routes
+`unspecified` today, so no learning route changes: the change makes the record more precise
+without moving any signal. A later binding never upgrades a stored marker, and stored nulls and
+stored `unspecified` values stay as they are.
+
+Direct feedback (`brain.feedback` on a recalled hit) is a separate route, and this section keeps
+its rules. When the feedback names a ledger row, the row decides: a row with an accounting
+profile credits that profile; a row without one permits the binding-then-default fallback only
+when it is marked `unspecified`; a row marked `configured_defaults` or `unattributed`, or one
+with no marker, records the feedback at zero weight, as a `configured_defaults` row does today.
+When the feedback names no ledger row and carries `configured_defaults`, it folds into the
+default profile and never resolves the caller's current binding, so a binding created after the
+serve does not receive it. Feedback that names no ledger row and carries `unspecified` keeps the
+binding-then-default fallback.
+
+[ADR-021](ADR-021-memory-pack.md) (section 8, Brain integration) and
+[ADR-032](ADR-032-brain-profile-orchestration.md) (Amendment 2, the serve-attribution tri-state)
+close the marker set at `profile`, `unattributed` and `unspecified`. When the source for this
+section lands, the set has the four values above. Those ADRs keep their status, and this section
+is where the fourth value is defined.
+
+For callers, the `serve_attribution` string on a hit gains one value. A recall with no binding
+returns `configured_defaults` where it returned `unspecified`. Callers should treat an
+unrecognised value as unknown. The upgrade note names the change.
+
+Considered and not taken: keeping the hit at `unspecified` and adding a separate boolean to it.
+That keeps every existing value but leaves two fields that must agree on every hit, which is
+the drift this section removes.
+
+Acceptance checks the hit, the committed row, the recall event, the daily counts, automatic
+feedback and replay of a stored event together for each row of the table above, plus a legacy
+event that has no marker. The two `unspecified` rows are checked separately: a binding lookup
+that fails with Brain loaded commits one row marked `unspecified`, and a recall with Brain not
+loaded commits no row and returns hits marked `unspecified`. Direct feedback is checked against
+a `configured_defaults` row, where it records zero weight, and with no row, where it folds into
+the default profile, including when a binding is created between the serve and the feedback. A
+delayed ledger write and a failed one are exercised separately, because a returned hit does not
+prove a committed row.
+
+### What `brain.record_serve` trusts
+
+[#7244](https://github.com/ohdearquant/khive/issues/7244) item 8 asks which claims the ledger
+writer can take from its caller. `brain.record_serve` is an internal verb: the MCP surface
+refuses it, `memory.recall` calls it in process after resolving the profile, and operator
+surfaces that do not enforce verb visibility can also reach it. It derives the namespace and
+actor from the dispatch identity and takes the profile, the marker and the serve time from its
+parameters.
+
+The namespace and actor stay bound to the dispatch identity and are never parameters. The writer
+checks the whole batch before it writes anything, and a refused batch commits no row:
+
+- **Marker and profile agree.** `profile` requires `served_by_profile_id`. Every other marker
+  refuses one. With no marker, a supplied profile ID implies `profile`, as today.
+- **The profile exists.** With `profile`, the named profile must exist in the caller's
+  namespace. A profile archived after the serve is accepted, because the recall had already
+  checked it was not archived when it served. An unknown profile, or one in another namespace,
+  is refused. The writer never reads the current binding: the row records the profile that
+  served, even if the binding has changed since.
+- **The serve time is recent.** A missing `served_at` means now. A supplied time must fall
+  within 24 hours before the write and 5 minutes after it. The lower bound covers a delayed
+  background write, which still counts toward the day it was served. The upper bound allows for
+  clock skew. A time outside the window is refused.
+
+This verb does not import history. Tests that need historical times use an explicit clock on
+the writer rather than a looser rule. A trusted import path, if one is needed later, is its own
+verb with its own authority and its own attribution, never a flag on this one.
+
+Daily counts therefore report what was verified and what was asserted. The actor and namespace
+come from the dispatch identity, and the profile is confirmed to exist. The serve time is the
+caller's claim, accepted only inside the window above. When the recall's own write is refused,
+it logs a warning and the recall result is unchanged, as with any other ledger failure.
+
+Acceptance covers unknown, foreign, explicit, archived and rebound profiles, each contradictory
+marker pairing, a missing time, a delayed write that crosses UTC midnight, and times just
+outside both bounds. Each refused batch is followed by a count read that shows no rows from it.
+The existing duplicate handling and the half-open daily count test keep passing. That test
+moves to the explicit clock and creates the profiles it names.

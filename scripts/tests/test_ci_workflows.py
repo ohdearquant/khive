@@ -730,7 +730,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
         ):
             for draft, docs, python in ((False, False, False), (True, False, False),
                                         (False, True, False), (False, False, True)):
-                if event != "pull_request" and (draft or docs or python):
+                if event != "pull_request" and (draft or python or (docs and event != "push")):
                     continue
                 context = {
                     "github.event_name": event, "github.head_ref": head,
@@ -750,6 +750,21 @@ class AggregateGateWorkflowTests(unittest.TestCase):
                 results["core-only"] = outcome
                 result = self.run_gate(results, train=True, **args)
                 self.assertEqual(result.returncode, 0 if outcome == "success" else 1, result.stdout)
+
+    def test_docs_only_push_skips_core_only_after_successful_classification(self):
+        results = {job: "skipped" if job in self.DOCS_LANE_JOBS else "success" for job in self.needs}
+        self.assertEqual(results["core-only"], "skipped")
+        for coverage_skips in ("false", "true"):  # main and integration pushes
+            for docs, classifier, core in (
+                ("true", "success", "skipped"), ("false", "success", "skipped"),
+                ("true", "failure", "skipped"), ("true", "skipped", "skipped"),
+                ("true", "success", "failure"), ("true", "success", "cancelled"),
+            ):
+                with self.subTest(coverage_skips=coverage_skips, docs=docs, classifier=classifier, core=core):
+                    result = self.run_gate({**results, "core-only": core}, event="push", test_scope=None,
+                                           docs_only=docs, classifier=classifier, coverage_skips=coverage_skips)
+                    allowed = docs == "true" and classifier == "success" and core == "skipped"
+                    self.assertEqual(result.returncode, 0 if allowed else 1, result.stdout + result.stderr)
 
     def test_python_skips_need_positive_classification_and_all_retained_checks(self):
         results = {job: "skipped" if job in self.PYTHON_SKIPS else "success" for job in self.needs}
@@ -3842,7 +3857,10 @@ class DocsOnlyClassifierTests(unittest.TestCase):
         for event_name, ref in (("schedule", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main"),
                                 ("push", "refs/heads/release/v1")):
             with self.subTest(event_name=event_name, ref=ref):
-                self.assertEqual(self.classify_job(event_name, head, ref=ref)[0], "docs_only=false")
+                # Even with an eligible baseline, these events cannot enter the docs lane.
+                gh = self.gh_listing(self.base, "success")
+                verdict, log = self.classify_job(event_name, head, ref=ref, gh_script=gh)
+                self.assertEqual(verdict, "docs_only=false", log)
                 self.assertNotIn("base", self.outputs)
 
     def test_job_integration_push_compares_with_the_newest_fully_tested_main_commit(self):
@@ -5008,8 +5026,13 @@ esac
     def test_python_lane_is_explicit_only_for_pull_requests(self):
         head = self.change("python/pkg/__init__.py")
         self.assertEqual(self.run_step("pull_request", head, expect_python=True)[0], "full")
-        self.assertEqual(self.run_step("push", head, extra_env={
-            "REF": "refs/heads/integration/rollup", "TESTED_BASE": self.base})[0], "full")
+        for event, ref in (("push", "refs/heads/integration/rollup"), ("push", "refs/heads/main"),
+                           ("schedule", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main")):
+            with self.subTest(event=event, ref=ref):
+                # run_step requires test_scope to be the only output unless expect_python is set.
+                base = self.base if event == "push" else ""
+                scope, log = self.run_step(event, head, extra_env={"REF": ref, "TESTED_BASE": base})
+                self.assertEqual(scope, "full", log)
         self.assertEqual(self.run_step("pull_request", head, extra_env={"DEFAULT_BRANCH": "missing"})[0], "full")
         self.assertEqual(self.gh_calls(), [])
 

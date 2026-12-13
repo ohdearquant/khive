@@ -1703,13 +1703,20 @@ Explicit GTD status transition with lifecycle validation.
 
 With `expected_version`, a task now at another version is refused with
 `reason=version_conflict` and `expected_version`/`current_version` in the details, and nothing is
-written. The response carries `version`, the task's version after the call: one more than before
-on a transition, unchanged on a same-status call.
+written. A status change advances `version` by one.
 
-A task already in the target status is a read assertion, not a lifecycle event: the response
-carries `transitioned=false`, `from`, `to` and `reason: "already in target status"`, no lifecycle
-audit row is written, and a `note` passed with the request is not persisted, reported as
-`note_recorded=false`.
+If the task already has the requested status, a standalone call returns `transitioned=false`,
+matching `from` and `to`, `reason: "already in target status"` and the resulting `version`.
+An omitted, null, empty or whitespace-only `note` writes nothing, preserves the version and
+returns `note_recorded=false`.
+
+A nonblank `note` replaces `properties.transition_note` and updates `updated_at`.
+The version advances by one. Status and transition history stay unchanged. The reply includes
+`note_recorded=true` and `audit_persisted`. If the separate audit append fails,
+`audit_persisted=false` and the annotation remains committed.
+
+Atomic v1 refuses a nonblank same-status note during preparation. Omit the note to make a
+guarded read assertion, or send the annotation outside the atomic batch.
 
 ```
 request(ops="gtd.transition(id=\"<task-id>\", status=\"active\")")

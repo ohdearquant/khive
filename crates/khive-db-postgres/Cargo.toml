@@ -41,7 +41,7 @@ khive-db = { version = "0.28.0", path = "../khive-db" }
 khive-db-postgres = { path = ".", features = ["test-support"] }
 khive-types = { version = "0.28.0", path = "../khive-types" }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }
 
 [features]

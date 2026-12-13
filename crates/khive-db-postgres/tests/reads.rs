@@ -4261,98 +4261,36 @@ mod event_reads {
         let big_valid = json!({"large": "x".repeat(600_000)}).to_string();
         let oversized_corrupt = "!".repeat(1024 * 1024 + 1);
 
-        insert_event_row(
-            &mut writer,
-            &schema,
-            &id1.to_string(),
-            "local",
-            "v",
-            "event",
-            "chosen",
-            "audit",
-            "success",
-            &big_valid,
-            1,
-            None,
-            0,
-            None,
-            None,
-            None,
-            None,
-            1,
-            None,
-            None,
-        )
-        .await;
-        insert_event_row(
-            &mut writer,
-            &schema,
-            &id2.to_string(),
-            "local",
-            "v",
-            "event",
-            "chosen",
-            "audit",
-            "success",
-            &big_valid,
-            1,
-            None,
-            0,
-            None,
-            None,
-            None,
-            None,
-            2,
-            None,
-            None,
-        )
-        .await;
-        insert_event_row(
-            &mut writer,
-            &schema,
-            &id3.to_string(),
-            "local",
-            "v",
-            "event",
-            "chosen",
-            "audit",
-            "success",
-            &oversized_corrupt,
-            1,
-            None,
-            0,
-            None,
-            None,
-            None,
-            None,
-            3,
-            None,
-            None,
-        )
-        .await;
-        insert_event_row(
-            &mut writer,
-            &schema,
-            "not-a-uuid",
-            "local",
-            "v",
-            "event",
-            "chosen",
-            "audit",
-            "success",
-            &oversized_corrupt,
-            1,
-            None,
-            0,
-            None,
-            None,
-            None,
-            None,
-            4,
-            None,
-            None,
-        )
-        .await;
+        for (id, payload, created_at) in [
+            (id1.to_string(), &big_valid, 1),
+            (id2.to_string(), &big_valid, 2),
+            (id3.to_string(), &oversized_corrupt, 3),
+            ("not-a-uuid".to_owned(), &oversized_corrupt, 4),
+        ] {
+            insert_event_row(
+                &mut writer,
+                &schema,
+                &id,
+                "local",
+                "v",
+                "event",
+                "chosen",
+                "audit",
+                "success",
+                payload,
+                1,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                created_at,
+                None,
+                None,
+            )
+            .await;
+        }
 
         let reader = PostgresStore::open(&url, &schema, OpenMode::ReadOnly)
             .await
@@ -4369,7 +4307,7 @@ mod event_reads {
             max_rows,
         };
 
-        // Cumulative 1 MiB budget stops before row 2 when max_rows=2, but full max_rows=1 has no stop.
+        // The first rejected row supplies the stop key even with two unread rows behind it.
         let one = stores
             .query_event_page(base_query(None, 1))
             .await
@@ -4378,19 +4316,21 @@ mod event_reads {
         assert_eq!(one.rows[0].event.id, id1);
         assert_eq!(one.budget_stop, None);
 
-        let two = stores
-            .query_event_page(base_query(None, 2))
-            .await
-            .expect("stopped before row 2");
-        assert_eq!(two.rows.len(), 1);
-        assert_eq!(two.rows[0].event.id, id1);
-        assert_eq!(
-            two.budget_stop,
-            Some(EventOrderKey {
-                created_at_us: 2,
-                physical_id: id2.to_string(),
-            })
-        );
+        for max_rows in [2, 4, 4096] {
+            let two = stores
+                .query_event_page(base_query(None, max_rows))
+                .await
+                .expect("stopped before row 2");
+            assert_eq!(two.rows.len(), 1);
+            assert_eq!(two.rows[0].event.id, id1);
+            assert_eq!(
+                two.budget_stop,
+                Some(EventOrderKey {
+                    created_at_us: 2,
+                    physical_id: id2.to_string(),
+                })
+            );
+        }
 
         // Resuming after row 1 returns row 2 and stops before oversized corrupt row 3 without decoding it.
         let resumed = stores

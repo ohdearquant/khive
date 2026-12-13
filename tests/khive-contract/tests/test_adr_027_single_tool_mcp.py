@@ -19,6 +19,18 @@ GTD_VERBS = ("gtd.assign", "gtd.next", "gtd.complete", "gtd.tasks", "gtd.transit
 MEMORY_VERBS = ("memory.remember", "memory.recall")
 
 
+def _index_row(pack: str) -> str:
+    """The call the default (index) catalog names for one pack's verbs."""
+    return f'verbs(pack="{pack}")'
+
+
+def _verb_names(session: KhiveMcpSession, pack: str | None = None) -> set[str]:
+    """Verb names `verbs` returns, read with no presentation transform."""
+    args = {} if pack is None else {"pack": pack}
+    listing = session.verb("verbs", args, presentation="verbose")
+    return {entry["verb"] for entry in listing["verbs"]}
+
+
 @pytest.mark.adr_027
 @pytest.mark.slow
 def test_tools_list_exposes_exactly_request(
@@ -40,15 +52,16 @@ def test_tools_list_exposes_exactly_request(
 
 @pytest.mark.adr_027
 @pytest.mark.slow
-def test_request_description_lists_kg_verbs(
+def test_request_description_indexes_kg_verbs(
     khive_session: KhiveMcpSession,
 ) -> None:
-    """The 'request' tool description lists all KG verb names.
+    """The 'request' description names the kg pack row; verbs(pack="kg") lists every KG verb.
 
     ADR: ADR-027
     section: Dynamic verb catalog; ADR-016 One MCP tool
 
-    Ports smoke verb-in-description assertion.
+    The default catalog is the pack index, so a client finds a pack's verbs
+    through the call its row names.
     """
     tools = khive_session.tools_list()
     assert tools, "tools/list returned empty"
@@ -56,9 +69,13 @@ def test_request_description_lists_kg_verbs(
     assert request_tool is not None, "No 'request' tool in tools/list"
 
     description = request_tool.get("description") or ""
+    assert _index_row("kg") in description, (
+        f"kg pack row missing from request description; got:\n{description!r}"
+    )
+    listed = _verb_names(khive_session, "kg")
     for verb in KG_VERBS:
-        assert verb in description, (
-            f"KG verb '{verb}' missing from request description; got:\n{description!r}"
+        assert verb in listed, (
+            f"KG verb '{verb}' missing from verbs(pack=\"kg\"); got {sorted(listed)}"
         )
 
 
@@ -67,18 +84,27 @@ def test_request_description_lists_kg_verbs(
 def test_gtd_verbs_absent_from_kg_only_description(
     khive_session: KhiveMcpSession,
 ) -> None:
-    """KG-only session description does not include GTD or memory verbs.
+    """KG-only session neither indexes the gtd pack nor lists any GTD verb.
 
     ADR: ADR-027
     section: Pack selection; Dynamic verb catalog
     """
     tools = khive_session.tools_list()
     description = tools[0].get("description") or ""
-    # GTD verbs must not appear in KG-only description
+    assert _index_row("kg") in description, (
+        f"kg pack row missing from KG-only description; got:\n{description!r}"
+    )
+    assert _index_row("gtd") not in description, (
+        f"gtd pack row should not appear in KG-only description; got:\n{description!r}"
+    )
+    listed = _verb_names(khive_session)
     for verb in GTD_VERBS:
         assert verb not in description, (
             f"GTD verb '{verb}' should not appear in KG-only description; "
             f"got:\n{description!r}"
+        )
+        assert verb not in listed, (
+            f"GTD verb '{verb}' should not be listed by verbs() in a KG-only session"
         )
 
 
@@ -87,7 +113,7 @@ def test_gtd_verbs_absent_from_kg_only_description(
 def test_gtd_session_description_includes_gtd_verbs(
     khive_gtd_session: KhiveMcpSession,
 ) -> None:
-    """KG+GTD session description includes GTD verb names.
+    """KG+GTD session indexes the gtd pack; verbs(pack="gtd") lists the GTD verbs.
 
     ADR: ADR-027
     section: Pack selection; Dynamic verb catalog
@@ -97,9 +123,13 @@ def test_gtd_session_description_includes_gtd_verbs(
     tools = khive_gtd_session.tools_list()
     assert tools, "tools/list returned empty for GTD session"
     description = tools[0].get("description") or ""
+    assert _index_row("gtd") in description, (
+        f"gtd pack row missing from GTD session description; got:\n{description!r}"
+    )
+    listed = _verb_names(khive_gtd_session, "gtd")
     for verb in GTD_VERBS:
-        assert verb in description, (
-            f"GTD verb '{verb}' missing from GTD session description; got:\n{description!r}"
+        assert verb in listed, (
+            f"GTD verb '{verb}' missing from verbs(pack=\"gtd\"); got {sorted(listed)}"
         )
 
 
@@ -108,7 +138,7 @@ def test_gtd_session_description_includes_gtd_verbs(
 def test_memory_session_description_includes_memory_verbs(
     khive_memory_session: KhiveMcpSession,
 ) -> None:
-    """KG+memory session description includes remember and recall.
+    """KG+memory session indexes the memory pack; verbs(pack="memory") lists remember and recall.
 
     ADR: ADR-027
     section: Pack selection; Dynamic verb catalog
@@ -116,10 +146,13 @@ def test_memory_session_description_includes_memory_verbs(
     tools = khive_memory_session.tools_list()
     assert tools, "tools/list returned empty for memory session"
     description = tools[0].get("description") or ""
+    assert _index_row("memory") in description, (
+        f"memory pack row missing from memory session description; got:\n{description!r}"
+    )
+    listed = _verb_names(khive_memory_session, "memory")
     for verb in MEMORY_VERBS:
-        assert verb in description, (
-            f"Memory verb '{verb}' missing from memory session description; "
-            f"got:\n{description!r}"
+        assert verb in listed, (
+            f"Memory verb '{verb}' missing from verbs(pack=\"memory\"); got {sorted(listed)}"
         )
 
 

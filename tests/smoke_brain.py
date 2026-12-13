@@ -18,6 +18,7 @@ import sys
 import os
 import tempfile
 
+import mcp_stdio
 from kkernel_binary import resolve_binary_path
 
 BINARY = resolve_binary_path()
@@ -32,10 +33,7 @@ _SMOKE_HOME = tempfile.TemporaryDirectory(prefix="khive-brain-smoke-home-")
 
 
 def smoke_child_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("KHIVE_")}
-    env["HOME"] = _SMOKE_HOME.name
-    env["KHIVE_NO_DAEMON"] = "1"
-    return env
+    return mcp_stdio.child_env(_SMOKE_HOME.name)
 
 request_id = 0
 
@@ -47,56 +45,24 @@ def next_id():
 
 
 def send(proc, method, params=None):
-    msg = {"jsonrpc": "2.0", "id": next_id(), "method": method}
-    if params is not None:
-        msg["params"] = params
-    line = json.dumps(msg) + "\n"
-    proc.stdin.write(line.encode())
-    proc.stdin.flush()
+    mcp_stdio.write_request(proc, next_id(), method, params)
 
 
 def recv(proc):
-    line = proc.stdout.readline()
-    if not line:
-        raise RuntimeError("MCP server closed stdout")
-    return json.loads(line)
+    return mcp_stdio.read_response(proc)
 
 
 def _call_request_raw(proc, ops_string):
     """Send `request(ops=<ops_string>)`. Return the parsed response body."""
     send(proc, "tools/call", {"name": "request", "arguments": {"ops": ops_string}})
-    resp = recv(proc)
-    if "error" in resp:
-        raise RuntimeError(f"MCP error calling request: {resp['error']}")
-    result = resp.get("result", {})
-    content = result.get("content", [])
-    text = content[0]["text"] if content else ""
-    try:
-        body = json.loads(text) if text else None
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"request returned invalid JSON: {text}") from exc
-    if result.get("isError") and not (
-        isinstance(body, dict)
-        and isinstance(body.get("results"), list)
-        and isinstance(body.get("summary"), dict)
-    ):
-        raise RuntimeError(f"request returned protocol error: {text or '(no text)'}")
-    return body
+    return mcp_stdio.request_body(recv(proc))
 
 
 def call_verb(proc, name, args):
     """Call a single verb through `request`. Return that verb's result, or raise on per-op error."""
     ops = json.dumps([{"tool": name, "args": args}])
     body = _call_request_raw(proc, ops)
-    if body is None:
-        raise RuntimeError(f"request returned empty body for verb {name}")
-    results = body.get("results") or []
-    if not results:
-        raise RuntimeError(f"request returned no results for verb {name}: {body}")
-    first = results[0]
-    if not first.get("ok", False):
-        raise RuntimeError(f"verb {name} failed: {first.get('error', '<no error string>')}")
-    return first.get("result")
+    return mcp_stdio.verb_result(name, body)
 
 
 def call_verb_expect_error(proc, name, args):
@@ -113,13 +79,7 @@ def call_verb_expect_error(proc, name, args):
         raise RuntimeError(
             f"expected {name} to fail but it succeeded: {first.get('result')}"
         )
-    err = first.get("error", "")
-    # Since the runtime started preserving domain outcomes, a per-op error is a
-    # structured object ({"kind", "message", "domain_disposition", ...}); the
-    # assertions below read its message text.
-    if isinstance(err, dict):
-        err = str(err.get("message") or err)
-    return err
+    return mcp_stdio.failure_message(first)
 
 
 def spawn_brain_proc():
@@ -141,15 +101,9 @@ def spawn_brain_proc():
         stderr=subprocess.PIPE,
         env=smoke_child_env(),
     )
-    send(proc, "initialize", {
-        "protocolVersion": "2024-11-05",
-        "capabilities": {},
-        "clientInfo": {"name": "brain-smoke", "version": "0.1.0"},
-    })
+    send(proc, "initialize", mcp_stdio.initialize_params("brain-smoke"))
     recv(proc)
-    notify = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-    proc.stdin.write((json.dumps(notify) + "\n").encode())
-    proc.stdin.flush()
+    mcp_stdio.notify_initialized(proc)
     return proc
 
 
