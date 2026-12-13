@@ -1328,6 +1328,8 @@ fn enforce_batch_result(raw: &str, strict: bool, daemon_only: bool) -> Result<()
         // non-batch reply): nothing to inspect here.
         _ => return Ok(()),
     };
+    let summary = &parsed["summary"];
+    let (succeeded, failed) = (summary["succeeded"].as_u64(), summary["failed"].as_u64());
     if daemon_only {
         let uncertain = |entry: &serde_json::Value| {
             [entry, &entry["error"]].into_iter().any(|v| {
@@ -1348,27 +1350,14 @@ fn enforce_batch_result(raw: &str, strict: bool, daemon_only: bool) -> Result<()
         // Every reply the daemon forwards carries a results list and a summary
         // with its counts; a request it refuses arrives as an error instead. An
         // object without them cannot say how its operations ended.
-        let shaped = parsed["results"].is_array()
-            && ["succeeded", "failed"]
-                .into_iter()
-                .all(|key| parsed["summary"][key].is_u64());
-        if !shaped {
+        if !parsed["results"].is_array() || succeeded.is_none() || failed.is_none() {
             anyhow::bail!(
                 "daemon reply has no results list and summary counts, so its outcome is unknown (see printed reply)"
             );
         }
     }
-    let succeeded = parsed["summary"]["succeeded"].as_u64().unwrap_or(0);
-    let failed = parsed
-        .get("summary")
-        .and_then(|summary| summary.get("failed"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let aborted = parsed
-        .get("summary")
-        .and_then(|summary| summary.get("aborted"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    let (succeeded, failed) = (succeeded.unwrap_or(0), failed.unwrap_or(0));
+    let aborted = summary["aborted"].as_u64().unwrap_or(0);
     if succeeded == 0 && (failed > 0 || aborted > 0) {
         anyhow::bail!(
             "every op failed: {failed} failed, {aborted} aborted, 0 succeeded (see printed output above)"
