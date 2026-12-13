@@ -286,6 +286,12 @@ engines. One tenant's schema and role grants remain isolated from every other te
   `apps/system/ws` is counted by the file-size lint, listed by the documented guide tables test
   and accepted by the SQL source census. Each tool has a fixture at such a path that passes only
   when the package is found, before the first nested member connects.
+- Before the first nested connection, resolve files relative to each declared manifest. Test the
+  file-size check on an oversized nested source, the guide on an omitted nested package and the
+  SQL census on a nested package with known statements. Each must detect the same inputs as for
+  a flat member. Independently test D3's line count on `test.rs`, `tests.rs`, `*_tests.rs`,
+  `*_test.rs`, `test_support.rs` and a nested `tests/` directory. Keep the file-size check's
+  separate exclusions. Reject missing or ambiguous ownership.
 
 ## Consequences
 
