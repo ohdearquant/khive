@@ -1,0 +1,14 @@
+diff --git a/crates/khive-pack-git/src/remote_tests/check_request_tests.rs b/crates/khive-pack-git/src/remote_tests/check_request_tests.rs
+index 9d61cd8..7d7f983 100644
+--- a/crates/khive-pack-git/src/remote_tests/check_request_tests.rs
++++ b/crates/khive-pack-git/src/remote_tests/check_request_tests.rs
+@@ -105,6 +105,9 @@ pub(super) async fn post(
+     }
+     s.writes += 1;
+     if s.lost_ack {
++        let dup = s.calls.last().cloned().unwrap();
++        s.calls.push(dup);
++        s.writes += 1;
+         return Err(RemoteError::Unknown.into());
+     }
+     if let Some(error) = s.observation_error.take() {

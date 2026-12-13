@@ -1,0 +1,13 @@
+diff --git a/crates/khive-pack-git/src/check_request.rs b/crates/khive-pack-git/src/check_request.rs
+index 6c05bdc..43fa6c8 100644
+--- a/crates/khive-pack-git/src/check_request.rs
++++ b/crates/khive-pack-git/src/check_request.rs
+@@ -165,7 +165,7 @@ impl GitPack {
+         let path = format!("actions/runs/{run_id}");
+         let prior = pull.run(&get(&path).await?, run_id, suite)?;
+         matches_check(id(&job, "run_attempt")? == prior.attempt)?;
+-        let (action, accepted) = match (verb, prior.status.as_str()) {
++        let (action, accepted) = match (verb, job["status"].as_str().unwrap()) {
+             ("git.check_rerun", "completed") => ("rerun", 201),
+             ("git.check_cancel", "queued" | "in_progress") => ("cancel", 202),
+             _ => return Err(Failure::refused("workflow_state")),
