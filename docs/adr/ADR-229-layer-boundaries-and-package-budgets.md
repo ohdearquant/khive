@@ -42,9 +42,8 @@ A transfer removes the old assignment and adds the new one in the same change.
 | Access decisions                         | `khive-gate`                                              | Project one decision through a scoped handle                                                 |
 | Configuration                            | `khive-runtime` until its reader transfers to composition | Read configuration once and give consumers typed inputs                                      |
 
-The flat `khive-storage` member keeps its record-store traits and the statement registry within
-its flat limits. Where they connect in the base is decided with the substrate design that covers
-the Postgres engine.
+The flat `khive-storage` member keeps its record-store traits within its flat limits. Where they
+connect in the base is decided with the substrate design that covers the Postgres engine.
 
 For the bound Postgres write in #7830, the edge and its required link event share one
 transaction in `khive-db-postgres` under [ADR-228](ADR-228-postgres-storage-backend.md).
@@ -99,9 +98,11 @@ permitted operation and consumer. An allowed dependency grants no runtime access
 selection, statement text and query fragments in packs, apps and other consumers above the storage
 packages: `khive-storage`, `khive-db` and `khive-db-postgres` in the flat tree, and `khive-store`
 and `khive-db` in the base. A pack supplies a logical table declaration and typed operations. It
-cannot choose a backend or submit arbitrary SQL. Only the statement registry owns the executable
-statement definitions and dialect selection; it is in `khive-storage` until a substrate design moves
-it. A factory beside that registry constructs the concrete binding from validated configuration. The
+cannot choose a backend or submit arbitrary SQL. Executable statement definitions and dialect
+selection get exactly one owner, a statement registry. None exists at `945bb119`; the design
+that introduces it names its package. Until then the per-site freeze in the next paragraph is
+the control, and no new statement site is admitted outside the storage packages. One factory in
+the registry's package will construct the concrete binding from validated configuration, and the
 composition package connects it through the shared contract. A binding site cannot select an
 executable query, branch on a dialect or introduce an alternate store path.
 
@@ -208,7 +209,7 @@ The entering substrate holds the SQLite engine (`substrate/db`) and the record s
 mutation surface (`substrate/store`). It holds no Postgres engine. `khive-db-postgres` stays a
 flat member under its rule 3 ceiling; its place in the base is decided when a substrate design
 covers it, and its row is then its measured tree. `khive-storage` has no row: where its
-record-store traits and statement registry connect is decided with that design.
+record-store traits connect is decided with that design, as is the registry's once it exists.
 
 - Before entry, `khive-db-postgres` sheds its direct edges to `khive-score`, `blake3` and
   `icu_normalizer` by consolidating shared scoring and text handling in `khive-retrieval` through
@@ -306,7 +307,7 @@ engines. One tenant's schema and role grants remain isolated from every other te
 - A new member without a row, a renamed prohibited edge, a target-only or test-only back edge,
   an unauthorized macro, an added lock package and an unapproved duplicate version each fail.
 - A direct SQL fragment in an app, a new engine alias and a changed legacy fingerprint fail
-  independently. The intended deletion and a paired lowering in `khive-db` pass.
+  independently. Deleting a frozen site with the paired lowering of its ceiling passes.
 - Each of the three runtime ceilings and the three `khive-db-postgres` ceilings fails on a
   one-unit increase, even if another metric falls.
   Nested test directories, inline test blocks and a production include from a test path have
