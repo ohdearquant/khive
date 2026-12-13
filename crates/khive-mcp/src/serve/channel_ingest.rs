@@ -159,6 +159,7 @@ pub(super) fn spawn_email_channel_loops_registered(
     let mailbox_clone = mailbox.clone();
     let email_ch_clone = registered;
     let runtime_outbox = runtime.clone();
+    let runtime_readdress = runtime;
 
     let spawned = run_if_authorized(&ingest_ns, &verb_reg, || {
         if admission.inbound_poll {
@@ -170,6 +171,34 @@ pub(super) fn spawn_email_channel_loops_registered(
                         "email polling disabled: quarantine storage readiness check failed"
                     );
                     return;
+                }
+                // Quarantined messages stored before ingest addressed every quarantine to the
+                // configured actor are moved to it once per store. Only this task runs the step,
+                // so it moves rows to the actor this process ingests for. A failure leaves the
+                // step unrecorded and the next start resumes it; polling goes on either way.
+                match runtime_readdress.as_ref() {
+                    Some(rt) => {
+                        let sql = rt.sql();
+                        match khive_pack_comm::quarantine_readdress::readdress_legacy_quarantine(
+                            sql.as_ref(),
+                            rt.config().actor_id.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => tracing::debug!(target: "khive_mcp::serve",
+                                ?outcome,
+                                "quarantine readdress step checked"
+                            ),
+                            Err(error) => tracing::error!(target: "khive_mcp::serve",
+                                error = %error,
+                                "quarantine readdress step failed; it resumes at the next start"
+                            ),
+                        }
+                    }
+                    None => tracing::warn!(target: "khive_mcp::serve",
+                        "quarantine readdress step skipped: server has no comm-routed runtime \
+                         handle"
+                    ),
                 }
                 channel_poll_loop_registered(
                     ch_registry,

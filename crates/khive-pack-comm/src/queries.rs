@@ -21,6 +21,8 @@ pub enum Query {
     ChannelTopicSelectBySlug,
     ChannelTopicSelectByThread,
     CommExternalOutboundEmailRecipientsSince,
+    CommMaintenanceInsert,
+    CommMaintenanceSelect,
     CommSuppressionInboundList,
     CommSuppressionInsert,
     CommSuppressionList,
@@ -32,6 +34,8 @@ pub enum Query {
     NotesSeqHighWaterSelect,
     ProbeMessagesSelect,
     QuarantineCountsSelect,
+    QuarantineReaddressPage,
+    QuarantineReaddressUpdate,
     TopicAdvance,
     TopicInsert,
     TopicMemberAck,
@@ -58,6 +62,8 @@ impl Query {
         Self::ChannelTopicSelectBySlug,
         Self::ChannelTopicSelectByThread,
         Self::CommExternalOutboundEmailRecipientsSince,
+        Self::CommMaintenanceInsert,
+        Self::CommMaintenanceSelect,
         Self::CommSuppressionInboundList,
         Self::CommSuppressionInsert,
         Self::CommSuppressionList,
@@ -69,6 +75,8 @@ impl Query {
         Self::NotesSeqHighWaterSelect,
         Self::ProbeMessagesSelect,
         Self::QuarantineCountsSelect,
+        Self::QuarantineReaddressPage,
+        Self::QuarantineReaddressUpdate,
         Self::TopicAdvance,
         Self::TopicInsert,
         Self::TopicMemberAck,
@@ -97,6 +105,8 @@ impl Query {
             Self::CommExternalOutboundEmailRecipientsSince => {
                 "comm_external_outbound_email_recipients_since"
             }
+            Self::CommMaintenanceInsert => "comm_maintenance_insert",
+            Self::CommMaintenanceSelect => "comm_maintenance_select",
             Self::CommSuppressionInboundList => "comm_suppression_inbound_list",
             Self::CommSuppressionInsert => "comm_suppression_insert",
             Self::CommSuppressionList => "comm_suppression_list",
@@ -108,6 +118,8 @@ impl Query {
             Self::NotesSeqHighWaterSelect => "notes_seq_high_water_select",
             Self::ProbeMessagesSelect => "probe_messages_select",
             Self::QuarantineCountsSelect => "quarantine_counts_select",
+            Self::QuarantineReaddressPage => "quarantine_readdress_page",
+            Self::QuarantineReaddressUpdate => "quarantine_readdress_update",
             Self::TopicAdvance => "topic_advance",
             Self::TopicInsert => "topic_insert",
             Self::TopicMemberAck => "topic_member_ack",
@@ -167,6 +179,12 @@ const fn source(query: Query) -> SqlSource {
                 "../sql/postgres/queries/comm_external_outbound_email_recipients_since.pgsql"
             ),
         },
+        Query::CommMaintenanceInsert => {
+            SqlSource::Shared(include_str!("../sql/comm_maintenance_insert.sql"))
+        }
+        Query::CommMaintenanceSelect => {
+            SqlSource::Shared(include_str!("../sql/comm_maintenance_select.sql"))
+        }
         Query::CommSuppressionInboundList => {
             SqlSource::Shared(include_str!("../sql/comm_suppression_inbound_list.sql"))
         }
@@ -204,6 +222,14 @@ const fn source(query: Query) -> SqlSource {
         Query::QuarantineCountsSelect => SqlSource::Twin {
             sqlite: include_str!("../sql/quarantine_counts_select.sql"),
             postgres: include_str!("../sql/postgres/queries/quarantine_counts_select.pgsql"),
+        },
+        Query::QuarantineReaddressPage => SqlSource::Twin {
+            sqlite: include_str!("../sql/quarantine_readdress_page.sql"),
+            postgres: include_str!("../sql/postgres/queries/quarantine_readdress_page.pgsql"),
+        },
+        Query::QuarantineReaddressUpdate => SqlSource::Twin {
+            sqlite: include_str!("../sql/quarantine_readdress_update.sql"),
+            postgres: include_str!("../sql/postgres/queries/quarantine_readdress_update.pgsql"),
         },
         Query::TopicAdvance => SqlSource::Shared(include_str!("../sql/topic_advance.sql")),
         Query::TopicInsert => SqlSource::Twin {
@@ -359,7 +385,7 @@ mod tests {
 
         // Exclusion rule: a `sql/*.sql` file is excluded from runtime queries iff its trimmed
         // content is declared in `crate::vocab::COMM_SCHEMA_PLAN_STMTS` (SQLite schema-plan DDL
-        // statements whose Postgres equivalents live in `sql/postgres/001-*.pgsql`..`004-*.pgsql`).
+        // statements whose Postgres equivalents live in `sql/postgres/001-*.pgsql`..`005-*.pgsql`).
         let schema_plan_stmts: BTreeSet<&str> = crate::vocab::COMM_SCHEMA_PLAN_STMTS
             .iter()
             .copied()
