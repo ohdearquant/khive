@@ -183,8 +183,8 @@ targets in full metadata. Count external identities by name, version and source.
 ceiling is 533 for the shared lock at `945bb119`. Ratchet it down when removals land. A new external name,
 an additional resolved version or a build or install hook needs approval before the PR. So does
 any member whose resolved source for a name and version changes, including a switch to a source
-the lock already records for that name and version. The approval is the accepted ADR or the issue
-that the changed line cites under D5.
+the lock already records for that name and version. The approval is an accepted ADR, or an issue
+that architecture review has approved, cited on the changed line under D5.
 Include test tools, Python and web dependencies and workflow actions. A version-only replacement
 that adds no package or execution target follows ordinary review. Pin actions to reviewed commits.
 Disclose the replaced implementation, why existing code cannot serve, maintainer, measured
@@ -214,9 +214,11 @@ documentation-only or client-only change may reuse the exact unchanged inventory
 every relevant input. It must not require a Rust build.
 
 Each PR names its layer, package or non-crate path, and the design clause it implements.
-A new member, changed owner, new dependency edge or budget increase requires the corresponding
-record change in the same PR. Put the ADR or issue reference on the changed line and require
-architecture review of both files. A raised cap is a single referenced row change. A lower
+A new member, changed owner, new dependency edge, changed resolved source or budget increase
+requires the corresponding record change in the same PR. Put the ADR or issue reference on the
+changed line and require architecture review of both files. For a changed resolved source, that
+review also checks the new source's provenance: the registry or repository it names, who publishes
+there, and that the locked checksum belongs to the package that was reviewed. A raised cap is a single referenced row change. A lower
 cap needs no new allowance. Validate the actual delta. An unrelated row edit cannot approve it.
 Read both the individual changes and the whole train against the same design.
 
