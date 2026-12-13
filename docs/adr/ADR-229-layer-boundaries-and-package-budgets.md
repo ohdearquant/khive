@@ -1,6 +1,6 @@
 # ADR-229: Layer Boundaries and Package Budgets
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-13 (#7836)
 - **Date:** 2026-12-12
 
 **Requirement.** Make the base smaller. Give every package a bounded job that CI can check.
