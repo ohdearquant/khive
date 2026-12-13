@@ -3250,7 +3250,7 @@ sharing the issue comment permission breaks 237, skipping the read on an omitted
 
 ## Amendment 45 (2026-12-13) — request a rerun or cancellation for a pull request
 
-**Proposed** for #7892. The ADR's accepted status and earlier amendments stand.
+**Status**: Accepted 2026-12-13 (#7932), for #7892. The ADR's Accepted status and earlier amendments stand.
 
 `git.check_rerun(repo, number, check_run, expected_head, session_id?)` requests another
 attempt of the entire workflow run that owns a check. `git.check_cancel` takes the same
