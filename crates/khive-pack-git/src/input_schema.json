@@ -629,6 +629,37 @@
     ],
     "additionalProperties": false
   },
+  "git.pr_comment": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "body": {
+        "type": "string",
+        "minLength": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "body"
+    ],
+    "additionalProperties": false
+  },
   "git.pr_ready": {
     "type": "object",
     "properties": {

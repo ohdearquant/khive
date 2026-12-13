@@ -209,6 +209,13 @@ arguments!(PrEdit {
     expected_head,
     session_id
 });
+arguments!(PrComment {
+    repo,
+    number,
+    body,
+    expected_head,
+    session_id
+});
 arguments!(PrClose {
     repo,
     number,
@@ -316,6 +323,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.run_jobs" => decode::<RunJobs>(verb, params),
         "git.job_log" => decode::<JobLog>(verb, params),
         "git.pr_edit" => decode::<PrEdit>(verb, params),
+        "git.pr_comment" => decode::<PrComment>(verb, params),
         "git.pr_close" => decode::<PrClose>(verb, params),
         "git.pr_ready" => decode::<PrReady>(verb, params),
         "git.pr_update_branch" => decode::<PrUpdateBranch>(verb, params),

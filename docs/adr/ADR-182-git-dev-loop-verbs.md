@@ -3168,7 +3168,7 @@ filtering before counting turns 231 red; accepting both selectors turns 234 red.
 
 ## Amendment 44 (2026-12-12) — a pull request conversation comment
 
-**Proposed** for #7897. The ADR's accepted status and earlier amendments stand.
+**Status**: Accepted 2026-12-13 (#7921), for #7897. The ADR's Accepted status and earlier amendments stand.
 
 A caller that closes a pull request may need to say where the change landed. A conversation
 comment can leave that disposition beside the close. Amendment 37 keeps `git.issue_comment`

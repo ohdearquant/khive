@@ -104,6 +104,7 @@ struct State {
     merge_race: Option<String>,
     lost_ack: bool,
     api_failure: bool,
+    disable_policy_on_pr_read: bool,
     reported_failures: BTreeMap<(&'static str, String), ApiFailure>,
     rate_limited: Option<u64>,
     malformed_merge_reply: bool,
@@ -125,6 +126,9 @@ struct State {
     issue_open_error: Option<RemoteError>,
     /// A reply to an issue comment in place of the comment the platform stored.
     issue_comment_reply: Option<Value>,
+    comment_status: u16,
+    comment_sends: usize,
+    move_on_comment: bool,
     /// A reply to an issue close in place of the issue the platform stored.
     issue_close_reply: Option<Value>,
     /// The draft state an open reports in place of the one asked for.
@@ -345,6 +349,16 @@ impl RemoteTransport for Recording {
         if self.read_hangs(token, &request) {
             return std::future::pending().await;
         }
+        let disable_policy = request.method == "GET"
+            && request.path.starts_with(&format!("repos/{SLUG}/pulls/"))
+            && std::mem::take(&mut self.state.lock().unwrap().disable_policy_on_pr_read);
+        if disable_policy {
+            pr_comment_tests::execute(
+                &self.receipt_runtime,
+                "ALTER TABLE tool_policy RENAME TO unavailable_policy",
+            )
+            .await;
+        }
         if request.method == "POST" && request.path == format!("repos/{SLUG}/issues") {
             // Independent SQL read before the stand-in effects the write: the intent must
             // already be durable, not inferred later from the successful reply.
@@ -433,8 +447,17 @@ impl RemoteTransport for Recording {
             }));
         }
         if path == format!("repos/{SLUG}") {
+            let visibility = &self
+                .receipt_runtime
+                .config()
+                .git_write
+                .repositories
+                .values()
+                .next()
+                .unwrap()
+                .visibility;
             return Ok(
-                json!({"full_name":if s.mismatch==Some("slug"){"wrong/repo"}else{SLUG},"visibility":if s.mismatch==Some("visibility"){"public"}else{"private"}}),
+                json!({"full_name":if s.mismatch==Some("slug"){"wrong/repo"}else{SLUG},"visibility":if s.mismatch==Some("visibility"){if visibility == "private" {"public"} else {"private"}}else{visibility}}),
             );
         }
         if path == format!("repos/{SLUG}/issues") && request.method == "POST" {
@@ -468,8 +491,17 @@ impl RemoteTransport for Recording {
                     return Err(RemoteError::Refused);
                 }
                 let id = 9000 + s.issue_comments.values().map(Vec::len).sum::<usize>() as u64 + 1;
+                let page = if s.prs.contains_key(&number) {
+                    "pull"
+                } else {
+                    "issues"
+                };
+                if s.move_on_comment {
+                    s.prs.get_mut(&number).unwrap()["head"]["sha"] = json!("f".repeat(40));
+                }
                 let comment = json!({"id":id,
-                    "html_url":format!("https://github.com/{SLUG}/issues/{number}#issuecomment-{id}"),
+                    "issue_url":format!("https://api.github.com/repos/{SLUG}/issues/{number}"),
+                    "html_url":format!("https://github.com/{SLUG}/{page}/{number}#issuecomment-{id}"),
                     "body":request.body.as_ref().unwrap()["body"],
                     "user":{"login":Self::login(token)},
                     "created_at":"2026-11-21T15:00:00Z", "updated_at":"2026-11-21T15:00:00Z"});
@@ -775,8 +807,15 @@ impl RemoteTransport for Recording {
         request: ApiRequest,
     ) -> Result<(u16, Value), ApiFailure> {
         let update = request.method == "PUT" && request.path.ends_with("/update-branch");
+        let comment = request.method == "POST" && request.path.ends_with("/comments");
+        if comment {
+            self.state.lock().unwrap().comment_sends += 1;
+            pr_comment_tests::check_intent(&self.receipt_runtime, &request).await;
+        }
         let value = self.api_reported(token, request).await?;
-        let status = if update {
+        let status = if comment {
+            self.state.lock().unwrap().comment_status
+        } else if update {
             self.state.lock().unwrap().update_status
         } else {
             200
@@ -1010,6 +1049,7 @@ impl Fixture {
                 merge_race: None,
                 lost_ack: false,
                 api_failure: false,
+                disable_policy_on_pr_read: false,
                 reported_failures: BTreeMap::new(),
                 rate_limited: None,
                 malformed_merge_reply: false,
@@ -1029,6 +1069,9 @@ impl Fixture {
                 issue_open_reply: None,
                 issue_open_error: None,
                 issue_comment_reply: None,
+                comment_status: 201,
+                comment_sends: 0,
+                move_on_comment: false,
                 issue_close_reply: None,
                 open_draft_reply: None,
                 graphql_reply: None,
@@ -1084,6 +1127,7 @@ impl Fixture {
                 "git.pr_merge",
                 "git.pr_edit",
                 "git.pr_close",
+                "git.pr_comment",
                 "git.pr_ready",
                 "git.pr_update_branch",
                 "git.reconcile",
@@ -1219,6 +1263,9 @@ include!("remote_tests/outcome_reconciliation_tests.rs");
 include!("remote_tests/schema_and_effect_controls_tests.rs");
 
 include!("remote_tests/pull_request_change_tests.rs");
+
+#[path = "remote_tests/pr_comment_tests.rs"]
+mod pr_comment_tests;
 
 include!("remote_tests/pull_request_ready_tests.rs");
 
