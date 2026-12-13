@@ -282,6 +282,10 @@ engines. One tenant's schema and role grants remain isolated from every other te
   with exactly one final owner and no duplicate implementation passes.
 - A reproducible report spans a daylight-saving change. The complete member totals agree with
   the CI table, and a smaller source tree with a lost verb, test case or migration fails.
+- A package at a nested path such as `kernel/gate`, `substrate/db`, `services/search/score` or
+  `apps/system/ws` is counted by the file-size lint, listed by the documented guide tables test
+  and accepted by the SQL source census. Each tool has a fixture at such a path that passes only
+  when the package is found, before the first nested member connects.
 
 ## Consequences
 
