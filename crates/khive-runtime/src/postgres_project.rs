@@ -17,8 +17,9 @@ use khive_storage::types::{
     TextSearchOptions, TextSearchReport, TextSearchRequest, TextTermStats, TextTermStatsRequest,
 };
 use khive_storage::{
-    Direction, EdgeRelation, EntityStore, EventStore, GraphStore, NeighborHit, NeighborQuery,
-    NoteStore, PostgresUrl, SqlAccess, StorageResult, SubstrateKind, TextSearch, VectorStore,
+    Direction, EdgeRelation, EdgeUpsertRequest, EdgeUpsertResult, EntityStore, Event, EventStore,
+    GraphStore, GuardedEdgeUpsertOutcome, NeighborHit, NeighborQuery, NoteStore, PostgresUrl,
+    SqlAccess, StorageResult, SubstrateKind, TextSearch, VectorStore,
 };
 use uuid::Uuid;
 
@@ -293,6 +294,24 @@ impl CoreStores for PostgresCoreStores {
             },
         )
         .await
+    }
+
+    /// The edge and its event share one write unit: both commit or neither does. A refusal ends
+    /// the unit without committing, which rolls back the locks its checks took.
+    async fn upsert_edge_with_event(
+        &self,
+        namespace: &str,
+        request: &EdgeUpsertRequest,
+        event_for: &(dyn for<'r> Fn(&'r EdgeUpsertResult) -> Event + Send + Sync),
+    ) -> StorageResult<Option<GuardedEdgeUpsertOutcome>> {
+        let stores = self.stores.scoped(namespace);
+        let unit = stores.write_unit().await?;
+        let outcome = GraphStore::upsert_edge_guarded_observed(&unit, request.clone()).await?;
+        if let GuardedEdgeUpsertOutcome::Written(result) = &outcome {
+            EventStore::append_event(&unit, event_for(result)).await?;
+            unit.commit().await?;
+        }
+        Ok(Some(outcome))
     }
 }
 
