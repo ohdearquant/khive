@@ -1,0 +1,15 @@
+diff --git a/crates/khive-pack-git/src/remote_handlers.rs b/crates/khive-pack-git/src/remote_handlers.rs
+index 834e36b17..8147b2714 100644
+--- a/crates/khive-pack-git/src/remote_handlers.rs
++++ b/crates/khive-pack-git/src/remote_handlers.rs
+@@ -545,4 +545,10 @@ impl GitPack {
+         receipt.repo = canonical.display().to_string();
+         receipt.gate = json!({"decision":"allow", "source":"git_write.allowed", "id":index});
++        #[cfg(test)]
++        let verb = if verb == "git.pr_comment" {
++            "git.issue_comment"
++        } else {
++            verb
++        };
+         receipt.policy = checked_policy(registry, token, verb).await.unwrap_or_else(
+             |_| json!({"decision":"deny", "source":"policy_unavailable", "id":null}),

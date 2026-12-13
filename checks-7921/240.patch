@@ -1,0 +1,20 @@
+diff --git a/crates/khive-pack-git/src/issue_write.rs b/crates/khive-pack-git/src/issue_write.rs
+index 9a693c534..ba5811574 100644
+--- a/crates/khive-pack-git/src/issue_write.rs
++++ b/crates/khive-pack-git/src/issue_write.rs
+@@ -149,5 +149,14 @@ impl GitPack {
+         let page = if pr { "pull" } else { "issues" };
+         let url = format!("https://github.com/{slug}/{page}/{n}#issuecomment-{id}");
+-        if comment.get("html_url").and_then(Value::as_str) != Some(url.as_str())
++        let html = comment.get("html_url").and_then(Value::as_str);
++        let matched = html == Some(url.as_str());
++        #[cfg(test)]
++        let matched = matched
++            || (pr
++                && html
++                    == Some(&format!(
++                        "https://github.com/{slug}/issues/{n}#issuecomment-{id}"
++                    )));
++        if !matched
+             || comment.get("body").and_then(Value::as_str) != Some(body)
+             || !comment

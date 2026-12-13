@@ -1,0 +1,11 @@
+diff --git a/crates/khive-pack-git/src/remote_tests/pr_comment_tests.rs b/crates/khive-pack-git/src/remote_tests/pr_comment_tests.rs
+index e1a840072..b2b14e98f 100644
+--- a/crates/khive-pack-git/src/remote_tests/pr_comment_tests.rs
++++ b/crates/khive-pack-git/src/remote_tests/pr_comment_tests.rs
+@@ -110,5 +110,5 @@ async fn a44_237_alternate_policy_unavailable() {
+     let n = f.open().await;
+     f.policy(&f.reviewer, OTHERS, "allow").await;
+-    f.remote.state.lock().unwrap().disable_policy_on_pr_read = true;
++    f.remote.state.lock().unwrap().disable_policy_on_pr_read = false;
+     let receipt = f.refusal(&f.reviewer, VERB, args(n), "not_opener").await;
+     assert_eq!(
