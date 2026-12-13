@@ -3165,3 +3165,85 @@ tag or at an abbreviated id, and following a branch that moves.
 Mutation expectations, stated before running: resolving the branch through the prefix-matching
 reference listing turns 235 red; answering an empty list for the platform's 422 turns 232 red;
 filtering before counting turns 231 red; accepting both selectors turns 234 red.
+
+## Amendment 44 (2026-12-12) — a pull request conversation comment
+
+**Proposed** for #7897. The ADR's accepted status and earlier amendments stand.
+
+A caller that closes a pull request may need to say where the change landed. A conversation
+comment can leave that disposition beside the close. Amendment 37 keeps `git.issue_comment`
+exclusive to issues. A pull request number there still refuses `target_is_pull_request`.
+
+### A44.1 Target and admission
+
+`git.pr_comment(repo, number, body, expected_head?, session_id?)` adds one conversation comment to
+an open, closed or merged pull request. It grants no edit, review, approval, merge or close
+authority. It changes no branch. There is no inline review target. A computer may serve this write
+where it serves the repository writes of Amendment 37, under the same credential, allowance and
+receipt requirements. Enabling another write grants no access to this one.
+
+1. Admit only these keys. Apply Amendment 37's positive number normalization and nonempty,
+   NUL-free string body, the common session rule and the 1 MiB serialized mutation-input bound.
+   A supplied `expected_head` is a full 40-digit hexadecimal commit id, compared in lowercase as
+   in Amendment 17. A null, short or malformed head refuses `invalid_params`. Reject invalid
+   arguments before any network request.
+2. Require the repository write grant and this verb's own `git.pr_comment` policy. Apply
+   Amendment 17 item 3's admission order, HTTPS mapping, dispatching actor's credential, verified
+   account, repository identity and visibility, and Amendment 37's repository write allowance.
+   No branch pattern is needed. Only the configured repository is addressed.
+3. Read `GET /repos/{owner}/{repo}/pulls/{number}` afresh on every call. Require that number,
+   the verified base repository, author login, head id and a valid pull request state. Apply
+   the existing pull request read refusals. A plain issue, missing pull request or malformed
+   reply cannot authorize a comment. A supplied head that differs refuses
+   `expected_head_mismatch` before publication intent. The head is observed even when the
+   caller omits the check.
+4. Require opener authority under Amendment 17 item 4. The verified platform login matches
+   the author, or a corresponding successful `git.pr_open` receipt for this repository and
+   number belongs to the actor or its credential reference. Everyone else needs an explicit
+   allow from `git.pr_comment.others` in addition to the ordinary checks. Missing, unavailable
+   or denying alternate authority refuses `not_opener`. Record the authority source and any
+   policy decision as for `git.pr_edit`.
+5. Apply Amendment 41 to this verb's `body`, including its visibility rule, product wording,
+   text-free attempt, `public_text_refused` evidence and redaction. Persist the admitted
+   publication intent, target, observed head and authority before sending. A failed intent
+   write sends nothing.
+
+### A44.2 Publication and evidence
+
+Send exactly one `POST /repos/{owner}/{repo}/issues/{number}/comments` with only `body`.
+The [conversation endpoint](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment)
+takes no head condition. The check above binds the preceding read only. A head change between
+the read and the POST can leave a comment on a newer revision. The receipt and help describe
+`head_sha` as the head observed before publication. Never claim an atomic head check.
+
+Accept a 201 reply only with a positive comment id, the verified account as author, the exact
+body bytes and both target URLs. For configured slug `S`, number `N` and comment id `I`,
+`issue_url` must equal `https://api.github.com/repos/S/issues/N` and `html_url` must equal
+`https://github.com/S/pull/N#issuecomment-I`. Return
+`{repo, slug, number, head_sha, comment_id, url, authority, receipt_id}` with the verified HTML
+URL. The successful receipt carries the same evidence. Preserve the existing response bound,
+rate-limit reporting, redaction and definite platform rejection handling. A lost response or an
+unverifiable success after send leaves an unknown outcome. Never retry automatically or infer
+success by searching for the same text.
+
+### Acceptance
+
+237. The opener comments on an open, closed and merged pull request. Cover platform login,
+     actor receipt and credential-reference receipt. A non-opener succeeds only with the
+     separate allow. Missing, denying and unavailable alternate policy send no POST. An issue
+     comment grant alone also sends none.
+238. A plain issue, wrong repository or number, malformed head, stale head, missing credential,
+     denied grant, spent allowance or local mapping sends no POST. The issue verb keeps its
+     prior refusal. With no head supplied the fresh read still runs. Move the head after that
+     read and verify the one POST carries only the body and the receipt keeps the observed head.
+239. Cover the input boundary, unknown arguments, an empty or NUL-containing body, visibility
+     and Amendment 41's text refusal on a computer. Inspect the attempt, reply, audit and logs
+     for refused text. A failed durable intent prevents the write.
+240. Verify the success fields and mutate each target URL, author, id and body independently.
+     Each unverifiable success and a dropped reply after publication leave one POST and an
+     unknown outcome. Exercise a definite rejection separately. The classifier and published
+     catalogs count one additional write.
+
+Mutation expectations before execution — accepting issue URLs as browser URLs breaks 240,
+sharing the issue comment permission breaks 237, skipping the read on an omitted head breaks
+238, and retaining the body in the initial receipt breaks 239.
