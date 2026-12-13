@@ -201,13 +201,11 @@ pub struct Args {
 
 /// Opt in to an existing daemon only. An invalid value must not open a local store.
 pub fn daemon_only() -> anyhow::Result<bool> {
-    let Some(value) = std::env::var_os("KHIVE_DAEMON_ONLY") else {
-        return Ok(false);
-    };
-    if value == "0" {
-        return Ok(false);
+    match std::env::var("KHIVE_DAEMON_ONLY").as_deref() {
+        Ok("0") | Err(std::env::VarError::NotPresent) => return Ok(false),
+        Ok("1") => {}
+        _ => anyhow::bail!("KHIVE_DAEMON_ONLY must be 0 or 1"),
     }
-    anyhow::ensure!(value == "1", "KHIVE_DAEMON_ONLY must be 0 or 1");
     #[cfg(not(unix))]
     anyhow::bail!("KHIVE_DAEMON_ONLY requires Unix");
     #[cfg(unix)]
