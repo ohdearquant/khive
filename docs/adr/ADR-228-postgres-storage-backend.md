@@ -243,7 +243,7 @@ Each of these is correct today only because a project has one writer:
 
 ### The multi-tenant base (proposed)
 
-Superseded by Decision 6: the base is built outside this repository. Tenant creation, hard delete and the role rules below describe the store and stay.
+Superseded by Decision 6: the base is built outside this repository, and the pieces listed below do not move here. Tenant creation, hard delete and the role rules below describe the store and stay.
 
 A tenant is `(project, schema, access)`: the database URL by reference, the schema name, and read-only or read-write. The namespace set stays the caller's visibility inside the tenant. The pieces a host should not have to rebuild move into this repository:
 
