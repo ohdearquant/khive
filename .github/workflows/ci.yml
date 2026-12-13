@@ -122,7 +122,6 @@ jobs:
   # An isolated Python client pull request keeps Python integration and general checks.
   changed-paths:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Classify changed paths
-    needs: resolve-revision
     runs-on: ubuntu-26.04
     # The Scope step fetches a binary and ingests the workspace map. Its own bounds (60 s of path rules, up to
     # ten 120 s downloads, a 300 s ingest) can add up to more than this job's limit; a job that reaches the limit
@@ -140,7 +139,6 @@ jobs:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/integration/')))
         with:
-          ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Require macOS for protected paths
         id: macos
@@ -501,7 +499,7 @@ jobs:
       # The workspace test suite is nextest-partitioned 2-way per OS (see the
       # "Workspace tests" step below). Non-partitioned phases run exactly once
       # per OS: the daemon recovery flake gate and the production audit batch
-      # run on shard 2, the lints on shard 1.
+      # run on shard 2. The lints run in clippy-checks on each full-suite OS.
       # The release build with the checks that run its binary, the channel
       # feature tests, and Clippy with the forward-deployed and
       # no-default-features checks run in their own jobs (release-checks, channel-tests, clippy-checks) beside the
@@ -648,14 +646,6 @@ jobs:
         if: steps.model-cache.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
         run: scripts/warm-model-cache.sh all-minilm-l6-v2
-      # The lint phase on shard 1 runs the ADR anchor lint under deno and the contract harness self-test
-      # under uv.
-      - uses: denoland/setup-deno@v2
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
-        with:
-          deno-version: v2.x
-      - uses: astral-sh/setup-uv@v5
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
       # SECURITY ORDERING (#560): the placeholder-stub scan runs before any cargo
       # phase so no PR-controlled build script or proc-macro executes before the
       # guard; it reads the pristine checkout. Keep this step ahead of every cargo
@@ -686,12 +676,6 @@ jobs:
       - name: Lockfile freshness
         if: env.CI_SUITE == 'full' && matrix.shard == 1
         run: ../scripts/ci.sh lockfile
-      - name: Format, SQL, and ADR lints
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
-        run: ../scripts/ci.sh lint
-      - name: No-stub guard
-        if: env.CI_SUITE == 'full' && matrix.shard == 1
-        run: ../scripts/ci.sh no-stubs
       # Rustdoc is already the separately gated doc-build job below; keep it in
       # ci.sh's local all-mode without paying for duplicate per-OS CI builds.
       - name: Install cargo-nextest
@@ -980,7 +964,7 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
-          components: clippy
+          components: rustfmt, clippy
       - name: Pin the real toolchain bin on PATH
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
@@ -1017,6 +1001,15 @@ jobs:
       # PR-controlled build script or proc-macro runs.
       - name: No-stub placeholder scan (before any cargo)
         run: ../scripts/ci.sh no-stubs-scan
+      # The ADR anchor lint uses Deno and the contract harness self-test uses uv.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: astral-sh/setup-uv@v5
+      - name: Format, SQL, and ADR lints
+        run: ../scripts/ci.sh lint
+      - name: No-stub guard
+        run: ../scripts/ci.sh no-stubs
       - name: Forward-deployed crate checks
         run: ../scripts/ci.sh forward-deployed
       - name: Clippy
@@ -1489,8 +1482,8 @@ jobs:
   dependency-review:
     name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}Dependency review
     needs: [resolve-revision, changed-paths]
-    # Admit the job so GitHub evaluates its check name even when no PR work applies.
-    if: always() && needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    # Keep named failures and non-PR results. A PR with cancelled validation needs no runner here.
+    if: always() && needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true && (github.event_name != 'pull_request' || needs.resolve-revision.result != 'cancelled')
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     # Declare the read scope the action needs explicitly so the gate does not
@@ -1877,7 +1870,31 @@ jobs:
         with:
           go-version: "1.24.8"
           check-latest: false
-          cache-dependency-path: .minio-src/go.sum
+          cache: false
+      # The automatic cache also saves on pull requests. Only main should fill this cache.
+      - name: Locate MinIO Go caches
+        id: minio-go
+        if: steps.changed.outputs.run == 'true'
+        working-directory: .minio-src
+        env:
+          GOTOOLCHAIN: local
+          GO_SUM: ${{ hashFiles('.minio-src/go.sum') }}
+        run: |
+          test -n "$GO_SUM"
+          version=$(go env GOVERSION)
+          {
+            echo "key=minio-$RUNNER_OS-$RUNNER_ARCH-$version-$GO_SUM"
+            echo 'paths<<EOF'
+            go env GOMODCACHE GOCACHE
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore MinIO Go caches
+        if: steps.changed.outputs.run == 'true'
+        id: minio-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.minio-go.outputs.paths }}
+          key: ${{ steps.minio-go.outputs.key }}
       - name: Build and start MinIO
         if: steps.changed.outputs.run == 'true'
         working-directory: .minio-src
@@ -1949,6 +1966,12 @@ jobs:
           if [ -f "$RUNNER_TEMP/minio.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/minio.pid")" || true
           fi
+      - name: Save MinIO Go caches
+        if: steps.changed.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.minio-cache.outputs.cache-hit != 'true' && steps.minio-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.minio-go.outputs.paths }}
+          key: ${{ steps.minio-cache.outputs.cache-primary-key }}
 
   # Postgres comes from the PGDG apt repository rather than a container image, because
   # Docker Hub refuses anonymous pulls (see the MinIO job's comment). PgBouncer runs in
@@ -2106,7 +2129,7 @@ jobs:
           # the test user, so those two run on the server's port alone.
           cargo test --locked -p khive-db-postgres --features postgres \
             --test live --test pack_schema --test pool --test pools --test reads \
-            --test sql_access --test write_unit --test writer_claim
+            --test sql_access --test trait_suite --test write_unit --test writer_claim
           cargo test --locked -p khive-pack-kg --features postgres --test postgres_bound_reads
       - name: A default build pulls in no Postgres crate
         if: steps.changed.outputs.run == 'true'
