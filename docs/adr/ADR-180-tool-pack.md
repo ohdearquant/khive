@@ -2461,5 +2461,75 @@ Any cleanup or backfill for those rows requires a separate decision.
    identical legacy policy and grant rows. Also verify the same registration refusals for
    the tombstone created by the live retirement in case 1.
 
+## Amendment 17 (2026-12-13) — Denials follow the dispatch target
+
+**Status** Proposed for [#6703](https://github.com/ohdearquant/khive/issues/6703). This extends
+Amendment 9's dispatch and policy rules while preserving the grant order in Amendment 4 item 7 and the
+saved call rules in Amendment 14.
+
+### Decision
+
+1. **Identify what would run.** In the effective namespace of the call, a native target is the pair of
+   serving pack and exact public verb. A mounted target is the pair of configured server and exact catalog
+   tool. Keep the two kinds distinct. Use the same resolution for policy and dispatch. A row's storage
+   namespace, UUID or spelling cannot change this identity. Apply the existing visibility and ambiguity
+   checks first. Read rules for this actor in the call's namespace even if the registry row was read from
+   another one. Never enumerate registrations in other namespaces to find aliases.
+
+2. **Check who serves a native name.** For a `khive:<pack>` row the loaded public verb registry must
+   identify that pack as the owner of the exact name. A prefix alone cannot establish ownership. This
+   covers bare verbs and `stream.*` as well as verbs with a pack prefix. On a mismatch refuse and name
+   the actual public serving pack. An unavailable, unknown, internal or ambiguous owner cannot qualify.
+   Keep the existing prohibitions on internal and recursive dispatch. Check before accepting a registration
+   or replacement and before restoring a retired definition. Validate the resulting definition on
+   correction so an invalid old source can still be repaired under Amendment 13. Refuse before any write
+   on failure. Check again at use, including for old rows. A wrong or missing owner cannot be overcome by
+   an allow or a grant. Keep the source refusals in Amendment 9. No migration silently retargets a row.
+
+3. **Derive all the names that can run the target.** Include the selected row name. For a native target
+   this is the verb. For a mount resolve the row with Amendment 9 item 4, removing at most one exact
+   `<server>.` prefix. Consider the resulting tool name and `<server>.<tool>` whether or not both rows
+   exist. Keep only names that resolve back to that same target under that rule. For server `s` the row
+   `s.s.x` runs `s.x` on the server. The row `s.x` runs `x`, so it is outside that set. A policy on an
+   unqualified name can restrict several mounts that accept it. A rule on `s.x` need not match `t.x`.
+   There is no transitive search through other mounts. Resolve before folding.
+
+4. **Combine restrictions without exporting permission.** Consult a live grant valid for the selected
+   row and this request first. Never search other spellings for grants. Keep all actor, registration,
+   digest, lifetime, use, invalidation and restore checks. A question without arguments still cannot
+   use a bound grant. An approver who wants to withdraw an exception revokes it.
+
+   When no grant decides, use the existing policy selector for each distinct spelling in one consistent
+   view. Preserve actor matching, scope semantics, Amendment 12's ASCII tool fold, specificity and tie
+   breaks. Only a spelling's winning policy contributes. Apply this order to the winners.
+
+   - Any winning `deny` refuses.
+   - Otherwise any winning `ask` requires approval, even over an `allow` on the selected spelling.
+   - Otherwise use the selected spelling's own `allow` or the existing conservative side-effect default.
+     An allow on an alternate spelling confers no permission.
+
+   When several winners impose the same restriction, cite the most specific, then earliest creation
+   time, then lowest policy id. A read or validation failure cannot turn into permission. Apply the same
+   rule to previews, checks and decisions on the same registered target. This leaves the target's own
+   Gate, direct dispatch outside Tool, unregistered name checks, other source schemes and grant creation
+   requirements in place. Keep Amendment 9's required decision event before ordinary dispatch and
+   Amendment 14's resume rule.
+
+### Acceptance for Amendment 17
+
+1. Register a mounted read under both spellings, including one visible row held elsewhere. Exercise by
+   name and UUID. Without a grant, an exact deny on either spelling stops both. Remove one registration and
+   verify that a deny naming its spelling still stops the remaining row.
+   Repeat for ask against an explicit allow and against the read default. Verify the cited winner on
+   each audit. Cover tied policies, a more specific exception, case variants, repeated server prefixes,
+   two mounts, two actors and two call namespaces. Fail a policy read and observe no dispatch.
+2. A cross-pack native registration names the serving pack and writes nothing. Exercise a valid bare
+   verb, `stream.*`, unavailable and internal verbs, a stale wrong-owner row with an approval, a refused
+   restore, a refused correction and a valid repair. Check the row, grants, links and event history.
+3. With a deny on either spelling, grant a call on row A. It runs through A alone. The same caller
+   and arguments on alias row B are refused without spending a use of A's grant. After revocation the
+   deny stops both. Keep Amendment 14 acceptance 13 unchanged. Searching the alias for a grant or
+   checking policy before the live grant must fail these tests.
+
 [issue-6704]: https://github.com/ohdearquant/khive/issues/6704
 [issue-6710]: https://github.com/ohdearquant/khive/issues/6710
