@@ -3336,7 +3336,9 @@ A later state cannot identify who caused it.
 
 241. Exercise each opener path, each independent policy and alternate authority, malformed
      arguments, absent write admission, a closed pull request, fork, wrong and moving head.
-     Check admission order, computer parity, catalogs and both write classifications.
+     Check admission order, catalogs and both write classifications. Where a computer serves
+     either write, parity with this path is checked in that computer's own suite, outside this
+     repository.
 242. Use unequal job and check ids. Mutate each id, link, app, suite, repository, branch,
      event, association and SHA separately. Include a current linked pull request on an old
      SHA and an earlier job in the same suite. No rejected case sends a POST.
