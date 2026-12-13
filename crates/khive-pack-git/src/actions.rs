@@ -211,7 +211,7 @@ fn execution(row: &Value, job: bool, altered: &mut bool) -> Result<Value, Failur
     Ok(result)
 }
 
-fn job_check(job: &Value, slug: &str, run_id: u64) -> Result<u64, Failure> {
+pub(super) fn job_check(job: &Value, slug: &str, run_id: u64) -> Result<u64, Failure> {
     let base = format!("https://api.github.com/repos/{slug}");
     if positive_number(job, "run_id")? != run_id
         || observed_string(job, "/run_url")? != format!("{base}/actions/runs/{run_id}")

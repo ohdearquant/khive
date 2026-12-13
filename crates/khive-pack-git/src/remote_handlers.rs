@@ -90,6 +90,9 @@ fn fetch_failure(receipt: &mut Receipt, failure: FetchFailure) -> Failure {
 fn keys(verb: &str) -> &'static [&'static str] {
     match verb {
         "git.issue_open" => &["repo", "title", "body", "session_id"],
+        "git.check_rerun" | "git.check_cancel" => {
+            &["repo", "number", "check_run", "expected_head", "session_id"]
+        }
         "git.issue_comment" => &["repo", "number", "body", "session_id"],
         "git.pr_comment" => &["repo", "number", "body", "expected_head", "session_id"],
         "git.issue_close" => &["repo", "number", "session_id"],
@@ -213,6 +216,12 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
                 ));
             }
         }
+    } else if matches!(verb, "git.check_rerun" | "git.check_cancel") {
+        number(params)?;
+        if params["check_run"].as_u64().is_none_or(|id| id == 0) {
+            return Err(Failure::invalid("check_run must be a positive integer"));
+        }
+        oid(required(params, "expected_head")?)?;
     } else if verb == "git.issue_open" {
         issue_open::validate(params)?;
     } else if matches!(
@@ -745,6 +754,8 @@ impl GitPack {
                 | "git.pr_ready"
                 | "git.pr_update_branch"
                 | "git.pr_comment"
+                | "git.check_rerun"
+                | "git.check_cancel"
         ) {
             let opened = pr_edit::Opened {
                 secret,
@@ -754,6 +765,11 @@ impl GitPack {
                 login,
                 credential_ref: &identity.credential_ref,
             };
+            if matches!(verb, "git.check_rerun" | "git.check_cancel") {
+                return self
+                    .request_check(token, registry, verb, receipt, opened)
+                    .await;
+            }
             return self
                 .change_pr(token, registry, verb, params, receipt, opened)
                 .await;
@@ -1140,13 +1156,18 @@ impl GitPack {
                     SqlValue::Integer(
                         i64::try_from(number).map_err(|_| Failure::invalid("number too large"))?,
                     ),
-                    // Only a successful open on the current platform target grants comment access.
+                    // Comments and workflow requests need a committed open on the current target.
                     // Keep the broader evidence used to refuse a review or merge.
-                    SqlValue::Text(if receipt.verb == "git.pr_comment" {
-                        format!("https://github.com/{slug}/pull/{number}")
-                    } else {
-                        String::new()
-                    }),
+                    SqlValue::Text(
+                        if matches!(
+                            receipt.verb.as_str(),
+                            "git.pr_comment" | "git.check_rerun" | "git.check_cancel"
+                        ) {
+                            format!("https://github.com/{slug}/pull/{number}")
+                        } else {
+                            String::new()
+                        },
+                    ),
                 ],
                 label: Some("git_pr_opener".into()),
             })
@@ -1494,6 +1515,10 @@ pub(crate) mod pr_update_branch;
 
 #[path = "check_log.rs"]
 mod check_log;
+
+#[cfg(unix)]
+#[path = "check_request.rs"]
+mod check_request;
 
 #[cfg(unix)]
 #[path = "actions.rs"]

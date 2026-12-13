@@ -260,6 +260,35 @@ pub(crate) const ISSUE_LIST: HandlerDef = HandlerDef {
     ],
 };
 
+const CHECK_REQUEST: &[ParamDef] = &[
+    REPO,
+    NUMBER,
+    p(
+        "check_run",
+        "integer",
+        true,
+        "Positive check run id identifying the entire workflow run.",
+    ),
+    HEAD,
+    SESSION,
+];
+
+pub(crate) const CHECK_RERUN: HandlerDef = HandlerDef {
+    name: "git.check_rerun",
+    description: "Request another attempt of the completed pull request workflow run owning this check, including all its jobs. Requires repository write, git.check_rerun policy, actions:write, and the opener or a separate git.check_rerun.others allow. Checks the open same-repository head and current attempt before sending. The POST has no head or attempt condition. accepted means the request was accepted. One observation reports status, conclusion and attempt, which may be unchanged. No automatic retry.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: CHECK_REQUEST,
+};
+
+pub(crate) const CHECK_CANCEL: HandlerDef = HandlerDef {
+    name: "git.check_cancel",
+    description: "Request ordinary cancellation of the queued or running pull request workflow run owning this check, including all its jobs. Requires repository write, git.check_cancel policy, actions:write, and the opener or a separate git.check_cancel.others allow. Checks the open same-repository head and current attempt before sending. The POST has no head or attempt condition. accepted means the request was accepted. One observation reports status, conclusion and attempt. Execution can continue. No forced cancellation or automatic retry.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: CHECK_REQUEST,
+};
+
 pub(crate) const CHECK_LOG: HandlerDef = HandlerDef {
     name: "git.check_log",
     description: "Read the log of one completed check run of the platform's own runner, named by the id git.pr_state returns in checks.runs[].id. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. Four GET requests: the repository, the check run, the job (which must link back to the same check run) and the log. A run another app posted refuses check_log_unavailable and an unfinished run check_run_incomplete. The log is stored in the blob store, bounded by its end at KHIVE_GIT_CHECK_LOG_MAX_BYTES (8 MiB unless set): log is its content reference, tail its last lines inline (tail_lines defaults to 200, accepts 0 through 200, and keeps the 16 KiB cap; 0 omits tail and keeps the log reference and metadata), and total_bytes, kept_bytes and complete say whether anything was dropped. bytes is the stored log's length after cleaning; it can differ from kept_bytes, which counts the bytes read from the platform. Terminal escape sequences and control and format characters are removed and text_altered says when that changed anything. Writes no receipt.",

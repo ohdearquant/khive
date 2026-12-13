@@ -646,13 +646,18 @@ impl GhTransport {
                 "-H",
                 "X-GitHub-Api-Version: 2022-11-28",
             ]);
+        // A workflow control POST can acknowledge with a status and no representation.
+        let status_only = request.method == "POST"
+            && request.body.is_none()
+            && request.path.contains("/actions/runs/")
+            && (request.path.ends_with("/rerun") || request.path.ends_with("/cancel"));
         let input = request.body.map(|value| value.to_string().into_bytes());
         if input.is_some() {
             command.args(["--input", "-"]);
         }
         command.arg(request.path);
         let (success, bytes) = run(command, input, effect).await?;
-        parse_api_response_status(success, bytes, token, effect)
+        parse_api_response_status(success, bytes, token, effect, status_only)
     }
 }
 
@@ -1295,7 +1300,7 @@ fn parse_api_response_reported(
     token: &str,
     effect: bool,
 ) -> Result<Value, ApiFailure> {
-    parse_api_response_status(success, bytes, token, effect).map(|(_, value)| value)
+    parse_api_response_status(success, bytes, token, effect, false).map(|(_, value)| value)
 }
 
 /// The parsed body of a success, with its status; every other answer as the refusal or
@@ -1305,6 +1310,7 @@ fn parse_api_response_status(
     bytes: Vec<u8>,
     token: &str,
     effect: bool,
+    status_only: bool,
 ) -> Result<(u16, Value), ApiFailure> {
     let raw = Zeroizing::new(bytes);
     let text = std::str::from_utf8(&raw).map_err(|_| {
@@ -1346,6 +1352,9 @@ fn parse_api_response_status(
             _ => RemoteError::Unavailable.into(),
         });
     };
+    if status_only && body.is_empty() {
+        return Ok((ok, Value::Null));
+    }
     // No native diagnostics are exposed, and echoed token material cannot
     // enter typed results or receipts even when a platform response is hostile.
     let value = serde_json::from_str(body).map_err(|_| {

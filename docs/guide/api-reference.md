@@ -27,7 +27,7 @@ An always-machine-readable copy of this page is at
 | `schedule`  | 4     | `KHIVE_PACKS=kg,schedule`                  | Yes                 |
 | `knowledge` | 21    | `KHIVE_PACKS=kg,knowledge`                 | Yes                 |
 | `session`   | 7     | `KHIVE_PACKS=kg,session`                   | Yes                 |
-| `git`       | 38    | `KHIVE_PACKS=kg,git`                       | Yes                 |
+| `git`       | 40    | `KHIVE_PACKS=kg,git`                       | Yes                 |
 | `code`      | 7     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
@@ -36,13 +36,13 @@ An always-machine-readable copy of this page is at
 
 `git` also registers the `commit` / `issue` / `pull_request` note kinds and the shared
 `run_ingest` core (`crates/khive-pack-git/src/ingest.rs`) that both `git.digest` and the
-`kkernel git-ingest` CLI drive. Its 38 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
+`kkernel git-ingest` CLI drive. Its 40 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
 stored ingest cursor and checkpoint for one project and source kind), the four
 write verbs `git.commit` / `git.branch` / `git.update_ref` / `git.push` (ADR-108) that shell to system git
 with hardened, allowlisted argv construction, the four read verbs `git.status` /
 `git.log` / `git.is_ancestor` / `git.init`, and the dev-loop verbs `git.checkout` /
 `git.diff` / `git.gates` / `git.receipts` / `git.reconcile` / `git.pr_open` / `git.pr_review` /
-`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.issue_comment` / `git.issue_close` / `git.fetch` / `git.pr_edit` / `git.pr_close` / `git.pr_comment` /
+`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.issue_comment` / `git.issue_close` / `git.fetch` / `git.pr_edit` / `git.pr_close` / `git.pr_comment` / `git.check_cancel` / `git.check_rerun` /
 `git.pr_ready` / `git.pr_update_branch` / `git.merge` / `git.check_log` / `git.check_runs` /
 `git.runs` / `git.run_jobs` / `git.job_log` / `git.branch_delete` (ADR-182). Initial remote cache setup failures and terminal refetch/reclone
 cache failures in `git.digest` return `RemoteFetchError` in-process. On the MCP `request`
@@ -3610,11 +3610,11 @@ This does not change the separate `git.checkout` symlink-refusal contract.
 
 ---
 
-## `git` pack — 38 verbs
+## `git` pack — 40 verbs
 
 The entries below cover the ingest and write surface; the dev-loop verbs
 (`git.checkout`, `git.diff`, `git.gates`, `git.receipts`, `git.reconcile`, `git.status`,
-`git.log`, `git.is_ancestor`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.issue_comment`, `git.issue_close`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_comment`, `git.pr_ready`, `git.pr_update_branch`, `git.merge`, `git.check_log`, `git.check_runs`, `git.runs`, `git.run_jobs`, `git.job_log`, `git.branch_delete`) are specified in
+`git.log`, `git.is_ancestor`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.issue_comment`, `git.issue_close`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_comment`, `git.check_cancel`, `git.check_rerun`, `git.pr_ready`, `git.pr_update_branch`, `git.merge`, `git.check_log`, `git.check_runs`, `git.runs`, `git.run_jobs`, `git.job_log`, `git.branch_delete`) are specified in
 ADR-182 and its amendments.
 
 Git-history ingester plus a hardened write surface (ADR-088,

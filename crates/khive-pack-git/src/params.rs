@@ -216,6 +216,13 @@ arguments!(PrComment {
     expected_head,
     session_id
 });
+arguments!(CheckRequest {
+    repo,
+    number,
+    check_run,
+    expected_head,
+    session_id
+});
 arguments!(PrClose {
     repo,
     number,
@@ -317,6 +324,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.issue_comment" => decode::<IssueComment>(verb, params),
         "git.issue_close" => decode::<IssueClose>(verb, params),
         "git.issue_list" => decode::<IssueList>(verb, params),
+        "git.check_rerun" | "git.check_cancel" => decode::<CheckRequest>(verb, params),
         "git.check_log" => decode::<CheckLog>(verb, params),
         "git.check_runs" => decode::<CheckRuns>(verb, params),
         "git.runs" => decode::<Runs>(verb, params),
