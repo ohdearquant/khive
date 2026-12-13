@@ -1314,11 +1314,19 @@ pub(super) fn enforce_strict_batch_result(raw: &str, strict: bool) -> Result<()>
 }
 
 fn enforce_batch_result(raw: &str, strict: bool, daemon_only: bool) -> Result<()> {
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
-        // Non-JSON output (e.g. --output-format table/auto): nothing to
-        // inspect here. Exit-code enforcement only applies to the default
-        // JSON shape.
-        return Ok(());
+    let parsed = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(parsed) if parsed.is_object() || !daemon_only => parsed,
+        // A daemon's reply envelope is a JSON object in every output format
+        // (only successful `result` payloads are rendered). Anything else
+        // cannot say whether an operation's outcome is unknown.
+        _ if daemon_only => {
+            anyhow::bail!(
+                "daemon reply is not a JSON envelope, so its outcome is unknown (see printed reply)"
+            )
+        }
+        // Local non-JSON output (e.g. --output-format table/auto on a
+        // non-batch reply): nothing to inspect here.
+        _ => return Ok(()),
     };
     if daemon_only {
         let uncertain = |entry: &serde_json::Value| {

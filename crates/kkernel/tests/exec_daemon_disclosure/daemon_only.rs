@@ -438,6 +438,46 @@ async fn mixed_batch_exit_and_legacy_bytes() {
 }
 
 #[tokio::test]
+async fn a_reply_that_is_not_an_envelope_fails_the_exit() {
+    // Raw text, JSON scalars, null and a malformed reply cannot say their outcome.
+    for result in [
+        "| status |\n| --- |\n| ok |",
+        "\"ok\"",
+        "null",
+        "42",
+        "{\"results\":",
+    ] {
+        exec_exchange(
+            Some("1"),
+            false,
+            json!(null),
+            |reply| reply.result = Some(result.to_owned()),
+            false,
+        )
+        .await;
+        // Outside daemon-only the same reply keeps the existing exit.
+        exec_exchange(
+            None,
+            false,
+            json!(null),
+            |reply| reply.result = Some(result.to_owned()),
+            true,
+        )
+        .await;
+    }
+    // A table rendered inside a JSON envelope is an ordinary reply.
+    let table = json!({"results":[{"ok":true,"result":"| status |\n| --- |\n| ok |"}],
+        "summary":{"total":1,"succeeded":1,"failed":0}});
+    exec_exchange(Some("1"), false, table, |_| {}, true).await;
+    // Beside a rendered table, an entry with an unknown outcome still fails the exit.
+    let unknown = json!({"results":[
+        {"ok":true,"result":"| status |"},
+        {"ok":false,"error":{"domain_disposition":"unknown"}}
+    ],"summary":{"total":2,"succeeded":1,"failed":1}});
+    exec_exchange(Some("1"), false, unknown, |_| {}, false).await;
+}
+
+#[tokio::test]
 async fn refuses_local_options_before_file_access() {
     tokio::time::timeout(WATCHDOG, async {
         let root = tempfile::tempdir().unwrap();
