@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `git.pr_comment` posts a conversation comment on an open, closed or merged pull request.
   An optional head check applies to the read before publication. A lost or unverifiable
   response leaves the outcome unknown (#7897).
+- `git.check_rerun` and `git.check_cancel` request a rerun or cancellation of the workflow
+  behind a pull request check. The result reports the observed attempt and status after
+  the platform accepts the request (#7892).
 
 ### Forms and operations
 

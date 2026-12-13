@@ -714,6 +714,70 @@
     ],
     "additionalProperties": false
   },
+  "git.check_rerun": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "check_run": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "check_run",
+      "expected_head"
+    ],
+    "additionalProperties": false
+  },
+  "git.check_cancel": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "check_run": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "check_run",
+      "expected_head"
+    ],
+    "additionalProperties": false
+  },
   "git.check_log": {
     "type": "object",
     "properties": {

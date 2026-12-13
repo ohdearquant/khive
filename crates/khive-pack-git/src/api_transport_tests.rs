@@ -6,6 +6,26 @@ fn response(status: u16, headers: &str, body: &[u8]) -> Vec<u8> {
     response
 }
 
+#[test]
+fn a45_244_only_workflow_controls_accept_empty_success_bodies() {
+    for status in [201, 202] {
+        let bytes = response(status, "", b"");
+        assert!(parse_api_response_status(true, bytes.clone(), "secret", true, false).is_err());
+        assert_eq!(
+            parse_api_response_status(true, bytes, "secret", true, true).unwrap(),
+            (status, Value::Null)
+        );
+        assert!(
+            parse_api_response_status(true, response(status, "", b"{"), "secret", true, true)
+                .is_err()
+        );
+        assert!(
+            parse_api_response_status(false, response(status, "", b""), "secret", true, true)
+                .is_err()
+        );
+    }
+}
+
 fn refusal(failure: ApiFailure) -> ApiRefusal {
     match failure {
         ApiFailure::Refused(record) => record,

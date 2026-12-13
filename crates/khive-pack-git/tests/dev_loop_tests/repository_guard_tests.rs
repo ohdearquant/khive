@@ -68,6 +68,9 @@ async fn amendment12_arm5_program_is_unknown_on_every_repository_verb() {
                 vec![json!({"repo":f.repo,"number":1,"body":"Program control"})]
             }
             "git.issue_close" => vec![json!({"repo":f.repo,"number":1})],
+            "git.check_rerun" | "git.check_cancel" => {
+                vec![json!({"repo":f.repo,"number":1,"check_run":1,"expected_head":f.base})]
+            }
             "git.check_log" => vec![json!({"repo":f.repo,"check_run":1})],
             "git.runs" => vec![json!({"repo":f.repo})],
             "git.run_jobs" => vec![json!({"repo":f.repo,"run_id":1})],
