@@ -1685,3 +1685,156 @@ async fn cancelling_inflight_graph_diagnostics_settles_its_standalone_connection
     .expect("subsequent diagnostic after cancellation");
     assert_seeded_graph(&after);
 }
+
+#[test]
+fn fts_settings_table_absent_requires_an_absent_main_table() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE temp.fts_notes USING fts5(body);
+         CREATE TABLE main.fts_notes_config(k PRIMARY KEY, v) WITHOUT ROWID;
+         INSERT INTO main.fts_notes_config VALUES('automerge', 42);
+         CREATE TABLE main.fts_entities(body TEXT);",
+    )
+    .unwrap();
+    let settings = serde_json::to_value(fts_settings::inspect(&conn)).unwrap();
+    assert_eq!(
+        settings["fts_notes"],
+        serde_json::json!({"state":"table_absent"})
+    );
+    assert_eq!(
+        settings["fts_entities"],
+        serde_json::json!({"state":"unavailable"})
+    );
+}
+
+#[test]
+fn fts_settings_key_absent_is_not_a_measured_default() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE fts_notes_v23 USING fts5(body, tokenize='trigram');
+         ALTER TABLE fts_notes_v23 RENAME TO fts_notes;",
+    )
+    .unwrap();
+    let settings = serde_json::to_value(fts_settings::inspect(&conn)).unwrap();
+    for key in ["automerge", "crisismerge", "usermerge"] {
+        assert_eq!(
+            settings["fts_notes"][key],
+            serde_json::json!({"state":"key_absent"})
+        );
+    }
+}
+
+#[test]
+fn fts_settings_unavailable_key_is_redacted_and_local() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE fts_knowledge USING fts5(body);
+         INSERT INTO fts_knowledge_config(k, v)
+         VALUES('automerge','private-invalid-value'),('usermerge',7);",
+    )
+    .unwrap();
+    let settings = serde_json::to_value(fts_settings::inspect(&conn)).unwrap();
+    assert_eq!(
+        settings["fts_knowledge"],
+        serde_json::json!({
+            "state":"present",
+            "automerge":{"state":"unavailable"},
+            "crisismerge":{"state":"key_absent"},
+            "usermerge":{"state":"present","value":7}
+        })
+    );
+    assert!(!settings.to_string().contains("private-invalid-value"));
+}
+
+#[test]
+fn fts_settings_present_preserves_zero_and_distinct_values() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE fts_sections USING fts5(body);
+         INSERT INTO fts_sections(fts_sections, rank)
+         VALUES('automerge', 0), ('crisismerge', 12), ('usermerge', 7);
+         PRAGMA query_only=ON;",
+    )
+    .unwrap();
+    let before = conn.total_changes();
+    let settings = serde_json::to_value(fts_settings::inspect(&conn)).unwrap();
+    assert_eq!(
+        settings["fts_sections"]["automerge"],
+        serde_json::json!({"state":"present","value":0})
+    );
+    assert_eq!(settings["fts_sections"]["crisismerge"]["value"], 12);
+    assert_eq!(settings["fts_sections"]["usermerge"]["value"], 7);
+    assert_eq!(conn.total_changes(), before);
+}
+
+#[tokio::test]
+async fn fts_settings_survive_segment_failure_on_both_collection_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, _) = seeded_pool(&dir);
+    {
+        let writer = pool.try_writer().unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "DROP TABLE fts_notes;
+             INSERT INTO fts_entities(fts_entities, rank) VALUES('automerge', 6);",
+            )
+            .unwrap();
+    }
+    let interval = Duration::from_secs(30);
+    let build = || BuildIdentity::from_env("test", None);
+    let plain = collect(&pool, build(), interval);
+    let pool = Arc::new(pool);
+    let guarded = collect_with_runtime_audit_metrics_for_process_interruptibly(
+        Arc::clone(&pool),
+        build(),
+        ProcessIdentity::current(&pool),
+        interval,
+        0,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    for report in [plain, guarded] {
+        assert!(report.fts_segments.is_none());
+        assert!(report.fts_segments_error.is_some());
+        let json = serde_json::to_value(report).unwrap();
+        let settings = &json["fts_settings"];
+        assert_eq!(settings.as_object().unwrap().len(), 4);
+        assert_eq!(settings["fts_entities"]["automerge"]["value"], 6);
+        assert_eq!(settings["fts_notes"]["state"], "table_absent");
+    }
+}
+
+#[test]
+fn fts_settings_failure_leaves_segment_evidence_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, _) = seeded_pool(&dir);
+    {
+        let writer = pool.try_writer().unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "CREATE TABLE fts_sections(body TEXT);
+             CREATE TABLE fts_sections_config(k TEXT, v);
+             INSERT INTO fts_sections_config VALUES('automerge', 9);",
+            )
+            .unwrap();
+    }
+    let report = collect(
+        &pool,
+        BuildIdentity::from_env("test", None),
+        Duration::from_secs(30),
+    );
+    assert!(report.fts_segments_error.is_none());
+    assert_eq!(report.fts_segments.unwrap().total_segments, 2);
+    assert_eq!(
+        report.fts_settings.fts_sections,
+        FtsTableSettings::Unavailable
+    );
+    assert!(matches!(
+        report.fts_settings.fts_notes,
+        FtsTableSettings::Present { .. }
+    ));
+}

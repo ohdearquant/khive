@@ -62,6 +62,9 @@
 
 #[path = "diagnostics/disk_guard.rs"]
 mod disk_guard;
+#[path = "diagnostics/fts_settings.rs"]
+mod fts_settings;
+pub use fts_settings::{FtsSetting, FtsSettings, FtsTableSettings};
 #[path = "diagnostics/size_composition.rs"]
 mod size_composition;
 #[path = "diagnostics/writer_admission.rs"]
@@ -1573,6 +1576,8 @@ pub struct DbDiagnostics {
     pub page_accounting_error: Option<String>,
     pub graph_edge_integrity: Option<GraphEdgeIntegrity>,
     pub graph_edge_integrity_error: Option<String>,
+    /// Per-table persisted merge settings, independent of segment decoding.
+    pub fts_settings: FtsSettings,
     /// Current FTS5 segment structure, decoded from each index's documented
     /// one-row structure record (shadow-table row id 10). This does not scan
     /// either corpus or `%_idx` table.
@@ -1876,6 +1881,7 @@ pub async fn collect_with_runtime_audit_metrics_for_process_interruptibly(
             graph_edge_integrity_error: Some(
                 "in-memory database: no durable graph-edge ledger to inspect".to_string(),
             ),
+            fts_settings: FtsSettings::default(),
             fts_segments: None,
             fts_segments_error: Some(
                 "in-memory database: no durable FTS5 indexes to inspect".to_string(),
@@ -1928,6 +1934,7 @@ pub async fn collect_with_runtime_audit_metrics_for_process_interruptibly(
         page_accounting_error: inspection.page_accounting_error,
         graph_edge_integrity: inspection.graph_edge_integrity,
         graph_edge_integrity_error: inspection.graph_edge_integrity_error,
+        fts_settings: inspection.fts_settings,
         fts_segments: inspection.fts_segments,
         fts_segments_error: inspection.fts_segments_error,
         fts_maintenance: crate::fts_maintenance_counters(),
@@ -2017,6 +2024,7 @@ fn collect_inner(
             graph_edge_integrity_error: Some(
                 "in-memory database: no durable graph-edge ledger to inspect".to_string(),
             ),
+            fts_settings: FtsSettings::default(),
             fts_segments: None,
             fts_segments_error: Some(
                 "in-memory database: no durable FTS5 indexes to inspect".to_string(),
@@ -2064,6 +2072,7 @@ fn collect_inner(
         page_accounting_error: inspection.page_accounting_error,
         graph_edge_integrity: inspection.graph_edge_integrity,
         graph_edge_integrity_error: inspection.graph_edge_integrity_error,
+        fts_settings: inspection.fts_settings,
         fts_segments: inspection.fts_segments,
         fts_segments_error: inspection.fts_segments_error,
         fts_maintenance: crate::fts_maintenance_counters(),
@@ -2095,6 +2104,7 @@ pub(crate) struct PoolInspection {
     page_accounting_error: Option<String>,
     graph_edge_integrity: Option<GraphEdgeIntegrity>,
     graph_edge_integrity_error: Option<String>,
+    fts_settings: FtsSettings,
     fts_segments: Option<crate::FtsSegmentDiagnostics>,
     fts_segments_error: Option<String>,
 }
@@ -2188,6 +2198,7 @@ pub(crate) fn inspect_open_connection_interruptibly(
                 page_accounting_error: Some(reason.clone()),
                 graph_edge_integrity: None,
                 graph_edge_integrity_error: Some(reason.clone()),
+                fts_settings: FtsSettings::default(),
                 fts_segments: None,
                 fts_segments_error: Some(reason),
             });
@@ -2228,7 +2239,7 @@ pub(crate) fn inspect_open_connection_interruptibly(
     // connection. The scope deliberately refuses double registration, so
     // keep each query's ordinary SQLite result nested inside one guarded
     // execution while allowing the outer cancellation cause to remain typed.
-    let (integrity, pages, fts_segments) = scope.run(&conn, || {
+    let (integrity, pages, fts_segments, fts_settings) = scope.run(&conn, || {
         #[cfg(test)]
         let graph_probe = scope.diagnostic_graph_probe();
         #[cfg(test)]
@@ -2245,6 +2256,7 @@ pub(crate) fn inspect_open_connection_interruptibly(
             integrity,
             size_composition::collect(&conn, collect_size_composition),
             crate::fts_maintenance::inspect_fts_segments(&conn),
+            fts_settings::inspect(&conn),
         ))
     })?;
     let (graph_edge_integrity, graph_edge_integrity_error) = match integrity {
@@ -2274,6 +2286,7 @@ pub(crate) fn inspect_open_connection_interruptibly(
         graph_edge_integrity_error,
         fts_segments,
         fts_segments_error,
+        fts_settings,
     })
 }
 
@@ -2450,6 +2463,7 @@ pub(crate) fn inspect_open_connection(
                 page_accounting_error: Some(reason.clone()),
                 graph_edge_integrity: None,
                 graph_edge_integrity_error: Some(reason.clone()),
+                fts_settings: FtsSettings::default(),
                 fts_segments: None,
                 fts_segments_error: Some(reason),
             };
@@ -2499,6 +2513,7 @@ pub(crate) fn inspect_open_connection(
         graph_edge_integrity_error,
         fts_segments,
         fts_segments_error,
+        fts_settings: fts_settings::inspect(&conn),
     }
 }
 
