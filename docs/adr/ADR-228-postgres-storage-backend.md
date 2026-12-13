@@ -160,7 +160,7 @@ The first production use is a host application that embeds khive behind its own 
 3. **One writer per project, for now.** A project admits exactly one read-write khive runtime; every other binding to it is read-only. The concurrent-writer work of R6 stays underneath as the safety net. The list under _Before the one-writer rule lifts_ is what must change before a second writer is admitted.
 4. **Namespaces are enforced from now on**, at the three layers stated below.
 5. **A tenant is one Postgres schema.** The `namespace` column stays, for divisions inside a tenant. Scale beyond what one schema per tenant carries (sharding) is out of scope.
-6. **The multi-tenant base moves into this repository**, in the shape proposed below, once this amendment is accepted.
+6. **The multi-tenant base is built outside this repository.** This record keeps the Postgres store a host binds to.
 7. **Pack order after `kg`:** `forms`, `operation`, `charter`, `knowledge`, `memory`, `comm`, `gtd`, then the rest. This replaces the order of delivery item 6.
 
 ### Read-only bindings
@@ -243,7 +243,9 @@ Each of these is correct today only because a project has one writer:
 
 ### The multi-tenant base (proposed)
 
-A tenant is `(project, schema, access)`: the database URL by reference, the schema name, and read-only or read-write. The namespace set stays the caller's visibility inside the tenant. The pieces a host should not have to rebuild move into this repository:
+Superseded by Decision 6: the base is built outside this repository, and the pieces listed below do not move here. Tenant creation, hard delete and the role rules below describe the store and stay.
+
+A tenant is `(project, schema, access)`: the database URL by reference, the schema name, and read-only or read-write. The namespace set stays the caller's visibility inside the tenant. This section proposed moving the pieces below into this repository; under Decision 6 they stay outside it:
 
 - tenant id validation, which is the schema name rule (lowercase SQL identifier, at most 63 bytes, no `pg_` prefix);
 - a provider contract mapping a tenant to its store, with a refusal mapped to a retryable error;
