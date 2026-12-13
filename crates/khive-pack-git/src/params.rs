@@ -186,6 +186,21 @@ arguments!(CheckRuns {
     branch,
     conclusions
 });
+arguments!(Runs {
+    repo,
+    workflow,
+    branch,
+    event,
+    status,
+    limit
+});
+arguments!(RunJobs { repo, run_id });
+arguments!(JobLog {
+    repo,
+    job_id,
+    tail_lines,
+    grep
+});
 arguments!(PrEdit {
     repo,
     number,
@@ -297,6 +312,9 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.issue_list" => decode::<IssueList>(verb, params),
         "git.check_log" => decode::<CheckLog>(verb, params),
         "git.check_runs" => decode::<CheckRuns>(verb, params),
+        "git.runs" => decode::<Runs>(verb, params),
+        "git.run_jobs" => decode::<RunJobs>(verb, params),
+        "git.job_log" => decode::<JobLog>(verb, params),
         "git.pr_edit" => decode::<PrEdit>(verb, params),
         "git.pr_close" => decode::<PrClose>(verb, params),
         "git.pr_ready" => decode::<PrReady>(verb, params),

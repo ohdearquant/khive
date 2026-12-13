@@ -115,6 +115,7 @@ struct State {
     refs: BTreeMap<String, Value>,
     combined: Value,
     jobs: BTreeMap<u64, Value>,
+    actions: BTreeMap<String, Vec<Value>>,
     logs: BTreeMap<u64, Vec<u8>>,
     log_failure: Option<RemoteError>,
     open_pulls_reply: Option<Value>,
@@ -387,6 +388,15 @@ impl RemoteTransport for Recording {
             return Err(RemoteError::RateLimited { reset: Some(reset) });
         }
         let path = request.path.as_str();
+        if let Some(replies) = s.actions.get_mut(path) {
+            assert_eq!(request.method, "GET");
+            assert!(request.body.is_none());
+            return Ok(if replies.len() == 1 {
+                replies[0].clone()
+            } else {
+                replies.pop().expect("frozen Actions response")
+            });
+        }
         if path == "user" {
             // The platform refuses an app installation credential here.
             if token.contains("installation") {
@@ -1010,6 +1020,7 @@ impl Fixture {
                 refs: BTreeMap::new(),
                 combined: json!({"state":"pending","total_count":0,"statuses":[]}),
                 jobs: BTreeMap::new(),
+                actions: BTreeMap::new(),
                 logs: BTreeMap::new(),
                 log_failure: None,
                 open_pulls_reply: None,
@@ -1218,6 +1229,9 @@ include!("remote_tests/fetch_credential_tests.rs");
 include!("remote_tests/check_log_tests.rs");
 
 include!("remote_tests/check_runs_tests.rs");
+
+#[path = "remote_tests/actions_tests.rs"]
+mod actions_tests;
 
 include!("remote_tests/identity_proof_tests.rs");
 

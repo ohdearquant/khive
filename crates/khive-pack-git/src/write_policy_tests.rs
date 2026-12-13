@@ -218,6 +218,7 @@ fn every_git_verb_is_classified_for_repository_access() {
         ("git.issue_comment", Some(Write)),
         ("git.issue_list", Some(Read)),
         ("git.issue_open", Some(Write)),
+        ("git.job_log", Some(Read)),
         ("git.log", Some(Read)),
         ("git.merge", Some(Write)),
         ("git.pr_close", Some(Write)),
@@ -232,6 +233,8 @@ fn every_git_verb_is_classified_for_repository_access() {
         ("git.push", Some(Write)),
         ("git.receipts", None),
         ("git.reconcile", Some(Read)),
+        ("git.run_jobs", Some(Read)),
+        ("git.runs", Some(Read)),
         ("git.status", Some(Read)),
         ("git.update_ref", Some(Write)),
     ];

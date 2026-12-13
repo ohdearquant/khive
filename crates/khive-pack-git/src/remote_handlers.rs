@@ -1341,6 +1341,65 @@ impl GitPack {
     }
 }
 
+/// The policy gate, authenticated repository and credential for one remote read.
+/// Keep the credential in its non-printable wrapper until the request is made.
+#[cfg(unix)]
+struct ReadTarget {
+    repo: String,
+    index: usize,
+    slug: String,
+    secret: credentials::Secret,
+}
+
+#[cfg(unix)]
+impl ReadTarget {
+    fn reply(&self, mut result: Value) -> Value {
+        result["repo"] = json!(self.repo);
+        result["gate"] =
+            json!({"decision":"allow", "source":"git_write.allowed", "id": self.index});
+        result["slug"] = json!(self.slug);
+        result
+    }
+}
+
+#[cfg(unix)]
+impl GitPack {
+    async fn read_target(
+        &self,
+        token: &NamespaceToken,
+        registry: &VerbRegistry,
+        verb: &'static str,
+        repo: &str,
+    ) -> Result<ReadTarget, RuntimeError> {
+        use pr_state::refuse;
+        let (canonical, index) = self.read_gate(token, registry, verb, repo).await?;
+        let target = self.remote_repository(&canonical).map_err(refuse)?;
+        if target.slug.is_empty() {
+            return Err(refuse(Failure::refused("remote_scheme")));
+        }
+        if target.remote.trim_end_matches(".git") != format!("https://github.com/{}", target.slug) {
+            return Err(refuse(Failure::refused("repository_identity")));
+        }
+        // Fail before a credential lookup or an API request when storage is unavailable.
+        if matches!(verb, "git.check_log" | "git.job_log") {
+            self.runtime().require_blob_store()?;
+        }
+        let config = &self.runtime().config().git_write;
+        let (_, secret) = credentials::resolve_remote(config, &token.actor().label())
+            .await
+            .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
+        self.same_repository(secret.value(), &target.slug, &target.visibility)
+            .await
+            .map_err(refuse)?;
+        Ok(ReadTarget {
+            repo: canonical.display().to_string(),
+            index,
+            slug: target.slug,
+            secret,
+        })
+    }
+}
+
 #[path = "pr_state.rs"]
 mod pr_state;
 pub(crate) use pr_state::hidden;
@@ -1362,6 +1421,10 @@ pub(crate) mod pr_update_branch;
 
 #[path = "check_log.rs"]
 mod check_log;
+
+#[cfg(unix)]
+#[path = "actions.rs"]
+mod actions;
 
 #[path = "check_runs.rs"]
 mod check_runs;

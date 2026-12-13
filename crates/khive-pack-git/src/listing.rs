@@ -8,11 +8,12 @@ use serde_json::{json, Value};
 
 #[cfg(unix)]
 use super::issue::{author, labels, line};
+use super::pr_state::refuse;
 use super::{endpoint, observed_sha, observed_string, segment};
 use crate::local_handlers::{required, validate_keys, Failure};
 #[cfg(unix)]
 use crate::write_argv::validate_ref_name;
-use crate::{credentials, GitPack};
+use crate::GitPack;
 
 /// Rows the platform returns per page.
 #[cfg(unix)]
@@ -27,20 +28,13 @@ const MAX_LIMIT: u64 = 1000;
 /// What a listing resolved to before its first listing request.
 #[cfg(unix)]
 struct ListTarget {
-    repo: String,
-    index: usize,
-    slug: String,
+    remote: super::ReadTarget,
     state: String,
     limit: u64,
     /// The head branch (`git.pr_list`) or the label (`git.issue_list`) the listing is narrowed to.
     filter: Option<String>,
     /// `filter` as the encoded query pair each listing request carries, or empty.
     query: String,
-    secret: credentials::Secret,
-}
-
-fn refuse(failure: Failure) -> RuntimeError {
-    super::pr_state::refuse(failure)
 }
 
 #[cfg(unix)]
@@ -127,7 +121,7 @@ fn label_matches(issue: &Value, label: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn positive_number(value: &Value, field: &str) -> Result<u64, Failure> {
+pub(super) fn positive_number(value: &Value, field: &str) -> Result<u64, Failure> {
     value
         .get(field)
         .and_then(Value::as_u64)
@@ -145,7 +139,7 @@ fn observed_state(value: &Value) -> Result<&str, Failure> {
 }
 
 #[cfg(unix)]
-fn observed_time<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Failure> {
+pub(super) fn observed_time<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Failure> {
     let time = observed_string(value, pointer)?;
     chrono::DateTime::parse_from_rfc3339(time).map_err(|_| Failure::refused("remote_response"))?;
     Ok(time)
@@ -171,16 +165,6 @@ fn page_path(
 }
 
 impl GitPack {
-    #[cfg(not(unix))]
-    pub(crate) async fn handle_pr_list(
-        &self,
-        _token: &NamespaceToken,
-        _registry: &VerbRegistry,
-        _params: Value,
-    ) -> Result<Value, RuntimeError> {
-        Err(refuse(Failure::refused("actor_unmapped")))
-    }
-
     /// Validate arguments and policy before resolving credentials or reading the platform.
     #[cfg(unix)]
     pub(crate) async fn handle_pr_list(
@@ -194,8 +178,8 @@ impl GitPack {
             .await?;
         let (rows, truncated) = self
             .read_list(
-                target.secret.value(),
-                &target.slug,
+                target.remote.secret.value(),
+                &target.remote.slug,
                 "pulls",
                 &target.state,
                 &target.query,
@@ -206,7 +190,7 @@ impl GitPack {
         if let Some(branch) = &target.filter {
             if !rows
                 .iter()
-                .all(|pull_request| head_matches(pull_request, &target.slug, branch))
+                .all(|pull_request| head_matches(pull_request, &target.remote.slug, branch))
             {
                 return Err(refuse(Failure::refused("remote_response")));
             }
@@ -234,30 +218,17 @@ impl GitPack {
             })
             .collect::<Result<Vec<_>, Failure>>()
             .map_err(refuse)?;
-        let mut reply = json!({
-            "repo": target.repo,
-            "gate": {"decision":"allow", "source":"git_write.allowed", "id": target.index},
-            "slug": target.slug,
+        let mut reply = target.remote.reply(json!({
             "state": target.state,
             "pull_requests": pull_requests,
             "truncated": truncated,
             "text_altered": altered,
             "trust": "untrusted",
-        });
+        }));
         if let Some(branch) = target.filter {
             reply["head"] = json!(branch);
         }
         Ok(reply)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) async fn handle_issue_list(
-        &self,
-        _token: &NamespaceToken,
-        _registry: &VerbRegistry,
-        _params: Value,
-    ) -> Result<Value, RuntimeError> {
-        Err(refuse(Failure::refused("actor_unmapped")))
     }
 
     /// Validate arguments and policy before resolving credentials or reading the platform.
@@ -273,8 +244,8 @@ impl GitPack {
             .await?;
         let (rows, truncated) = self
             .read_list(
-                target.secret.value(),
-                &target.slug,
+                target.remote.secret.value(),
+                &target.remote.slug,
                 "issues",
                 &target.state,
                 &target.query,
@@ -314,17 +285,14 @@ impl GitPack {
                 "updated_at": observed_time(issue, "/updated_at").map_err(refuse)?,
             }));
         }
-        let mut reply = json!({
-            "repo": target.repo,
-            "gate": {"decision":"allow", "source":"git_write.allowed", "id": target.index},
-            "slug": target.slug,
+        let mut reply = target.remote.reply(json!({
             "state": target.state,
             "issues": issues,
             "pull_requests_omitted": pull_requests_omitted,
             "truncated": truncated,
             "text_altered": altered,
             "trust": "untrusted",
-        });
+        }));
         if let Some(label) = target.filter {
             reply["label"] = json!(label);
         }
@@ -358,37 +326,12 @@ impl GitPack {
         } else {
             requested_label(&params)?
         };
-        let (canonical, index) = self.read_gate(token, registry, verb, repo).await?;
-        let target = self.remote_repository(&canonical).map_err(refuse)?;
-        if target.slug.is_empty() {
-            return Err(refuse(Failure::refused("remote_scheme")));
-        }
-        if target.remote.trim_end_matches(".git") != format!("https://github.com/{}", target.slug) {
-            return Err(refuse(Failure::refused("repository_identity")));
-        }
-        let config = &self.runtime().config().git_write;
-        let (_, secret) = credentials::resolve_remote(config, &token.actor().label())
-            .await
-            .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
-        let remote = self
-            .api(
-                secret.value(),
-                "GET",
-                format!("repos/{}", target.slug),
-                None,
-            )
-            .await
-            .map_err(refuse)?;
-        let matches = observed_string(&remote, "/full_name").map_err(refuse)? == target.slug
-            && observed_string(&remote, "/visibility").map_err(refuse)? == target.visibility;
-        if !matches {
-            return Err(refuse(Failure::refused("repository_identity_mismatch")));
-        }
+        let remote = self.read_target(token, registry, verb, repo).await?;
         let query = match &filter {
             None => String::new(),
             Some(branch) if pulls => {
                 // The platform names a head branch as `owner:branch`.
-                let owner = target
+                let owner = remote
                     .slug
                     .split_once('/')
                     .map(|(owner, _)| owner)
@@ -398,14 +341,11 @@ impl GitPack {
             Some(label) => format!("&labels={}", segment(label)),
         };
         Ok(ListTarget {
-            repo: canonical.display().to_string(),
-            index,
-            slug: target.slug,
+            remote,
             state,
             limit,
             filter,
             query,
-            secret,
         })
     }
 

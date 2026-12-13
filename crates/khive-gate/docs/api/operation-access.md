@@ -259,6 +259,11 @@ through the read-only code map registry, and write nothing.
 Revision `domain-effects-v61` classifies `operation.facts` as `Read`: it reads
 one operation's records and the type it pins and writes nothing.
 
+Revision `domain-effects-v62` classifies `git.runs` and `git.run_jobs` as `Read`.
+They list workflow runs and jobs without changing the repository. `git.job_log`
+is `Write` because it publishes the cleaned log of a completed job to the blob
+store, just as `git.check_log` does. All three use repository read access.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -388,6 +393,7 @@ one operation's records and the type it pins and writes nothing.
 | `git.issue_comment`               | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_list`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_open`                  | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.job_log`                     | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.init`                        | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.log`                         | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.merge`                       | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
@@ -403,6 +409,8 @@ one operation's records and the type it pins and writes nothing.
 | `git.push`                        | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.receipts`                    | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.reconcile`                   | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
+| `git.run_jobs`                    | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.runs`                        | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.status`                      | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.update_ref`                  | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `gtd.assign`                      | Write  | Verb       | [khive-pack-gtd/src/vocab.rs](../../../khive-pack-gtd/src/vocab.rs)                                 |
@@ -555,8 +563,8 @@ See [runtime token minting](../../../khive-runtime/src/runtime.rs#L1086).
   `brain.emit` is the deprecated Write alias of `brain.feedback`.
 - `tool.policy_delete` persists retirement metadata on the exact live policy
   row and changes future policy decisions. It is Write, like `tool.policy`.
-- `git.diff`, `git.check_log` and `git.checkout` publish artifacts/receipts; `git.reconcile` changes
-  receipt state. `exec.tree` persists a manifest. They are Write despite possible
+- `git.diff`, `git.check_log`, `git.job_log` and `git.checkout` publish artifacts or receipts.
+  `git.reconcile` changes receipt state. `exec.tree` persists a manifest. They are Write despite possible
   read-oriented names. `exec.tree_diff` only returns a comparison and is Read.
 - `knowledge.fold` computes a result from supplied candidates and is Read;
   `knowledge.eval_retrieval` persists evaluation runs and is Write.
