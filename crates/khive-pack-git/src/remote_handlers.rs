@@ -91,6 +91,7 @@ fn keys(verb: &str) -> &'static [&'static str] {
     match verb {
         "git.issue_open" => &["repo", "title", "body", "session_id"],
         "git.issue_comment" => &["repo", "number", "body", "session_id"],
+        "git.pr_comment" => &["repo", "number", "body", "expected_head", "session_id"],
         "git.issue_close" => &["repo", "number", "session_id"],
         "git.push" => &[
             "repo",
@@ -214,8 +215,14 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
         }
     } else if verb == "git.issue_open" {
         issue_open::validate(params)?;
-    } else if matches!(verb, "git.issue_comment" | "git.issue_close") {
+    } else if matches!(
+        verb,
+        "git.issue_comment" | "git.issue_close" | "git.pr_comment"
+    ) {
         issue_write::validate(verb, params)?;
+        if let Some(sha) = optional(params, "expected_head")? {
+            oid(sha)?;
+        }
     } else if matches!(
         verb,
         "git.pr_edit" | "git.pr_close" | "git.pr_ready" | "git.pr_update_branch"
@@ -259,6 +266,7 @@ fn safe_inputs(verb: &str, params: &Value) -> Value {
     for key in keys(verb)
         .iter()
         .filter(|key| !matches!(**key, "repo" | "session_id"))
+        .filter(|key| !(verb == "git.pr_comment" && **key == "body"))
     {
         if let Some(value) = params.get(*key) {
             if value.is_null()
@@ -414,6 +422,44 @@ impl GitPack {
             return Err(Failure::refused("repository_identity"));
         }
         Ok(row)
+    }
+
+    /// Only the verified repository and the host configuration decide whether to screen.
+    /// The caller has already checked the target and authority. Never retain matched text.
+    fn screen_public_text(
+        &self,
+        visibility: &str,
+        params: &Value,
+        receipt: &mut Receipt,
+    ) -> Result<(), Failure> {
+        use khive_runtime::engine_config::GitPublicWriteField::{Body, Title};
+        if visibility != "public" {
+            return Ok(());
+        }
+        let rules = &self.runtime().config().git_write.public_write_rules;
+        for (field, key) in [(Title, "title"), (Body, "body")] {
+            let Some(text) = params[key].as_str() else {
+                continue;
+            };
+            let mut folded = None;
+            for rule in rules.iter().filter(|rule| rule.fields.contains(&field)) {
+                let matched = if rule.ascii_case_insensitive {
+                    folded
+                        .get_or_insert_with(|| text.to_ascii_lowercase())
+                        .contains(&rule.contains.to_ascii_lowercase())
+                } else {
+                    text.contains(&rule.contains)
+                };
+                if matched {
+                    let detail = json!({"field":key, "rule_id":rule.id});
+                    let mut failure = Failure::refused("public_text_refused");
+                    failure.detail = Some(detail.to_string());
+                    receipt.result["refusal"] = detail;
+                    return Err(failure);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn handle_remote(
@@ -667,14 +713,23 @@ impl GitPack {
             )
             .await
             .map_err(|error| error.at_pr_step(verb, RefusalStep::PullRequestRead))?;
-        let head = observed_sha(&pr, "/head/sha")?;
-        let expected = required(params, "expected_head")?.to_ascii_lowercase();
-        if head != expected {
+        let expected = observed_sha(&pr, "/head/sha")?;
+        if verb == "git.pr_comment"
+            && (pr["number"].as_u64() != Some(n)
+                || !matches!(
+                    (pr["state"].as_str(), pr["merged"].as_bool()),
+                    (Some("open"), Some(false)) | (Some("closed"), Some(_))
+                ))
+        {
+            return Err(Failure::refused("remote_response"));
+        }
+        if optional(params, "expected_head")?.map_or(verb != "git.pr_comment", |sha| {
+            !sha.eq_ignore_ascii_case(&expected)
+        }) {
             return Err(Failure::refused("expected_head_mismatch"));
         }
-        // A title or body may be corrected after a pull request closes; every other write
-        // needs it open.
-        if verb != "git.pr_edit"
+        // Editing and conversation comments remain available after closure.
+        if !matches!(verb, "git.pr_edit" | "git.pr_comment")
             && (pr.get("merged").and_then(Value::as_bool) == Some(true)
                 || pr.get("state").and_then(Value::as_str) != Some("open"))
         {
@@ -685,12 +740,17 @@ impl GitPack {
         }
         if matches!(
             verb,
-            "git.pr_edit" | "git.pr_close" | "git.pr_ready" | "git.pr_update_branch"
+            "git.pr_edit"
+                | "git.pr_close"
+                | "git.pr_ready"
+                | "git.pr_update_branch"
+                | "git.pr_comment"
         ) {
             let opened = pr_edit::Opened {
                 secret,
                 target: &target,
                 pr: &pr,
+                head: &expected,
                 login,
                 credential_ref: &identity.credential_ref,
             };
@@ -730,7 +790,12 @@ impl GitPack {
                     return Err(Failure::refused("self_approval"));
                 }
                 if self
-                    .opened_by_actor_or_reference(receipt, n, &identity.credential_ref)
+                    .opened_by_actor_or_reference(
+                        receipt,
+                        n,
+                        &identity.credential_ref,
+                        &target.slug,
+                    )
                     .await?
                 {
                     return Err(Failure::refused("self_approval"));
@@ -783,7 +848,7 @@ impl GitPack {
             let evidence = if login.eq_ignore_ascii_case(author) {
                 Some("platform_login")
             } else if self
-                .opened_by_actor_or_reference(receipt, n, &identity.credential_ref)
+                .opened_by_actor_or_reference(receipt, n, &identity.credential_ref, &target.slug)
                 .await?
             {
                 Some("pr_open_receipt")
@@ -1058,6 +1123,7 @@ impl GitPack {
         receipt: &Receipt,
         number: u64,
         reference: &str,
+        slug: &str,
     ) -> Result<bool, Failure> {
         let mut reader = self
             .runtime()
@@ -1074,6 +1140,13 @@ impl GitPack {
                     SqlValue::Integer(
                         i64::try_from(number).map_err(|_| Failure::invalid("number too large"))?,
                     ),
+                    // Only a successful open on the current platform target grants comment access.
+                    // Keep the broader evidence used to refuse a review or merge.
+                    SqlValue::Text(if receipt.verb == "git.pr_comment" {
+                        format!("https://github.com/{slug}/pull/{number}")
+                    } else {
+                        String::new()
+                    }),
                 ],
                 label: Some("git_pr_opener".into()),
             })

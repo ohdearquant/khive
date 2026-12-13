@@ -140,6 +140,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("git.log", OperationAccess::Read),
     ("git.merge", OperationAccess::Write),
     ("git.pr_close", OperationAccess::Write),
+    ("git.pr_comment", OperationAccess::Write),
     ("git.pr_edit", OperationAccess::Write),
     ("git.pr_list", OperationAccess::Read),
     ("git.pr_merge", OperationAccess::Write),
@@ -294,7 +295,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
 
 #[test]
 fn proposal_cleanup_revision_preserves_every_existing_classification() {
-    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v63");
+    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v64");
     assert_eq!(CLASSIFIED_OPERATIONS, EXPECTED);
     for &(name, access) in EXPECTED {
         assert_eq!(classify_operation(name), Some(access), "{name}");

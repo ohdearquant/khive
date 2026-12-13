@@ -180,6 +180,7 @@ async fn assert_refusal_evidence(
             | "git.pr_merge"
             | "git.pr_edit"
             | "git.pr_close"
+            | "git.pr_comment"
             | "git.pr_ready"
             | "git.pr_update_branch"
     ) || (verb == "git.commit" && params.get("tree").is_some());
@@ -200,6 +201,7 @@ async fn assert_refusal_evidence(
             | "git.pr_merge"
             | "git.pr_edit"
             | "git.pr_close"
+            | "git.pr_comment"
             | "git.pr_ready"
             | "git.pr_update_branch"
     );
@@ -409,6 +411,11 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             "git.issue_open",
             json!({"repo":repo,"title":"fixture","body":""}),
             "title",
+        ),
+        (
+            "git.pr_comment",
+            json!({"repo":repo,"number":1,"body":"fixture"}),
+            "body",
         ),
         (
             "git.issue_comment",

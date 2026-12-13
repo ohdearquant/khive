@@ -439,13 +439,18 @@ async fn mixed_batch_exit_and_legacy_bytes() {
 
 #[tokio::test]
 async fn a_reply_that_is_not_an_envelope_fails_the_exit() {
-    // Raw text, JSON scalars, null and a malformed reply cannot say their outcome.
+    // Raw text, JSON scalars, null, a malformed reply and an object without a
+    // results list and summary counts cannot say their outcome.
     for result in [
         "| status |\n| --- |\n| ok |",
         "\"ok\"",
         "null",
         "42",
         "{\"results\":",
+        "{}",
+        "{\"results\":\"x\",\"summary\":{\"succeeded\":1,\"failed\":0}}",
+        "{\"results\":[]}",
+        "{\"results\":[],\"summary\":{\"succeeded\":\"1\",\"failed\":0}}",
     ] {
         exec_exchange(
             Some("1"),

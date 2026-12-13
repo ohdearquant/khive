@@ -4,33 +4,29 @@
 //! Both verbs reach this module from `perform_remote` after the shared checks: allowlist, caller
 //! policy, credential, platform account and repository identity. The target is read here and has
 //! to be an issue; a pull request's number refuses `target_is_pull_request` before any write.
+//! Only the conversation endpoint and verification are shared with `git.pr_comment`.
 
-#[cfg(unix)]
 use khive_runtime::engine_config::GitWriteRepositoryConfig;
 #[cfg(unix)]
 use khive_runtime::{NamespaceToken, RuntimeError, VerbRegistry};
 #[cfg(unix)]
 use khive_storage::types::{SqlStatement, SqlValue};
-#[cfg(unix)]
-use serde_json::json;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[cfg(unix)]
-use super::{endpoint, observed_string};
-use super::{number, text, Failure};
+use super::observed_string;
+use super::{endpoint, number, text, ApiRequest, Failure};
 #[cfg(unix)]
 use crate::local_handlers::checked_policy;
-#[cfg(unix)]
 use crate::receipts::{self, Receipt};
 #[cfg(unix)]
 use crate::sql::sql;
-#[cfg(unix)]
 use crate::GitPack;
 
 /// Argument rules the schema cannot state alone; called from `validate`.
 pub(super) fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
     number(params)?;
-    if verb == "git.issue_comment" {
+    if matches!(verb, "git.issue_comment" | "git.pr_comment") {
         let body = text(params, "body")?;
         if body.is_empty() || body.contains('\0') {
             return Err(Failure::invalid(
@@ -42,7 +38,6 @@ pub(super) fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
 }
 
 /// A request that was sent and then failed without a definite rejection proves no outcome.
-#[cfg(unix)]
 fn sent(failure: Failure) -> Failure {
     if matches!(failure.reason, "remote_response" | "remote_unavailable") {
         Failure::unknown(failure.reason)
@@ -52,7 +47,6 @@ fn sent(failure: Failure) -> Failure {
 }
 
 /// What `perform_remote` has already established about the caller and the repository.
-#[cfg(unix)]
 pub(super) struct Caller<'a> {
     pub(super) secret: &'a str,
     pub(super) target: &'a GitWriteRepositoryConfig,
@@ -92,7 +86,8 @@ impl GitPack {
             return Err(Failure::refused("remote_response"));
         }
         if verb == "git.issue_comment" {
-            return self.comment_issue(n, params, receipt, &caller).await;
+            receipt.result = json!({"number":n, "intent":"comment_issue"});
+            return self.publish_comment(n, params, receipt, &caller).await;
         }
         if state == "closed" {
             return Err(Failure::refused("issue_closed"));
@@ -103,10 +98,11 @@ impl GitPack {
             .await?;
         self.close_issue(n, authority, receipt, &caller).await
     }
+}
 
-    /// One POST, verified by the comment's id, its URL in this repository and issue, its author
-    /// and a body equal byte for byte to the one sent.
-    async fn comment_issue(
+impl GitPack {
+    /// One conversation POST after the target's own admission and durable intent.
+    pub(super) async fn publish_comment(
         &self,
         n: u64,
         params: &Value,
@@ -114,27 +110,44 @@ impl GitPack {
         caller: &Caller<'_>,
     ) -> Result<Value, Failure> {
         let body = text(params, "body")?;
-        receipt.result = json!({"number":n, "intent":"comment_issue"});
         receipts::persist(self.runtime(), receipt).await?;
-        let comment = self
-            .api(
-                caller.secret,
-                "POST",
-                endpoint(&caller.target.slug, &format!("issues/{n}/comments")),
-                Some(json!({"body":body})),
-            )
-            .await
-            .map_err(sent)?;
         let invalid = || Failure::unknown("remote_response");
+        let pr = receipt.verb == "git.pr_comment";
+        let slug = &caller.target.slug;
+        let path = endpoint(slug, &format!("issues/{n}/comments"));
+        let payload = Some(json!({"body":body}));
+        let comment = if pr {
+            let (status, value) = self
+                .remote_transport()
+                .api_status_reported(
+                    caller.secret,
+                    ApiRequest {
+                        method: "POST",
+                        path,
+                        body: payload,
+                    },
+                )
+                .await
+                .map_err(|error| sent(error.into()))?;
+            if status != 201
+                || value["issue_url"].as_str()
+                    != Some(&format!("https://api.github.com/repos/{slug}/issues/{n}"))
+            {
+                return Err(invalid());
+            }
+            value
+        } else {
+            self.api(caller.secret, "POST", path, payload)
+                .await
+                .map_err(sent)?
+        };
         let id = comment
             .get("id")
             .and_then(Value::as_u64)
             .filter(|id| *id > 0)
             .ok_or_else(invalid)?;
-        let url = format!(
-            "https://github.com/{}/issues/{n}#issuecomment-{id}",
-            caller.target.slug
-        );
+        let page = if pr { "pull" } else { "issues" };
+        let url = format!("https://github.com/{slug}/{page}/{n}#issuecomment-{id}");
         if comment.get("html_url").and_then(Value::as_str) != Some(url.as_str())
             || comment.get("body").and_then(Value::as_str) != Some(body)
             || !comment
@@ -144,12 +157,19 @@ impl GitPack {
         {
             return Err(invalid());
         }
-        let result = json!({"repo":receipt.repo, "slug":caller.target.slug, "number":n,
+        let mut result = json!({"repo":receipt.repo, "slug":slug, "number":n,
             "comment_id":id, "url":url, "receipt_id":receipt.id});
+        if pr {
+            result["head_sha"] = receipt.result["head_sha"].clone();
+            result["authority"] = receipt.result["authority"].clone();
+        }
         receipt.result = result.clone();
         Ok(result)
     }
+}
 
+#[cfg(unix)]
+impl GitPack {
     /// Who may close this issue: its opener by platform login, its opener by this actor's own
     /// successful `git.issue_open` receipt, or a caller the `git.issue_close.others` policy
     /// allows. The answer is named on the result.
