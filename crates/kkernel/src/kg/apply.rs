@@ -126,6 +126,7 @@ async fn submit_delta(args: &ApplyArgs, delta: &str) -> Result<String> {
         khive_mcp::server::compute_config_id(&config, Some(&khive_config))
     };
     let frame = DaemonRequestFrame {
+        save_response: false,
         ops: serde_json::to_string(&vec![
             serde_json::json!({"tool":"apply_changeset","args":{"delta":delta}}),
         ])?,

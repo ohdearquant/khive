@@ -207,4 +207,5 @@ stable for one process incarnation), `effective_idle_interval_ms`, `phase`
 `signal`), `skipped_components`, `idle_ineligible_reasons`, `ordinary_requests`,
 and `idle_blockers`. The interval is reported in milliseconds, saturating at the
 wire integer's maximum for an extreme configured duration. The lifecycle field
-is additive and absent from older snapshots; it does not change protocol version 8.
+is additive and absent from older snapshots; it does not itself change the
+protocol version. The current daemon protocol version is 9.
