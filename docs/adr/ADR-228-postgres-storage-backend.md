@@ -330,3 +330,27 @@ Postgres is the backend production runs on, packs read and write through it with
 9. **The stream is as sensitive as the store.** It holds session and tool tables. An export to a file creates it with mode 0600, and no row content reaches a log or an error: errors name the table and the line number in the stream, never a key value.
 
 Tests: a store with one row in every declared pack table, two vector models and an attachment round-trips from SQLite to Postgres and back with equal parity reports; an undeclared table, a declaration without a namespace field, a missing blob and a dimension clash each refuse before the first write; `vectors = omit` reports its counts; after import, an ordinary insert succeeds on every carried table with an identity column; a search on a store with the pending-rebuild row refuses by name; a stream exported from SQLite by the same build imports into Postgres, and one whose recorded versions are not the importing build's for its dialect refuses before the first write; an export whose source takes a write between the census and the last table read produces the stream of the state at the census.
+
+## Amendment 4 (2026-12-13): tenant names, the login role and the tenant roles
+
+- **Status:** Accepted 2026-12-13 (#7920)
+
+Amendment 1 requires that a tenant's role holds privileges on its own schema and on nothing else, through role membership and default privileges included. It leaves the rules that make this hold (the login role, how a transaction takes the tenant role and how tenant roles are named), with their tests, to a later amendment, which it numbers 3. That number went to the transfer amendment, so this amendment carries those rules. Until it is accepted, Amendment 1's limit of one tenant per database stands.
+
+1. **Names.** On a Postgres-backed store a tenant id is at most 53 bytes, and a longer id is refused before any statement runs. The schema is `tenant_` followed by the id, so it is at most 60 bytes, and it is always written quoted. An id holding a NUL or a double quote is refused, never escaped. The read-write role is named as the schema. The read-only role is the schema name followed by `_ro`, so it is at most 63 bytes, Postgres's identifier limit, and the server never truncates a name. No name is rewritten into another form, so two ids never share a schema or a role. This replaces the schema name rule in Amendment 1's tenant id item: the `tenant_` prefix keeps every tenant schema out of `pg_`. A host that today names a tenant schema by the bare id moves to this rule before it binds a second tenant in one database.
+
+2. **The tenant roles.** Both tenant roles are `NOLOGIN` and are members of no other role. The read-write role owns its schema and every object in it, so pack migrations and writes run as that role, and it holds nothing outside its schema. The read-only role holds `USAGE` on the schema and `SELECT` on its tables and sequences, including those later migrations create, through the default privileges the read-write role sets, and nothing else. Neither role holds a privilege on another tenant's schema.
+
+3. **One login role.** The service connects as one login role per database. It is `NOINHERIT`, it is not a superuser, and it has none of `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`. It owns no object and holds no privilege of its own on any tenant schema. It is a member of each tenant role it serves, so it reaches a tenant only by taking that tenant's role.
+
+4. **A transaction takes the tenant role.** Every transaction on a tenant's store runs `SET LOCAL ROLE` to that tenant's read-write role, or to its read-only role on a read-only binding, before its first statement and beside the existing `SET LOCAL search_path = pg_catalog`. `SET LOCAL` ends with the transaction, so the transaction-mode pooler of R5 stays valid and no connection carries a tenant from one checkout to the next. A read-only binding never takes the read-write role. A tenant store runs no statement outside such a transaction.
+
+5. **Checked when a tenant is made.** Tenant creation reads the catalogs and refuses, naming the property, when a tenant role is a member of another role or holds a privilege outside its schema, when the read-write role does not own the schema, or when the login role holds a privilege of its own on a tenant schema. The existing grant report reads the same properties on demand. An ordinary open runs no extra query, as R5 requires.
+
+Tests, on a live server with two tenants in one database: neither tenant's roles can read, write, alter or drop the other's schema, tables or sequences; the login role reads nothing in either schema without taking a role; a read-only binding's transactions run as the read-only role and every write refuses; after a transaction returns its connection to the pool, the next checkout runs as the login role. A 53-byte id creates its schema and both roles; a 54-byte id, a NUL and a double quote each refuse before any statement. Each property of point 5, broken in turn, refuses tenant creation by name.
+
+Alternatives considered:
+
+- A login role per tenant. Rejected: it needs a credential and a pooler pool per tenant, and gives nothing the per-transaction role does not, since that role ends with each transaction.
+- `SET ROLE` once per session. Rejected: a transaction-mode pooler hands a session to the next tenant's transaction.
+- Shared tables with row-level security. Rejected by Amendment 1, which makes a tenant one schema.
