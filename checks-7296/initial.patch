@@ -1,0 +1,22 @@
+diff --git a/crates/khive-pack-git/src/remote_handlers.rs b/crates/khive-pack-git/src/remote_handlers.rs
+index 70ef1af9371bd04a398a197eafd329a3d9db2016..5af795c01e58ec5f88e9c31ab220afcd9431b1a5 100644
+--- a/crates/khive-pack-git/src/remote_handlers.rs
++++ b/crates/khive-pack-git/src/remote_handlers.rs
+@@ -275,16 +275,7 @@ fn safe_inputs(verb: &str, params: &Value) -> Value {
+     for key in keys(verb)
+         .iter()
+         .filter(|key| !matches!(**key, "repo" | "session_id"))
+-        .filter(|key| {
+-            !(matches!(
+-                verb,
+-                "git.pr_open"
+-                    | "git.pr_edit"
+-                    | "git.pr_comment"
+-                    | "git.issue_open"
+-                    | "git.issue_comment"
+-            ) && matches!(**key, "title" | "body"))
+-        })
++        .filter(|key| !(verb == "git.pr_comment" && **key == "body"))
+     {
+         if let Some(value) = params.get(*key) {
+             if value.is_null()

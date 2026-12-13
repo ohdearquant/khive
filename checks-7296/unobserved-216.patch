@@ -1,0 +1,12 @@
+diff --git a/crates/khive-pack-git/src/remote_tests/public_text_tests.rs b/crates/khive-pack-git/src/remote_tests/public_text_tests.rs
+index 24abd8e..90bd4ba 100644
+--- a/crates/khive-pack-git/src/remote_tests/public_text_tests.rs
++++ b/crates/khive-pack-git/src/remote_tests/public_text_tests.rs
+@@ -49,7 +49,6 @@ async fn build(visibility: &str, observe: bool, rules: Vec<GitPublicWriteRule>)
+         },
+     )
+     .await;
+-    f.remote.state.lock().unwrap().observe_publication = observe;
+     f
+ }
+ 
