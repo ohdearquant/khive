@@ -244,6 +244,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **The first open of a store from before migration 065 builds a graph index.** Migration 065
+  adds `idx_graph_edges_target_relation` on `graph_edges(target_id, relation)` inside that open,
+  so the open takes longer as the edge count grows, about 1.3 s per million edges as measured.
+  For 5,000,000 edges the 065 step took 6.5 s of a 6.9 s open, and for 100,000 edges 0.19 s of
+  0.22 s; an open with nothing left to migrate took under 2 ms. Measured with a release build on a
+  16-core Linux x86_64 machine, SQLite 3.54.1 in WAL mode, without controlling the operating
+  system's file cache. The pause happens once per store, and a store already past 065 does not
+  see it (#6459).
 - **`kkernel mcp` lists packs, not verbs, unless told otherwise.** A client that reads verb names
   from the `request` tool description now finds one row per pack; it calls `verbs(pack=...)` for
   the names. To keep the full catalog, add `--catalog-verbosity full` to the client's `kkernel mcp`
