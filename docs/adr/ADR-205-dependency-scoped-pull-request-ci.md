@@ -442,6 +442,11 @@ succeed and explicitly select this path before the gate accepts a skipped unrela
 include of a changed file, an unsafe link, a classifier change or an inconclusive check runs the full suite. Push,
 scheduled and manual runs keep their existing rules.
 
+On a Python-only pull request, the Python job may reuse a verified `kkernel` binary from the newest
+matching successful push to `main`. It searches the last 32 first-parent commits, the last 32 successful
+push runs and up to 20 artifacts with the same build fingerprint. If it finds no verified match,
+the job builds the binary from source.
+
 The inert-data tests in `scripts/tests/test_ci_workflows.py` write `CHANGELOG.md` inside temporary repositories.
 The documentation classifier ignores that single fixture reference. Any other reader still counts.
 
