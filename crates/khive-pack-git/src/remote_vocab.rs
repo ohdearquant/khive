@@ -179,6 +179,20 @@ pub(crate) const PR_CLOSE: HandlerDef = HandlerDef {
     params: &[REPO, NUMBER, HEAD, SESSION],
 };
 
+pub(crate) const PR_COMMENT: HandlerDef = HandlerDef {
+    name: "git.pr_comment",
+    description: "Post one conversation comment on an open, closed or merged pull request. Requires repository write access, git.pr_comment policy, verified HTTPS identity and the opener or a separate git.pr_comment.others allow. Public text rules apply. Always reads the pull request first. head_sha is the head observed before publication. The POST has no head condition and can land on a newer revision. Returns repo, slug, number, head_sha, comment_id, url, authority and receipt_id. A lost or unverifiable response leaves an unknown outcome. No automatic retry or inference from matching text.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[
+        REPO,
+        NUMBER,
+        p("body", "string", true, "Exact comment body. Empty and NUL are invalid."),
+        p("expected_head", "string", false, "Optional full 40-hex head SHA to check at read time. Null is invalid."),
+        SESSION,
+    ],
+};
+
 pub(crate) const PR_READY: HandlerDef = HandlerDef {
     name: "git.pr_ready",
     description: "Mark an open draft pull request ready for review, bound to expected_head. A pull request that is not a draft refuses pull_request_not_draft and a closed or merged one refuses pull_request_closed, each before any write. The caller must have opened the pull request (the same platform account, or a git.pr_open receipt of this actor or credential reference); anyone else needs git.pr_ready.others, and without it the act refuses not_opener before any platform write. The write is one fixed GraphQL mutation whose only variable is the node id from the pack's own read. The reply must show the same pull request ready at the expected head, or the receipt stays unknown, and git.reconcile leaves it unknown. Local mappings refuse remote_scheme before any credential read; PR verbs require HTTPS. Returns number, head_sha, draft, authority and receipt_id.",

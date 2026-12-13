@@ -38,6 +38,7 @@
 //! | `git.issue_close` | `repo`, `number`, `session_id?` | Close one open issue as completed; its opener, or a caller `git.issue_close.others` allows |
 //! | `git.fetch` | `repo`, `ref`, `expected_remote?` | Fetch one branch or one pull request's head from the configured remote into a remote-tracking ref by compare-and-swap |
 //! | `git.pr_edit` | `repo`, `number`, `title?`, `body?`, `expected_head` | Change a pull request's title or body; its opener, or a caller `git.pr_edit.others` allows |
+//! | `git.pr_comment` | `repo`, `number`, `body`, `expected_head?`, `session_id?` | Post one conversation comment and report the head observed before publication |
 //! | `git.pr_close` | `repo`, `number`, `expected_head` | Close an open pull request without merging; its opener, or a caller `git.pr_close.others` allows |
 //! | `git.pr_ready` | `repo`, `number`, `expected_head` | Mark a draft pull request ready for review; its opener, or a caller `git.pr_ready.others` allows |
 //! | `git.pr_update_branch` | `repo`, `number`, `expected_head` | Ask the platform to merge the base into an open pull request's head; committed only when a re-read shows the merge; its opener, or a caller `git.pr_update_branch.others` allows |

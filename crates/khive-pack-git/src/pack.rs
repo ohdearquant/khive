@@ -134,6 +134,7 @@ impl PackRuntime for GitPack {
             | "git.pr_review"
             | "git.pr_merge"
             | "git.pr_edit"
+            | "git.pr_comment"
             | "git.pr_close"
             | "git.pr_ready"
             | "git.pr_update_branch"
