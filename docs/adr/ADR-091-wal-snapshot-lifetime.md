@@ -2289,3 +2289,13 @@ remains a grant-decision timestamp.
   rollback controls. Verify cutoff precedence with both `1` and `2` as the private result. This
   amendment does not replace that acceptance with the new name check or claim #7160 complete
   before the combined race controls have run.
+
+### 2026-12-13 amendment (Amendment 30) — persisted FTS5 merge settings
+
+**Accepted 2026-12-13 (#7937), for #7216.** Each SQLite database report in `db_diagnostics` adds `fts_settings` for
+`fts_entities`, `fts_notes`, `fts_knowledge` and `fts_sections`. A table reports `table_absent`,
+`unavailable` or `present`. For a present table, each of `automerge`, `crisismerge` and `usermerge`
+reports `present` with the stored integer (including zero), `key_absent` when SQLite supplies the
+default, or `unavailable` when the read fails. No default is inferred. These exact key reads share
+the existing diagnostic connection and read lifetime, independently of segment decoding. They
+expose no error text, change no setting and perform no maintenance.
