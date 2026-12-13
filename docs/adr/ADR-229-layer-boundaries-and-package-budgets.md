@@ -225,6 +225,10 @@ the answer is proved. Do not substitute a local cryptographic implementation.
 
 ### D5. Enforcement and review
 
+The first change adds the two records and a checker under `scripts/` before `ci-gate`. It adds no
+crate, external dependency or product change. A new `khive-abi` member waits for a real caller and
+provider across a layer boundary.
+
 Run the boundary and budget check in the required CI gate on proposed changes and the assembled
 train. Use trusted rules for the comparison, with base and head inputs pinned. If the checker
 itself changes, require the old check on the proposed delta and the new negative fixtures.
@@ -255,10 +259,10 @@ control. Preserve launch defaults, optional availability and data round trips. R
 retirements and net tracked lines and bytes, including fixtures, wrappers and tools. Moving code,
 reformatting, hiding it behind generation or relocating an unchanged test earns no reduction.
 
-The scoped handle is the single point for by-ID policy inside a tenant. This record decides
-neither interpretation of [ADR-007](ADR-007-namespace.md) and ADR-228 for that case. Keep
-existing endpoint behavior, the qualified mailbox view, and paired engine outcome tests.
-One tenant's schema and role grants remain isolated from every other tenant.
+The scoped handle applies the read-set qualification in [ADR-007](ADR-007-namespace.md) Rev 9 to
+by-ID resolution inside a tenant on both engines. Preserve narrower resolution modes, literal
+filter operands, endpoint checks and the qualified mailbox view. Test the same outcomes on both
+engines. One tenant's schema and role grants remain isolated from every other tenant.
 
 ## Acceptance
 

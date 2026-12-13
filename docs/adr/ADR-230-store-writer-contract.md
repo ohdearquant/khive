@@ -30,6 +30,10 @@ abstraction, new wire verb, format version or implicit transaction across projec
 
 ### D1. Bind once, before admitting a write
 
+The connecting commit replaces the flat `khive-storage` member with `crates/substrate/storage`
+under the same package name and import paths, keeping exactly one owner and one statement registry
+throughout.
+
 Composition reads the approved pack configuration and obtains an authorized binding. Storage
 keeps the project, store identity, access mode, logical schema and engine private to that
 binding. A scoped handle exposes the permitted operations to the caller. A request cannot
@@ -43,11 +47,11 @@ references and reads under their current rules. An edge pointing at another back
 give its writer permission to mutate that backend.
 
 A Postgres tenant occupies one schema under its role grants. A namespace remains inside that
-boundary. Preserve existing by-ID behavior while the interpretation of [ADR-007](ADR-007-namespace.md)
-and ADR-228 Amendment 1 within a single schema is unresolved. Route that decision through the
-scoped handle in one place. Neither the plan nor a storage migration chooses a new predicate.
-Keep the message read-view qualification, list, search, count and endpoint checks intact.
-Record outcomes on both engines, including the existing cross-namespace cases.
+boundary. The scoped handle resolves IDs within the caller's admitted read set under
+[ADR-007](ADR-007-namespace.md) Rev 9, preserving narrower modes. An ID outside that set is
+indistinguishable from an absent ID. Literal filter operands require no lookup. Keep the message
+read-view qualification, list, search, count and endpoint checks intact. Record outcomes on both
+engines, including the existing cross-namespace cases.
 
 ### D2. Prepare data, then execute an ordered plan
 
