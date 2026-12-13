@@ -2668,7 +2668,7 @@ existing refusal and recovery rules. Upgrade and restart both sides together.
 
 ## Amendment 19 (2026-12-13): a client for an existing daemon
 
-**Status**: Proposed (2026-12-13). Addresses #6486.
+**Status**: Accepted 2026-12-13 (#7903). Addresses #6486.
 
 A client on another host may have only a forwarded Unix socket. A local copy
 of the database may be absent or stale. Strict forwarding still permits daemon
