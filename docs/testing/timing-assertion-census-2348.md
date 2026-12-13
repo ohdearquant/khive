@@ -154,6 +154,59 @@ initialize timeout. The seat ruled **no hosted-runner tier**: keep
 readiness its own allowance while retaining the tight ordinary 0.25 s
 request-stall contract.
 
+### Closing record (13 December 2026)
+
+This record closes #2348. It rechecks the five A rows above and the
+follow-ups this document names, at main
+`83819227f56499dc6b4954ea1d151d66458be1ae`. It is not a new screen of the
+tests added since the census base.
+
+Each A row now either derives its bound from the fixture or is the named
+exception below:
+
+- `crates/khive-db/src/pool.rs:3333` is now
+  `constructor_writer_observes_absolute_blocking_deadline` in
+  `crates/khive-db/src/pool_tests.rs`, whose bound at line 119 is ten times
+  the request timeout (the December follow-up above).
+- The two comm long-poll rows derive their bounds from the wait budget
+  (the October follow-up above).
+- `crates/khive-runtime/src/daemon.rs:4931` is now
+  `socket_speaks_khived_protocol_rejects_a_non_protocol_listener` in
+  `crates/khive-runtime/src/daemon/probe_listener_tests.rs`, whose bound at
+  line 42 is four times `DUPLICATE_PROBE_TIMEOUT`; coverage keeps the
+  refusal.
+- `test_stalled_request_is_bounded_and_reaped`
+  (`scripts/tests/test_contract_harness.py:371`) gives startup its own
+  2-second readiness budget (line 375); the stalled request and the reap stay
+  at 0.25 seconds.
+- The comm hold-time gate is the one remaining A row, kept by decision.
+
+#### Comm hold-time exception
+
+`crates/khive-pack-comm/tests/hold_time_regression.rs` stays class A. It is
+the performance gate for the coalesced comm dual write (ADR-135 F4), and its
+constants are absolute on purpose:
+
+- Source of the constants: `comm.send` to a new root was calibrated on
+  1 August 2026 (median 0.85 ms, p95 1.1 ms; lines 94-95) and `comm.reply`
+  on 2 August 2026 (median 0.95 ms, p95 1.25 ms; lines 105-106). Each is the
+  rounded-up maximum of four runs of
+  `cargo test -p khive-pack-comm --test hold_time_regression -- --nocapture`
+  under the unoptimized test profile the gate itself runs under. The reply
+  runs disclose a one-minute load average of 15-17. The source does not
+  record the machine class of either measurement.
+- Factor: both bounds are multiplied by `SAFETY_FACTOR = 10.0` (line 85), at
+  lines 187-188 for send and 257-258 for reply.
+- Modes: ordinary runs enforce the median and p95 ceilings. Under coverage
+  instrumentation the numeric ceilings are skipped and the 40-sample
+  integrity checks remain.
+- Recalibration: measure again and replace the constants when the class of
+  runner that enforces the ordinary gate changes, or when a change
+  deliberately alters the comm send or reply hold path. Scheduling noise
+  alone is not a reason to raise them.
+
+With this exception recorded, no A row of the census remains open.
+
 ## Watchdogs and screened-out time syntax
 
 These sites impose a maximum wait to keep a broken fixture or stuck operation
