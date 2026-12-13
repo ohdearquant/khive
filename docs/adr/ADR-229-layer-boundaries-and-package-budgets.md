@@ -182,7 +182,8 @@ Resolve the locked graph for all features and targets. Inspect `custom-build` an
 targets in full metadata. Count external identities by name, version and source. The initial
 ceiling is 533 for the shared lock at `945bb119`. Ratchet it down when removals land. A new external name,
 an additional resolved version or a build or install hook needs approval before the PR. So does
-a new source for a name and version already in the lock.
+any member whose resolved source for a name and version changes, including a switch to a source
+the lock already records for that name and version.
 Include test tools, Python and web dependencies and workflow actions. A version-only replacement
 that adds no package or execution target follows ordinary review. Pin actions to reviewed commits.
 Disclose the replaced implementation, why existing code cannot serve, maintainer, measured
