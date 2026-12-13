@@ -2170,8 +2170,9 @@ to recheck it on the same writer as the restored row, its companions and its req
 
 **Decision.** This is one additional, Tool-owned read expression in that existing check's single
 SQL statement. It adds no transaction owner, second check, update or clock read. The statement
-retains the registry-id lookup and the restore cutoff's indexed `MAX(decided_at)`, and adds this
-scalar name-unavailable expression:
+retains the registry-id lookup and the restore cutoff's indexed `MAX(decided_at)`. The added scalar
+expression returns a private integer. Value `0` means free, `1` means a matching live holder and `2`
+means the candidate bound was exceeded.
 
 ```sql
 WITH candidates AS MATERIALIZED (
@@ -2184,15 +2185,16 @@ WITH candidates AS MATERIALIZED (
     LIMIT 17
 )
 SELECT CASE
-    WHEN (SELECT COUNT(*) FROM candidates) = 17 THEN 1
-    ELSE EXISTS (
+    WHEN (SELECT COUNT(*) FROM candidates) = 17 THEN 2
+    WHEN EXISTS (
         SELECT 1 FROM candidates
         WHERE candidates.kind = ?4
           AND EXISTS (
               SELECT 1 FROM json_each(candidates.tags)
               WHERE LOWER(json_each.value) = ?5
           )
-    )
+    ) THEN 1
+    ELSE 0
 END
 ```
 
@@ -2227,8 +2229,8 @@ prove both index equalities and the inner limit before residual evaluation, not 
 **Postgres.** The statement above is the SQLite form of one named query. Its Postgres form keeps
 the same contract: equality on `namespace` and `lower(name)` through `idx_entities_name_ci`, live
 rows only, the restored id excluded, at most 17 rows materialized before kind or tag is read, tag
-membership by element, and the same boolean. It meets the same acceptance cases below, with the
-plan read from `EXPLAIN` on that backend. Postgres has no clause that forces an index, so the
+membership by element, and the same private integer values and precedence. Verify the same cases
+below with the plan from `EXPLAIN` on that backend. Postgres has no clause that forces an index, so the
 dropped-index case fails closed another way: the check confirms in the catalog, inside the same
 transaction, that `idx_entities_name_ci` exists on the store's `entities` table, and refuses the
 restore when it does not. The Postgres form is written when the tool pack's statements are ported,
@@ -2236,26 +2238,26 @@ and that port is not done until these cases pass on both backends.
 
 **What the seek may read.** Its only candidate fields are the exact namespace, indexed folded
 name, kind, deletion state, id for exclusion and tags for the SQL membership predicate. Kind and
-tags may be held in the bounded materialization; the statement exposes only the name-unavailable
-boolean, never a candidate id, name or tags. It must not fetch or decode a candidate's properties,
+tags may be held in the bounded materialization. The added expression exposes only its private
+integer to the check. It returns no candidate id, name or tags. It must not fetch or decode a
+candidate's properties,
 description, source, body, policy inputs or executable content, read a foreign namespace, or resolve
 another record. It must not acquire another store, perform a non-SQL await, call a service, or
 perform filesystem, process or network I/O while the writer is held. The existing grant-cutoff
 projection is unchanged; this name seek adds no policy or grant read of its own.
 
 **Decision and rollback.** The existing pinned-grant cutoff decision runs first and retains its
-current typed conflict if a decision at or after the prepared restore stamp exists. If that check
-passes and the new boolean is true, whether from a matching registry holder or the 17th-row
-sentinel, the Tool check returns the existing
-`RuntimeError::Khive(KhiveError::conflict(...))` error class with the same name-unavailable
-explanation. It must not disclose the competing row's identity or contents or distinguish overflow
-from a matching holder in that explanation. The server-side event or log line for the refusal
-records which branch fired, a matching holder or overflow, and nothing about the rows, so an
-operator can tell why a restore was refused. Both refusals roll back the restored row, every
-companion and the required event together. A false boolean admits no extra write. A tombstoned
-competitor is not a live holder. Derived-id registration, grants, authorization and the generic
-entity restore contract are unchanged. The cutoff is a grant-decision timestamp, not an execution
-deadline.
+current typed conflict if a decision at or after the prepared restore stamp exists. Only if that
+check passes does the writer use the private result. Value `0` permits the otherwise valid restore
+without adding a write. A tombstoned competitor is not a live holder.
+
+Both `1` and `2` return the same `RuntimeError::Khive(KhiveError::conflict(...))` with the same
+name-unavailable explanation. The public refusal omits the private code, the cause of unavailability,
+the candidate count and all candidate data. The server-side refusal event or log
+line distinguishes `holder` for `1` from `overflow` for `2` without recording anything about the rows.
+Both refusals roll back the restored row, every companion and the required event together. Derived-id
+registration, grants, authorization and the generic entity restore contract are unchanged. The cutoff
+remains a grant-decision timestamp.
 
 **Acceptance before source release.**
 
@@ -2265,11 +2267,13 @@ deadline.
   `LIMIT 17` and materialization occur before kind/tag evaluation; a numeric limit need not be
   printed by `EXPLAIN QUERY PLAN` itself. Include same-folded rows of other kinds, untagged rows
   and foreign namespaces so the bounded residual predicates and scope are exercised.
-- Seventeen same-folded unrelated live rows in the exact namespace refuse with the same typed
-  conflict and name-unavailable explanation, without restore effects. Sixteen such unrelated
-  rows admit the same otherwise-valid restore. A control that pushes kind or registry-tag
-  filtering below the inner limit must fail the 17-row refusal assertion. No sort or additional
-  range scan may be introduced to choose the bounded rows.
+- Sixteen unrelated live rows with the same folded name in the exact namespace yield `0` and admit
+  an otherwise valid restore. A matching live holder among at most sixteen yields `1`. Seventeen
+  candidates yield `2` even if one is a holder. Verify that the two refusals have identical public
+  errors, distinct internal reasons and no committed restore effects. Replacing `2` with `1` must
+  fail the diagnostic assertion even though the public errors still match. Filtering by kind or tag
+  before the limit must fail the overflow assertion on seventeen unrelated rows. No sort or
+  additional range scan may be introduced to choose the bounded rows.
 - In an isolated fixture, dropping the named index makes the real restore statement fail closed.
   The retired row, companions and event remain unchanged. Restoring the index admits the same
   otherwise-valid restore. The negative control removes the forced-index clause and must fail
@@ -2282,6 +2286,6 @@ deadline.
   a live row of another kind, a row without the registry tag, and a holder in another namespace do
   not create a conflict. Derived-id registration retains its existing behavior.
 - Preserve #7424's concurrent pinned-grant decision, backward-clock, exhausted-stamp and whole-unit
-  rollback controls. When both conflicts exist, the cutoff refusal keeps its precedence. This
+  rollback controls. Verify cutoff precedence with both `1` and `2` as the private result. This
   amendment does not replace that acceptance with the new name check or claim #7160 complete
   before the combined race controls have run.
