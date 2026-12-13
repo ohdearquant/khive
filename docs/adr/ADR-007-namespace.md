@@ -35,7 +35,7 @@ resolves every short prefix within the caller's read set through one resolver; a
 as written (proposed 2026-12-13; accepted 2026-12-13, #7920).
 **Qualified**: 2026-12-13, [an id resolves within the caller's read set](#qualification-an-id-resolves-within-the-callers-read-set)
 resolves every by-ID parameter, full UUID or prefix, within the caller's read set, for reads and writes, and
-replaces Rule 2 (proposed 2026-12-13).
+replaces Rule 2 (proposed 2026-12-13; accepted 2026-12-13, #7936).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -884,7 +884,7 @@ through the read-set resolver.
 
 ### Qualification: an id resolves within the caller's read set
 
-**Status**: proposed 2026-12-13. It changes how an id resolves on every parameter that declares a by-ID
+**Status**: accepted 2026-12-13 (#7936), proposed 2026-12-13. It changes how an id resolves on every parameter that declares a by-ID
 resolution contract, for reads and for writes, full UUID and short prefix alike. It replaces Rule 2.
 
 **Decision.**
