@@ -2354,6 +2354,18 @@ impl GraphStore for PgWriteUnit<'_> {
         insert_edge_if_absent_in_tx(&mut tx, self.quoted_schema(), &edge).await
     }
 
+    /// The guarded observed upsert on this unit's transaction, with the endpoint guard on. A
+    /// refusal writes nothing; the caller decides whether the unit commits or rolls back.
+    async fn upsert_edge_guarded_observed(
+        &self,
+        request: EdgeUpsertRequest,
+    ) -> StorageResult<GuardedEdgeUpsertOutcome> {
+        const OP: &str = "upsert_edge_guarded_observed";
+        let mut guard = self.lock_tx().await;
+        let mut tx = guard.tx(OP)?;
+        observed_edge_upsert_in_tx(&mut tx, self.quoted_schema(), OP, &request, true).await
+    }
+
     async fn replace_edge_if_unchanged(
         &self,
         edge: Edge,
