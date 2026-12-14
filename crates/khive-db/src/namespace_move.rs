@@ -618,7 +618,7 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
             subject_column: "note_id",
         },
 
-        // The next ten are created by a pack, not by a migration, so a store
+        // The next eleven are created by a pack, not by a migration, so a store
         // may not have them. Their rules live in `namespace_move_pack_tables.rs`.
         //
         // Readers of a task's audit rows key on `note_id` alone, so a transition
@@ -650,6 +650,13 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
         // there what the target never decided, so no move carries either table.
         // The rows stay in the source and the move reports them.
         "tool_policy" | "tool_grants" => LeaveBehind,
+        // One row per maintenance step the comm pack finished in a namespace,
+        // keyed by `(step, namespace)`. It records work done on the rows that
+        // were there and names no routed subject. Carried into a target it would
+        // mark the step done for rows there that never had it, and a target that
+        // already holds the step would refuse the move by its key, so the row
+        // stays in the source and the move reports it.
+        "comm_maintenance" => LeaveBehind,
         // A cache of an index over the namespace it names, keyed by a bare
         // namespace or by `{namespace}::vamana::{model}`. The move deletes the
         // source's rows and writes nothing for the target.
