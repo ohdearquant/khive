@@ -1,0 +1,133 @@
+name: Git publication checks for 7296
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - ".github/workflows/check-7296.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: never
+      LATTICE_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 8
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Run five baseline tests and three isolated controls
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/a41-build
+        shell: python3 {0}
+        run: |
+          import hashlib, re, subprocess, sys
+          from pathlib import Path
+
+          parent = "6ff3f21429513d59464078557856eaeee578fb2c"
+          source_tree = "6597c67675cc93b6502ad9c6604565c9553744e4"
+          prefix = "remote_tests::public_text_tests::"
+          cases = [
+              ('skipped', 'a953b71c9feaceec14d34301c86553d50f64a2b792011a61a2a60df2a3e93b17', 'a41_215_public_refusals', 'src/remote_tests/public_text_tests.rs:143:', 'assertion `left == right` failed: public mutation for git\\.pr_open', 'f0a75d7093a770711ee0fec82ae9c051e5f7eb4f'),
+              ('early', 'e3c1c58f3f7c44c22a1c8d0ff12077eb2d511880e671f2f70ca9e5c3a073b893', 'a41_215_public_refusals', 'src/remote_tests/public_text_tests.rs:162:', 'git\\.pr_open receipt write [1-9][0-9]*', '5427cb254cd064061ec01916a44cda8f01e4a5b2'),
+              ('initial', 'a97a3ac287fe65e46512d88c7111c7f6439ac025e62bc7f0dbf02358453cca47', 'a41_215_public_refusals', 'src/remote_tests/public_text_tests.rs:162:', 'git\\.pr_open receipt write 0', 'f5ae228bb89a2dc4283c753ab930dc86f0b5f1fe'),
+          ]
+
+          def require(ok, message):
+              if not ok:
+                  sys.exit(message)
+
+          def git(*args, data=None):
+              return subprocess.check_output(["git", *args], input=data).decode().strip()
+
+          def clean():
+              require(git("rev-parse", "HEAD") == base and not git("status", "--porcelain"),
+                      "Expected a clean checkout of " + base)
+
+          def check_log(rc, log, case=None):
+              if case is None:
+                  passed = sorted(re.findall(r"^test " + prefix + r"(a41_\w+) \.\.\. ok$", log, re.M))
+                  return (rc == 0 and "test result: ok. 5 passed; 0 failed;" in log
+                          and hashlib.sha256("\n".join(passed).encode()).hexdigest() == "f713890a8743a8324943f04c41f06008947ab16f700dd5bae7929f47ee6b3e0a")
+              _, _, name, site, message, _ = case
+              test = prefix + name
+              panic = (r"^thread '" + re.escape(test) + r"'(?: \(\d+\))? panicked at "
+                       + r"(?:[^\s]+/)?" + re.escape(site) + r"\d+:\n" + message + r"$")
+              return (rc == 101 and "test result: FAILED. 0 passed; 1 failed;" in log
+                      and "test " + test + " ... FAILED" in log
+                      and re.search(panic, log, re.M) is not None)
+
+          def run(case=None):
+              name = case[2] if case else "a41_"
+              cmd = ["cargo", "test", "--locked", "-p", "khive-pack-git", "--lib"]
+              cmd += ["--offline"] if case else []
+              cmd += ["--", prefix + name, "--test-threads=1"]
+              if case:
+                  cmd.append("--exact")
+              print(" ".join(cmd), flush=True)
+              r = subprocess.run(cmd, cwd="crates", stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+              for line in r.stdout.splitlines():
+                  if line.startswith(("running ", "test ", "error[", "thread '")):
+                      print(line[:240], flush=True)
+              matched = check_log(r.returncode, r.stdout, case)
+              if not matched:
+                  lines = r.stdout.splitlines()
+                  start = next((i for i, line in enumerate(lines) if line == "failures:"), None)
+                  tail = lines[start:] if start is not None else lines[-200:]
+                  print("Unexpected result, rc", r.returncode, "- captured output and panic messages follow", flush=True)
+                  for line in tail[:800]:
+                      print(line[:400], flush=True)
+                  if len(tail) > 800:
+                      print("Output cut after 800 of", len(tail), "lines", flush=True)
+              if case and matched:
+                  print("Verified reason", re.search("^" + case[4] + "$", r.stdout, re.M).group(), flush=True)
+              return matched
+
+          matches = [line.split()[0] for line in git("log", "-6", "--first-parent", "--format=%H %T", "HEAD").splitlines()
+                     if line.split()[1] == source_tree]
+          require(len(matches) == 1, "Expected one pinned source tree in checkout history")
+          base = matches[0]
+          require(git("show", "-s", "--format=%P", base) == parent, "Unexpected source parent")
+          workflow = Path(".github") / "workflows" / "check-7296.yml"
+          files = {workflow.as_posix()}
+          overlays = {}
+          for case in cases:
+              key, digest = case[:2]
+              path = "checks-7296/" + key + ".patch"
+              files.add(path)
+              data = Path(path).read_bytes()
+              require(hashlib.sha256(data).hexdigest() == digest, "Unexpected overlay " + key)
+              overlays[key] = data
+          require(set(git("diff", "--name-only", base, "HEAD").splitlines()) == files,
+                  "Expected only the workflow and three overlays")
+          git("switch", "--detach", base)
+          clean()
+          print("Baseline", base, flush=True)
+          require(run(), "Baseline must pass all five tests")
+          failures = []
+          for case in cases:
+              key = case[0]
+              clean()
+              git("apply", "--index", "--check", data=overlays[key])
+              git("apply", "--index", data=overlays[key])
+              try:
+                  require(git("write-tree") == case[5] and not git("diff", "--name-only"),
+                          "Unexpected source tree after applying " + key)
+                  if not run(case):
+                      failures.append(key)
+                  else:
+                      print("Expected assertion observed", key, case[2], case[3], flush=True)
+              finally:
+                  git("apply", "--index", "--reverse", data=overlays[key])
+                  clean()
+          require(not failures, "Missing expected assertions " + str(failures))
+          print("Five baseline tests passed and all three controls failed at the expected assertion")

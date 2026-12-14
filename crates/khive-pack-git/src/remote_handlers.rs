@@ -275,7 +275,16 @@ fn safe_inputs(verb: &str, params: &Value) -> Value {
     for key in keys(verb)
         .iter()
         .filter(|key| !matches!(**key, "repo" | "session_id"))
-        .filter(|key| !(verb == "git.pr_comment" && **key == "body"))
+        .filter(|key| {
+            !(matches!(
+                verb,
+                "git.pr_open"
+                    | "git.pr_edit"
+                    | "git.pr_comment"
+                    | "git.issue_open"
+                    | "git.issue_comment"
+            ) && matches!(**key, "title" | "body"))
+        })
     {
         if let Some(value) = params.get(*key) {
             if value.is_null()
@@ -468,6 +477,18 @@ impl GitPack {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn admit_publication(
+        &self,
+        target: &GitWriteRepositoryConfig,
+        params: &Value,
+        receipt: &mut Receipt,
+        intent: &str,
+    ) -> Result<(), Failure> {
+        self.screen_public_text(&target.visibility, params, receipt)?;
+        receipts::record_publication(self.runtime(), receipt, params, intent).await?;
         Ok(())
     }
 
@@ -1096,6 +1117,9 @@ impl GitPack {
         if observed_sha(&branch, "/object/sha")? != expected {
             return Err(Failure::refused("expected_head_mismatch"));
         }
+        receipt.result = json!({"slug":target.slug,"head_sha":expected});
+        self.admit_publication(target, params, receipt, "open_pr")
+            .await?;
         let draft = params.get("draft").and_then(Value::as_bool) == Some(true);
         let mut request = json!({"head":head,"base":params["base"],"title":params["title"],"body":params["body"]});
         // Without draft, or with draft false, the request is the one sent before draft existed.
