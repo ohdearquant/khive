@@ -1,6 +1,7 @@
 SELECT id, json_extract(properties, '$.to_actor') AS to_actor
 FROM notes
 WHERE id > ?1
+  AND namespace = ?4
   AND kind = 'message'
   AND deleted_at IS NULL
   AND CASE WHEN json_valid(properties) = 1

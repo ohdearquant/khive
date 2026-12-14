@@ -3696,6 +3696,13 @@ async fn comm_pack_exposes_non_empty_schema_plan() {
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (channel_kind, channel_slug)
 )",
+            "CREATE TABLE IF NOT EXISTS comm_maintenance (
+    step TEXT NOT NULL CHECK (step = 'quarantine_readdress'),
+    namespace TEXT NOT NULL CHECK (length(trim(namespace)) > 0),
+    actor TEXT NOT NULL CHECK (length(trim(actor)) > 0),
+    completed_at INTEGER NOT NULL,
+    PRIMARY KEY (step, namespace)
+)",
             "CREATE TABLE IF NOT EXISTS comm_channel_topic (
     namespace TEXT NOT NULL,
     channel_kind TEXT NOT NULL CHECK (length(trim(channel_kind)) > 0),
@@ -3766,7 +3773,7 @@ async fn verb_registry_aggregates_comm_schema_plan() {
         .find(|p| p.pack == "comm")
         .expect("comm plan present");
     assert!(!comm_plan.is_empty(), "auxiliary schema stays pack-owned");
-    assert_eq!(comm_plan.statements.len(), 7);
+    assert_eq!(comm_plan.statements.len(), 8);
     let pack = CommPack::new(_rt);
     assert_eq!(
         comm_plan.statements,

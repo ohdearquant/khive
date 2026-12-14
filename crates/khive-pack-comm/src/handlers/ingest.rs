@@ -741,7 +741,7 @@ pub(crate) async fn handle_ingest(
     // addressed to the maintainer (the runtime's configured actor), so the mailbox recipient check
     // (inbox, thread, read, get, search) keeps the record and its `quarantine_content_ref` out of
     // other actors' mailbox reads. A record stored before this rule is moved to the configured
-    // actor once per store by `quarantine_readdress`, which the ingest daemon runs at start. A
+    // actor once per namespace by `quarantine_readdress`, which the ingest daemon runs at start. A
     // runtime with no configured actor keeps the landing actor chosen above.
     let to_actor = match runtime.config().actor_id.as_deref() {
         Some(maintainer) if is_quarantined && !maintainer.is_empty() => maintainer.to_string(),

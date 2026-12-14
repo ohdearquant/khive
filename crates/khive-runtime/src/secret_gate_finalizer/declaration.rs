@@ -139,9 +139,12 @@ pub(crate) const RUNTIME_TABLE_WRITE_INVENTORY: &[RuntimeTableWriteInventoryEntr
         expected_writes: 15,
         properties_route: None,
     },
+    // comm's count includes the Postgres twin of the quarantine readdress update, which sets two
+    // fixed note property keys; its SQLite twin is the `comm.quarantine_readdress` route at the
+    // same site.
     RuntimeTableWriteInventoryEntry {
         site: "khive-pack-comm/src/queries.rs::source",
-        expected_writes: 8,
+        expected_writes: 9,
         properties_route: None,
     },
     RuntimeTableWriteInventoryEntry {
@@ -521,6 +524,19 @@ pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
         stamp: StampCapability::ReservationOnly,
         family: None,
         acceptance: Acceptance::Test { path: "khive-pack-comm/tests/integration.rs::i1387_atomic_mark_read_rolls_back_an_earlier_live_patch" },
+    },
+    RouteInventoryEntry {
+        id: "comm.quarantine_readdress",
+        site: "khive-pack-comm/src/queries.rs::source",
+        expected_writes: 1,
+        target: Substrate::Note,
+        write_class: WriteClass::FixedKeySet { key_paths: &["$.to_actor", "$.quarantine_readdressed_from"] },
+        kind_policy: KindPolicy::SpecializedWriter,
+        reservation: Reservation::ByConstruction,
+        transaction: TransactionOwner::WriterTx,
+        stamp: StampCapability::ReservationOnly,
+        family: None,
+        acceptance: Acceptance::Test { path: "khive-pack-comm/tests/quarantine_readdress.rs::a_quarantine_stored_before_the_rule_moves_to_the_configured_actor_once" },
     },
     RouteInventoryEntry {
         id: "gtd.repair",

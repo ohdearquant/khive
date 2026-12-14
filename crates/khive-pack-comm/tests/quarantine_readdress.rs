@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 
 const MAINTAINER: &str = "maintainer";
 const LANDING: &str = "alice";
+const NAMESPACE: &str = "local";
+const ELSEWHERE: &str = "elsewhere";
 
 /// A store written by a runtime with no configured actor, the way every quarantine was
 /// addressed before ingest sent quarantines to the configured actor.
@@ -47,12 +49,16 @@ impl Fixture {
     }
 
     async fn ingest(&self, external_id: &str, quarantined: bool) -> String {
+        self.ingest_in(NAMESPACE, external_id, quarantined).await
+    }
+
+    async fn ingest_in(&self, namespace: &str, external_id: &str, quarantined: bool) -> String {
         let receipt = self
             .registry
             .dispatch(
                 "comm.ingest",
                 json!({
-                    "namespace": "local",
+                    "namespace": namespace,
                     "from": "external:sender",
                     "to": LANDING,
                     "content": format!("inbound {external_id}"),
@@ -179,24 +185,29 @@ impl Fixture {
         found
     }
 
-    async fn markers(&self) -> Vec<(String, String)> {
+    async fn markers(&self) -> Vec<(String, String, String)> {
         let sql = self.runtime.sql();
         let mut reader = sql.reader().await.expect("reader");
         reader
             .query_all(SqlStatement {
-                sql: "SELECT step, actor FROM comm_maintenance ORDER BY step".into(),
+                sql: "SELECT step, namespace, actor FROM comm_maintenance ORDER BY step, namespace"
+                    .into(),
                 params: vec![],
                 label: None,
             })
             .await
             .expect("read comm_maintenance")
             .iter()
-            .map(|row| match (row.get("step"), row.get("actor")) {
-                (Some(SqlValue::Text(step)), Some(SqlValue::Text(actor))) => {
-                    (step.clone(), actor.clone())
-                }
-                other => panic!("comm_maintenance row: {other:?}"),
-            })
+            .map(
+                |row| match (row.get("step"), row.get("namespace"), row.get("actor")) {
+                    (
+                        Some(SqlValue::Text(step)),
+                        Some(SqlValue::Text(namespace)),
+                        Some(SqlValue::Text(actor)),
+                    ) => (step.clone(), namespace.clone(), actor.clone()),
+                    other => panic!("comm_maintenance row: {other:?}"),
+                },
+            )
             .collect()
     }
 
@@ -214,15 +225,27 @@ impl Fixture {
     }
 
     async fn readdress(&self, actor: Option<&str>) -> QuarantineReaddress {
+        self.readdress_in(NAMESPACE, actor).await
+    }
+
+    async fn readdress_in(&self, namespace: &str, actor: Option<&str>) -> QuarantineReaddress {
         let sql = self.runtime.sql();
-        readdress_legacy_quarantine(sql.as_ref(), actor)
+        readdress_legacy_quarantine(sql.as_ref(), namespace, actor)
             .await
             .expect("readdress")
     }
 }
 
-fn done_marker() -> Vec<(String, String)> {
-    vec![("quarantine_readdress".to_owned(), MAINTAINER.to_owned())]
+fn marker(namespace: &str) -> (String, String, String) {
+    (
+        "quarantine_readdress".to_owned(),
+        namespace.to_owned(),
+        MAINTAINER.to_owned(),
+    )
+}
+
+fn done_marker() -> Vec<(String, String, String)> {
+    vec![marker(NAMESPACE)]
 }
 
 #[tokio::test]
@@ -281,9 +304,10 @@ async fn a_recorded_step_is_read_before_any_message_is_selected() {
     let quarantined = f.ingest("legacy-quarantine", true).await;
     let (before, updated_before) = f.row(&quarantined).await;
     f.execute(
-        "INSERT INTO comm_maintenance(step, actor, completed_at) VALUES(?1, ?2, ?3)",
+        "INSERT INTO comm_maintenance(step, namespace, actor, completed_at) VALUES(?1, ?2, ?3, ?4)",
         vec![
             SqlValue::Text("quarantine_readdress".to_owned()),
+            SqlValue::Text(NAMESPACE.to_owned()),
             SqlValue::Text("earlier-maintainer".to_owned()),
             SqlValue::Integer(1),
         ],
@@ -324,9 +348,9 @@ async fn no_configured_actor_moves_nothing_and_records_nothing() {
 
 #[tokio::test]
 async fn messages_move_in_pages_and_the_record_follows_the_last_one() {
-    // 131 leaves exactly one full page to move, so the record lands in an empty last page; 132
-    // leaves a full page and one more message.
-    for count in [131_usize, 132] {
+    // Two of the messages stay as they are, so 130 leaves exactly one full page to move and the
+    // record follows an empty last page; 131 leaves a full page and one more message.
+    for count in [130_usize, 131] {
         let f = Fixture::new();
         let mut ids = Vec::with_capacity(count);
         for n in 0..count {
@@ -444,5 +468,37 @@ async fn every_read_path_follows_the_moved_message_to_the_configured_actor() {
     assert_eq!(
         f.paths_finding(MAINTAINER, &quarantined, &query).await,
         every
+    );
+}
+
+/// The step moves only messages in the namespace it runs on and records only that namespace; the
+/// other namespace's own step then moves its message.
+#[tokio::test]
+async fn the_step_moves_only_messages_in_its_own_namespace() {
+    let f = Fixture::new();
+    let here = f.ingest("legacy-here", true).await;
+    let elsewhere = f.ingest_in(ELSEWHERE, "legacy-elsewhere", true).await;
+    assert_eq!(f.text_column(&elsewhere, "namespace").await, ELSEWHERE);
+    let elsewhere_before = f.row(&elsewhere).await;
+
+    assert_eq!(
+        f.readdress(Some(MAINTAINER)).await,
+        QuarantineReaddress::Completed { moved: 1 }
+    );
+    assert_eq!(f.row(&here).await.0["to_actor"], MAINTAINER);
+    assert_eq!(f.row(&elsewhere).await, elsewhere_before);
+    assert_eq!(f.markers().await, done_marker());
+
+    // Control: the same message moves when the step runs on its own namespace.
+    assert_eq!(
+        f.readdress_in(ELSEWHERE, Some(MAINTAINER)).await,
+        QuarantineReaddress::Completed { moved: 1 }
+    );
+    let (moved, _) = f.row(&elsewhere).await;
+    assert_eq!(moved["to_actor"], MAINTAINER);
+    assert_eq!(moved["quarantine_readdressed_from"], LANDING);
+    assert_eq!(
+        f.markers().await,
+        vec![marker(ELSEWHERE), marker(NAMESPACE)]
     );
 }

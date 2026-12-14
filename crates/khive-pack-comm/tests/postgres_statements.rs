@@ -439,9 +439,14 @@ fn sample_params_for(query: Query) -> Vec<Vec<SqlValue>> {
         Query::ChannelTopicSelectByThread => vec![vec![t("local"), t("telegram"), i(-1001), i(10)]],
         Query::CommExternalOutboundEmailRecipientsSince => vec![vec![i(10), i(200)]],
         Query::CommMaintenanceInsert => {
-            vec![vec![t("quarantine_readdress"), t(MAINTAINER), i(100)]]
+            vec![vec![
+                t("quarantine_readdress"),
+                t("local"),
+                t(MAINTAINER),
+                i(100),
+            ]]
         }
-        Query::CommMaintenanceSelect => vec![vec![t("quarantine_readdress")]],
+        Query::CommMaintenanceSelect => vec![vec![t("quarantine_readdress"), t("local")]],
         Query::CommSuppressionInboundList => vec![vec![]],
         Query::CommSuppressionInsert => vec![vec![
             t(id1),
@@ -473,10 +478,12 @@ fn sample_params_for(query: Query) -> Vec<Vec<SqlValue>> {
         ],
         Query::QuarantineCountsSelect => vec![vec![t("local")]],
         Query::QuarantineReaddressPage => vec![
-            vec![t(""), t(MAINTAINER), i(128)],
-            vec![t(id1), t(""), i(128)],
+            vec![t(""), t(MAINTAINER), i(128), t("local")],
+            vec![t(id1), t(""), i(128), t("local")],
         ],
-        Query::QuarantineReaddressUpdate => vec![vec![t(id1), t(MAINTAINER), t("alice"), i(100)]],
+        Query::QuarantineReaddressUpdate => {
+            vec![vec![t(id1), t(MAINTAINER), t("alice"), i(100), t("local")]]
+        }
         Query::TopicAdvance => vec![vec![t(id1), i(1), i(1)]],
         Query::TopicInsert => vec![vec![
             t(id1),
@@ -3469,12 +3476,29 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
     )
     .await;
     let untyped_before = pg_note_properties(pg, &untyped).await;
+    // A legacy quarantine in another namespace is neither moved nor counted by this namespace's
+    // step.
+    let elsewhere = Uuid::new_v4().to_string();
+    insert_note_row(
+        pg,
+        NoteRow {
+            id: &elsewhere,
+            namespace: "elsewhere",
+            kind: "message",
+            content: "inbound",
+            properties: Some(r#"{"direction":"inbound","to_actor":"alice","quarantined":true}"#),
+            created_at: now_us,
+            deleted_at: None,
+        },
+    )
+    .await;
+    let elsewhere_before = pg_note_properties(pg, &elsewhere).await;
 
     // No configured actor: nothing moves and nothing is recorded. The count covers every live
-    // quarantined message whose `to_actor` is text, the one already naming the maintainer
-    // included; the deleted, ordinary and untyped rows are not counted.
+    // quarantined message in the namespace whose `to_actor` is text, the one already naming the
+    // maintainer included; the deleted, ordinary, untyped and other-namespace rows are not counted.
     assert_eq!(
-        readdress_legacy_quarantine(pg, None)
+        readdress_legacy_quarantine(pg, "local", None)
             .await
             .expect("no actor"),
         QuarantineReaddress::NoConfiguredActor { remaining: 3 }
@@ -3485,7 +3509,7 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
     }
 
     assert_eq!(
-        readdress_legacy_quarantine(pg, Some(MAINTAINER))
+        readdress_legacy_quarantine(pg, "local", Some(MAINTAINER))
             .await
             .expect("readdress"),
         QuarantineReaddress::Completed { moved: 2 }
@@ -3499,6 +3523,7 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
         assert_eq!(pg_note_properties(pg, id).await, before[id.as_str()]);
     }
     assert_eq!(pg_note_properties(pg, &untyped).await, untyped_before);
+    assert_eq!(pg_note_properties(pg, &elsewhere).await, elsewhere_before);
     assert_eq!(table_count(pg, "comm_maintenance").await, 1);
 
     // A second run reads the record and changes nothing.
@@ -3507,7 +3532,7 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
         after.insert(id.clone(), pg_note_properties(pg, id).await);
     }
     assert_eq!(
-        readdress_legacy_quarantine(pg, Some(MAINTAINER))
+        readdress_legacy_quarantine(pg, "local", Some(MAINTAINER))
             .await
             .expect("second run"),
         QuarantineReaddress::AlreadyDone
@@ -3516,6 +3541,19 @@ async fn quarantine_readdress_moves_legacy_rows_on_postgres_once() {
         assert_eq!(pg_note_properties(pg, id).await, after[id.as_str()]);
     }
     assert_eq!(table_count(pg, "comm_maintenance").await, 1);
+    assert_eq!(pg_note_properties(pg, &elsewhere).await, elsewhere_before);
+
+    // Control: the other namespace's own step moves its message and records that namespace.
+    assert_eq!(
+        readdress_legacy_quarantine(pg, "elsewhere", Some(MAINTAINER))
+            .await
+            .expect("other namespace"),
+        QuarantineReaddress::Completed { moved: 1 }
+    );
+    let (properties, _) = pg_note_properties(pg, &elsewhere).await;
+    assert_eq!(properties["to_actor"], MAINTAINER);
+    assert_eq!(properties["quarantine_readdressed_from"], "alice");
+    assert_eq!(table_count(pg, "comm_maintenance").await, 2);
 
     f.cleanup().await;
 }

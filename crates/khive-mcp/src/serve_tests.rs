@@ -9642,30 +9642,35 @@ mod spawn_email_channel_loops_tests {
         // A quarantined message stored before ingest addressed quarantines to the configured
         // actor: it names the actor it landed with.
         let legacy = uuid::Uuid::new_v4().to_string();
+        let elsewhere = uuid::Uuid::new_v4().to_string();
         {
             let runtime =
                 KhiveRuntime::from_backend(backend.clone(), RuntimeConfig::no_embeddings());
             let access = runtime.sql();
             let mut writer = access.writer().await.expect("seed writer");
             let now = Utc::now().timestamp_micros();
-            writer
-                .execute(khive_storage::SqlStatement {
-                    sql: "INSERT INTO notes (id, namespace, kind, status, content, properties, \
-                          created_at, updated_at, deleted_at) \
-                          VALUES (?1, 'local', 'message', 'active', 'legacy quarantine', ?2, ?3, ?3, NULL)"
-                        .into(),
-                    params: vec![
-                        khive_storage::SqlValue::Text(legacy.clone()),
-                        khive_storage::SqlValue::Text(
-                            r#"{"direction":"inbound","to_actor":"alice","quarantined":true}"#
-                                .to_string(),
-                        ),
-                        khive_storage::SqlValue::Integer(now),
-                    ],
-                    label: None,
-                })
-                .await
-                .expect("seed legacy quarantine");
+            // The second lands in a namespace no channel of these processes ingests for.
+            for (id, namespace) in [(&legacy, "local"), (&elsewhere, "elsewhere")] {
+                writer
+                    .execute(khive_storage::SqlStatement {
+                        sql: "INSERT INTO notes (id, namespace, kind, status, content, properties, \
+                              created_at, updated_at, deleted_at) \
+                              VALUES (?1, ?4, 'message', 'active', 'legacy quarantine', ?2, ?3, ?3, NULL)"
+                            .into(),
+                        params: vec![
+                            khive_storage::SqlValue::Text(id.clone()),
+                            khive_storage::SqlValue::Text(
+                                r#"{"direction":"inbound","to_actor":"alice","quarantined":true}"#
+                                    .to_string(),
+                            ),
+                            khive_storage::SqlValue::Integer(now),
+                            khive_storage::SqlValue::Text(namespace.to_string()),
+                        ],
+                        label: None,
+                    })
+                    .await
+                    .expect("seed legacy quarantine");
+            }
         }
 
         // A client process with another actor and the same email configuration starts first,
@@ -9725,6 +9730,10 @@ mod spawn_email_channel_loops_tests {
         assert_eq!(properties["to_actor"], "maintainer");
         assert_eq!(properties["quarantine_readdressed_from"], "alice");
         assert_eq!(maintenance_rows(&backend).await, 1);
+        // The quarantine in a namespace this daemon does not ingest for stays as it landed.
+        let elsewhere = legacy_quarantine_to_actor(&backend, &elsewhere).await;
+        assert_eq!(elsewhere["to_actor"], "alice");
+        assert!(elsewhere.get("quarantine_readdressed_from").is_none());
     }
 
     #[tokio::test]

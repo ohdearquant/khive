@@ -660,14 +660,16 @@ impl ChannelIngestFailureOutcome {
 }
 
 /// Move quarantined messages stored before ingest addressed every quarantine to the configured
-/// actor, once per store (`khive_pack_comm::quarantine_readdress`). The ingest daemon calls it
-/// once at start, whether or not its inbound polling is admitted
-/// ([`start_quarantine_readdress_if_ingest_daemon`]), so the rows move to the actor this process
-/// ingests for. A failure leaves the step unrecorded and the next start resumes it; polling goes
-/// on either way.
+/// actor, once per namespace (`khive_pack_comm::quarantine_readdress`). The ingest daemon calls it
+/// once at start with the ingest namespaces it is authorized for, whether or not its inbound
+/// polling is admitted ([`start_quarantine_readdress_if_ingest_daemon`]), so the rows move to the
+/// actor this process ingests for, in those namespaces only. A failure leaves that namespace's
+/// step unrecorded and the next start resumes it; the other namespaces and polling go on either
+/// way.
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
 pub(super) async fn readdress_legacy_quarantine_at_start(
     runtime: Option<&khive_runtime::KhiveRuntime>,
+    namespaces: &[String],
 ) {
     let Some(runtime) = runtime else {
         tracing::warn!(target: "khive_mcp::serve",
@@ -676,20 +678,25 @@ pub(super) async fn readdress_legacy_quarantine_at_start(
         return;
     };
     let sql = runtime.sql();
-    match khive_pack_comm::quarantine_readdress::readdress_legacy_quarantine(
-        sql.as_ref(),
-        runtime.config().actor_id.as_deref(),
-    )
-    .await
-    {
-        Ok(outcome) => tracing::debug!(target: "khive_mcp::serve",
-            ?outcome,
-            "quarantine readdress step checked"
-        ),
-        Err(error) => tracing::error!(target: "khive_mcp::serve",
-            error = %error,
-            "quarantine readdress step failed; it resumes at the next start"
-        ),
+    for namespace in namespaces {
+        match khive_pack_comm::quarantine_readdress::readdress_legacy_quarantine(
+            sql.as_ref(),
+            namespace,
+            runtime.config().actor_id.as_deref(),
+        )
+        .await
+        {
+            Ok(outcome) => tracing::debug!(target: "khive_mcp::serve",
+                namespace = %namespace,
+                ?outcome,
+                "quarantine readdress step checked"
+            ),
+            Err(error) => tracing::error!(target: "khive_mcp::serve",
+                namespace = %namespace,
+                error = %error,
+                "quarantine readdress step failed; it resumes at the next start"
+            ),
+        }
     }
 }
 

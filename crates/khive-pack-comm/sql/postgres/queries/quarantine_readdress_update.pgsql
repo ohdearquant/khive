@@ -11,6 +11,7 @@ SET properties = pg_catalog.jsonb_set(
     )::text,
     updated_at = ?4
 WHERE notes.id = ?1
+  AND notes.namespace = ?5
   AND notes.kind = 'message'
   AND notes.deleted_at IS NULL
   AND CASE

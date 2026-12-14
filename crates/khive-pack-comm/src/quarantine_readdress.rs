@@ -3,16 +3,17 @@
 //! Ingest addresses every quarantined message to the runtime's configured actor (ADR-200
 //! Amendment 1 Decision 6). A quarantined message stored before that rule still names the actor
 //! it landed with, and that actor's mailbox reads keep returning it. [`readdress_legacy_quarantine`]
-//! moves each such message on one store to the configured actor, keeps the actor it named in
-//! `quarantine_readdressed_from`, and records in `comm_maintenance` that the store is done, so the
-//! step runs once per store.
+//! moves each such message in one namespace of a store to the configured actor, keeps the actor it
+//! named in `quarantine_readdressed_from`, and records in `comm_maintenance` that the namespace is
+//! done, so the step runs once per namespace. It reads and changes no message in another namespace.
 //!
-//! The daemon that ingests from an email or Telegram channel calls it once at its start, whether
-//! or not its inbound polling is admitted: the actor it moves rows to is that process's configured
-//! actor, the same one ingest addresses new quarantines to. A process with no configured actor
-//! moves nothing, records nothing and logs how many quarantined messages still name another actor.
-//! When two runs with one actor meet on a store, the update checks each row again, so a message
-//! moves once; the second run's record insert fails on the record the first wrote, and is logged.
+//! The daemon that ingests from an email or Telegram channel calls it at its start, once for each
+//! ingest namespace it is authorized for, whether or not its inbound polling is admitted: the actor
+//! it moves rows to is that process's configured actor, the same one ingest addresses new
+//! quarantines to. A process with no configured actor moves nothing, records nothing and logs how
+//! many quarantined messages in the namespace still name an actor. When two runs with one actor
+//! meet on a namespace, the update checks each row again, so a message moves once; the second
+//! run's record insert fails on the record the first wrote, and is logged.
 //!
 //! What it leaves as it is:
 //!
@@ -49,11 +50,12 @@ const MAX_PASSES: u32 = 3;
 /// What one call did on one store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuarantineReaddress {
-    /// The store already records the step. Nothing was read past the record or written.
+    /// The store already records the step for the namespace. Nothing was read past the record or
+    /// written.
     AlreadyDone,
     /// No actor is configured. Nothing was written and the step is not recorded, so a later
-    /// start with an actor runs it. `remaining` counts the live quarantined messages whose
-    /// `to_actor` names an actor.
+    /// start with an actor runs it. `remaining` counts the live quarantined messages in the
+    /// namespace whose `to_actor` names an actor.
     NoConfiguredActor { remaining: u64 },
     /// `moved` messages now name the configured actor, and the step is recorded.
     Completed { moved: u64 },
@@ -62,8 +64,9 @@ pub enum QuarantineReaddress {
     Unsettled { moved: u64 },
 }
 
-/// Move every live quarantined message on `sql` that names an actor other than
-/// `configured_actor` to that actor, then record the step, unless the store already records it.
+/// Move every live quarantined message in `namespace` on `sql` that names an actor other than
+/// `configured_actor` to that actor, then record the step for `namespace`, unless the store
+/// already records it there. No message in another namespace is read or changed.
 ///
 /// The record is read before any message is selected. Messages move in pages of 128, each page
 /// in one transaction. A message moved keeps the actor it named in `quarantine_readdressed_from`.
@@ -74,6 +77,7 @@ pub enum QuarantineReaddress {
 /// the run returns [`QuarantineReaddress::Unsettled`] and records nothing.
 pub async fn readdress_legacy_quarantine(
     sql: &dyn SqlAccess,
+    namespace: &str,
     configured_actor: Option<&str>,
 ) -> Result<QuarantineReaddress, RuntimeError> {
     let dialect = sql.dialect();
@@ -92,7 +96,10 @@ pub async fn readdress_legacy_quarantine(
                 Query::CommMaintenanceSelect,
                 dialect,
                 "comm_maintenance_select",
-                vec![SqlValue::Text(STEP.to_owned())],
+                vec![
+                    SqlValue::Text(STEP.to_owned()),
+                    SqlValue::Text(namespace.to_owned()),
+                ],
             ))
             .await
             .map_err(RuntimeError::Storage)?
@@ -108,7 +115,7 @@ pub async fn readdress_legacy_quarantine(
         let mut remaining = 0_u64;
         let mut after = String::new();
         loop {
-            let rows = page(sql, dialect, &after, "").await?;
+            let rows = page(sql, dialect, namespace, &after, "").await?;
             remaining += rows.len() as u64;
             match rows.last() {
                 Some((id, _)) if rows.len() as i64 == PAGE_SIZE => after = id.clone(),
@@ -117,6 +124,7 @@ pub async fn readdress_legacy_quarantine(
         }
         tracing::warn!(
             target: "khive_pack_comm::quarantine_readdress",
+            namespace,
             remaining,
             "quarantined messages stored before the maintainer rule keep the actor they landed \
              with: no actor is configured, so they were not moved"
@@ -129,7 +137,7 @@ pub async fn readdress_legacy_quarantine(
         let mut missed = 0_u64;
         let mut after = String::new();
         loop {
-            let rows = page(sql, dialect, &after, actor).await?;
+            let rows = page(sql, dialect, namespace, &after, actor).await?;
             if rows.is_empty() {
                 break;
             }
@@ -146,6 +154,7 @@ pub async fn readdress_legacy_quarantine(
                             SqlValue::Text(actor.to_owned()),
                             SqlValue::Text(landed.clone()),
                             SqlValue::Integer(now),
+                            SqlValue::Text(namespace.to_owned()),
                         ],
                     )
                 })
@@ -173,6 +182,7 @@ pub async fn readdress_legacy_quarantine(
                 "comm_maintenance_insert",
                 vec![
                     SqlValue::Text(STEP.to_owned()),
+                    SqlValue::Text(namespace.to_owned()),
                     SqlValue::Text(actor.to_owned()),
                     SqlValue::Integer(Utc::now().timestamp_micros()),
                 ],
@@ -184,6 +194,7 @@ pub async fn readdress_legacy_quarantine(
                 .map_err(RuntimeError::Storage)?;
             tracing::info!(
                 target: "khive_pack_comm::quarantine_readdress",
+                namespace,
                 moved,
                 actor,
                 "quarantined messages stored before the maintainer rule now name the configured actor"
@@ -199,6 +210,7 @@ pub async fn readdress_legacy_quarantine(
     }
     tracing::warn!(
         target: "khive_pack_comm::quarantine_readdress",
+        namespace,
         moved,
         "quarantined messages kept changing while the step moved them: the step is not recorded, \
          and the next start runs it again"
@@ -206,11 +218,12 @@ pub async fn readdress_legacy_quarantine(
     Ok(QuarantineReaddress::Unsettled { moved })
 }
 
-/// One page of live quarantined messages after `after` whose `to_actor` is text other than
-/// `except`, as `(id, to_actor)` in id order.
+/// One page of live quarantined messages in `namespace` after `after` whose `to_actor` is text
+/// other than `except`, as `(id, to_actor)` in id order.
 async fn page(
     sql: &dyn SqlAccess,
     dialect: SqlDialect,
+    namespace: &str,
     after: &str,
     except: &str,
 ) -> Result<Vec<(String, String)>, RuntimeError> {
@@ -224,6 +237,7 @@ async fn page(
                 SqlValue::Text(after.to_owned()),
                 SqlValue::Text(except.to_owned()),
                 SqlValue::Integer(PAGE_SIZE),
+                SqlValue::Text(namespace.to_owned()),
             ],
         ))
         .await

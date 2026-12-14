@@ -60,8 +60,9 @@ pub(crate) const COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT: &str =
 pub(crate) const COMM_CHANNEL_CURSOR_SCHEMA_STMT: &str =
     khive_runtime::sql!("channel_cursor_create");
 
-/// One row per one-time maintenance step this store has completed: the step, the actor it ran
-/// for, and when. A step with a row never runs again on this store. The table holds one step
+/// One row per one-time maintenance step this store has completed in one namespace: the step, the
+/// namespace, the actor it ran for, and when. A step with a row never runs again in that
+/// namespace. The table holds one step
 /// today, `quarantine_readdress`, and its CHECK admits only that one; the migration that adds the
 /// next step widens the constraint.
 pub(crate) const COMM_MAINTENANCE_SCHEMA_STMT: &str =

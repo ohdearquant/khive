@@ -463,9 +463,10 @@ fn configured_ingest_namespaces(prepared: &PreparedHostBackgroundTasks) -> Vec<S
 
 /// Start the one-time move of legacy quarantined messages to this process's actor
 /// (`khive_pack_comm::quarantine_readdress`). The step runs in the daemon that ingests: it has an
-/// inbound channel configured, its comm runtime admits writes, and one of those channels' ingest
-/// namespaces passes the same preflight its polling uses. It does not wait for inbound polling to
-/// be admitted, so a daemon whose polling is refused still moves the rows out of the actor they
+/// inbound channel configured and its comm runtime admits writes. It runs in each of those
+/// channels' ingest namespaces that passes the same preflight its polling uses, and in no other
+/// namespace; when none passes it does not start. It does not wait for inbound polling to be
+/// admitted, so a daemon whose polling is refused still moves the rows out of the actor they
 /// landed with. A client process, or a daemon with no inbound channel, never runs it: the rows
 /// would move to whichever actor started first. Returns whether the step was started.
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
@@ -484,15 +485,19 @@ pub(super) fn start_quarantine_readdress_if_ingest_daemon(
         return false;
     }
     let registry = server.verb_registry_clone();
-    if !ingest_namespaces
+    let mut authorized: Vec<String> = ingest_namespaces
         .iter()
-        .any(|namespace| preflight_ingest_namespace(namespace, &registry))
-    {
+        .filter(|namespace| preflight_ingest_namespace(namespace, &registry))
+        .cloned()
+        .collect();
+    authorized.sort();
+    authorized.dedup();
+    if authorized.is_empty() {
         return false;
     }
     let runtime = server.channel_outbox_runtime_clone();
     khive_runtime::track_named_background_task("quarantine_readdress", async move {
-        readdress_legacy_quarantine_at_start(runtime.as_ref()).await;
+        readdress_legacy_quarantine_at_start(runtime.as_ref(), &authorized).await;
     });
     true
 }

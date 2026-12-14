@@ -14,6 +14,7 @@ FROM (
             END AS props
         FROM {schema}.notes AS notes
         WHERE notes.id > ?1
+          AND notes.namespace = ?4
           AND notes.kind = 'message'
           AND notes.deleted_at IS NULL
     ) AS decoded

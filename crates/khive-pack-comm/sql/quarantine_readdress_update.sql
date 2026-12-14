@@ -2,6 +2,7 @@ UPDATE notes
 SET properties = json_set(properties, '$.to_actor', ?2, '$.quarantine_readdressed_from', ?3),
     updated_at = ?4
 WHERE id = ?1
+  AND namespace = ?5
   AND kind = 'message'
   AND deleted_at IS NULL
   AND CASE WHEN json_valid(properties) = 1
