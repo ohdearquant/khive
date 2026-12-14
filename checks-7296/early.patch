@@ -1,0 +1,12 @@
+diff --git a/crates/khive-pack-git/src/remote_handlers.rs b/crates/khive-pack-git/src/remote_handlers.rs
+index 70ef1af9371bd04a398a197eafd329a3d9db2016..7fecba27c4778e0f26802f290da2cda1b87117b0 100644
+--- a/crates/khive-pack-git/src/remote_handlers.rs
++++ b/crates/khive-pack-git/src/remote_handlers.rs
+@@ -488,6 +488,6 @@ impl GitPack {
+         intent: &str,
+     ) -> Result<(), Failure> {
+-        self.screen_public_text(&target.visibility, params, receipt)?;
+         receipts::record_publication(self.runtime(), receipt, params, intent).await?;
++        self.screen_public_text(&target.visibility, params, receipt)?;
+         Ok(())
+     }
