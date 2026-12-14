@@ -464,3 +464,62 @@ async fn a_version_one_from_a_group_of_one_reads_no_order_on_the_document() {
         assert_eq!(step["after"], json!([]), "{proposed}");
     }
 }
+
+#[tokio::test]
+async fn differing_values_name_only_the_acts_of_each_change() {
+    let store = Store::new().await;
+    let operation = store.filing(&["a", "b"], &[]).await;
+    for (change, document, amount, at) in [("first", "a", 120, D2), ("next", "b", 150, D3)] {
+        store
+            .call(
+                "operation.record",
+                json!({"operation": operation, "items": [
+                    {"kind": "fact", "key": format!("fee-{document}"), "field": "permit fee",
+                     "value": amount, "change": change, "observed_at": at},
+                    {"kind": "act", "key": format!("read-{document}"), "act_type": "read",
+                     "by": "applicant", "document": document, "change": change, "observed_at": at}
+                ]}),
+            )
+            .await;
+    }
+    let args = json!({"operation": operation, "as_of": D5});
+    let before = store.call("operation.check", args.clone()).await;
+    let findings = before["findings"].as_array().unwrap();
+    let differing: Vec<_> = findings
+        .iter()
+        .filter(|f| f["kind"] == "values_differ")
+        .collect();
+    assert_eq!(differing.len(), 1, "{before}");
+    let finding = differing[0];
+    assert_eq!(finding["field"], "permit fee");
+    assert_eq!(finding["identity"], Value::Null);
+    let values = finding["values"].as_array().unwrap();
+    assert_eq!(values.len(), 2);
+    for (i, (change, document, amount)) in
+        [("first", "a", 120), ("next", "b", 150)].iter().enumerate()
+    {
+        assert_eq!(values[i]["value"], json!(amount));
+        assert_eq!(values[i]["key"], format!("fee-{document}"));
+        assert_eq!(values[i]["change"], json!(change));
+        assert_eq!(values[i]["recorded_by"], "clerk-x");
+        assert_eq!(values[i]["in_force"], i == 1);
+        assert_eq!(
+            values[i]["documents"],
+            json!([{
+                "act": format!("read-{document}"), "step": null,
+                "document": document, "document_type": "application"
+            }])
+        );
+    }
+    let facts = store.call("operation.facts", args.clone()).await;
+    assert_eq!(facts["facts"][0]["sequence"], values[1]["sequence"]);
+    store
+        .call(
+            "operation.define",
+            json!({"document": {
+                "source_order": {"version": 1, "places": ["application"]}
+            }}),
+        )
+        .await;
+    assert_eq!(store.call("operation.check", args).await, before);
+}

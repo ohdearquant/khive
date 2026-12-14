@@ -6904,14 +6904,18 @@ one field apart, as A43.1 reads it. The finding is:
            superseded_by, documents: [{act, step, document, document_type}]}]}
 ```
 
-- `values` holds one entry per fact record of that field and subject, in the order records apply.
-  Exactly one entry has `in_force: true`: the fact `operation.facts` gives (A43.1).
+- `values` holds one entry per compared fact record of that field and subject, in the order records
+  apply. The entry for the fact `operation.facts` gives (A43.1) has `in_force: true`. Every other
+  entry has `in_force: false`. When the fact in force is a placeholder, every listed entry has
+  `in_force: false`. Recording a placeholder requires A18.1 write support.
 - `superseded_by` is as A43.2 gives it.
-- `documents` lists the act records that carry the same change key as the fact, each with the act's
-  key, its step on an operation of a type, the document record the act names (A15.3 on an operation
-  opened with no type, A46.5 on an operation of a type) or null when it names none, and the document
-  type, the act's own or its step's. A fact with no change key, or whose change has no act, gives an
-  empty list.
+- `documents` lists the acts in the fact's change group (A20.1), including acts recorded after the
+  fact in that group. Each entry gives the act's key, its step on a typed operation, the document
+  record it names (A15.3 or A46.5) or null, and the document type from the act, the document or
+  the step, in that order. On a typed operation an act recorded before typing (A15.9) that names a
+  document gives that document's recorded type, and gives its step's type only when it names no
+  document or the document has no recorded type. An act placed on several steps gives one entry per step, in placement order.
+  An untyped act gives a null step. A fact with no change key or no act in its group gives an empty list.
 - A fact with the `placeholder` flag (A18.1) is not compared and is not listed.
 
 On an operation of a type the finding gives the document record an act names when it names one

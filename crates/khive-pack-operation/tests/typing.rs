@@ -1036,3 +1036,105 @@ async fn issuer_mapping_crosses_typing_and_respects_the_history_basis() {
         assert_eq!(missing(&recorded), 1, "{recorded}");
     }
 }
+
+// operation.check on a typed operation names, for an act recorded before typing, the recorded type
+// of the document the act names before its step's type, and the step's type when it names none
+// (ADR-222 A45.4).
+#[tokio::test]
+async fn a_typed_check_takes_the_named_documents_type_before_the_steps() {
+    let store = Store::new().await;
+    for who in [author(), clerk()] {
+        for (form, id, name, digit) in [
+            ("APP", "application", "Application", "1"),
+            ("LET", "letter", "Letter", "2"),
+        ] {
+            store
+                .call(
+                    who.clone(),
+                    "forms.load",
+                    json!({"document": {"form_id": form, "revision": "1", "title": name,
+                        "source": {"url": format!("https://forms.example/{id}.pdf"),
+                            "sha256": digit.repeat(64)},
+                        "document_type": {"id": id, "name": name, "origin": "applicant"},
+                        "fields": [], "items": []}}),
+                )
+                .await;
+        }
+    }
+    store
+        .call(
+            author(),
+            "operation.define",
+            json!({"document": {"operation_types": [{"id": "filed", "version": 1,
+                "slots": [{"name": "office", "kind": "person", "role": "clerk"}],
+                "steps": [{"name": "file", "by": "office", "document_type": "application",
+                    "outcome": true}],
+                "approvers": {"slot:office": ["auditor"], "outcome": ["auditor"]}}]}}),
+        )
+        .await;
+    store
+        .call(
+            clerk(),
+            "operation.define",
+            json!({"document": {"approver_list": {"version": 1,
+                "approvers": [{"actor": AUDITOR, "roles": ["auditor"]}]}}}),
+        )
+        .await;
+    store.approve("filed").await;
+    let operation = store
+        .untyped(&[
+            json!({"kind": "document", "key": "letter-1", "document_type": "letter",
+                "reference": "ref-letter", "digest": format!("sha256:{}", "3".repeat(64)),
+                "issued_by": {"kind": "person", "key": "c1"}, "observed_at": D1}),
+        ])
+        .await;
+    // One change key per call: the first change names the letter, the next names no document.
+    for items in [
+        json!([{"kind": "fact", "key": "fee-1", "field": "permit fee", "value": 120,
+                "change": "first", "observed_at": D1},
+            {"kind": "act", "key": "on-letter", "act_type": "file", "by": "me",
+                "document": "letter-1", "change": "first", "observed_at": D1}]),
+        json!([{"kind": "fact", "key": "fee-2", "field": "permit fee", "value": 150,
+                "change": "next", "observed_at": D1},
+            {"kind": "act", "key": "unnamed", "act_type": "file", "by": "me",
+                "change": "next", "observed_at": D1}]),
+    ] {
+        store
+            .record(&operation, items)
+            .await
+            .expect("untyped change");
+    }
+    store
+        .record(
+            &operation,
+            json!([{"kind": "typing", "key": "typed", "type": "filed", "version": 1,
+                "type_namespace": TYPES, "observed_at": D2}]),
+        )
+        .await
+        .expect("typing approved");
+    let checked = store
+        .call(clerk(), "operation.check", json!({"operation": operation}))
+        .await;
+    let differing: Vec<_> = checked["findings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("findings in {checked}"))
+        .iter()
+        .filter(|finding| finding["kind"] == "values_differ")
+        .collect();
+    assert_eq!(differing.len(), 1, "{checked}");
+    let values = differing[0]["values"].as_array().expect("values");
+    assert_eq!(values.len(), 2, "{checked}");
+    // The step declares application; the letter's own record says letter, and that wins.
+    assert_eq!(
+        values[0]["documents"],
+        json!([{"act": "on-letter", "step": "file", "document": "letter-1",
+            "document_type": "letter"}]),
+        "{checked}"
+    );
+    assert_eq!(
+        values[1]["documents"],
+        json!([{"act": "unnamed", "step": "file", "document": null,
+            "document_type": "application"}]),
+        "{checked}"
+    );
+}
