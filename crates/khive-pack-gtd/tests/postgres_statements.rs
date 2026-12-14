@@ -1039,6 +1039,93 @@ async fn census_candidates_pagination_ordering_and_raw_json_sources_match_sqlite
     fx.cleanup().await;
 }
 
+#[tokio::test]
+async fn census_candidates_validate_once_and_keep_raw_json_tokens() {
+    let Some(fx) = ParityFixture::open("census_tokens", &[]).await else {
+        return;
+    };
+    let sql = fx.pg.sql.as_ref();
+    // SQLite rejects malformed JSON. Check the Postgres statement directly and
+    // distinguish a missing field (SQL NULL) from a JSON null (the text "null").
+    let cases = [
+        (None, None, None, "null"),
+        (Some("{"), None, None, "null"),
+        (Some("[]"), None, None, "null"),
+        (Some("{}"), None, None, "null"),
+        (
+            Some(r#"{"status":null,"archived_at":null}"#),
+            Some("null"),
+            Some("null"),
+            "null",
+        ),
+        (
+            Some(r#"{"status":"a","status":"b","archived_at":1.2300e+9}"#),
+            Some(r#""b""#),
+            Some("1.2300e+9"),
+            "magnitude_10_digits",
+        ),
+        (
+            Some(r#"{"archived_at":"1e9"}"#),
+            None,
+            Some(r#""1e9""#),
+            "nonnumeric",
+        ),
+    ];
+    for (id, (properties, ..)) in (1_u128..).zip(cases) {
+        seed_raw_note(
+            sql,
+            &SeedRow {
+                id: Uuid::from_u128(id),
+                namespace: "local",
+                kind: "task",
+                properties,
+                created_at: 0,
+                updated_at: CURRENT_TS,
+                deleted_at: None,
+            },
+        )
+        .await;
+    }
+    let query = Query::TaskTimestampCandidates;
+    let stmt = select(query, SqlDialect::Postgres);
+    let params = sample_params_for(query).remove(0);
+    let mut reader = sql.reader().await.unwrap();
+    let explain = format!("EXPLAIN (VERBOSE, COSTS OFF)\n{stmt}");
+    let rows = reader
+        .query_all(SqlStatement::new(stmt.into_owned(), params.clone()))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), cases.len());
+    for (row, (input, status, archived, bucket)) in rows.iter().zip(cases) {
+        assert_eq!(
+            opt_text_col(row, "stored_status_json").as_deref(),
+            status,
+            "{input:?}"
+        );
+        assert_eq!(
+            opt_text_col(row, "archived_json").as_deref(),
+            archived,
+            "{input:?}"
+        );
+        assert_eq!(text_col(row, "archived_bucket"), bucket, "{input:?}");
+    }
+    let plan = reader
+        .query_all(SqlStatement::new(explain, params))
+        .await
+        .unwrap();
+    let calls: usize = plan
+        .iter()
+        .map(|row| {
+            text_col(row, "QUERY PLAN")
+                .matches("pg_input_is_valid(")
+                .count()
+        })
+        .sum();
+    assert_eq!(calls, 1, "candidate plan must validate each row once");
+    drop(reader);
+    fx.cleanup().await;
+}
+
 // =============================================================================
 // 5. gtd.repair dry-run, apply, originals preservation, audit and event parity
 // =============================================================================
