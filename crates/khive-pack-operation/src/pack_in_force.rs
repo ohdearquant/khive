@@ -8,8 +8,8 @@ use super::approving::{
     approvals, approvals_of_type, carried_approvals, counted_approvals, Approval, Carry,
 };
 use super::{
-    col_i64, col_opt_i64, col_opt_text, col_text, format_time, json, stmt, text, BTreeMap,
-    NamespaceToken, OperationPack, Params, Refusal, RuntimeError, Value,
+    col_i64, col_opt_i64, col_opt_text, format_time, json, BTreeMap, NamespaceToken, OperationPack,
+    Params, Refusal, RuntimeError, Value,
 };
 
 /// One published version of a type, read against the approvals of one namespace.
@@ -104,32 +104,14 @@ impl OperationPack {
         publishing: &str,
         approvals_namespace: &str,
     ) -> Result<Vec<VersionState>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-states.sql"),
-                vec![text(publishing), text(type_id)],
-            ))
+        let versions = self
+            .published_versions(params, token, type_id, publishing)
             .await?;
-        drop(reader);
-        let mut versions = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let version = col_i64(row, "version")?;
-            let published = self
-                .published_type(params, type_id, version, Some(publishing), token)
-                .await?;
-            if published.digest != col_text(row, "digest")? {
-                return Err(RuntimeError::Internal(format!(
-                    "{type_id} v{version} of {publishing} read with two digests"
-                )));
-            }
-            versions.push((row, version, published));
-        }
         // Approvals are read only when a version names approvers: no other version can be
         // approved, and a store from before approvals were kept holds no table of them.
         let approval_rows = if versions
             .iter()
-            .any(|(_, _, published)| published.definition.approvers.is_some())
+            .any(|(_, published)| published.definition.approvers.is_some())
         {
             let mut reader = self.runtime.sql().reader().await?;
             let held = reader
@@ -140,10 +122,12 @@ impl OperationPack {
         } else {
             Vec::new()
         };
-        let mut states: Vec<VersionState> = Vec::with_capacity(rows.len());
+        let mut states: Vec<VersionState> = Vec::with_capacity(versions.len());
         // The roles the newest approved version allows for each of its parts.
         let mut approved_roles: Option<BTreeMap<String, Value>> = None;
-        for (row, version, published) in versions {
+        for (row, published) in versions {
+            let version = published.definition.version;
+            let row = &row;
             let mut parts = crate::definition::contract_parts::project(
                 &published.definition,
                 &published.step_types,
@@ -288,3 +272,7 @@ pub(super) fn in_force_view(
     view["in_force"] = json!(in_force(states, index, as_of_us));
     view["as_of"] = format_time(as_of_us);
 }
+
+#[cfg(test)]
+#[path = "pack_in_force_tests.rs"]
+mod tests;

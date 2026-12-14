@@ -3,9 +3,9 @@
 use serde_json::json;
 
 use super::{
-    check_type_namespace_readable, checked_definition, col_text, stmt, text, type_not_found,
-    visible_namespaces_json, BTreeMap, BTreeSet, NamespaceToken, OperationPack, OperationType,
-    Params, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value,
+    check_type_namespace_readable, checked_definition, col_i64, col_text, stmt, text,
+    type_not_found, visible_namespaces_json, BTreeMap, BTreeSet, NamespaceToken, OperationPack,
+    OperationType, Params, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value,
 };
 
 impl OperationPack {
@@ -110,66 +110,101 @@ impl OperationPack {
         let row = self
             .find_published_type(params, token, type_id, Some(version), type_namespace)
             .await?;
-        let namespace = col_text(&row, "namespace")?;
-        let digest = col_text(&row, "digest")?;
-        let bytes = checked_definition(&row, "operation_type", &digest)?;
-        let definition: OperationType = serde_json::from_slice(&bytes)
-            .map_err(|error| projection_error(format!("operation type {type_id}: {error}")))?;
-        if definition.kind != "operation_type"
-            || definition.id != type_id
-            || definition.version != version
-        {
-            return Err(projection_error(
-                "operation definition identity does not match its row",
-            ));
-        }
-        let order = ordered_steps(&definition)?;
+        let mut published = decode_type(&row, type_id, version)?;
         let mut reader = self.runtime.sql().reader().await?;
-        let mut step_types = BTreeMap::new();
-        for index in &order {
-            let step = &definition.steps[*index];
-            let pin = &step.step_type;
+        for index in &published.order {
+            let pin = &published.definition.steps[*index].step_type;
+            count_definition_read();
             let row = reader
                 .query_row(stmt(
                     include_str!("../sql/definition-get.sql"),
                     vec![
-                        text(&namespace),
+                        text(&published.namespace),
                         text(&pin.id),
                         SqlValue::Integer(pin.version),
                     ],
                 ))
                 .await?
-                .ok_or_else(|| {
-                    projection_error(format!(
-                        "pinned step type {} v{} is missing",
-                        pin.id, pin.version
-                    ))
-                })?;
-            let bytes = checked_definition(&row, "step_type", &pin.digest)?;
-            let body: StepType = serde_json::from_slice(&bytes)
-                .map_err(|error| projection_error(format!("step type {}: {error}", pin.id)))?;
-            if body.kind != "step_type" || body.id != pin.id || body.version != pin.version {
-                return Err(projection_error(format!(
-                    "step {} identity does not match its pin",
-                    step.name
-                )));
-            }
-            if definition.slot(&body.by).is_none() {
-                return Err(projection_error(format!(
-                    "step {} names unknown slot {}",
-                    step.name, body.by
-                )));
-            }
-            step_types.insert(step.name.clone(), body);
+                .ok_or_else(|| missing_pin(&pin.id, pin.version))?;
+            let (name, body) = pinned_step(&published.definition, *index, &row)?;
+            published.step_types.insert(name, body);
         }
         drop(reader);
-        Ok(Published {
-            namespace,
-            digest,
-            definition,
-            step_types,
-            order,
-        })
+        Ok(published)
+    }
+
+    /// Every published version of `type_id` in `publishing`, oldest first, each with its row and
+    /// read as `published_type` reads it alone. It is two reads whatever the number of versions:
+    /// one of the versions and one of the step types they pin.
+    pub(super) async fn published_versions(
+        &self,
+        params: &Params,
+        token: &NamespaceToken,
+        type_id: &str,
+        publishing: &str,
+    ) -> Result<Vec<(SqlRow, Published)>, RuntimeError> {
+        let mut reader = self.runtime.sql().reader().await?;
+        count_definition_read();
+        let rows = reader
+            .query_all(stmt(
+                include_str!("../sql/definition-states.sql"),
+                vec![text(publishing), text(type_id)],
+            ))
+            .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        check_type_namespace_readable(params, token, Some(publishing))?;
+        let mut versions = Vec::with_capacity(rows.len());
+        let mut pinned: BTreeSet<&str> = BTreeSet::new();
+        for row in rows {
+            let version = col_i64(&row, "version")?;
+            let published = decode_type(&row, type_id, version)?;
+            versions.push((row, published));
+        }
+        for (_, published) in &versions {
+            pinned.extend(
+                published
+                    .definition
+                    .steps
+                    .iter()
+                    .map(|step| step.step_type.id.as_str()),
+            );
+        }
+        let pinned = serde_json::to_string(&pinned)
+            .map_err(|error| projection_error(format!("pinned step types: {error}")))?;
+        count_definition_read();
+        let step_rows = reader
+            .query_all(stmt(
+                include_str!("../sql/definition-pinned-steps.sql"),
+                vec![text(publishing), text(&pinned)],
+            ))
+            .await?;
+        drop(reader);
+        let mut held: BTreeMap<(String, i64), &SqlRow> = BTreeMap::new();
+        for row in &step_rows {
+            held.insert(
+                (col_text(row, "definition_id")?, col_i64(row, "version")?),
+                row,
+            );
+        }
+        for (_, published) in &mut versions {
+            let Published {
+                definition,
+                step_types,
+                order,
+                ..
+            } = published;
+            for index in order.iter() {
+                let pin = &definition.steps[*index].step_type;
+                let row = held
+                    .get(&(pin.id.clone(), pin.version))
+                    .ok_or_else(|| missing_pin(&pin.id, pin.version))?;
+                let (name, body) = pinned_step(definition, *index, row)?;
+                step_types.insert(name, body);
+            }
+        }
+        Ok(versions)
     }
 
     // The open-only write-namespace refusal remains in pin_type, before decoding the row.
@@ -182,6 +217,7 @@ impl OperationPack {
         type_namespace: Option<&str>,
     ) -> Result<SqlRow, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
+        count_definition_read();
         let rows = reader
             .query_all(stmt(
                 include_str!("../sql/definition-find.sql"),
@@ -232,6 +268,74 @@ pub(super) struct Published {
 
 fn projection_error(message: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Internal(format!("operation projection: {message}"))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The queries of the definitions table a type read makes, counted in tests.
+    pub(super) static DEFINITION_READS: std::cell::Cell<usize>;
+}
+
+fn count_definition_read() {
+    #[cfg(test)]
+    let _ = DEFINITION_READS.try_with(|count| count.set(count.get() + 1));
+}
+
+fn missing_pin(id: &str, version: i64) -> RuntimeError {
+    projection_error(format!("pinned step type {id} v{version} is missing"))
+}
+
+/// A published operation type row, checked against its digest, id and version, with its steps'
+/// order and no step type read yet.
+fn decode_type(row: &SqlRow, type_id: &str, version: i64) -> Result<Published, RuntimeError> {
+    let namespace = col_text(row, "namespace")?;
+    let digest = col_text(row, "digest")?;
+    let bytes = checked_definition(row, "operation_type", &digest)?;
+    let definition: OperationType = serde_json::from_slice(&bytes)
+        .map_err(|error| projection_error(format!("operation type {type_id}: {error}")))?;
+    if definition.kind != "operation_type"
+        || definition.id != type_id
+        || definition.version != version
+    {
+        return Err(projection_error(
+            "operation definition identity does not match its row",
+        ));
+    }
+    let order = ordered_steps(&definition)?;
+    Ok(Published {
+        namespace,
+        digest,
+        definition,
+        step_types: BTreeMap::new(),
+        order,
+    })
+}
+
+/// The step type step `index` of `definition` pins, read from its row and checked against the
+/// pin and the definition's slots, with the step's name.
+fn pinned_step(
+    definition: &OperationType,
+    index: usize,
+    row: &SqlRow,
+) -> Result<(String, StepType), RuntimeError> {
+    let step = &definition.steps[index];
+    let pin = &step.step_type;
+    let bytes = checked_definition(row, "step_type", &pin.digest)?;
+    let body: StepType = serde_json::from_slice(&bytes)
+        .map_err(|error| projection_error(format!("step type {}: {error}", pin.id)))?;
+    if body.kind != "step_type" || body.id != pin.id || body.version != pin.version {
+        return Err(projection_error(format!(
+            "step {} identity does not match its pin",
+            step.name
+        )));
+    }
+    if definition.slot(&body.by).is_none() {
+        return Err(projection_error(format!(
+            "step {} names unknown slot {}",
+            step.name, body.by
+        )));
+    }
+    Ok((step.name.clone(), body))
 }
 
 fn ordered_steps(definition: &OperationType) -> Result<Vec<usize>, RuntimeError> {
