@@ -3,8 +3,9 @@
 use khive_types::{HandlerDef, IdResolutionMode, PackPostgresMigration, ParamDef, Visibility};
 
 /// The cursor is pack-owned; indexes on notes belong to core migration V52.
-pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 7] = [
+pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 8] = [
     COMM_CHANNEL_CURSOR_SCHEMA_STMT,
+    COMM_MAINTENANCE_SCHEMA_STMT,
     COMM_CHANNEL_TOPIC_SCHEMA_STMT,
     COMM_SUPPRESSION_SCHEMA_STMT,
     COMM_SUPPRESSION_MIRROR_SCHEMA_STMT,
@@ -14,7 +15,7 @@ pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 7] = [
 ];
 
 /// Forward-only Postgres migrations for the comm pack's auxiliary tables.
-pub(crate) static COMM_POSTGRES_MIGRATIONS: [PackPostgresMigration; 4] = [
+pub(crate) static COMM_POSTGRES_MIGRATIONS: [PackPostgresMigration; 5] = [
     PackPostgresMigration {
         version: 1,
         name: "channel_cursor",
@@ -35,6 +36,11 @@ pub(crate) static COMM_POSTGRES_MIGRATIONS: [PackPostgresMigration; 4] = [
         name: "topics",
         text: include_str!("../sql/postgres/004-topics.pgsql"),
     },
+    PackPostgresMigration {
+        version: 5,
+        name: "maintenance",
+        text: include_str!("../sql/postgres/005-maintenance.pgsql"),
+    },
 ];
 
 /// One row per forum topic: its slug, title, opener, the number of its latest post and the
@@ -53,6 +59,14 @@ pub(crate) const COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT: &str =
 /// crates/khive-pack-comm/docs/api/probe-cursor.md#vocabrscomm_channel_cursor_schema_stmt
 pub(crate) const COMM_CHANNEL_CURSOR_SCHEMA_STMT: &str =
     khive_runtime::sql!("channel_cursor_create");
+
+/// One row per one-time maintenance step this store has completed in one namespace: the step, the
+/// namespace, the actor it ran for, and when. A step with a row never runs again in that
+/// namespace. The table holds one step
+/// today, `quarantine_readdress`, and its CHECK admits only that one; the migration that adds the
+/// next step widens the constraint.
+pub(crate) const COMM_MAINTENANCE_SCHEMA_STMT: &str =
+    khive_runtime::sql!("comm_maintenance_create");
 
 /// One row per binding of a comm topic slug to a transport's own thread in one chat (ADR-056,
 /// forum topics): unique by slug and by thread within the chat.

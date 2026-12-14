@@ -61,6 +61,7 @@ async fn every_full_build_pack_table_has_a_move_disposition_or_an_exclusion() {
         "gtd_lifecycle_audit",
         "knowledge_eval_runs",
         "comm_topic",
+        "comm_maintenance",
         "charter_attempts",
         "charter_commands",
         "charter_definitions",

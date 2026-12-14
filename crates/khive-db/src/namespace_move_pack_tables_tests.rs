@@ -144,6 +144,13 @@ const COMM_CHANNEL_TOPIC_DDL: &str = "CREATE TABLE IF NOT EXISTS comm_channel_to
     PRIMARY KEY (namespace, channel_kind, chat_id, topic_slug), \
     UNIQUE (namespace, channel_kind, chat_id, message_thread_id))";
 
+/// Copied from the comm pack's `comm_maintenance_create.sql`.
+const COMM_MAINTENANCE_DDL: &str = "CREATE TABLE IF NOT EXISTS comm_maintenance (\
+    step TEXT NOT NULL CHECK (step = 'quarantine_readdress'), \
+    namespace TEXT NOT NULL CHECK (length(trim(namespace)) > 0), \
+    actor TEXT NOT NULL CHECK (length(trim(actor)) > 0), \
+    completed_at INTEGER NOT NULL, PRIMARY KEY (step, namespace))";
+
 fn topic(conn: &Connection, id: &str, namespace: &str, slug: &str) {
     conn.execute(
         "INSERT INTO comm_topic (id, namespace, slug, title, opened_by, opened_at, \
@@ -410,6 +417,7 @@ fn pack_created_tables_are_classified_by_the_move() {
         TOOL_GRANTS_DDL,
         COMM_TOPIC_DDL,
         COMM_CHANNEL_TOPIC_DDL,
+        COMM_MAINTENANCE_DDL,
     ]);
     let census = namespace_census::census(&conn).expect("census");
     for (name, expected) in [
@@ -439,6 +447,7 @@ fn pack_created_tables_are_classified_by_the_move() {
             "comm_channel_topic",
             TableDisposition::NamespaceScopedAggregate,
         ),
+        ("comm_maintenance", TableDisposition::LeaveBehind),
     ] {
         let table = census
             .tables
@@ -632,6 +641,40 @@ fn topics_of_a_partitioning_move_stay_and_are_reported() {
     assert_eq!(counts.left_behind.get("comm_topic"), Some(&1));
     assert!(!counts.rows.contains_key("comm_topic"));
     assert_eq!(ns(&conn, "comm_topic", "topic-1"), "source");
+}
+
+/// A maintenance record stays with the namespace whose rows the step ran over,
+/// and a target that already holds the same step does not refuse the move.
+#[test]
+fn maintenance_records_stay_in_the_source_and_are_reported() {
+    let conn = store(&[COMM_MAINTENANCE_DDL]);
+    seed_note(&conn, "n1", "source", "observation");
+    conn.execute_batch(
+        "INSERT INTO comm_maintenance VALUES \
+         ('quarantine_readdress', 'source', 'actor:a', 1), \
+         ('quarantine_readdress', 'target', 'actor:b', 2)",
+    )
+    .expect("maintenance rows");
+    let actor_in = |conn: &Connection, namespace: &str| -> String {
+        conn.query_row(
+            "SELECT actor FROM comm_maintenance \
+             WHERE step = 'quarantine_readdress' AND namespace = ?1",
+            [namespace],
+            |row| row.get(0),
+        )
+        .expect("maintenance row")
+    };
+
+    let counts = move_namespace(&conn, &observation_request()).expect("a total single-target move");
+
+    assert_eq!(counts.left_behind.get("comm_maintenance"), Some(&1));
+    assert!(!counts.rows.contains_key("comm_maintenance"));
+    assert_eq!(actor_in(&conn, "source"), "actor:a");
+    assert_eq!(actor_in(&conn, "target"), "actor:b");
+    assert_eq!(
+        pack_rows_in_namespace(&conn, "comm_maintenance", "target"),
+        1
+    );
 }
 
 /// A topic slug is unique per namespace, so a total move into a namespace that

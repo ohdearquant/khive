@@ -181,7 +181,7 @@ fn spawn_telegram_channel_loops(
 /// variable is unset or blank. Called once at server startup before the poll
 /// loop is spawned.
 #[cfg(feature = "channel-telegram")]
-fn telegram_ingest_namespace_from_env() -> String {
+pub(super) fn telegram_ingest_namespace_from_env() -> String {
     nonblank_env_or("KHIVE_TELEGRAM_INGEST_NAMESPACE", "local")
 }
 

@@ -364,6 +364,9 @@ fn index_key_columns(conn: &Connection, index: &str) -> rusqlite::Result<Vec<Opt
 /// target, so its `(namespace, index_type)` key has nothing to collide with.
 /// Stream floors and truncation permits retain their original stream identity;
 /// a subject move leaves both tables behind and reports their remaining rows.
+/// `comm_maintenance` records a maintenance step finished over the rows its
+/// namespace held; a move reports the source's records and writes none, so its
+/// `(step, namespace)` key has nothing to collide with.
 pub const TABLES_EXCLUDED_FROM_MOVE: &[&str] = &[
     "events",
     "weight_events",
@@ -372,6 +375,7 @@ pub const TABLES_EXCLUDED_FROM_MOVE: &[&str] = &[
     "retrieval_snapshots",
     "note_stream_floors",
     "note_stream_truncations",
+    "comm_maintenance",
 ];
 
 /// `note_streams` is read by a move and never written by one. Four triggers in

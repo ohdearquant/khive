@@ -36,6 +36,11 @@ const NAMESPACE_SCOPED_PACK_TABLES: &[&str] = &[
 const POLICY: &str = "tool_policy";
 const GRANTS: &str = "tool_grants";
 
+/// Maintenance steps the comm pack finished, one row per `(step, namespace)`.
+/// A row says the step ran over the rows that namespace held, so no move
+/// carries it and no move deletes it.
+const COMM_MAINTENANCE: &str = "comm_maintenance";
+
 /// Cached ANN index snapshots. The key in the `namespace` column is either a
 /// bare namespace or a composite that starts with one.
 const SNAPSHOTS: &str = "retrieval_snapshots";
@@ -80,7 +85,8 @@ pub(super) fn move_task_audit(
 
 /// What is left to do for these tables once the subjects have moved: report the
 /// audit rows that stayed, carry or report the per-namespace rows, leave the
-/// authorization rows and report them, and drop the source's index snapshots.
+/// authorization rows and the comm maintenance records and report them, and drop
+/// the source's index snapshots.
 pub(super) fn settle_pack_tables(
     conn: &Connection,
     census: &NamespaceCensus,
@@ -114,6 +120,15 @@ pub(super) fn settle_pack_tables(
     }
 
     leave_authorization_behind(conn, census, request, counts)?;
+
+    if present(census, COMM_MAINTENANCE) {
+        let left = count_in_namespace(conn, COMM_MAINTENANCE, source)?;
+        if left > 0 {
+            counts
+                .left_behind
+                .insert(COMM_MAINTENANCE.to_string(), left);
+        }
+    }
 
     if present(census, SNAPSHOTS) {
         drop_source_snapshots(conn, source)?;

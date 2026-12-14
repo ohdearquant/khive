@@ -32,6 +32,11 @@ const APPLICATION_SQL_WRITERS: &[(&str, &str, &str)] = &[
         GTD_REPAIR,
         "checked_update_sql",
     ),
+    (
+        "khive-pack-comm/sql/quarantine_readdress_update.sql",
+        COMM_QUERIES,
+        "source",
+    ),
 ];
 
 const DB: &str = "khive-db/src/stores/note.rs";
@@ -47,6 +52,7 @@ const OPERATIONS: &str = "khive-runtime/src/operations.rs";
 const MESSAGE: &str = "khive-runtime/src/keyed_message.rs";
 const FAULT: &str = "khive-runtime/src/atomic_message.rs";
 const COMM_HEARTBEAT: &str = "khive-pack-comm/src/handlers/quarantine_heartbeat.rs";
+const COMM_QUERIES: &str = "khive-pack-comm/src/queries.rs";
 const GUARDED_PATCH: &str = "khive-db/src/stores/note/guarded_patch.rs";
 const PROPERTY_PATCH: &str = "khive-db/src/stores/note/property_patch.rs";
 const ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -1227,6 +1233,9 @@ fn census() -> BTreeMap<(String, String), String> {
         (RECLAIM, "finalize_firing_event"),
         (GTD, "gtd_transition_statement"),
         (GTD_REPAIR, "checked_update_sql"),
+        // The one-time quarantine readdress moves a legacy quarantined message to the
+        // configured actor; the version trigger advances it once.
+        (COMM_QUERIES, "source"),
         (CURATION, "merge_note_sql"),
         (CREATE, "prepare_note_create_classified"),
         (OPERATIONS, "restore_note"),
@@ -1406,6 +1415,12 @@ fn note_version_one_real_writer_per_file_advances_exactly_once() {
             "task",
             r#"{"status":"archived"}"#,
         ),
+        (
+            COMM_QUERIES,
+            "source",
+            "message",
+            r#"{"direction":"inbound","to_actor":"alice","quarantined":true}"#,
+        ),
         (CURATION, "merge_note_sql", "memory", "{}"),
         (CREATE, "prepare_note_create_classified", "memory", "{}"),
         (OPERATIONS, "restore_note", "memory", "{}"),
@@ -1509,6 +1524,7 @@ fn note_version_one_real_writer_per_file_advances_exactly_once() {
                     r#"{"originals":{}}"#,
                 ],
             ),
+            COMM_QUERIES => conn.execute(sql, params![ID, "maintainer", "alice", 200_i64, "local"]),
             CURATION => conn.execute(sql, params![200_i64, "local", ID]),
             CREATE => conn.execute(sql, params!["census/key", ID, "local", "memory"]),
             OPERATIONS => conn.execute(

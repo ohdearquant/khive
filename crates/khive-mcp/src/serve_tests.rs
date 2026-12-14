@@ -9547,6 +9547,195 @@ mod spawn_email_channel_loops_tests {
         test_shutdown.cancel();
     }
 
+    /// One process over `backend` with `actor` configured and the comm, kg and blob packs.
+    fn email_server_over(
+        backend: &Arc<StorageBackend>,
+        actor: &str,
+        blob_dir: &std::path::Path,
+    ) -> KhiveMcpServer {
+        let runtime = KhiveRuntime::from_backend(
+            backend.clone(),
+            RuntimeConfig {
+                actor_id: Some(actor.to_string()),
+                ..RuntimeConfig::no_embeddings()
+            },
+        );
+        runtime
+            .install_blob_store(Arc::new(
+                khive_db::stores::blob::FsBlobStore::new(blob_dir.to_path_buf(), 0)
+                    .expect("blob store"),
+            ))
+            .expect("install quarantine blob store");
+        KhiveMcpServer::with_packs(
+            runtime,
+            &["kg".to_string(), "comm".to_string(), "blob".to_string()],
+        )
+        .expect("server builds with comm and blob storage")
+    }
+
+    async fn store_query(
+        backend: &Arc<StorageBackend>,
+        sql: &str,
+        params: Vec<khive_storage::SqlValue>,
+    ) -> Vec<khive_storage::SqlRow> {
+        let runtime = KhiveRuntime::from_backend(backend.clone(), RuntimeConfig::no_embeddings());
+        let access = runtime.sql();
+        let mut reader = access.reader().await.expect("store reader");
+        reader
+            .query_all(khive_storage::SqlStatement {
+                sql: sql.into(),
+                params,
+                label: None,
+            })
+            .await
+            .expect("store query")
+    }
+
+    async fn legacy_quarantine_to_actor(
+        backend: &Arc<StorageBackend>,
+        id: &str,
+    ) -> serde_json::Value {
+        let rows = store_query(
+            backend,
+            "SELECT properties FROM notes WHERE id = ?1",
+            vec![khive_storage::SqlValue::Text(id.to_string())],
+        )
+        .await;
+        match rows.first().and_then(|row| row.get("properties")) {
+            Some(khive_storage::SqlValue::Text(text)) => {
+                serde_json::from_str(text).expect("properties json")
+            }
+            other => panic!("seeded note properties: {other:?}"),
+        }
+    }
+
+    async fn maintenance_rows(backend: &Arc<StorageBackend>) -> usize {
+        let tables = store_query(
+            backend,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'comm_maintenance'",
+            vec![],
+        )
+        .await;
+        if tables.is_empty() {
+            return 0;
+        }
+        store_query(backend, "SELECT step FROM comm_maintenance", vec![])
+            .await
+            .len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn only_the_ingest_daemon_moves_legacy_quarantines_to_its_actor() {
+        use clap::Parser;
+        let _env_guard = EmailEnvGuard::clear();
+        configure_test_email();
+        khive_channel_email::EmailChannel::from_env().expect("email config takes the Ok arm");
+
+        let backend = Arc::new(StorageBackend::memory().expect("in-memory store"));
+        backend.pool().run_migrations().expect("store migrations");
+        let blob_dirs = [
+            tempfile::tempdir().expect("blob directory"),
+            tempfile::tempdir().expect("blob directory"),
+        ];
+
+        // A quarantined message stored before ingest addressed quarantines to the configured
+        // actor: it names the actor it landed with.
+        let legacy = uuid::Uuid::new_v4().to_string();
+        let elsewhere = uuid::Uuid::new_v4().to_string();
+        {
+            let runtime =
+                KhiveRuntime::from_backend(backend.clone(), RuntimeConfig::no_embeddings());
+            let access = runtime.sql();
+            let mut writer = access.writer().await.expect("seed writer");
+            let now = Utc::now().timestamp_micros();
+            // The second lands in a namespace no channel of these processes ingests for.
+            for (id, namespace) in [(&legacy, "local"), (&elsewhere, "elsewhere")] {
+                writer
+                    .execute(khive_storage::SqlStatement {
+                        sql: "INSERT INTO notes (id, namespace, kind, status, content, properties, \
+                              created_at, updated_at, deleted_at) \
+                              VALUES (?1, ?4, 'message', 'active', 'legacy quarantine', ?2, ?3, ?3, NULL)"
+                            .into(),
+                        params: vec![
+                            khive_storage::SqlValue::Text(id.clone()),
+                            khive_storage::SqlValue::Text(
+                                r#"{"direction":"inbound","to_actor":"alice","quarantined":true}"#
+                                    .to_string(),
+                            ),
+                            khive_storage::SqlValue::Integer(now),
+                            khive_storage::SqlValue::Text(namespace.to_string()),
+                        ],
+                        label: None,
+                    })
+                    .await
+                    .expect("seed legacy quarantine");
+            }
+        }
+
+        // A client process with another actor and the same email configuration starts first,
+        // then a daemon of that actor with no inbound channel configured. Neither runs the step.
+        let namespaces = [ingest_namespace_from_env()];
+        let other = email_server_over(&backend, "other", blob_dirs[0].path());
+        assert!(
+            other.channel_loop_admission().outbound_delivery,
+            "the other process's comm runtime admits writes"
+        );
+        assert!(
+            !start_quarantine_readdress_if_ingest_daemon(
+                &other,
+                &Args::parse_from(["mcp"]),
+                &namespaces
+            ),
+            "a client process never runs the step"
+        );
+        let daemon = Args::parse_from(["mcp", "--daemon"]);
+        assert!(
+            !start_quarantine_readdress_if_ingest_daemon(&other, &daemon, &[]),
+            "a daemon with no inbound channel never runs the step"
+        );
+        for _ in 0..8 {
+            tokio::time::advance(std::time::Duration::from_millis(250)).await;
+            tokio::task::yield_now().await;
+        }
+        let properties = legacy_quarantine_to_actor(&backend, &legacy).await;
+        assert_eq!(properties["to_actor"], "alice", "zero rows moved");
+        assert!(properties.get("quarantine_readdressed_from").is_none());
+        assert_eq!(maintenance_rows(&backend).await, 0, "no record");
+
+        // The ingest daemon moves it to its own actor and records the step, with its inbound
+        // polling refused.
+        let ingest = email_server_over(&backend, "maintainer", blob_dirs[1].path());
+        let mut admission = ingest.channel_loop_admission();
+        assert!(
+            admission.inbound_poll && admission.outbound_delivery,
+            "writable comm runtime admits polling"
+        );
+        admission.inbound_poll = false;
+        let ingest = ingest.with_channel_loop_admission(admission);
+        assert!(
+            start_quarantine_readdress_if_ingest_daemon(&ingest, &daemon, &namespaces),
+            "the ingest daemon starts the step with polling refused"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while maintenance_rows(&backend).await == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the ingest process did not record the step within 30s"
+            );
+            tokio::time::advance(std::time::Duration::from_millis(250)).await;
+            tokio::task::yield_now().await;
+        }
+        let properties = legacy_quarantine_to_actor(&backend, &legacy).await;
+        assert_eq!(properties["to_actor"], "maintainer");
+        assert_eq!(properties["quarantine_readdressed_from"], "alice");
+        assert_eq!(maintenance_rows(&backend).await, 1);
+        // The quarantine in a namespace this daemon does not ingest for stays as it landed.
+        let elsewhere = legacy_quarantine_to_actor(&backend, &elsewhere).await;
+        assert_eq!(elsewhere["to_actor"], "alice");
+        assert!(elsewhere.get("quarantine_readdressed_from").is_none());
+    }
+
     #[tokio::test]
     #[serial]
     async fn missing_env_hits_err_arm_without_panic() {
