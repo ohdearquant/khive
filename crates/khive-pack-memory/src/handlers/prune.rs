@@ -1181,11 +1181,15 @@ mod prune_split_store_tests {
             ..RuntimeConfig::no_embeddings()
         })
         .expect("file-backed source runtime");
-        let mem_rt = KhiveRuntime::new(RuntimeConfig {
-            db_path: None,
-            ..RuntimeConfig::no_embeddings()
-        })
-        .expect("in-memory companion runtime");
+        let memory = || {
+            KhiveRuntime::new(RuntimeConfig {
+                db_path: None,
+                ..RuntimeConfig::no_embeddings()
+            })
+            .expect("in-memory companion runtime")
+        };
+        let mem_rt = memory();
+        assert!(!crate::MemoryPack::with_sql(memory(), mem_rt.sql()).sql_matches_runtime());
 
         let ns = Namespace::parse("local").expect("local");
         let file_token = file_rt.authorize(ns.clone()).expect("authorize file");
@@ -1286,5 +1290,32 @@ mod prune_split_store_tests {
             .expect("companion note must remain untouched");
         assert!(companion_live.deleted_at.is_none());
         assert_eq!(table_count(&mem_rt, "events").await, 0);
+
+        // The same candidate can be pruned via a second handle to its own pool.
+        let mut builder = VerbRegistryBuilder::new();
+        builder.register(KgPack::new(mem_rt.clone()));
+        builder.register(crate::MemoryPack::with_sql(mem_rt.clone(), mem_rt.sql()));
+        let pruned = builder
+            .build()
+            .expect("same-store registry")
+            .dispatch(
+                "memory.prune",
+                json!({"min_salience": 0.5, "dry_run": false}),
+            )
+            .await
+            .expect("prune with matching memory handles");
+        assert_eq!(pruned["pruned"], 1);
+        assert!(mem_notes
+            .get_note(low.id)
+            .await
+            .unwrap()
+            .is_none_or(|note| note.deleted_at.is_some()));
+        assert!(file_notes
+            .get_note(low.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_none());
     }
 }

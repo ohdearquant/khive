@@ -123,6 +123,7 @@ impl CommPack {
 
     /// Construct a comm pack backed by an explicit [`SqlAccess`] handle for its own SQL statements
     /// while retaining `runtime` for core note, attachment, and event operations.
+    /// Operations that use both handles require them to identify the same store.
     pub fn with_sql(runtime: KhiveRuntime, sql: Arc<dyn SqlAccess>) -> Self {
         Self::from_parts(runtime, sql, false)
     }
@@ -180,21 +181,10 @@ impl CommPack {
         self.sql.as_ref()
     }
 
-    /// True when `self.sql` is known to be `self.runtime`'s own SQL store.
+    /// A handle supplied by the caller must identify the runtime's store.
     pub(crate) fn sql_matches_runtime(&self) -> bool {
-        if self.sql_from_runtime {
-            return true;
-        }
-        let runtime_sql = self.runtime.sql();
-        if Arc::ptr_eq(&self.sql, &runtime_sql) {
-            return true;
-        }
-        self.sql.dialect() == runtime_sql.dialect()
-            && self
-                .sql
-                .database_path()
-                .zip(runtime_sql.database_path())
-                .is_some_and(|(pack_path, runtime_path)| pack_path == runtime_path)
+        self.sql_from_runtime
+            || khive_storage::same_store(self.sql.as_ref(), self.runtime.sql().as_ref())
     }
 
     fn require_matching_sql(&self, operation: &'static str) -> Result<(), RuntimeError> {
@@ -869,13 +859,11 @@ mod split_store_tests {
         // CommPack::new records that its handle came from runtime.sql(), even in memory.
         assert!(CommPack::new(mem_a.clone()).sql_matches_runtime());
 
-        // Two pathless in-memory handles supplied via with_sql cannot be told apart from here,
-        // even when the second handle came from calling mem_a.sql() separately (each call to
-        // StorageBackend::sql() allocates a fresh Arc).
-        assert!(!CommPack::with_sql(mem_a.clone(), mem_a.sql()).sql_matches_runtime());
+        // Each call to sql() allocates a fresh handle over the same pool.
+        assert!(CommPack::with_sql(mem_a.clone(), mem_a.sql()).sql_matches_runtime());
         assert!(!CommPack::with_sql(mem_a.clone(), mem_b.sql()).sql_matches_runtime());
 
-        // File-backed SQLite stores expose their canonical database_path().
+        // The identity for a file-backed store follows its canonical path.
         let dir = tempfile::tempdir().expect("tempdir");
         let path_a = dir.path().join("a.db");
         let path_b = dir.path().join("b.db");
