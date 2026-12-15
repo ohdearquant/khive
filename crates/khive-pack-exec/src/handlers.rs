@@ -482,6 +482,7 @@ pub fn identity(cfg: &Resolved) -> Value {
         "timeout_default_s": cfg.timeout_default_s,
         "timeout_max_s": cfg.timeout_max_s,
         "binary_digest_timeout_s": cfg.binary_digest_timeout_s,
+        "policy_timeout_s": cfg.policy_timeout_s,
         "keep": cfg.keep,
         "limits": cfg.limits.to_json(),
         "digest": "blake3-hex",
@@ -1213,6 +1214,47 @@ async fn preflight_policy(
     .await
 }
 
+/// The policy decision for this run, waited for at most `policy_timeout_s`.
+///
+/// A decision that has not arrived by then is dropped, and the run is refused
+/// with `policy_time_limit`, the elapsed time and the cap. The wait ends when
+/// the decision next yields, which it does while it waits for the store's
+/// writer or a reader slot. The run reads nothing after the refusal and
+/// spends no grant use. A decision event already handed to the store can
+/// still be recorded after the refusal; it records a decision, and this run's
+/// receipt records the refusal.
+async fn bounded_policy(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    cfg: &Resolved,
+    receipt: &mut Receipt,
+    caller: &str,
+    entity: &khive_storage::Entity,
+) -> Result<khive_pack_tool::policy::Decision, String> {
+    let maximum = khive_runtime::engine_config::MAX_EXEC_POLICY_TIMEOUT_S;
+    if !(1..=maximum).contains(&cfg.policy_timeout_s) {
+        return Err(format!(
+            "policy_timeout_s is outside the configured 1..={maximum} second range"
+        ));
+    }
+    let cap = Duration::from_secs(cfg.policy_timeout_s);
+    let started = Instant::now();
+    match tokio::time::timeout(cap, preflight_policy(rt, token, caller, entity)).await {
+        Ok(decision) => decision.map_err(|e| format!("policy evaluation failed: {e}")),
+        Err(_) => {
+            receipt.refusal_code = "policy_time_limit";
+            receipt.refusal_detail = json!({
+                "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "time_cap_ms": u64::try_from(cap.as_millis()).unwrap_or(u64::MAX),
+            });
+            Err(format!(
+                "policy evaluation did not finish within policy_timeout_s ({} s)",
+                cfg.policy_timeout_s
+            ))
+        }
+    }
+}
+
 /// Every rule that refuses before the disk is touched. `Err(reason)` is the
 /// refusal reason; the receipt is filled with whatever was decided so far.
 async fn preflight(
@@ -1246,10 +1288,8 @@ async fn preflight(
     receipt.argv = std::iter::once(registered.clone())
         .chain(req.args.iter().cloned())
         .collect();
-    // Policy.
-    let decision = preflight_policy(rt, token, &caller, &entity)
-        .await
-        .map_err(|e| format!("policy evaluation failed: {e}"))?;
+    // Policy, under its own bound.
+    let decision = bounded_policy(rt, token, cfg, receipt, &caller, &entity).await?;
     let decision_json = json!({
         "decision": decision.decision,
         "source": decision.source,

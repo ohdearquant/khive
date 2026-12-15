@@ -159,7 +159,7 @@ pub static EXEC_HANDLERS: [HandlerDef; 9] = [
     },
     HandlerDef {
         name: "exec.identity",
-        description: "Effective exec configuration identity: resolved read roots and their digest, the profile template digest, limits, caps, and binary_digest_timeout_s (the stalled-mount digest guard, independent of run timeout_s). The never set lists canonical path matches, not forbidden program capabilities.",
+        description: "Effective exec configuration identity: resolved read roots and their digest, the profile template digest, limits, caps, and binary_digest_timeout_s (the stalled-mount digest guard, independent of run timeout_s), and policy_timeout_s (the bound on the tool policy decision). The never set lists canonical path matches, not forbidden program capabilities.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[],

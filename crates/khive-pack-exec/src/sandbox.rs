@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use khive_runtime::engine_config::{
     ExecNetworkConfig, ExecSectionConfig, ExecToolProfileConfig,
-    DEFAULT_EXEC_BINARY_DIGEST_TIMEOUT_S,
+    DEFAULT_EXEC_BINARY_DIGEST_TIMEOUT_S, DEFAULT_EXEC_POLICY_TIMEOUT_S,
 };
 
 use crate::tree::digest_hex;
@@ -111,6 +111,8 @@ pub struct Resolved {
     pub timeout_default_s: f64,
     pub timeout_max_s: f64,
     pub binary_digest_timeout_s: u64,
+    /// How long a run waits for its tool policy decision.
+    pub policy_timeout_s: u64,
     pub keep: bool,
     pub limits: Limits,
     pub tool_profiles: Vec<ToolProfile>,
@@ -213,6 +215,9 @@ pub fn resolve(cfg: &ExecSectionConfig) -> Resolved {
         binary_digest_timeout_s: cfg
             .binary_digest_timeout_s
             .unwrap_or(DEFAULT_EXEC_BINARY_DIGEST_TIMEOUT_S),
+        policy_timeout_s: cfg
+            .policy_timeout_s
+            .unwrap_or(DEFAULT_EXEC_POLICY_TIMEOUT_S),
         keep: cfg.keep,
         limits: Limits {
             cpu_seconds: cfg.limits.cpu_seconds,

@@ -2264,3 +2264,43 @@ the schedule.
      receipt ids in fire order; `exec.runs(origin=...)` returns both runs; each run's `store_calls` audit events
      name the actor that created the schedule. A schedule with no creating actor has its fire refused and recorded on
      the schedule row, and no run directory is made. A caller-passed `origin` is refused.
+
+## Amendment 22 (2026-12-15): a bound on the tool policy decision
+
+**Status: Accepted 2026-12-15 (#7950).** It adds one `[exec]` key, `policy_timeout_s`, and one refusal code,
+`policy_time_limit`. A run whose decision arrives within the bound runs as before.
+
+### Context
+
+`exec.run` asks the tool pack for its policy decision before it reads the binary or the tree (Amendment 10). The
+decision reads the caller's grants and policies, and it appends its decision event before it answers (ADR-180
+Amendment 9 item 2). Nothing in the run bounded that wait: it lasted as long as the store took to answer, while the
+binary digest after it already had its own deadline.
+
+### Decision
+
+1. **The key.** `[exec] policy_timeout_s` defaults to 10 seconds and accepts an integer from 1 through 60. A value
+   outside that range is refused when the configuration loads, naming the key. `exec.identity` reports it.
+2. **The bound.** The run waits for the decision at most `policy_timeout_s`. A decision that has not arrived by then
+   is dropped, and the run is refused with `policy_time_limit` and the reason "policy evaluation did not finish
+   within policy_timeout_s (N s)". The refusal's `detail` carries `elapsed_ms` and `time_cap_ms`, and the receipt
+   records no decision. The wait ends when the decision next yields, which it does while it waits for the store's
+   writer or a reader slot; a statement already executing is bounded by the store's own waits.
+3. **Nothing after it.** A run refused at the bound reads nothing after the decision: no binary digest, no tree and
+   no run directory, and it spends no use of a counted grant.
+4. **A late decision event.** A decision event already handed to the store when the decision is dropped can still be
+   recorded. It records a decision, not a run, and the run's receipt is its refusal.
+5. **Unchanged.** The binary digest deadline (Amendment 10) and the run's `timeout_s` are unchanged and independent
+   of this bound.
+
+### Acceptance
+
+109. **Past the bound.** On a store file whose writer is held for a second and a half, a granted run under a
+     one-second bound is refused with the reason above before its tree is read. Its receipt is denied, with
+     `refusal.code` `policy_time_limit`, `time_cap_ms` 1000, `elapsed_ms` from 1000 up to 1500, no decision, and no
+     run directory. Mutation control: waiting for the decision without the bound turns this arm red, because the
+     decision lands when the hold ends and the run goes on to its tree refusal.
+110. **Inside the bound.** The same run with the writer held for half a second: the decision lands from the grant
+     and the run goes on to its tree refusal, with no `refusal` on its receipt. Mutation control: a bound that
+     refuses every decision that waits turns this arm red.
+111. **Load.** `policy_timeout_s` of 0 and of 61 are refused at load, naming the key; 60 loads; the default is 10.
