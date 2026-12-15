@@ -1314,6 +1314,7 @@ pub struct ExecLimitsConfig {
 /// timeout_default_s = 30
 /// timeout_max_s = 600
 /// binary_digest_timeout_s = 10 # 1..=60; independent of run timeout
+/// policy_timeout_s = 10 # 1..=60; bounds the tool policy decision
 /// keep = false
 ///
 /// [exec.limits]
@@ -1345,6 +1346,10 @@ pub struct ExecSectionConfig {
     /// Stalled-mount guard for hashing an authorized binary (1..=60 seconds).
     #[serde(default)]
     pub binary_digest_timeout_s: Option<u64>,
+    /// How long a run waits for its tool policy decision before it is
+    /// refused (1..=60 seconds).
+    #[serde(default)]
+    pub policy_timeout_s: Option<u64>,
     #[serde(default)]
     pub keep: bool,
     #[serde(default)]
@@ -1397,6 +1402,8 @@ pub struct ExecToolProfileConfig {
 
 pub const DEFAULT_EXEC_BINARY_DIGEST_TIMEOUT_S: u64 = 10;
 pub const MAX_EXEC_BINARY_DIGEST_TIMEOUT_S: u64 = 60;
+pub const DEFAULT_EXEC_POLICY_TIMEOUT_S: u64 = 10;
+pub const MAX_EXEC_POLICY_TIMEOUT_S: u64 = 60;
 
 // ---- web fetch/search policy (ADR-175 Amendment 1, carried into ADR-191 D3) ----
 
@@ -2492,6 +2499,16 @@ impl KhiveConfig {
             return Err(ConfigError::InvalidExecConfig {
                 key: "binary_digest_timeout_s".to_string(),
                 reason: format!("must be between 1 and {MAX_EXEC_BINARY_DIGEST_TIMEOUT_S} seconds"),
+            });
+        }
+        let policy_timeout = self
+            .exec
+            .policy_timeout_s
+            .unwrap_or(DEFAULT_EXEC_POLICY_TIMEOUT_S);
+        if !(1..=MAX_EXEC_POLICY_TIMEOUT_S).contains(&policy_timeout) {
+            return Err(ConfigError::InvalidExecConfig {
+                key: "policy_timeout_s".to_string(),
+                reason: format!("must be between 1 and {MAX_EXEC_POLICY_TIMEOUT_S} seconds"),
             });
         }
         self.exec.network.validate()?;

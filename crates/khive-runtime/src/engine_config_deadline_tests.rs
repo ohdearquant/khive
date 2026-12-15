@@ -20,6 +20,27 @@ fn exec_binary_digest_timeout_is_bounded_at_load() {
 }
 
 #[test]
+fn exec_policy_timeout_is_bounded_at_load() {
+    let mut config = KhiveConfig::default();
+    assert_eq!(
+        config
+            .exec
+            .policy_timeout_s
+            .unwrap_or(DEFAULT_EXEC_POLICY_TIMEOUT_S),
+        10
+    );
+    for invalid in [0, MAX_EXEC_POLICY_TIMEOUT_S + 1] {
+        config.exec.policy_timeout_s = Some(invalid);
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::InvalidExecConfig { key, .. }) if key == "policy_timeout_s"
+        ));
+    }
+    config.exec.policy_timeout_s = Some(MAX_EXEC_POLICY_TIMEOUT_S);
+    config.validate().expect("bounded policy timeout override");
+}
+
+#[test]
 fn web_partial_ceiling_config_rejects_incoherent_effective_bounds_at_load() {
     let dir = tempfile::tempdir().unwrap();
     for (default_key, max_key, default, maximum) in [
