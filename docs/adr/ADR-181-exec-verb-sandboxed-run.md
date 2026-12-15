@@ -2267,7 +2267,7 @@ the schedule.
 
 ## Amendment 22 (2026-12-15): a bound on the tool policy decision
 
-**Status: Proposed 2026-12-15.** It adds one `[exec]` key, `policy_timeout_s`, and one refusal code,
+**Status: Accepted 2026-12-15 (#7950).** It adds one `[exec]` key, `policy_timeout_s`, and one refusal code,
 `policy_time_limit`. A run whose decision arrives within the bound runs as before.
 
 ### Context
