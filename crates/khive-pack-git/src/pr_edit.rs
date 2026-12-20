@@ -134,6 +134,7 @@ impl GitPack {
             receipt.result["slug"] = json!(opened.target.slug);
             self.screen_public_text(&opened.target.visibility, params, receipt)?;
             receipt.result["intent"] = json!("comment_pr");
+            receipts::persist(self.runtime(), receipt).await?;
             let caller = super::issue_write::Caller {
                 secret: opened.secret,
                 target: opened.target,
@@ -151,13 +152,16 @@ impl GitPack {
                 .mark_ready(n, expected, authority, receipt, &opened)
                 .await;
         }
+        receipt.result["authority"] = authority.clone();
         let fields = if verb == "git.pr_edit" {
-            edit_fields(params)?
+            let fields = edit_fields(params)?;
+            self.admit_publication(opened.target, params, receipt, "edit_pr")
+                .await?;
+            fields
         } else {
+            receipts::persist(self.runtime(), receipt).await?;
             Map::from_iter([("state".to_string(), json!("closed"))])
         };
-        receipt.result = json!({"number":n, "head_sha":expected, "authority":authority});
-        receipts::persist(self.runtime(), receipt).await?;
         let reply = self
             .api(
                 opened.secret,

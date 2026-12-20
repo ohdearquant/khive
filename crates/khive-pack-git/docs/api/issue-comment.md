@@ -1,5 +1,7 @@
 # Commenting on an issue
 
+[Public write rules](public-writes.md) apply before storing the comment body.
+
 `git.issue_comment(repo, number, body, session_id?)` posts one comment on an
 issue in the configured HTTPS repository. `number` is positive. `body` is
 nonempty and may not contain NUL; the entire serialized input must fit the

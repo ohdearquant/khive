@@ -18,7 +18,9 @@ use super::observed_string;
 use super::{endpoint, number, text, ApiRequest, Failure};
 #[cfg(unix)]
 use crate::local_handlers::checked_policy;
-use crate::receipts::{self, Receipt};
+#[cfg(unix)]
+use crate::receipts;
+use crate::receipts::Receipt;
 #[cfg(unix)]
 use crate::sql::sql;
 use crate::GitPack;
@@ -86,7 +88,9 @@ impl GitPack {
             return Err(Failure::refused("remote_response"));
         }
         if verb == "git.issue_comment" {
-            receipt.result = json!({"number":n, "intent":"comment_issue"});
+            receipt.result = json!({"number":n,"slug":caller.target.slug});
+            self.admit_publication(caller.target, params, receipt, "comment_issue")
+                .await?;
             return self.publish_comment(n, params, receipt, &caller).await;
         }
         if state == "closed" {
@@ -110,7 +114,6 @@ impl GitPack {
         caller: &Caller<'_>,
     ) -> Result<Value, Failure> {
         let body = text(params, "body")?;
-        receipts::persist(self.runtime(), receipt).await?;
         let invalid = || Failure::unknown("remote_response");
         let pr = receipt.verb == "git.pr_comment";
         let slug = &caller.target.slug;

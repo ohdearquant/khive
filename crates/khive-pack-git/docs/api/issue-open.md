@@ -15,7 +15,7 @@ A durable intent precedes one POST. Success returns `repo`, `slug`, `number`,
 `url`, `state: "open"` and `receipt_id`. The response must show the exact sent
 title and body, a positive number, its repository-bound issue URL, the open state,
 the verified author and no pull request marker. The receipt keeps that identity.
-This verb adds no text scanner or second approval.
+[Public write rules](public-writes.md) apply before storing the title and body.
 
 A definite platform rejection is `not_committed`. A lost, timed-out or invalid
 post-send response is `unknown`, with no automatic retry. `git.reconcile` leaves

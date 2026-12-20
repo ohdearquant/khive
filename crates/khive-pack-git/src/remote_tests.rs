@@ -158,6 +158,10 @@ struct State {
     update_read_at: Vec<std::time::Duration>,
     /// A read after an accepted update never answers.
     update_read_hangs: bool,
+    /// Check that each write's text intent is durable before the stand-in effects it.
+    observe_publication: bool,
+    /// How many writes that check ran on.
+    observed_publications: usize,
 }
 /// Whether a query is the one the listing verbs send. The branch delete asks the same
 /// resource for open pull requests filtered by head, which this must not answer.
@@ -348,6 +352,16 @@ impl RemoteTransport for Recording {
         crate::remote_transport::fetch_native(Path::new("git"), None, request, true).await
     }
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError> {
+        let observe = request.method != "GET" && {
+            let mut s = self.state.lock().unwrap();
+            if s.observe_publication {
+                s.observed_publications += 1;
+            }
+            s.observe_publication
+        };
+        if observe {
+            public_text_tests::check_intent(&self.receipt_runtime, &request).await;
+        }
         if self.read_hangs(token, &request) {
             return std::future::pending().await;
         }
@@ -1092,6 +1106,8 @@ impl Fixture {
                 update_sent_at: None,
                 update_read_at: Vec::new(),
                 update_read_hangs: false,
+                observe_publication: false,
+                observed_publications: 0,
             }),
         });
         let mut builder = VerbRegistryBuilder::new();
@@ -1275,6 +1291,9 @@ include!("remote_tests/pull_request_change_tests.rs");
 
 #[path = "remote_tests/pr_comment_tests.rs"]
 mod pr_comment_tests;
+
+#[path = "remote_tests/public_text_tests.rs"]
+mod public_text_tests;
 
 include!("remote_tests/pull_request_ready_tests.rs");
 
