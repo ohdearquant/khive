@@ -2304,3 +2304,29 @@ binary digest after it already had its own deadline.
      and the run goes on to its tree refusal, with no `refusal` on its receipt. Mutation control: a bound that
      refuses every decision that waits turns this arm red.
 111. **Load.** `policy_timeout_s` of 0 and of 61 are refused at load, naming the key; 60 loads; the default is 10.
+
+## Amendment 23 (2026-12-22): a run makes no System V object
+
+**Status: Accepted 2026-12-22.** Changes every run's profile, so both template digests change.
+
+### Context
+
+System V shared memory segments, semaphore sets and message queues belong to the host, not to the process that made
+them. They stay until something removes them or the host restarts, and the host allows few of them. The profile's
+default deny does not cover making one: on macOS 27.2 a run under it made one of each kind, and was refused the call
+that removes it. A run could therefore leave objects behind, and could use up a limit that every program on the host
+shares. POSIX shared memory is refused by the default deny.
+
+### Decision
+
+1. **Rule.** The template ends with `(deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_msgget))`. These
+   three calls are the only way to make a System V object or to find one by its key. It holds for every run, networked
+   runs and runs with a tool profile included, and no setting lifts it.
+2. **Effect.** A tool that needs System V objects does not work in a run. The call fails with `EPERM`.
+
+### Acceptance
+
+112. **Profile.** The rule appears once in the rendered template.
+113. **Seatbelt.** Under the rendered profile a lookup of a key that nothing holds fails with `EPERM` for all three
+     kinds. Control: with the rule taken out of the profile the same lookups fail with `ENOENT`, so the calls got past
+     the profile. No arm makes an object.

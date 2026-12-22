@@ -157,6 +157,7 @@ jobs:
           if base=$(git rev-parse --verify "${HEAD_SHA}^1") \
               && changed=$(git diff --name-only --no-renames "$base" "$HEAD_SHA" -- \
                 crates/khive-pack-git \
+                crates/khive-pack-exec \
                 crates/khive-runtime/Cargo.toml crates/khive-runtime/src/lib.rs \
                 ':(glob)crates/khive-runtime/src/daemon*.rs' \
                 crates/khive-runtime/src/daemon \
@@ -517,8 +518,9 @@ jobs:
       #
       # Own-repository branches under the prefixes below may use the two Linux
       # shards when the protected-path classifier explicitly says macOS is not
-      # required. Runtime daemon or Git pack changes retain the single useful
-      # macOS PR shard whatever the prefix; an unreadable change list does too.
+      # required. Runtime daemon, Git pack or exec pack changes retain the single
+      # useful macOS PR shard whatever the prefix; an unreadable change list
+      # does too.
       # The head-repository check keeps the rule to branches of this
       # repository: a pull request from a fork runs the three-job matrix
       # whatever its branch is called.

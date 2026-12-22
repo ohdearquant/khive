@@ -702,6 +702,10 @@ pub fn render_profile(
     for root in cache_roots {
         writes.push(format!("(subpath {})", quote(root)));
     }
+    // ADR-181 Amendment 23: the default deny does not stop a run from making
+    // System V shared memory, semaphores or message queues, and those outlive
+    // the run. The last rule below refuses the three calls that make or find one.
+    //
     // ADR-181 Amendment 9: these name and path matches apply to each sandboxed
     // launch, not only to the registered binary.
     let mut denies: Vec<String> = vec![
@@ -727,7 +731,8 @@ pub fn render_profile(
          (allow file-map-executable {maps})\n\
          (allow file-write* {writes})\n\
          (allow file-write-data (literal \"/dev/null\"))\n\
-         (allow network-bind network-outbound {sockets})\n",
+         (allow network-bind network-outbound {sockets})\n\
+         (deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_msgget))\n",
         denies = denies.join(" "),
         reads = reads.join(" "),
         metadata = metadata.join(" "),
