@@ -33,7 +33,11 @@ fn profile_names_run_dir_and_roots_only() {
     assert!(p.contains("(subpath \"/opt/py\")"));
     assert!(!p.contains("/Users"));
     assert_eq!(network_rules(&p), vec![RUN_1_SOCKETS]);
+    assert_eq!(p.matches(SYSTEM_V_RULE).count(), 1);
 }
+
+/// The rule that refuses the calls which make or find a System V object.
+const SYSTEM_V_RULE: &str = "(deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_msgget))";
 
 /// The one network rule a profile for `/private/tmp/run-1` may carry.
 const RUN_1_SOCKETS: &str = "(allow network-bind network-outbound (subpath \"/private/tmp/run-1\") (subpath \"/private/tmp/run-1.tmp\"))";
@@ -1348,6 +1352,50 @@ fn sandboxed_run_reaches_a_named_file_and_directory_and_nothing_beside_them() {
     assert!(!run_with("/bin/cat", &listed.join("entry")));
     assert!(!run_with("/bin/ls", &written));
     assert!(!run_template("/bin/ls", &listed));
+}
+
+/// System V objects outlive the process that makes them, and the default deny
+/// does not cover them. Each arm looks up a key that nothing holds, so no arm
+/// makes an object: the system answers `ENOENT` when the call reaches it and
+/// `EPERM` when the profile refuses the call.
+#[cfg(target_os = "macos")]
+#[test]
+fn sandboxed_run_makes_and_finds_no_system_v_object() {
+    if !Path::new(SANDBOX_EXEC).exists() {
+        return;
+    }
+    const PERL: &str = "/usr/bin/perl";
+    const LOOKUP: &str = "print join q(,), map {; defined $_->() ? q(found) : $! + 0 } \
+        sub { shmget(0x6b686976, 1, 0) }, sub { semget(0x6b686976, 1, 0) }, \
+        sub { msgget(0x6b686976, 0) };";
+    assert!(Path::new(PERL).exists(), "{PERL} drives these arms");
+    let run = tempfile::tempdir().expect("run directory");
+    let run_dir = std::fs::canonicalize(run.path()).expect("canonical run directory");
+    let answers = |rule: Option<&str>| {
+        let mut profile = render_profile(&run_dir, &[], &[], &[]);
+        if let Some(rule) = rule {
+            assert!(profile.contains(rule), "{profile}");
+            profile = profile.replace(rule, "");
+        }
+        let profile_path = run_dir.join("profile.sb");
+        std::fs::write(&profile_path, profile).expect("write profile");
+        let output = std::process::Command::new(SANDBOX_EXEC)
+            .arg("-f")
+            .arg(&profile_path)
+            .args([PERL, "-e", LOOKUP])
+            .output()
+            .expect("launch sandboxed perl");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("utf-8 answers")
+    };
+
+    let (missing, refused) = (libc::ENOENT, libc::EPERM);
+    // Control: without the rule every call gets past the profile.
+    assert_eq!(
+        answers(Some(SYSTEM_V_RULE)),
+        format!("{missing},{missing},{missing}")
+    );
+    assert_eq!(answers(None), format!("{refused},{refused},{refused}"));
 }
 
 /// Acceptance on a host with a GPU. The probe is `tests/fixtures/metal_probe.swift`,

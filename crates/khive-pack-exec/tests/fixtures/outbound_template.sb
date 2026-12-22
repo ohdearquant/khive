@@ -14,6 +14,7 @@
 (allow file-write* (subpath "/private/tmp/run-1") (subpath "/private/tmp/run-1.tmp"))
 (allow file-write-data (literal "/dev/null"))
 (allow network-bind network-outbound (subpath "/private/tmp/run-1") (subpath "/private/tmp/run-1.tmp"))
+(deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_msgget))
 (allow network-outbound (remote ip4 "*:*"))
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (deny network-outbound (remote ip "localhost:*"))

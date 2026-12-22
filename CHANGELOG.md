@@ -387,6 +387,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `lettre` 0.11.26 (RUSTSEC-2026-0665 to RUSTSEC-2026-0669). A long outbound email body could take
   quadratic time to prepare for SMTP.
+- `exec.run` on macOS refuses System V shared memory, semaphores and message queues. Such an object
+  outlived the run that made it and counted against a limit the whole host shares. The profile
+  template digests in `exec.identity` change.
 
 ## [0.28.0] - 2026-12-09
 
