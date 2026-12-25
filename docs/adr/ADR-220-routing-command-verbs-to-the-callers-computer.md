@@ -573,3 +573,114 @@ it received.
   The computer has no verb listing the shares addressed to an actor, so the receiver learns of a
   share from the sender's own message carrying the share id and the tree.
 - Sharing from one computer to another: the files are read on the sending caller's machine.
+
+## Amendment 2 (2026-12-25) - `tool` leaves the command-running set
+
+**Status**: Proposed. The ADR's Accepted status and Amendment 1 stand unchanged.
+
+**Requirement.** A client with one khive entry reaches every registered tool, whichever machine runs
+it. This amendment lets a client that has a computer also reach the tools the store runs, without
+letting the store run that client's commands.
+
+**Grounding commit:** `fe215998b0ec14fb449292f8bb15b3d6677b0efb`
+
+### Context
+
+Section 6 puts `tool` in the command-running set, so for a caller with a `[computer]` table every
+`tool.*` operation goes to the computer or is refused with `runs_on_computer`. Since then ADR-180
+Amendment 9 added `tool.call`, which runs a registered tool through a mount of the store. A tool
+that needs a credential or a machine the caller does not hold belongs behind such a mount, and
+exactly the callers with a computer cannot reach it.
+
+Facts at the grounding commit:
+
+- `COMMAND_RUNNING_PACKS` lists `exec`, `git`, `code`, `workspace` and `tool`. Source:
+  `crates/khive-runtime/src/engine_config_computer.rs` line 30. An unrouted pack in that list is
+  placed as `RunsOnComputer`. Source: `crates/khive-mcp/src/server/computer_routing.rs` lines
+  110-121.
+- Of the `tool` verbs, only `tool.call` dispatches another verb. It refuses an `exec:` row and runs
+  a `khive:<pack>` row by dispatching the verb of that name in the same process. Source:
+  `crates/khive-pack-tool/src/handlers/call.rs` lines 83-156 and 792.
+- So `tool` cannot simply be taken out of the list: a `khive:git` row would then run a git verb on
+  the store's machine for a caller whose git verbs belong on its computer. The bridge cannot see
+  this, because `tool.call` may name its row by id and the row is in the store.
+
+### Decision
+
+1. **The set.** The command-running set is `exec`, `git`, `code` and `workspace`. `tool` stays a
+   routable pack: listed in `packs` it is the computer's, as today; not listed, it is the store's.
+2. **The caller's refused packs travel with its request.** For a caller with a `[computer]` table
+   the routing process sends the store, beside the caller's identity, the list of packs the store
+   must not run for it: the command-running set and every pack in `packs`. The store keeps the list
+   with the request's identity, so every dispatch made while serving that request sees it, whichever
+   verb makes it. A dispatch of a verb of a listed pack is refused with `runs_on_computer` and
+   `not_committed` before the verb runs. This covers `tool.call(tool, args)`, the stored call of
+   `tool.call(request_id)`, and any other verb that dispatches a verb. `tool.call` makes the check at
+   its source step (ADR-180 Amendment 9 item 6, step 3), so no use of a grant is spent, and records
+   `refused` with `runs_on_computer`, which joins the closed list of its item 9. In-process mode and
+   `kkernel exec` apply the same list to what they dispatch themselves.
+3. **Scheduled actions.** A scheduled action fires later, without the caller's request. For a caller
+   with a `[computer]` table, `schedule.schedule` is therefore also refused with `runs_on_computer`
+   when its action, or an action nested in it, names `tool.call`. The routing process refuses it as
+   section 6 says, and the store refuses it when a nested dispatch reaches `schedule.schedule` with
+   the list of item 2 present.
+4. **An old daemon does not ignore the list.** The daemon protocol version is raised. A daemon
+   without this amendment refuses the request by the existing version rule.
+5. **Mounts beside computers.** The sentence under Not covered that such a deployment configures no
+   mount whose tools run commands is narrowed. It configures no mount whose tools run a caller's
+   command on the store's machine. A mounted tool that asks another machine to act is allowed, and
+   tool policy decides who may call it (ADR-180 Amendment 18).
+6. **One place to ask.** With `tool` at the store, a caller asks there for every tool, with
+   `tool.request`, also for a program that `exec.run` starts on its computer. The deployment writes
+   the computer's row and the computer's grant from the store's row and decision, in the same act
+   that writes both rows, and gives both rows the same name. The name in the computer's refusal is
+   therefore the name of the store row to request, and the refusal still reaches the caller unchanged
+   (section 4). The computer's grant is never wider than the store's decision: it carries the same
+   actor, expiry and number of uses, the computer counts the uses, and a grant withdrawn at the store
+   is withdrawn on the computer by the same path. Until the computer's grant is written or withdrawn,
+   the computer decides by what it holds.
+
+Options considered:
+
+- **(a) Mount the tools on each computer and keep `tool` there.** Rejected: each computer would then
+  hold the credentials that the mount exists to keep away from it.
+- **(b) Let `tool.call` refuse the command-running packs for every caller.** Rejected: a caller
+  without a computer runs `git` rows through `tool.call` today, and it keeps that.
+- **(c) Send the list with the request.** Chosen.
+
+Section 1 says that the daemon carries no routing rule. That stays true: the list says what this
+request may not run, and the daemon neither knows the computer nor sends anything to it.
+
+### Acceptance
+
+Each arm is stated before code exists.
+
+1. A caller with a `[computer]` table whose `packs` omit `tool` runs `tool.suggest` and a mounted
+   `read` tool through `tool.call`. Both are answered by the store and the computer receives nothing.
+2. The same caller calls `tool.call` on a `khive:git` row that policy allows, by name and by row id.
+   Each is refused with `runs_on_computer` and the git verb is never entered. Control: a caller
+   without the table runs the same row.
+3. A granted request that stores that call is refused the same way when it is resumed, and its use is
+   not spent.
+4. `schedule.schedule` with a `tool.call` action, plain and nested, is refused for that caller, also
+   when `tool.call` itself dispatches `schedule.schedule`. The store holds no new scheduled event.
+5. With `tool` listed in `packs`, arm 1's `tool.suggest` is answered by the computer, as today.
+6. A daemon of the previous protocol version refuses arm 2's request and enters no verb.
+7. With item 2's check removed, arm 2 enters the git verb.
+
+### Consequences
+
+- One khive tool now reaches the store's mounted tools and the computer's commands.
+- With `tool` at the store, the caller cannot reach the computer's own `tool.*` verbs through this
+  tool. The two registries stay separate: a program that runs on a computer needs a row in the store
+  to be found and requested, and a row and a grant on the computer to run (item 6).
+- A grant given at the store has no effect on the computer before the deployment has written it there,
+  and a grant withdrawn at the store still works there until the withdrawal is written.
+- The list is applied for the caller's own safety. A caller that drops its table drops the list, as
+  it drops section 6 today.
+- Clients and the daemon are upgraded together.
+
+### Not covered
+
+- A verb of the computer's own `computer.*` pack that requests a grant there.
+- How a deployment carries rows, grants and withdrawals from the store to a computer.
