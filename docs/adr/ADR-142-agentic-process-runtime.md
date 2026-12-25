@@ -296,3 +296,114 @@ For native tailnet TCP requests, the remote peer's class allowlist must name the
 execute. [ADR-137, Amendment 2, Decision 2](ADR-137-tailnet-wire-transport.md)
 applies this amendment's ordinary-dispatch rule to that transport. Ordinary mounted reachability does not grant
 remote permission or require a process attachment.
+
+## Amendment 2 (2026-12-25): the caller's context on a mounted call, and who starts a mount
+
+**Status**: Proposed. It amends two rules of the 2026-09-08 amendment: that each runtime starts its
+configured subprocesses at boot, and what a `tools/call` carries. The rest of that amendment stands.
+
+**Grounding commit:** `fe215998b0ec14fb449292f8bb15b3d6677b0efb`
+
+### Context
+
+- A mounted server receives the tool's name and its arguments and nothing else. Source:
+  `crates/khive-mounts/src/client.rs` lines 375-380. It cannot tell which caller a call is for,
+  cannot write its own record under that caller, and cannot name the khive receipt the call belongs
+  to.
+- The registry build starts the mounts, and both the daemon and an ordinary stdio client build one.
+  Source: `crates/khive-mcp/src/serve.rs` line 523; `crates/khive-mcp/src/server.rs` lines 213-220.
+  A client that forwards every request still starts its own copy of each server, with the mount's
+  credential in that client's environment. Only a client under `KHIVE_DAEMON_ONLY=1` (ADR-049
+  Amendment 19) starts none, and that mode refuses a `[computer]` table.
+- The whole mount table is part of the configuration identity that a client and the daemon compare.
+  Source: `crates/khive-mcp/src/server/config_id.rs` lines 433-442. Adding one mount therefore needs
+  the same edit in every client's file at once.
+
+### Decision
+
+1. **The context.** Every `tools/call` that khive sends to a mount carries, in the request's `_meta`,
+   one key `khive/call` with an object of exactly three fields:
+   - `version`: 1.
+   - `actor`: the label of the caller's resolved actor, the same string the call's audit row records,
+     or null for an anonymous caller.
+   - `call_id`: the id of the `tool_called` event under which `tool.call` records this call (ADR-180
+     Amendment 9 item 11), or null when the call did not come through `tool.call`.
+
+   khive writes it and a caller cannot: arguments go in `arguments`, and a member named `_meta`
+   inside them is an ordinary argument. The context is not part of the pinned definition or of its
+   digest. It counts toward the 4 MiB frame limit.
+
+2. **What a server may conclude.** `actor` is attribution. It is as strong as the identity in the
+   frame that brought the request to the daemon (ADR-096), and it is not a credential. khive has
+   decided the gate and tool policy before the call is sent, and the server may refuse more. `call_id`
+   names one call. It is not a retry key: a retry is a new call with a new id. A tool that must
+   recognize a retry takes its own key as an argument from the caller.
+
+3. **One owner.** A mount's process is started by the process that serves requests with it:
+   - the resident daemon, at boot;
+   - a process that is configured to serve its own requests: `KHIVE_NO_DAEMON=1`, an in-memory main
+     store, and the `kkernel exec` forms that always dispatch locally;
+   - `kkernel mount repin`, for its discovery, as today.
+
+   Any other stdio or `kkernel exec` client starts no mount process, at boot or later, and needs no
+   mount credential in its environment. It keeps the mount names for collision checks and reads the
+   stored pins for its catalog.
+
+4. **Local fallback.** When such a client falls back to local dispatch (ADR-049 Amendment 14), a
+   mounted call is refused with `tool_error`, reason `mount_not_started`, `sent` false and
+   `not_committed`. It does not start the server. `tool.call` records it as `failed`, and the reason
+   joins the closed list of ADR-180 Amendment 9 item 9.
+
+5. **Identity.** The mount table leaves the configuration identity. It was compared so that a client
+   would not be served with mounts other than its own; under item 3 the serving process's table is
+   the only one that runs anything. The daemon's table and stored pins are the truth, and `verbs()`
+   answered by the daemon shows them. A client's file may omit `[[mounts]]`. The rest of the identity
+   is unchanged, and the version tag of the hashed section is raised.
+
+Options considered:
+
+- **Pass the actor as an argument.** Rejected: a caller could write it, and the pinned input schema
+  of every tool would need the field.
+- **Hash the mount table separately and let a mismatch only warn.** Rejected: the client's table
+  would still have no use, and a warning on every request says nothing a caller can act on.
+- **Require `KHIVE_DAEMON_ONLY=1` for clients of a daemon with mounts.** Rejected: that mode refuses
+  local routes a client may need, `[computer]` among them.
+
+### Acceptance
+
+1. A fixture server records its `tools/call` requests. A call through `tool.call` by a named actor
+   carries that actor and the id that `get` resolves to its `tool_called` event. A resumed stored call
+   carries the id of its own event. Two actors' calls through one daemon carry their own labels, and
+   an anonymous caller's carries null.
+2. An argument object with a member `_meta` naming another actor reaches the server inside
+   `arguments`, and `khive/call` still names the caller. The definition digest is the same with and
+   without a context.
+3. With a daemon serving one mount, three stdio clients and one `kkernel exec` that forwards start no
+   process: the fixture's start count stays 1. Each client runs a mounted call. Their environments do
+   not hold the credential's variable.
+4. A client whose daemon is gone and whose fallback is permitted gets `mount_not_started` for a
+   mounted call, the start count is unchanged, and a native read in the same batch succeeds.
+5. `KHIVE_NO_DAEMON=1` starts the mount and serves the call.
+6. A client whose file has no `[[mounts]]`, and one whose table differs, are both served by the
+   daemon, and both see the daemon's mounted verbs in `verbs()`. A client with a different database or
+   a different `[git_write]` table is still refused for a configuration mismatch.
+7. With item 3 removed, arm 3's count rises above 1. With item 1 removed, arm 1 finds no context.
+
+### Consequences
+
+- The upgrade changes every configuration identity once, so clients and the daemon are replaced
+  together. After it, adding a mount is an edit of the daemon's file and a daemon restart.
+- A caller whose own file names no mount can now reach the daemon's mounts. The gate and tool policy
+  decide that call, not the difference between two files.
+- A deployment without a daemon that relied on fallback for mounted calls sets `KHIVE_NO_DAEMON=1`.
+- Unchanged: one process per mount, one call at a time, 32 waiting calls, one restart, and
+  `timeout_ms` counting the wait. A server whose work outlasts the timeout returns a job id and
+  offers a read of its state. A deployment that must not let a slow tool hold up another configures
+  two mounts.
+
+### Not covered
+
+- A credential chosen by caller (ADR-180 Amendment 9, decision line).
+- Restarting a mount, or adding one, without restarting the daemon.
+- Returning the text of a server's own error. A server that refuses with a reason returns it as an
+  ordinary result.

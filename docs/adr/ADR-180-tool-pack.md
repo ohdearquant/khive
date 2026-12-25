@@ -2531,5 +2531,88 @@ saved call rules in Amendment 14.
    deny stops both. Keep Amendment 14 acceptance 13 unchanged. Searching the alias for a grant or
    checking policy before the live grant must fail these tests.
 
+## Amendment 18 (2026-12-25): a mounted tool is called through `tool.call`
+
+**Status**: Proposed. It replaces the first entry of Amendment 9's "What this amendment does not change", which left
+every mounted verb directly callable without tool policy, and adds one field to `tool.describe`. It does not change the
+status of the base ADR or of earlier amendments.
+
+**Grounding commit:** `fe215998b0ec14fb449292f8bb15b3d6677b0efb`
+
+### Problem
+
+A policy, a grant or a deny on a mounted tool holds only on the path that asks for it. The same caller can write
+`<server>.<tool>(...)`, which passes the ADR-018 gate and never reads tool policy, so a deployment that decides who may
+use a mounted tool has decided nothing. Amendment 9 left this open because the gate cannot tell a dispatch made by
+`tool.call` from a direct one. The verb registry can, because `tool.call` is its caller.
+
+### Decision
+
+1. **Closed by default.** A mounted verb runs only when `tool.call` dispatches it for an `mcp:` row, after the decision,
+   the record and the use of Amendment 9 item 6. That includes the stored call of `tool.call(request_id)` (Amendment 14).
+   Every other dispatch of `<server>.<tool>` is refused with `use_tool_call` and `not_committed`: a request over MCP,
+   `kkernel exec`, a scheduled action when it fires, and a verb of any pack that dispatches another verb. The error names
+   the mount, the verb and `tool.call`.
+
+2. **How the registry knows.** The registry gets one more entry, which takes the call's context: the caller's actor and
+   the id of the `tool_called` event, the values ADR-142 Amendment 2 sends to the server. Only `tool.call` step 5 uses it.
+   The context is a value passed between the two in the process. It is not a parameter, a frame field or anything a request
+   can hold, so no caller can claim it. A `khive:` row that names a mounted verb goes through the ordinary entry and is
+   refused.
+
+3. **Where the refusal stands.** The gate decides first, exactly as today, then the refusal is given, before the catalog
+   is refreshed and before the server is contacted. The ordinary audit row records the refused dispatch. The gate's
+   requests, its rules and ADR-018 do not change: a gate rule on the mounted verb applies to the inner dispatch, and a
+   remote peer's class (ADR-137 Amendment 2) must allow both `tool.call` and the mounted verb.
+
+4. **An operator can open a mount.** `[[mounts]]` takes an optional boolean `direct_calls`, false when absent. With `true`
+   the mount's verbs also run directly, under the gate alone, as before this amendment. It is for a deployment that does
+   not load the `tool` pack or does not use tool policy. Without the pack, a mount with `direct_calls` false serves
+   nothing, and boot logs a warning that names the mount and both remedies.
+
+5. **The catalog says so.** `verbs()` and `help=true` on a mounted verb still answer, and each entry carries
+   `call_via: "tool.call"` when the mount is closed.
+
+6. **`tool.describe` gives the call.** Its answer gains `run`, which says how the described row is run:
+   - `khive:` and `mcp:` rows: `{"verb": "tool.call", "args": {"tool": "<row name>", "args": {}}}`.
+   - `exec:` rows: `{"verb": "exec.run", "args": {"tool": "<row name>"}, "needs": ["tree"]}`.
+   - every other source: null.
+
+   It is derived from the row's source on each read and is not stored. It grants nothing and does not say whether the call
+   would be allowed; `tool.check` does. `tool.call` and `exec.run` stay two verbs, because a sandboxed run needs a tree,
+   declared write paths and limits, and returns a receipt and a tree.
+
+Options considered:
+
+- **Ask tool policy on the direct path as well.** Rejected: the registry would have to resolve a tool row, record a
+  decision, spend a use and write a receipt, which is `tool.call` a second time.
+- **Close it with a gate rule.** Rejected in Amendment 9: the gate sees both dispatches alike.
+- **Leave it open by default.** Rejected: an operator who writes a policy and forgets the field would have an open path
+  and no sign of it. With the closed default, forgetting it gives a refusal that names the remedy.
+
+### Acceptance for Amendment 18
+
+1. With a mounted tool and an `allow` policy, `tool.call` returns its result, and `<server>.<tool>` called directly is
+   refused with `use_tool_call`. The fixture server's log holds one `tools/call`. The refused dispatch has an audit row.
+2. A `deny` policy refuses `tool.call`, and the direct call is refused too. Control: with `direct_calls = true` the direct
+   call runs in spite of the `deny`.
+3. The direct form is refused from MCP, from `kkernel exec`, from a scheduled action when it fires, and from inside a verb
+   that dispatches another verb. A resumed stored call runs once.
+4. A `khive:<server>` row naming the mounted verb, allowed by policy, is refused and the server receives nothing.
+5. For a caller the gate denies, the refusal is the gate's, by either path.
+6. A `[[mounts]]` table without the field starts closed. A build without this amendment refuses a file that sets the field,
+   since the table is closed to unknown keys.
+7. A registry with a mount and no `tool` pack logs the warning, and with `direct_calls = true` it logs none and serves.
+8. `tool.describe` returns the three forms of `run`. The `run` of a `read` `khive:` row, dispatched as given, returns the
+   verb's result.
+9. With item 1's refusal removed, arms 1 to 4 turn red.
+
+### Consequences
+
+- A deployment that calls mounted verbs directly changes: it registers the tools and uses `tool.call`, or sets
+  `direct_calls = true`. A stored schedule with a direct mounted action fails when it fires until one of the two is done.
+- `docs/packs/mounts.md` shows the direct form as the ordinary one and changes with the implementation.
+- Tool policy is still decided for the actor the request carries. It is as strong as that identity (ADR-096).
+
 [issue-6704]: https://github.com/ohdearquant/khive/issues/6704
 [issue-6710]: https://github.com/ohdearquant/khive/issues/6710
