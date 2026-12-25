@@ -2533,9 +2533,11 @@ saved call rules in Amendment 14.
 
 ## Amendment 18 (2026-12-25): a mounted tool is called through `tool.call`
 
-**Status**: Proposed. It replaces the first entry of Amendment 9's "What this amendment does not change", which left
-every mounted verb directly callable without tool policy, and adds one field to `tool.describe`. It does not change the
-status of the base ADR or of earlier amendments.
+**Status**: Proposed. It replaces two rules that left every mounted verb directly callable without tool policy: the
+first entry of Amendment 9's "What this amendment does not change", and the rule of ADR-142's 2026-09-08 amendment that
+ordinary `request(ops)` and `kkernel exec` call a configured `<mount>.<tool>`. That dispatch is now closed unless the
+mount sets `direct_calls`. It adds one field to `tool.describe`. It does not change the status of the base ADR or of
+earlier amendments.
 
 **Requirement.** A client with one khive entry reaches every registered tool, whichever machine runs it. This amendment
 makes `tool.call` the one way to a tool behind a mount, so that the policy deciding who may call it holds on every path,

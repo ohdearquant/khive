@@ -300,7 +300,9 @@ remote permission or require a process attachment.
 ## Amendment 2 (2026-12-25): the caller's context on a mounted call, and who starts a mount
 
 **Status**: Proposed. It amends two rules of the 2026-09-08 amendment: that each runtime starts its
-configured subprocesses at boot, and what a `tools/call` carries. The rest of that amendment stands.
+configured subprocesses at boot, and what a `tools/call` carries. A third rule of that amendment, that
+ordinary `request(ops)` and `kkernel exec` call a mounted verb directly, is changed by ADR-180
+Amendment 18: that dispatch is closed unless the mount sets `direct_calls`. The rest stands.
 
 **Requirement.** A client with one khive entry reaches every registered tool, whichever machine runs
 it. A mounted server is where a tool that needs another machine or a credential runs. This amendment
