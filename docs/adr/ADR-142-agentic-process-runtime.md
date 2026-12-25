@@ -302,6 +302,10 @@ remote permission or require a process attachment.
 **Status**: Proposed. It amends two rules of the 2026-09-08 amendment: that each runtime starts its
 configured subprocesses at boot, and what a `tools/call` carries. The rest of that amendment stands.
 
+**Requirement.** A client with one khive entry reaches every registered tool, whichever machine runs
+it. A mounted server is where a tool that needs another machine or a credential runs. This amendment
+lets one such server serve every client of the daemon and tells it whom each call is for.
+
 **Grounding commit:** `fe215998b0ec14fb449292f8bb15b3d6677b0efb`
 
 ### Context

@@ -578,6 +578,10 @@ it received.
 
 **Status**: Proposed. The ADR's Accepted status and Amendment 1 stand unchanged.
 
+**Requirement.** A client with one khive entry reaches every registered tool, whichever machine runs
+it. This amendment lets a client that has a computer also reach the tools the store runs, without
+letting the store run that client's commands.
+
 **Grounding commit:** `fe215998b0ec14fb449292f8bb15b3d6677b0efb`
 
 ### Context
@@ -626,6 +630,15 @@ Facts at the grounding commit:
    mount whose tools run commands is narrowed. It configures no mount whose tools run a caller's
    command on the store's machine. A mounted tool that asks another machine to act is allowed, and
    tool policy decides who may call it (ADR-180 Amendment 18).
+6. **One place to ask.** With `tool` at the store, a caller asks there for every tool, with
+   `tool.request`, also for a program that `exec.run` starts on its computer. The deployment writes
+   the computer's row and the computer's grant from the store's row and decision, in the same act
+   that writes both rows, and gives both rows the same name. The name in the computer's refusal is
+   therefore the name of the store row to request, and the refusal still reaches the caller unchanged
+   (section 4). The computer's grant is never wider than the store's decision: it carries the same
+   actor, expiry and number of uses, the computer counts the uses, and a grant withdrawn at the store
+   is withdrawn on the computer by the same path. Until the computer's grant is written or withdrawn,
+   the computer decides by what it holds.
 
 Options considered:
 
@@ -659,14 +672,15 @@ Each arm is stated before code exists.
 
 - One khive tool now reaches the store's mounted tools and the computer's commands.
 - With `tool` at the store, the caller cannot reach the computer's own `tool.*` verbs through this
-  tool. The two registries are separate: a program that runs on a computer needs a row in the store
-  to be found and a row and a grant on the computer to run. Whoever deploys them writes both.
+  tool. The two registries stay separate: a program that runs on a computer needs a row in the store
+  to be found and requested, and a row and a grant on the computer to run (item 6).
+- A grant given at the store has no effect on the computer before the deployment has written it there,
+  and a grant withdrawn at the store still works there until the withdrawal is written.
 - The list is applied for the caller's own safety. A caller that drops its table drops the list, as
   it drops section 6 today.
 - Clients and the daemon are upgraded together.
 
 ### Not covered
 
-- Asking for a grant on the computer when `tool` is the store's. The computer's refusal still names
-  the missing grant. A verb for the request belongs to the computer's own `computer.*` pack, which is
-  specified outside this repository.
+- A verb of the computer's own `computer.*` pack that requests a grant there.
+- How a deployment carries rows, grants and withdrawals from the store to a computer.

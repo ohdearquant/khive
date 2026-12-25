@@ -2537,6 +2537,10 @@ saved call rules in Amendment 14.
 every mounted verb directly callable without tool policy, and adds one field to `tool.describe`. It does not change the
 status of the base ADR or of earlier amendments.
 
+**Requirement.** A client with one khive entry reaches every registered tool, whichever machine runs it. This amendment
+makes `tool.call` the one way to a tool behind a mount, so that the policy deciding who may call it holds on every path,
+and makes `tool.describe` say how each registered tool is run.
+
 **Grounding commit:** `fe215998b0ec14fb449292f8bb15b3d6677b0efb`
 
 ### Problem
