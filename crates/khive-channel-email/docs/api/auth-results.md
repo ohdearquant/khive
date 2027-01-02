@@ -33,7 +33,9 @@ The second of two delimiter layers: the segment scanner above finds `;` boundari
 one finds whitespace boundaries within a segment. Both share the same quoted-pair
 semantics (`\` plus the following character is one atomic unit, regardless of what that
 character is), but this layer never sees `(...)` comments — those were already discarded
-by the segment scanner. A token is returned verbatim, including any retained quote and
+by the segment scanner. Only space, tab, CR and LF separate tokens (RFC 5322 section 3.2.2);
+any other Unicode space is part of the value that holds it (RFC 6532 section 3.2). A token is
+returned verbatim, including any retained quote and
 backslash characters; it is never unquoted.
 
 Before tokenizing, `normalize_delimiter_cfws` removes whitespace immediately around
