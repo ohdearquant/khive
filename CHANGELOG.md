@@ -286,6 +286,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Added: `gtd.assign` takes `to` as an alias for `assignee`.** A request that supplies both
   spellings is refused, even when they agree or one is null (#7558).
 
+### Email
+
+- Tokens of an `Authentication-Results` header are separated by space, tab, CR and LF alone
+  (RFC 5322 section 3.2.2). Another Unicode space is now part of the value that holds it
+  (RFC 6532 section 3.2).
+
 ### Tool registry
 
 - **Registry rows can store and return a body.** `tool.register` accepts text or an existing blob reference as a body rendition. `tool.read` returns its text under the registry decision, optionally restricted to a line range. `tool.ingest` can read skill files under the configured import root and store their bodies. `tool.describe` and `tool.suggest` report body presence and size. Body text is not indexed for suggestion (#7606).

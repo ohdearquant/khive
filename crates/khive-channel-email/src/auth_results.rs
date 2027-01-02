@@ -166,6 +166,13 @@ fn split_top_level_segments(raw: &str) -> Vec<String> {
     segments
 }
 
+/// The characters that separate tokens in a structured header field: space and tab, with the CR
+/// and LF of a folded line (RFC 5322 section 3.2.2). Any other Unicode space is part of the value
+/// that holds it (RFC 6532 section 3.2).
+fn is_separator(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
 /// Split one top-level `resinfo` segment (from [`split_top_level_segments`])
 /// into whitespace-delimited tokens, quote-aware. Malformed quoted input is
 /// retained as one atomic token through EOF rather than resuming whitespace
@@ -196,7 +203,7 @@ fn split_top_level_ws(segment: &str) -> Vec<String> {
                 in_quotes = true;
                 current.push(c);
             }
-            c if c.is_whitespace() => {
+            c if is_separator(c) => {
                 if !current.is_empty() {
                     tokens.push(std::mem::take(&mut current));
                 }
@@ -243,9 +250,9 @@ fn normalize_delimiter_cfws(segment: &str, property_names: bool) -> String {
             in_property_name = false;
             in_value = true;
             normalized.push(current);
-        } else if current.is_whitespace() {
+        } else if is_separator(current) {
             let start = index;
-            while index + 1 < chars.len() && chars[index + 1].is_whitespace() {
+            while index + 1 < chars.len() && is_separator(chars[index + 1]) {
                 index += 1;
             }
             let next = chars.get(index + 1).copied();
@@ -1083,9 +1090,9 @@ mod tests {
     // --- #501: quote/backslash-aware whitespace tokenization ---
 
     #[test]
-    fn split_top_level_ws_preserves_unquoted_whitespace_behavior() {
+    fn split_top_level_ws_separates_on_ascii_blanks_only() {
         let tokens = split_top_level_ws(
-            " \tspf=pass  smtp.mailfrom=alice@example.com\u{00a0}header.from=example.com \n",
+            " \tspf=pass  smtp.mailfrom=alice@example.com\r\n\theader.from=example.com \n",
         );
         assert_eq!(
             tokens,
@@ -1095,6 +1102,27 @@ mod tests {
                 "header.from=example.com"
             ]
         );
+        for space in ['\u{85}', '\u{a0}', '\u{2000}', '\u{2028}', '\u{3000}'] {
+            let value = format!("smtp.mailfrom=a{space}b@example.com");
+            let segment = format!("spf=pass {value}");
+            assert_eq!(
+                split_top_level_ws(&segment),
+                vec!["spf=pass", value.as_str()]
+            );
+        }
+    }
+
+    #[test]
+    fn parse_header_keeps_a_unicode_space_inside_a_property_value() {
+        for space in ['\u{a0}', '\u{3000}'] {
+            let value = format!("a{space}reason{space}=b@example.com");
+            let header = format!("mx.example.com; spf=pass smtp.mailfrom={value}");
+            let parsed = parse_header(&header).unwrap();
+            assert_eq!(parsed.spf.len(), 1);
+            assert_eq!(parsed.spf[0].props.len(), 1);
+            assert_eq!(parsed.spf[0].props["smtp.mailfrom"], value);
+            assert!(parsed.spf_pass_aligned("example.com"));
+        }
     }
 
     #[test]
